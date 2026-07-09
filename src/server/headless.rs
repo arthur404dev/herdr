@@ -856,6 +856,29 @@ impl HeadlessServer {
             .map(|(&client_id, _)| client_id)
     }
 
+    fn transfer_workspace_geometry_owner(&mut self, workspace_id: &str) -> bool {
+        let Some(next_owner) = self.latest_app_client_viewing_workspace(workspace_id) else {
+            return false;
+        };
+        self.resize_app_client_workspace_to_client(next_owner, false);
+        true
+    }
+
+    fn transfer_workspace_geometry_owner_if_owned_by(
+        &mut self,
+        workspace_id: &str,
+        client_id: u64,
+    ) -> bool {
+        if self
+            .workspace_geometries
+            .get(workspace_id)
+            .is_none_or(|geometry| geometry.owner_client_id != client_id)
+        {
+            return false;
+        }
+        self.transfer_workspace_geometry_owner(workspace_id)
+    }
+
     fn notify_workspace_geometry_owner_disconnect(&mut self, client_id: u64) {
         let workspace_ids = self
             .workspace_geometries
@@ -864,16 +887,7 @@ impl HeadlessServer {
             .map(|(workspace_id, _)| workspace_id.clone())
             .collect::<Vec<_>>();
         for workspace_id in workspace_ids {
-            if let Some(next_owner) = self.latest_app_client_viewing_workspace(&workspace_id) {
-                if let (Some(client), Some(geometry)) = (
-                    self.clients.get(&next_owner),
-                    self.workspace_geometries.get_mut(&workspace_id),
-                ) {
-                    geometry.owner_client_id = next_owner;
-                    geometry.terminal_size = client.terminal_size;
-                    geometry.cell_size = client.cell_size;
-                }
-            }
+            self.transfer_workspace_geometry_owner(&workspace_id);
         }
     }
 
@@ -2891,6 +2905,11 @@ impl HeadlessServer {
             .and_then(|client| client.surface.as_ref())
             .and_then(ClientSurfaceState::active_workspace_id)
             .map(str::to_owned);
+        if workspace_before_input != workspace_after_input {
+            if let Some(workspace_id) = workspace_before_input.as_deref() {
+                self.transfer_workspace_geometry_owner_if_owned_by(workspace_id, client_id);
+            }
+        }
         if foreground_changed || workspace_before_input != workspace_after_input {
             self.resize_app_client_workspace_to_client(client_id, false);
         } else {
@@ -5101,6 +5120,58 @@ mod tests {
                 .get(&w2)
                 .map(|geometry| geometry.terminal_size),
             w2_before.map(|geometry| geometry.terminal_size)
+        );
+    }
+
+    #[test]
+    fn workspace_geometry_owner_disconnect_transfers_and_redraws() {
+        let mut server = workspace_test_server(&["shared"]);
+        let workspace_id = server.app.state.workspaces[0].id.clone();
+        let _client1 = connect_test_app_client(&mut server, 1, 80, 24);
+        let _client2 = connect_test_app_client(&mut server, 2, 100, 40);
+        server.resize_app_client_workspace_to_client(1, false);
+        server
+            .clients
+            .get_mut(&2)
+            .expect("client 2")
+            .graphics_surface_reset_pending = false;
+
+        server.remove_client_and_resize_if_needed(1);
+
+        assert_eq!(
+            server
+                .workspace_geometries
+                .get(&workspace_id)
+                .map(|geometry| (geometry.owner_client_id, geometry.terminal_size)),
+            Some((2, (100, 40)))
+        );
+        assert!(
+            server
+                .clients
+                .get(&2)
+                .expect("client 2")
+                .graphics_surface_reset_pending,
+            "transferred owner needs a fresh full redraw"
+        );
+    }
+
+    #[test]
+    fn workspace_geometry_owner_switch_transfers_old_workspace() {
+        let mut server = workspace_test_server(&["w1", "w2"]);
+        let w1 = server.app.state.workspaces[0].id.clone();
+        let _client1 = connect_test_app_client(&mut server, 1, 80, 24);
+        let _client2 = connect_test_app_client(&mut server, 2, 100, 40);
+        server.resize_app_client_workspace_to_client(1, false);
+        let _ = server.with_app_client_surface(1, |server| server.app.state.switch_workspace(1));
+
+        assert!(server.transfer_workspace_geometry_owner_if_owned_by(&w1, 1));
+
+        assert_eq!(
+            server
+                .workspace_geometries
+                .get(&w1)
+                .map(|geometry| (geometry.owner_client_id, geometry.terminal_size)),
+            Some((2, (100, 40)))
         );
     }
 
