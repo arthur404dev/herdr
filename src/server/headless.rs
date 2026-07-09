@@ -3921,8 +3921,9 @@ impl HeadlessServer {
                         .and_then(|client| client.surface.as_ref())
                         .and_then(ClientSurfaceState::active_workspace_id)
                         .and_then(|workspace_id| self.workspace_geometries.get(workspace_id))
-                        .is_some_and(|geometry| geometry.owner_client_id == client_id)
-                        || is_foreground;
+                        .map_or(is_foreground, |geometry| {
+                            geometry.owner_client_id == client_id
+                        });
                     let Some(frame) =
                         self.render_app_frame_for_client(client_id, area, cell_size, resize_panes)
                     else {
@@ -5172,6 +5173,51 @@ mod tests {
                 .get(&w1)
                 .map(|geometry| (geometry.owner_client_id, geometry.terminal_size)),
             Some((2, (100, 40)))
+        );
+    }
+
+    #[test]
+    fn foreground_render_does_not_resize_workspace_owned_by_another_client() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _runtime_guard = rt.enter();
+        let mut server = test_headless_server();
+        let mut workspace = crate::workspace::Workspace::test_new("shared");
+        let pane_id = workspace.tabs[0].root_pane;
+        workspace.tabs[0].runtimes.insert(
+            pane_id,
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b""),
+        );
+        server.app.state.workspaces = vec![workspace];
+        server.app.state.ensure_test_terminals();
+        server.app.state.active = Some(0);
+        server.app.state.selected = 0;
+        server.app.state.mode = crate::app::Mode::Terminal;
+
+        let _client1 = connect_test_app_client(&mut server, 1, 80, 24);
+        let _client2 = connect_test_app_client(&mut server, 2, 100, 40);
+        server.resize_app_client_workspace_to_client(1, false);
+        let owner_size = server
+            .app
+            .state
+            .runtime_for_pane(&server.app.terminal_runtimes, pane_id)
+            .expect("pane runtime")
+            .current_size();
+        server.foreground_client_id = Some(2);
+        server.sync_foreground_client_state();
+
+        server.render_and_stream();
+
+        assert_eq!(
+            server
+                .app
+                .state
+                .runtime_for_pane(&server.app.terminal_runtimes, pane_id)
+                .expect("pane runtime")
+                .current_size(),
+            owner_size
         );
     }
 
