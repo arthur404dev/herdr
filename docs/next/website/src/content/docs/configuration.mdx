@@ -319,6 +319,28 @@ agent_panel_sort = "spaces"
 accent = "cyan"
 ```
 
+The desktop UI is split into sections. The defaults keep the current Axis layout: tabs on top, pane status at the bottom, workspaces and agents in the left sidebar, and no right sidebar.
+
+```toml
+[ui.top_bar]
+enabled = true
+components = ["tabs"]
+
+[ui.bottom_bar]
+enabled = true
+components = ["pane_status"]
+
+[ui.left_sidebar]
+enabled = true
+components = ["workspaces", "agents"]
+
+[ui.right_sidebar]
+enabled = false
+components = []
+```
+
+The initial supported customization is enabling or disabling whole sections. The `components` lists are part of the forward-compatible section shape; they are not a full layout system yet. The right sidebar is scaffolded for future use and does not reserve space until it has rendered content.
+
 `sidebar_min_width` and `sidebar_max_width` control the expanded sidebar's resize bounds in columns. The defaults are 18 and 36.
 
 `sidebar_collapsed_mode` controls what remains visible after toggling the sidebar closed. The default, `compact`, keeps the narrow status rail. Set it to `hidden` to make the collapsed sidebar zero-width; reopen it with `keys.toggle_sidebar`.

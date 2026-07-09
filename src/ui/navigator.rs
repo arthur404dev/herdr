@@ -7,10 +7,10 @@ use ratatui::{
 };
 
 use super::{
+    primitives::overlay::{panel_contrast_fg, render_panel_shell},
     scrollbar::{render_scrollbar, should_show_scrollbar},
     status::{agent_icon, state_label_color},
     text::{display_width_u16, middle_elide, truncate_end},
-    widgets::{panel_contrast_fg, render_panel_shell},
 };
 use crate::app::state::{AppState, NavigatorRow, NavigatorStateFilter, NavigatorTarget};
 use crate::terminal::TerminalRuntimeRegistry;

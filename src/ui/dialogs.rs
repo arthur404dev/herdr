@@ -6,11 +6,11 @@ use ratatui::{
     Frame,
 };
 
-use super::text::{display_width_u16, truncate_end};
-use super::widgets::{
+use super::primitives::modal::{
     action_button_row_rects, centered_popup_rect, panel_contrast_fg, render_action_button,
     render_modal_header, render_modal_shell, render_panel_shell, ActionButtonSpec,
 };
+use super::text::{display_width_u16, truncate_end};
 use crate::app::{state::WorktreeOpenState, AppState, Mode};
 
 const NEW_LINKED_WORKTREE_POPUP_WIDTH: u16 = 68;

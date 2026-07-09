@@ -1,4 +1,6 @@
-use crate::config::{Keybinds, NewTerminalCwdConfig, SoundConfig, ToastConfig, ToastDelivery};
+use crate::config::{
+    Keybinds, NewTerminalCwdConfig, SoundConfig, ToastConfig, ToastDelivery, UiSectionConfig,
+};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Direction, Rect};
 use ratatui::style::Color;
@@ -731,6 +733,7 @@ pub enum ViewLayout {
 pub struct ViewState {
     pub layout: ViewLayout,
     pub sidebar_rect: Rect,
+    pub right_sidebar_rect: Rect,
     pub workspace_card_areas: Vec<WorkspaceCardArea>,
     pub tab_bar_rect: Rect,
     pub tab_hit_areas: Vec<Rect>,
@@ -750,6 +753,7 @@ impl Default for ViewState {
         Self {
             layout: ViewLayout::Desktop,
             sidebar_rect: Rect::default(),
+            right_sidebar_rect: Rect::default(),
             workspace_card_areas: Vec::new(),
             tab_bar_rect: Rect::default(),
             tab_hit_areas: Vec::new(),
@@ -1419,6 +1423,10 @@ pub struct AppState {
     pub sidebar_width_auto: bool,
     pub sidebar_collapsed: bool,
     pub sidebar_collapsed_mode: crate::config::SidebarCollapsedModeConfig,
+    pub top_bar: UiSectionConfig,
+    pub bottom_bar: UiSectionConfig,
+    pub left_sidebar: UiSectionConfig,
+    pub right_sidebar: UiSectionConfig,
     /// Ratio of sidebar height allocated to the workspaces section.
     pub sidebar_section_split: f32,
     pub agent_panel_sort: AgentPanelSort,
@@ -1765,6 +1773,10 @@ impl AppState {
             sidebar_width_auto: false,
             sidebar_collapsed: false,
             sidebar_collapsed_mode: crate::config::SidebarCollapsedModeConfig::Compact,
+            top_bar: crate::config::Config::default().ui.top_bar,
+            bottom_bar: crate::config::Config::default().ui.bottom_bar,
+            left_sidebar: crate::config::Config::default().ui.left_sidebar,
+            right_sidebar: crate::config::Config::default().ui.right_sidebar,
             sidebar_section_split: 0.5,
             agent_panel_sort: AgentPanelSort::Spaces,
             next_agent_state_change_seq: 0,

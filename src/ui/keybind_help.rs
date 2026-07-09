@@ -8,12 +8,12 @@ use ratatui::{
     Frame,
 };
 
-use super::release_notes::release_notes_close_button_rect;
-use super::scrollbar::{release_notes_scrollbar_rect, render_scrollbar};
-use super::widgets::{
+use super::primitives::modal::{
     modal_stack_areas, panel_contrast_fg, render_action_button, render_modal_header,
     render_modal_shell,
 };
+use super::release_notes::release_notes_close_button_rect;
+use super::scrollbar::{release_notes_scrollbar_rect, render_scrollbar};
 use crate::app::AppState;
 
 pub(super) type HelpEntry = (String, Cow<'static, str>);

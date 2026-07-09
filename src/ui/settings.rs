@@ -6,9 +6,10 @@ use ratatui::{
     Frame,
 };
 
-use super::widgets::{
+use super::primitives::modal::{
     action_button_row_rects, centered_popup_rect, modal_stack_areas, panel_contrast_fg,
-    render_action_button, render_modal_choice_list, render_panel_shell, ActionButtonSpec,
+    render_action_button, render_modal_choice_list, render_modal_description, render_panel_shell,
+    ActionButtonSpec,
 };
 use crate::{
     app::{
@@ -422,7 +423,7 @@ fn render_settings_experiments(app: &AppState, frame: &mut Frame, area: Rect) {
     ])
     .areas::<3>(area);
 
-    super::widgets::render_modal_description(
+    render_modal_description(
         frame,
         desc_area,
         "optional features that are off by default",

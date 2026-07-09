@@ -557,6 +557,7 @@ impl App {
             view: state::ViewState {
                 layout: state::ViewLayout::Desktop,
                 sidebar_rect: Rect::default(),
+                right_sidebar_rect: Rect::default(),
                 workspace_card_areas: Vec::new(),
                 tab_bar_rect: Rect::default(),
                 tab_hit_areas: Vec::new(),
@@ -596,6 +597,10 @@ impl App {
             sidebar_width_auto: false,
             sidebar_collapsed: false,
             sidebar_collapsed_mode: config.ui.sidebar_collapsed_mode,
+            top_bar: config.ui.top_bar.clone(),
+            bottom_bar: config.ui.bottom_bar.clone(),
+            left_sidebar: config.ui.left_sidebar.clone(),
+            right_sidebar: config.ui.right_sidebar.clone(),
             sidebar_section_split,
             agent_panel_sort,
             next_agent_state_change_seq: 0,
@@ -1358,6 +1363,10 @@ impl App {
                 self.state.sidebar_min_width = config.ui.sidebar_min_width;
                 self.state.sidebar_max_width = config.ui.sidebar_max_width;
                 self.state.sidebar_collapsed_mode = config.ui.sidebar_collapsed_mode;
+                self.state.top_bar = config.ui.top_bar.clone();
+                self.state.bottom_bar = config.ui.bottom_bar.clone();
+                self.state.left_sidebar = config.ui.left_sidebar.clone();
+                self.state.right_sidebar = config.ui.right_sidebar.clone();
                 self.state.mobile_width_threshold = config.ui.mobile_width_threshold;
                 // Re-clamp the live width to the new bounds. No source guard — bounds
                 // always apply, including to widths owned by Persisted or Manual.

@@ -8,7 +8,7 @@ use ratatui::{
 
 use crate::app::state::Palette;
 
-pub(super) fn render_panel_shell(
+pub(crate) fn render_panel_shell(
     frame: &mut Frame,
     area: Rect,
     border_color: Color,
@@ -29,7 +29,7 @@ pub(super) fn render_panel_shell(
     Some(inner)
 }
 
-pub(super) fn panel_contrast_fg(p: &Palette) -> Color {
+pub(crate) fn panel_contrast_fg(p: &Palette) -> Color {
     match p.panel_bg {
         Color::Reset => p.surface_dim,
         color => color,
@@ -48,7 +48,7 @@ pub(crate) fn centered_popup_rect(area: Rect, popup_w: u16, popup_h: u16) -> Opt
     Some(Rect::new(popup_x, popup_y, popup_w, popup_h))
 }
 
-pub(super) fn render_modal_shell(
+pub(crate) fn render_modal_shell(
     frame: &mut Frame,
     area: Rect,
     popup_w: u16,
@@ -59,7 +59,7 @@ pub(super) fn render_modal_shell(
     render_panel_shell(frame, popup, p.accent, p.panel_bg)
 }
 
-pub(super) fn render_modal_header(frame: &mut Frame, area: Rect, title: &str, p: &Palette) {
+pub(crate) fn render_modal_header(frame: &mut Frame, area: Rect, title: &str, p: &Palette) {
     let line = Line::from(vec![Span::styled(
         title,
         Style::default().fg(p.text).add_modifier(Modifier::BOLD),
@@ -161,7 +161,7 @@ pub(crate) fn action_button_row_rects(
     centered_button_row(area, &widths, gap, row_offset)
 }
 
-pub(super) fn render_action_button(
+pub(crate) fn render_action_button(
     frame: &mut Frame,
     rect: Rect,
     hint: Option<&str>,

@@ -6,11 +6,13 @@ use ratatui::{
     Frame,
 };
 
+use super::components::{agents, workspaces};
 use super::scrollbar::{render_scrollbar, should_show_scrollbar};
 use super::status::{agent_icon, state_dot, state_label, state_label_color};
 use super::text::{display_width, display_width_u16, truncate_end};
 use crate::app::state::{AgentPanelSort, Palette};
 use crate::app::{AppState, Mode};
+use crate::config::UiComponentId;
 use crate::detect::AgentState;
 use crate::terminal::TerminalRuntimeRegistry;
 
@@ -636,14 +638,45 @@ pub(crate) fn collapsed_sidebar_sections(area: Rect) -> (Rect, Option<u16>, Rect
 
 /// Collapsed sidebar: workspace glance on top, compact agent list below.
 pub(super) fn render_sidebar_collapsed(app: &AppState, frame: &mut Frame, area: Rect) {
-    if area.width == 0 || area.height == 0 {
+    if !app.left_sidebar.enabled || area.width == 0 || area.height == 0 {
         return;
     }
 
-    let is_navigating = matches!(app.mode, Mode::Navigate);
-
     let p = &app.palette;
-    let sep_style = if is_navigating {
+    render_sidebar_separator(app, frame, area);
+
+    let (ws_area, divider_y, detail_area) = collapsed_sidebar_sections(area);
+    if ws_area == Rect::default() {
+        render_sidebar_toggle(app, frame, area, true, p);
+        return;
+    }
+
+    for component in &app.left_sidebar.components {
+        match component {
+            UiComponentId::Workspaces => workspaces::render_collapsed(app, frame, ws_area),
+            UiComponentId::Agents => agents::render_collapsed(app, frame, detail_area),
+            UiComponentId::Tabs | UiComponentId::PaneStatus => {}
+        }
+    }
+
+    if sidebar_component_enabled(app, UiComponentId::Workspaces)
+        && sidebar_component_enabled(app, UiComponentId::Agents)
+    {
+        if let Some(divider_y) = divider_y {
+            let buf = frame.buffer_mut();
+            for x in ws_area.x..ws_area.x + ws_area.width {
+                buf[(x, divider_y)].set_symbol("─");
+                buf[(x, divider_y)].set_style(Style::default().fg(p.surface_dim));
+            }
+        }
+    }
+
+    render_sidebar_toggle(app, frame, area, true, p);
+}
+
+fn render_sidebar_separator(app: &AppState, frame: &mut Frame, area: Rect) {
+    let p = &app.palette;
+    let sep_style = if matches!(app.mode, Mode::Navigate) {
         Style::default().fg(p.accent)
     } else {
         Style::default().fg(p.surface_dim)
@@ -654,16 +687,22 @@ pub(super) fn render_sidebar_collapsed(app: &AppState, frame: &mut Frame, area: 
         buf[(sep_x, y)].set_symbol("│");
         buf[(sep_x, y)].set_style(sep_style);
     }
+}
 
-    let (ws_area, divider_y, detail_area) = collapsed_sidebar_sections(area);
-    if ws_area == Rect::default() {
-        render_sidebar_toggle(app, frame, area, true, p);
-        return;
-    }
+fn sidebar_component_enabled(app: &AppState, component: UiComponentId) -> bool {
+    app.left_sidebar.enabled && app.left_sidebar.components.contains(&component)
+}
 
+pub(in crate::ui) fn render_collapsed_workspace_list(
+    app: &AppState,
+    frame: &mut Frame,
+    area: Rect,
+) {
+    let p = &app.palette;
+    let is_navigating = matches!(app.mode, Mode::Navigate);
     for (visible_idx, ws) in app.workspaces.iter().enumerate() {
-        let y = ws_area.y + visible_idx as u16;
-        if y >= ws_area.y + ws_area.height {
+        let y = area.y + visible_idx as u16;
+        if y >= area.y + area.height {
             break;
         }
         let (agg_state, agg_seen) = ws.aggregate_state(&app.terminals);
@@ -687,7 +726,7 @@ pub(super) fn render_sidebar_collapsed(app: &AppState, frame: &mut Frame, area: 
 
         if is_selected || is_active {
             let buf = frame.buffer_mut();
-            for x in ws_area.x..ws_area.x + ws_area.width {
+            for x in area.x..area.x + area.width {
                 buf[(x, y)].set_style(row_style);
             }
         }
@@ -698,49 +737,39 @@ pub(super) fn render_sidebar_collapsed(app: &AppState, frame: &mut Frame, area: 
                 Span::styled(" ", row_style),
                 Span::styled(icon, icon_style),
             ])),
-            Rect::new(ws_area.x, y, ws_area.width, 1),
+            Rect::new(area.x, y, area.width, 1),
         );
     }
+}
 
-    if let Some(divider_y) = divider_y {
-        let buf = frame.buffer_mut();
-        for x in ws_area.x..ws_area.x + ws_area.width {
-            buf[(x, divider_y)].set_symbol("─");
-            buf[(x, divider_y)].set_style(Style::default().fg(p.surface_dim));
-        }
+pub(in crate::ui) fn render_collapsed_agent_list(app: &AppState, frame: &mut Frame, area: Rect) {
+    let p = &app.palette;
+    let detail_content_area = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
+    if detail_content_area == Rect::default() {
+        return;
     }
 
-    let detail_content_area = Rect::new(
-        detail_area.x,
-        detail_area.y,
-        detail_area.width,
-        detail_area.height.saturating_sub(1),
-    );
-    if detail_content_area != Rect::default() {
-        for (detail_idx, detail) in agent_panel_entries(app).iter().enumerate() {
-            let y = detail_content_area.y + detail_idx as u16;
-            if y >= detail_content_area.y + detail_content_area.height {
-                break;
-            }
-            let pane_num = app
-                .workspaces
-                .get(detail.ws_idx)
-                .and_then(|ws| ws.public_pane_number(detail.pane_id))
-                .unwrap_or(detail_idx + 1);
-            let pane_style = Style::default().fg(p.overlay0);
-            let (icon, icon_style) = agent_icon(detail.state, detail.seen, app.spinner_tick, p);
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(format!("{pane_num}"), pane_style),
-                    Span::styled(" ", pane_style),
-                    Span::styled(icon, icon_style),
-                ])),
-                Rect::new(detail_content_area.x, y, detail_content_area.width, 1),
-            );
+    for (detail_idx, detail) in agent_panel_entries(app).iter().enumerate() {
+        let y = detail_content_area.y + detail_idx as u16;
+        if y >= detail_content_area.y + detail_content_area.height {
+            break;
         }
+        let pane_num = app
+            .workspaces
+            .get(detail.ws_idx)
+            .and_then(|ws| ws.public_pane_number(detail.pane_id))
+            .unwrap_or(detail_idx + 1);
+        let pane_style = Style::default().fg(p.overlay0);
+        let (icon, icon_style) = agent_icon(detail.state, detail.seen, app.spinner_tick, p);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!("{pane_num}"), pane_style),
+                Span::styled(" ", pane_style),
+                Span::styled(icon, icon_style),
+            ])),
+            Rect::new(detail_content_area.x, y, detail_content_area.width, 1),
+        );
     }
-
-    render_sidebar_toggle(app, frame, area, true, p);
 }
 
 pub(crate) fn workspace_drop_indicator_row(
@@ -780,29 +809,31 @@ pub(super) fn render_sidebar(
     frame: &mut Frame,
     area: Rect,
 ) {
+    if !app.left_sidebar.enabled || area.width == 0 || area.height == 0 {
+        return;
+    }
+
     let p = &app.palette;
     let is_navigating = matches!(app.mode, Mode::Navigate);
-    let sep_style = if is_navigating {
-        Style::default().fg(p.accent)
-    } else {
-        Style::default().fg(p.surface_dim)
-    };
-
-    let sep_x = area.x + area.width.saturating_sub(1);
-    let buf = frame.buffer_mut();
-    for y in area.y..area.y + area.height {
-        buf[(sep_x, y)].set_symbol("│");
-        buf[(sep_x, y)].set_style(sep_style);
-    }
+    render_sidebar_separator(app, frame, area);
 
     let (ws_area, detail_area) = expanded_sidebar_sections(area, app.sidebar_section_split);
 
-    render_workspace_list(app, terminal_runtimes, frame, ws_area, is_navigating);
-    render_agent_detail(app, terminal_runtimes, frame, detail_area);
+    for component in &app.left_sidebar.components {
+        match component {
+            UiComponentId::Workspaces => {
+                workspaces::render_expanded(app, terminal_runtimes, frame, ws_area, is_navigating)
+            }
+            UiComponentId::Agents => {
+                agents::render_expanded(app, terminal_runtimes, frame, detail_area)
+            }
+            UiComponentId::Tabs | UiComponentId::PaneStatus => {}
+        }
+    }
     render_sidebar_toggle(app, frame, area, false, p);
 }
 
-fn render_workspace_list(
+pub(in crate::ui) fn render_workspace_list(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
     frame: &mut Frame,
@@ -1007,7 +1038,7 @@ fn render_workspace_list(
     }
 }
 
-fn render_agent_detail(
+pub(in crate::ui) fn render_agent_detail(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
     frame: &mut Frame,

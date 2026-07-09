@@ -6,11 +6,11 @@ use ratatui::{
     Frame,
 };
 
-use super::scrollbar::{release_notes_scrollbar_rect, render_scrollbar};
-use super::widgets::{
+use super::primitives::modal::{
     action_button_width, modal_stack_areas, panel_contrast_fg, render_action_button,
     render_modal_header, render_modal_shell,
 };
+use super::scrollbar::{release_notes_scrollbar_rect, render_scrollbar};
 use crate::app::{
     state::{Palette, ProductAnnouncementState, ReleaseNotesState},
     AppState,

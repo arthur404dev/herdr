@@ -6,7 +6,7 @@ use ratatui::{
     Frame,
 };
 
-use super::widgets::{panel_contrast_fg, render_panel_shell};
+use super::primitives::overlay::{panel_contrast_fg, render_panel_shell};
 use crate::app::AppState;
 
 fn prefix_rhs_label(bindings: &crate::config::ActionKeybinds) -> String {

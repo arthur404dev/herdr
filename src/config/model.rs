@@ -772,9 +772,135 @@ pub struct WorktreesConfig {
     pub directory: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiComponentId {
+    Tabs,
+    PaneStatus,
+    Workspaces,
+    Agents,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UiSectionConfig {
+    pub enabled: bool,
+    pub components: Vec<UiComponentId>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct UiSectionConfigPatch {
+    enabled: Option<bool>,
+    components: Option<Vec<UiComponentId>>,
+}
+
+impl UiSectionConfig {
+    pub fn new(enabled: bool, components: Vec<UiComponentId>) -> Self {
+        Self {
+            enabled,
+            components,
+        }
+    }
+}
+
+impl Default for UiSectionConfig {
+    fn default() -> Self {
+        Self::new(true, Vec::new())
+    }
+}
+
+fn default_top_bar_config() -> UiSectionConfig {
+    UiSectionConfig::new(true, vec![UiComponentId::Tabs])
+}
+
+fn default_bottom_bar_config() -> UiSectionConfig {
+    UiSectionConfig::new(true, vec![UiComponentId::PaneStatus])
+}
+
+fn default_left_sidebar_config() -> UiSectionConfig {
+    UiSectionConfig::new(true, vec![UiComponentId::Workspaces, UiComponentId::Agents])
+}
+
+fn default_right_sidebar_config() -> UiSectionConfig {
+    UiSectionConfig::new(false, Vec::new())
+}
+
+fn patch_section_config(mut base: UiSectionConfig, patch: UiSectionConfigPatch) -> UiSectionConfig {
+    if let Some(enabled) = patch.enabled {
+        base.enabled = enabled;
+    }
+    if let Some(components) = patch.components {
+        base.components = components;
+    }
+    base
+}
+
+fn deserialize_section_config<'de, D>(
+    deserializer: D,
+    default_config: UiSectionConfig,
+) -> Result<UiSectionConfig, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(patch_section_config(
+        default_config,
+        UiSectionConfigPatch::deserialize(deserializer)?,
+    ))
+}
+
+fn deserialize_top_bar_config<'de, D>(deserializer: D) -> Result<UiSectionConfig, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_section_config(deserializer, default_top_bar_config())
+}
+
+fn deserialize_bottom_bar_config<'de, D>(deserializer: D) -> Result<UiSectionConfig, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_section_config(deserializer, default_bottom_bar_config())
+}
+
+fn deserialize_left_sidebar_config<'de, D>(deserializer: D) -> Result<UiSectionConfig, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_section_config(deserializer, default_left_sidebar_config())
+}
+
+fn deserialize_right_sidebar_config<'de, D>(deserializer: D) -> Result<UiSectionConfig, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_section_config(deserializer, default_right_sidebar_config())
+}
+
+// Section config is parsed before follow-up render tasks start consuming it.
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
+    #[serde(
+        default = "default_top_bar_config",
+        deserialize_with = "deserialize_top_bar_config"
+    )]
+    pub top_bar: UiSectionConfig,
+    #[serde(
+        default = "default_bottom_bar_config",
+        deserialize_with = "deserialize_bottom_bar_config"
+    )]
+    pub bottom_bar: UiSectionConfig,
+    #[serde(
+        default = "default_left_sidebar_config",
+        deserialize_with = "deserialize_left_sidebar_config"
+    )]
+    pub left_sidebar: UiSectionConfig,
+    #[serde(
+        default = "default_right_sidebar_config",
+        deserialize_with = "deserialize_right_sidebar_config"
+    )]
+    pub right_sidebar: UiSectionConfig,
     pub sidebar_width: u16,
     /// Minimum sidebar width (columns) when expanded. Default: 18.
     pub sidebar_min_width: u16,
@@ -983,6 +1109,10 @@ impl Default for WorktreesConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
+            top_bar: default_top_bar_config(),
+            bottom_bar: default_bottom_bar_config(),
+            left_sidebar: default_left_sidebar_config(),
+            right_sidebar: default_right_sidebar_config(),
             sidebar_width: 26,
             sidebar_min_width: 18,
             sidebar_max_width: 36,
@@ -1355,6 +1485,138 @@ sidebar_collapsed_mode = "hidden"
         assert_eq!(
             config.ui.sidebar_collapsed_mode,
             SidebarCollapsedModeConfig::Hidden
+        );
+    }
+
+    #[test]
+    fn ui_section_config_defaults_match_current_layout() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            config.ui.top_bar,
+            UiSectionConfig::new(true, vec![UiComponentId::Tabs])
+        );
+        assert_eq!(
+            config.ui.bottom_bar,
+            UiSectionConfig::new(true, vec![UiComponentId::PaneStatus])
+        );
+        assert_eq!(
+            config.ui.left_sidebar,
+            UiSectionConfig::new(true, vec![UiComponentId::Workspaces, UiComponentId::Agents])
+        );
+        assert_eq!(
+            config.ui.right_sidebar,
+            UiSectionConfig::new(false, Vec::new())
+        );
+    }
+
+    #[test]
+    fn ui_section_config_explicit_defaults_parse() {
+        let toml = r#"
+[ui.top_bar]
+enabled = true
+components = ["tabs"]
+
+[ui.bottom_bar]
+enabled = true
+components = ["pane_status"]
+
+[ui.left_sidebar]
+enabled = true
+components = ["workspaces", "agents"]
+
+[ui.right_sidebar]
+enabled = false
+components = []
+"#;
+        let config: Config = toml::from_str(toml).unwrap();
+        assert_eq!(
+            config.ui.top_bar,
+            UiSectionConfig::new(true, vec![UiComponentId::Tabs])
+        );
+        assert_eq!(
+            config.ui.bottom_bar,
+            UiSectionConfig::new(true, vec![UiComponentId::PaneStatus])
+        );
+        assert_eq!(
+            config.ui.left_sidebar,
+            UiSectionConfig::new(true, vec![UiComponentId::Workspaces, UiComponentId::Agents])
+        );
+        assert_eq!(
+            config.ui.right_sidebar,
+            UiSectionConfig::new(false, Vec::new())
+        );
+    }
+
+    #[test]
+    fn ui_section_config_enabled_false_parses_for_each_section() {
+        let toml = r#"
+[ui.top_bar]
+enabled = false
+
+[ui.bottom_bar]
+enabled = false
+
+[ui.left_sidebar]
+enabled = false
+
+[ui.right_sidebar]
+enabled = false
+"#;
+        let config: Config = toml::from_str(toml).unwrap();
+        assert_eq!(
+            config.ui.top_bar,
+            UiSectionConfig::new(false, vec![UiComponentId::Tabs])
+        );
+        assert_eq!(
+            config.ui.bottom_bar,
+            UiSectionConfig::new(false, vec![UiComponentId::PaneStatus])
+        );
+        assert_eq!(
+            config.ui.left_sidebar,
+            UiSectionConfig::new(
+                false,
+                vec![UiComponentId::Workspaces, UiComponentId::Agents]
+            )
+        );
+        assert_eq!(
+            config.ui.right_sidebar,
+            UiSectionConfig::new(false, Vec::new())
+        );
+    }
+
+    #[test]
+    fn ui_section_config_rejects_unknown_component_ids() {
+        let toml = r#"
+[ui.top_bar]
+components = ["banana"]
+"#;
+        assert!(toml::from_str::<Config>(toml).is_err());
+    }
+
+    #[test]
+    fn ui_section_config_keeps_legacy_sidebar_fields() {
+        let toml = r#"
+[ui]
+sidebar_width = 30
+sidebar_min_width = 20
+sidebar_max_width = 40
+sidebar_collapsed_mode = "hidden"
+
+[ui.left_sidebar]
+enabled = false
+components = ["agents"]
+"#;
+        let config: Config = toml::from_str(toml).unwrap();
+        assert_eq!(config.ui.sidebar_width, 30);
+        assert_eq!(config.ui.sidebar_min_width, 20);
+        assert_eq!(config.ui.sidebar_max_width, 40);
+        assert_eq!(
+            config.ui.sidebar_collapsed_mode,
+            SidebarCollapsedModeConfig::Hidden
+        );
+        assert_eq!(
+            config.ui.left_sidebar,
+            UiSectionConfig::new(false, vec![UiComponentId::Agents])
         );
     }
 

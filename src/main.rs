@@ -303,6 +303,23 @@ const DEFAULT_CONFIG: &str = r##"# axis configuration
 # Accepts: hex (#89b4fa), named colors (cyan, blue, magenta), or rgb(r,g,b)
 # accent = "cyan"
 
+[ui.top_bar]
+# enabled = true
+# components = ["tabs"]
+
+[ui.bottom_bar]
+# enabled = true
+# components = ["pane_status"]
+
+[ui.left_sidebar]
+# enabled = true
+# components = ["workspaces", "agents"]
+
+[ui.right_sidebar]
+# Right sidebar rendering is scaffolded but has no content yet.
+# enabled = false
+# components = []
+
 # Background notification popup delivery
 [ui.toast]
 # off = disable pop-up notifications

@@ -5,6 +5,7 @@ use ratatui::{
     Frame,
 };
 
+pub(crate) mod components;
 mod dialogs;
 mod keybind_help;
 mod menus;
@@ -12,8 +13,10 @@ mod mobile;
 mod navigator;
 mod onboarding;
 mod panes;
+pub(crate) mod primitives;
 mod release_notes;
 mod scrollbar;
+pub(crate) mod sections;
 mod settings;
 mod sidebar;
 mod status;
@@ -49,13 +52,25 @@ pub(crate) use self::scrollbar::{
     pane_scrollbar_rect, release_notes_scrollbar_rect, scrollbar_offset_from_drag_row,
     scrollbar_offset_from_row, scrollbar_thumb_grab_offset, should_show_scrollbar,
 };
+use self::sections::left_sidebar::{render_sidebar, render_sidebar_collapsed};
+use self::sections::top_bar::render_top_bar;
 use self::settings::render_settings_overlay;
-use self::sidebar::{render_sidebar, render_sidebar_collapsed};
 use self::status::{
     copy_feedback_rect, render_config_diagnostic, render_copy_feedback, render_toast_notification,
     toast_notification_rect,
 };
-use self::tabs::render_tab_bar;
+pub(crate) use self::{
+    components::{
+        pane_status::{apply_pane_chrome, pane_inner_rect, pane_is_scrolled_back},
+        tabs::compute_tab_bar_view,
+    },
+    keybind_help::keybind_help_lines,
+    mobile::{
+        mobile_switcher_areas, mobile_switcher_max_scroll, mobile_switcher_target_at,
+        mobile_switcher_workspace_doc_range, MobileSwitcherTarget,
+    },
+    primitives::{centered_popup_rect, modal_stack_areas},
+};
 pub(crate) use self::{
     dialogs::{
         confirm_close_button_rects, confirm_close_popup_rect, new_linked_worktree_button_rects,
@@ -78,18 +93,9 @@ pub(crate) use self::{
         workspace_parent_group_state, WorkspaceListEntry,
     },
 };
-pub(crate) use self::{
-    keybind_help::keybind_help_lines,
-    mobile::{
-        mobile_switcher_areas, mobile_switcher_max_scroll, mobile_switcher_target_at,
-        mobile_switcher_workspace_doc_range, MobileSwitcherTarget,
-    },
-    panes::{apply_pane_chrome, pane_inner_rect, pane_is_scrolled_back},
-    tabs::compute_tab_bar_view,
-    widgets::{centered_popup_rect, modal_stack_areas},
-};
 use crate::app::state::ViewLayout;
 use crate::app::{AppState, Mode};
+use crate::config::UiComponentId;
 use crate::terminal::TerminalRuntimeRegistry;
 
 const COLLAPSED_WIDTH: u16 = 4; // num + space + dot + separator
@@ -164,7 +170,7 @@ fn resize_background_tab_panes_to_area(
             if app.active == Some(ws_idx) && tab_idx == ws.active_tab_index() {
                 continue;
             }
-            resize_tab_panes(app, terminal_runtimes, tab, terminal_area, cell_size);
+            resize_tab_panes(app, terminal_runtimes, tab, terminal_area, true, cell_size);
         }
     }
 }
@@ -173,26 +179,70 @@ fn resize_background_tab_panes_for_desktop(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
     main_area: Rect,
+    top_bar_enabled: bool,
+    pane_chrome_enabled: bool,
     cell_size: crate::kitty_graphics::HostCellSize,
 ) {
     for (ws_idx, ws) in app.workspaces.iter().enumerate() {
-        let (_, terminal_area) = desktop_tab_bar_and_terminal_area(app, ws, main_area);
+        let (_, terminal_area) =
+            desktop_tab_bar_and_terminal_area(app, ws, main_area, top_bar_enabled);
         for (tab_idx, tab) in ws.tabs.iter().enumerate() {
             if app.active == Some(ws_idx) && tab_idx == ws.active_tab_index() {
                 continue;
             }
-            resize_tab_panes(app, terminal_runtimes, tab, terminal_area, cell_size);
+            resize_tab_panes(
+                app,
+                terminal_runtimes,
+                tab,
+                terminal_area,
+                pane_chrome_enabled,
+                cell_size,
+            );
         }
     }
+}
+
+fn section_component_enabled(
+    section: &crate::config::UiSectionConfig,
+    component: UiComponentId,
+) -> bool {
+    section.enabled && section.components.contains(&component)
+}
+
+fn section_has_content(section: &crate::config::UiSectionConfig) -> bool {
+    section.enabled && !section.components.is_empty()
+}
+
+fn desktop_sidebar_width(app: &AppState) -> u16 {
+    if !section_has_content(&app.left_sidebar) {
+        return 0;
+    }
+
+    if app.sidebar_collapsed {
+        match app.sidebar_collapsed_mode {
+            crate::config::SidebarCollapsedModeConfig::Compact => COLLAPSED_WIDTH,
+            crate::config::SidebarCollapsedModeConfig::Hidden => 0,
+        }
+    } else {
+        app.sidebar_width
+            .clamp(app.sidebar_min_width, app.sidebar_max_width)
+    }
+}
+
+fn desktop_right_sidebar_width(_app: &AppState) -> u16 {
+    // Right sidebar rendering is scaffolded but intentionally contentless for now.
+    // Do not shrink panes into a blank dead area until a real right-sidebar component exists.
+    0
 }
 
 fn desktop_tab_bar_and_terminal_area(
     app: &AppState,
     ws: &crate::workspace::Workspace,
     main_area: Rect,
+    top_bar_enabled: bool,
 ) -> (Rect, Rect) {
     let hide_single_tab_bar = app.hide_tab_bar_when_single_tab && ws.tabs.len() == 1;
-    if !hide_single_tab_bar && main_area.height > 1 {
+    if top_bar_enabled && !hide_single_tab_bar && main_area.height > 1 {
         let [tab_bar_rect, terminal_area] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(main_area);
         (tab_bar_rect, terminal_area)
@@ -213,26 +263,25 @@ fn compute_view_internal(
         return;
     }
 
-    let sidebar_w = if app.sidebar_collapsed {
-        match app.sidebar_collapsed_mode {
-            crate::config::SidebarCollapsedModeConfig::Compact => COLLAPSED_WIDTH,
-            crate::config::SidebarCollapsedModeConfig::Hidden => 0,
-        }
-    } else {
-        app.sidebar_width
-            .clamp(app.sidebar_min_width, app.sidebar_max_width)
-    };
+    let sidebar_w = desktop_sidebar_width(app);
+    let right_sidebar_w = desktop_right_sidebar_width(app);
+    let top_bar_enabled = section_component_enabled(&app.top_bar, UiComponentId::Tabs);
+    let pane_chrome_enabled = section_component_enabled(&app.bottom_bar, UiComponentId::PaneStatus);
 
-    let [sidebar_area, main_area] =
-        Layout::horizontal([Constraint::Length(sidebar_w), Constraint::Min(1)]).areas(area);
+    let [sidebar_area, main_area, right_sidebar_area] = Layout::horizontal([
+        Constraint::Length(sidebar_w),
+        Constraint::Min(1),
+        Constraint::Length(right_sidebar_w),
+    ])
+    .areas(area);
 
     let (tab_bar_rect, terminal_area) = app
         .active
         .and_then(|i| app.workspaces.get(i))
-        .map(|ws| desktop_tab_bar_and_terminal_area(app, ws, main_area))
+        .map(|ws| desktop_tab_bar_and_terminal_area(app, ws, main_area, top_bar_enabled))
         .unwrap_or((Rect::default(), main_area));
 
-    if !app.sidebar_collapsed {
+    if sidebar_area.width > 0 && !app.sidebar_collapsed {
         app.workspace_scroll = normalized_workspace_scroll(app, sidebar_area, app.workspace_scroll);
         let (_, detail_area) = expanded_sidebar_sections(sidebar_area, app.sidebar_section_split);
         let max_agent_scroll = agent_panel_scroll_metrics(app, detail_area).max_offset_from_bottom;
@@ -244,7 +293,7 @@ fn compute_view_internal(
         app.agent_panel_scroll = 0;
     }
 
-    let workspace_card_areas = if app.sidebar_collapsed {
+    let workspace_card_areas = if app.sidebar_collapsed || sidebar_area.width == 0 {
         Vec::new()
     } else {
         compute_workspace_card_areas(app, sidebar_area)
@@ -253,6 +302,7 @@ fn compute_view_internal(
     let tab_bar_view = app
         .active
         .and_then(|ws_idx| app.workspaces.get(ws_idx))
+        .filter(|_| tab_bar_rect.width > 0 && tab_bar_rect.height > 0)
         .map(|ws| {
             compute_tab_bar_view(
                 ws,
@@ -281,11 +331,19 @@ fn compute_view_internal(
         app,
         terminal_runtimes,
         terminal_area,
+        pane_chrome_enabled,
         resize_panes,
         cell_size,
     );
     if resize_panes {
-        resize_background_tab_panes_for_desktop(app, terminal_runtimes, main_area, cell_size);
+        resize_background_tab_panes_for_desktop(
+            app,
+            terminal_runtimes,
+            main_area,
+            top_bar_enabled,
+            pane_chrome_enabled,
+            cell_size,
+        );
     }
 
     let toast_hit_area = app
@@ -304,6 +362,7 @@ fn compute_view_internal(
     app.view = crate::app::ViewState {
         layout: ViewLayout::Desktop,
         sidebar_rect: sidebar_area,
+        right_sidebar_rect: right_sidebar_area,
         workspace_card_areas,
         tab_bar_rect,
         tab_hit_areas: tab_bar_view.tab_hit_areas,
@@ -357,6 +416,7 @@ fn compute_mobile_view(
         app,
         terminal_runtimes,
         terminal_area,
+        true,
         resize_panes,
         cell_size,
     );
@@ -374,6 +434,7 @@ fn compute_mobile_view(
     app.view = crate::app::ViewState {
         layout: ViewLayout::Mobile,
         sidebar_rect: Rect::default(),
+        right_sidebar_rect: Rect::default(),
         workspace_card_areas: Vec::new(),
         tab_bar_rect: Rect::default(),
         tab_hit_areas: Vec::new(),
@@ -402,6 +463,7 @@ pub fn render_with_runtime_registry(
     frame: &mut Frame,
 ) {
     let sidebar_area = app.view.sidebar_rect;
+    let _right_sidebar_area = app.view.right_sidebar_rect;
     let tab_bar_area = app.view.tab_bar_rect;
     let terminal_area = app.view.terminal_area;
 
@@ -415,7 +477,7 @@ pub fn render_with_runtime_registry(
         }
     }
     if app.view.layout != ViewLayout::Mobile {
-        render_tab_bar(app, frame, tab_bar_area);
+        render_top_bar(app, frame, tab_bar_area);
     }
     render_panes(app, terminal_runtimes, frame, terminal_area);
 
@@ -741,6 +803,197 @@ mod tests {
         assert_eq!(app.view.layout, ViewLayout::Mobile);
         assert_eq!(app.view.mobile_header_rect, Rect::new(0, 0, 80, 2));
         assert_eq!(app.view.terminal_area, Rect::new(0, 2, 80, 18));
+    }
+
+    #[test]
+    fn desktop_default_geometry_keeps_sidebar_tab_bar_and_bottom_pane_chrome() {
+        let mut app = crate::app::state::AppState::test_new();
+        let mut ws = Workspace::test_new("one");
+        let bottom_pane = ws.test_split(ratatui::layout::Direction::Vertical);
+        app.workspaces = vec![ws];
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = Mode::Terminal;
+
+        let frame = Rect::new(0, 0, 100, 24);
+        compute_view(&mut app, frame);
+
+        let expected_sidebar = Rect::new(0, 0, app.sidebar_width, frame.height);
+        let expected_main = Rect::new(
+            app.sidebar_width,
+            0,
+            frame.width - app.sidebar_width,
+            frame.height,
+        );
+        assert_eq!(app.view.layout, ViewLayout::Desktop);
+        assert_eq!(app.view.sidebar_rect, expected_sidebar);
+        assert_eq!(app.view.right_sidebar_rect.width, 0);
+        assert_eq!(
+            app.view.tab_bar_rect,
+            Rect::new(expected_main.x, 0, expected_main.width, 1)
+        );
+        assert_eq!(app.view.terminal_area.x, expected_main.x);
+        assert_eq!(
+            app.view.terminal_area.y,
+            app.view.tab_bar_rect.y + app.view.tab_bar_rect.height
+        );
+        assert_eq!(app.view.terminal_area.width, expected_main.width);
+        assert_eq!(
+            app.view.terminal_area.y + app.view.terminal_area.height,
+            expected_main.y + expected_main.height
+        );
+
+        let bottom_info = app
+            .view
+            .pane_infos
+            .iter()
+            .find(|info| info.id == bottom_pane)
+            .expect("bottom pane info");
+        assert_eq!(bottom_info.rect.x, app.view.terminal_area.x);
+        assert_eq!(bottom_info.rect.width, app.view.terminal_area.width);
+        assert_eq!(
+            bottom_info.rect.y + bottom_info.rect.height,
+            app.view.terminal_area.y + app.view.terminal_area.height
+        );
+        assert!(bottom_info
+            .borders
+            .contains(ratatui::widgets::Borders::BOTTOM));
+        assert_eq!(
+            app.view.terminal_area.x + app.view.terminal_area.width,
+            frame.width
+        );
+    }
+
+    #[test]
+    fn left_sidebar_render_dispatches_configured_components() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.left_sidebar =
+            crate::config::UiSectionConfig::new(true, vec![crate::config::UiComponentId::Agents]);
+        app.workspaces = vec![Workspace::test_new("one")];
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = Mode::Terminal;
+
+        compute_view(&mut app, Rect::new(0, 0, 80, 20));
+
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(&app, frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let (workspace_area, agent_area) =
+            expanded_sidebar_sections(app.view.sidebar_rect, app.sidebar_section_split);
+
+        let workspace_header = buffer_row_text(buffer, workspace_area, workspace_area.y);
+        let agent_header = buffer_row_text(buffer, agent_area, agent_area.y + 1);
+
+        assert!(!workspace_header.contains("spaces"));
+        assert!(agent_header.contains("agents"));
+    }
+
+    #[test]
+    fn left_sidebar_disabled_reserves_no_width() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.left_sidebar.enabled = false;
+        app.workspaces = vec![Workspace::test_new("one")];
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = Mode::Terminal;
+
+        compute_view(&mut app, Rect::new(0, 0, 80, 20));
+
+        assert_eq!(app.view.sidebar_rect, Rect::new(0, 0, 0, 20));
+        assert_eq!(app.view.right_sidebar_rect.width, 0);
+        assert!(app.view.workspace_card_areas.is_empty());
+        assert_eq!(app.view.tab_bar_rect, Rect::new(0, 0, 80, 1));
+        assert_eq!(app.view.terminal_area, Rect::new(0, 1, 80, 19));
+    }
+
+    #[test]
+    fn top_bar_disabled_reserves_no_row_or_tab_hits() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.top_bar.enabled = false;
+        app.workspaces = vec![Workspace::test_new("one")];
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = Mode::Terminal;
+
+        compute_view(&mut app, Rect::new(0, 0, 80, 20));
+
+        assert_eq!(app.view.tab_bar_rect, Rect::default());
+        assert!(app.view.tab_hit_areas.is_empty());
+        assert_eq!(app.view.new_tab_hit_area, Rect::default());
+        assert_eq!(app.view.terminal_area, Rect::new(26, 0, 54, 20));
+    }
+
+    #[test]
+    fn bottom_bar_disabled_disables_pane_chrome_without_reserving_a_row() {
+        let mut app = crate::app::state::AppState::test_new();
+        let mut ws = Workspace::test_new("one");
+        ws.test_split(ratatui::layout::Direction::Vertical);
+        app.bottom_bar.enabled = false;
+        app.workspaces = vec![ws];
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = Mode::Terminal;
+
+        compute_view(&mut app, Rect::new(0, 0, 80, 20));
+
+        assert_eq!(app.view.terminal_area, Rect::new(26, 1, 54, 19));
+        assert!(app
+            .view
+            .pane_infos
+            .iter()
+            .all(|info| info.borders.is_empty()));
+    }
+
+    #[test]
+    fn right_sidebar_disabled_reserves_no_width() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.right_sidebar =
+            crate::config::UiSectionConfig::new(false, vec![crate::config::UiComponentId::Agents]);
+        app.workspaces = vec![Workspace::test_new("one")];
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = Mode::Terminal;
+
+        compute_view(&mut app, Rect::new(0, 0, 80, 20));
+
+        assert_eq!(app.view.right_sidebar_rect.width, 0);
+        assert_eq!(app.view.tab_bar_rect, Rect::new(26, 0, 54, 1));
+        assert_eq!(app.view.terminal_area, Rect::new(26, 1, 54, 19));
+    }
+
+    #[test]
+    fn right_sidebar_enabled_without_components_reserves_no_width() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.right_sidebar = crate::config::UiSectionConfig::new(true, Vec::new());
+        app.workspaces = vec![Workspace::test_new("one")];
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = Mode::Terminal;
+
+        compute_view(&mut app, Rect::new(0, 0, 80, 20));
+
+        assert_eq!(app.view.right_sidebar_rect.width, 0);
+        assert_eq!(app.view.tab_bar_rect, Rect::new(26, 0, 54, 1));
+        assert_eq!(app.view.terminal_area, Rect::new(26, 1, 54, 19));
+    }
+
+    #[test]
+    fn right_sidebar_enabled_with_components_reserves_no_width_until_rendered() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.right_sidebar =
+            crate::config::UiSectionConfig::new(true, vec![crate::config::UiComponentId::Agents]);
+        app.workspaces = vec![Workspace::test_new("one")];
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = Mode::Terminal;
+
+        compute_view(&mut app, Rect::new(0, 0, 80, 20));
+
+        assert_eq!(app.view.right_sidebar_rect.width, 0);
+        assert_eq!(app.view.tab_bar_rect, Rect::new(26, 0, 54, 1));
+        assert_eq!(app.view.terminal_area, Rect::new(26, 1, 54, 19));
     }
 
     #[test]

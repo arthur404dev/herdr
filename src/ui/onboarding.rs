@@ -6,7 +6,7 @@ use ratatui::{
     Frame,
 };
 
-use super::widgets::{
+use super::primitives::modal::{
     action_button_width, modal_stack_areas, panel_contrast_fg, render_action_button,
     render_modal_shell,
 };

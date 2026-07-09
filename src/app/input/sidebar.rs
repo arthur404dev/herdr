@@ -646,6 +646,64 @@ mod tests {
     }
 
     #[test]
+    fn default_sidebar_hit_areas_include_workspace_and_agent_rows() {
+        let mut app = app_for_mouse_test();
+        let ws = Workspace::test_new("one");
+        let pane = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane]
+            .attached_terminal_id
+            .clone();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .expect("test terminal")
+            .detected_agent = Some(Agent::Pi);
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+
+        let workspace_card = app
+            .state
+            .view
+            .workspace_card_areas
+            .first()
+            .expect("workspace hit area")
+            .rect;
+        assert_eq!(app.state.workspace_at_row(workspace_card.y), Some(0));
+
+        let detail_area = app.state.agent_panel_rect();
+        let metrics = crate::ui::agent_panel_scroll_metrics(&app.state, detail_area);
+        let body = crate::ui::agent_panel_body_rect(
+            detail_area,
+            crate::ui::should_show_scrollbar(metrics),
+        );
+        assert_eq!(app.state.agent_detail_target_at(body.y), Some((0, 0, pane)));
+    }
+
+    #[test]
+    fn left_sidebar_disabled_removes_sidebar_hit_areas() {
+        let mut app = app_for_mouse_test();
+        let ws = Workspace::test_new("one");
+        app.state.left_sidebar.enabled = false;
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+
+        assert!(app.state.view.workspace_card_areas.is_empty());
+        assert_eq!(app.state.workspace_at_row(1), None);
+        assert_eq!(app.state.agent_panel_rect(), Rect::default());
+        assert_eq!(app.state.agent_detail_target_at(1), None);
+        assert_eq!(app.state.collapsed_agent_detail_target_at(1), None);
+    }
+
+    #[test]
     fn clicking_agent_detail_row_switches_to_correct_tab_and_pane() {
         let mut app = app_for_mouse_test();
         let mut ws = Workspace::test_new("test");

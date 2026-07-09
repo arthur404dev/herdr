@@ -27,6 +27,10 @@ pub use self::{
     theme::{parse_color, CustomThemeColors, ThemeConfig},
 };
 
+// Section config lands before the render refactor imports these typed IDs.
+#[allow(unused_imports)]
+pub use self::model::{UiComponentId, UiSectionConfig};
+
 pub(crate) use self::io::upsert_top_level_bool;
 pub(crate) use self::keybinds::parse_key_combo;
 

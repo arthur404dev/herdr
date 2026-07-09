@@ -167,14 +167,16 @@ pub(super) fn resize_tab_panes(
     terminal_runtimes: &TerminalRuntimeRegistry,
     tab: &crate::workspace::Tab,
     area: Rect,
+    pane_chrome_enabled: bool,
     cell_size: crate::kitty_graphics::HostCellSize,
 ) {
     let multi_pane = tab.layout.pane_count() > 1;
+    let pane_borders = app.pane_borders && pane_chrome_enabled;
 
     if tab.zoomed {
         let focused_id = tab.layout.focused();
         if let Some((terminal_id, rt)) = runtime_for_tab_pane(terminal_runtimes, tab, focused_id) {
-            let borders = if multi_pane && app.pane_borders {
+            let borders = if multi_pane && pane_borders {
                 Borders::ALL
             } else {
                 Borders::NONE
@@ -193,7 +195,7 @@ pub(super) fn resize_tab_panes(
         return;
     }
 
-    for info in apply_pane_chrome(tab.layout.panes(area), app.pane_borders, app.pane_gaps) {
+    for info in apply_pane_chrome(tab.layout.panes(area), pane_borders, app.pane_gaps) {
         let pane_inner = pane_inner_rect(info.rect, info.borders);
 
         if let Some((terminal_id, rt)) = runtime_for_tab_pane(terminal_runtimes, tab, info.id) {
@@ -215,6 +217,7 @@ pub(super) fn compute_pane_infos(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
     area: Rect,
+    pane_chrome_enabled: bool,
     resize_panes: bool,
     cell_size: crate::kitty_graphics::HostCellSize,
 ) -> Vec<PaneInfo> {
@@ -226,10 +229,11 @@ pub(super) fn compute_pane_infos(
     };
 
     let multi_pane = ws.layout.pane_count() > 1;
+    let pane_borders = app.pane_borders && pane_chrome_enabled;
 
     if ws.zoomed {
         let focused_id = ws.layout.focused();
-        let borders = if multi_pane && app.pane_borders {
+        let borders = if multi_pane && pane_borders {
             Borders::ALL
         } else {
             Borders::NONE
@@ -262,7 +266,7 @@ pub(super) fn compute_pane_infos(
         }];
     }
 
-    let mut pane_infos = apply_pane_chrome(ws.layout.panes(area), app.pane_borders, app.pane_gaps);
+    let mut pane_infos = apply_pane_chrome(ws.layout.panes(area), pane_borders, app.pane_gaps);
 
     for info in &mut pane_infos {
         let pane_inner = pane_inner_rect(info.rect, info.borders);
@@ -1075,6 +1079,7 @@ mod tests {
             &app,
             &terminal_runtimes,
             area,
+            true,
             false,
             crate::kitty_graphics::HostCellSize::default(),
         );
@@ -1104,6 +1109,7 @@ mod tests {
             &app,
             &terminal_runtimes,
             area,
+            true,
             false,
             crate::kitty_graphics::HostCellSize::default(),
         );
@@ -1133,6 +1139,7 @@ mod tests {
             &app,
             &terminal_runtimes,
             area,
+            true,
             false,
             crate::kitty_graphics::HostCellSize::default(),
         );
@@ -1162,6 +1169,7 @@ mod tests {
             &app,
             &terminal_runtimes,
             area,
+            true,
             false,
             crate::kitty_graphics::HostCellSize::default(),
         );
@@ -1195,6 +1203,7 @@ mod tests {
             &app,
             &terminal_runtimes,
             area,
+            true,
             false,
             crate::kitty_graphics::HostCellSize::default(),
         );
