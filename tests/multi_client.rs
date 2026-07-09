@@ -811,6 +811,44 @@ fn multi_client_effective_size_shrinks_when_smaller_client_joins() {
 }
 
 #[test]
+fn multi_client_input_after_api_workspace_create_targets_created_workspace() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("axis.sock");
+    let client_socket = runtime_dir.join("axis-client.sock");
+
+    let server = spawn_server(&config_home, &runtime_dir, &api_socket);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    wait_for_file(&client_socket, Duration::from_secs(10));
+
+    let mut client_a = connect_raw_client(&client_socket, 100, 30);
+    let mut client_b = connect_raw_client(&client_socket, 100, 30);
+    assert!(wait_for_frame(&mut client_a, Duration::from_secs(2)));
+    assert!(wait_for_frame(&mut client_b, Duration::from_secs(2)));
+
+    let (_workspace_id, pane_id) =
+        create_workspace_and_root_pane(&api_socket, "api-created-after-clients");
+
+    let marker = format!(
+        "API_AFTER_CLIENTS{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    send_client_input(&mut client_a, format!("echo {marker}\n").as_bytes());
+
+    assert!(
+        pane_read_recent_contains(&api_socket, &pane_id, &marker, Duration::from_secs(5)),
+        "client input should reach the API-created workspace pane, not a stale pre-create surface"
+    );
+
+    cleanup_spawned_axis(server, base);
+}
+
+#[test]
 fn multi_client_broadcasts_frame_updates_to_all_clients() {
     let _lock = test_lock();
     let base = unique_test_dir();

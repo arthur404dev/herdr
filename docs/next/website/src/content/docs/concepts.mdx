@@ -68,6 +68,8 @@ By default, Axis runs as a background server plus one or more attached clients.
 
 The server owns panes and process state. The client is the terminal UI attached to that server.
 
+Full app clients are workspace-independent: two clients attached to the same server can stay in different workspaces without moving each other. When two clients view the same workspace, they intentionally share that workspace's active tab, focused pane, pane layout, terminal runtime, and pane terminal sizing/focus semantics.
+
 Detach the client with `ctrl+b q`. The server and agents continue running.
 
 If you want to end the session and stop its panes, stop the server:

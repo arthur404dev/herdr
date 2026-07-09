@@ -53,7 +53,7 @@ use crate::server::client_accept::{
 use crate::server::client_transport::ServerEvent;
 use crate::server::clients::{
     events_include_interaction, latest_app_client, render_targets, terminal_stream_client_ids,
-    ClientConnection, ClientConnectionMode,
+    ClientConnection, ClientConnectionMode, ClientSurfaceState,
 };
 use crate::server::keybindings::{app_keybindings, apply_keybindings};
 use crate::server::notifications::{
@@ -171,6 +171,13 @@ fn dirty_patch_intersects_hyperlinks(
 const MIN_COLS: u16 = 80;
 const MIN_ROWS: u16 = 24;
 
+#[derive(Clone, Copy)]
+struct WorkspaceClientGeometry {
+    owner_client_id: u64,
+    terminal_size: (u16, u16),
+    cell_size: crate::kitty_graphics::HostCellSize,
+}
+
 /// Timeout for in-flight API requests during shutdown.
 #[allow(dead_code)]
 const SHUTDOWN_API_TIMEOUT: Duration = Duration::from_secs(5);
@@ -213,6 +220,8 @@ pub struct HeadlessServer {
     server_config_diagnostic_without_keybindings: Option<String>,
     /// Writable direct attach owner per terminal id string.
     terminal_attach_owners: HashMap<String, u64>,
+    /// Per-workspace app-client geometry owner and size.
+    workspace_geometries: HashMap<String, WorkspaceClientGeometry>,
     /// Monotonic activity counter used to pick the most recently active client.
     next_activity_stamp: u64,
     /// Shared pane runtime size derived from the foreground client,
@@ -405,6 +414,7 @@ impl HeadlessServer {
             server_config_diagnostic,
             server_config_diagnostic_without_keybindings,
             terminal_attach_owners: HashMap::new(),
+            workspace_geometries: HashMap::new(),
             next_activity_stamp: 1,
             effective_size: (MIN_COLS, MIN_ROWS),
             shutting_down: false,
@@ -506,6 +516,7 @@ impl HeadlessServer {
             }
 
             if latest_app_client(&self.clients).is_some() && self.app.ensure_default_workspace() {
+                self.adopt_server_workspace_for_unclaimed_clients();
                 needs_render = true;
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.default_workspace");
@@ -779,82 +790,165 @@ impl HeadlessServer {
         stamp
     }
 
-    fn resize_shared_runtime_to_effective_size(&mut self) {
-        self.resize_shared_runtime_to_effective_size_with_pending_agent_resumes(true);
+    fn app_state_active_workspace_id(&self) -> Option<String> {
+        self.app
+            .state
+            .active
+            .and_then(|idx| self.app.state.workspaces.get(idx))
+            .map(|ws| ws.id.clone())
     }
 
-    fn resize_shared_runtime_to_effective_size_before_input(&mut self) {
-        self.resize_shared_runtime_to_effective_size_with_pending_agent_resumes(false);
+    fn selected_workspace_id(&self) -> Option<String> {
+        self.app
+            .state
+            .workspaces
+            .get(self.app.state.selected)
+            .map(|ws| ws.id.clone())
     }
 
-    fn resize_shared_runtime_to_effective_size_with_pending_agent_resumes(
-        &mut self,
-        start_pending_agent_resumes: bool,
-    ) {
-        if self.foreground_client_id.is_none() {
-            return;
-        }
-        let Some(client_id) = self.foreground_client_id else {
-            return;
-        };
-        let Some(client) = self.clients.get(&client_id) else {
-            return;
-        };
-        let (cols, rows) = self.effective_size;
-        let area = Rect::new(0, 0, cols, rows);
-        if self.app.state.kitty_graphics_enabled && client.cell_size.is_known() {
-            crate::ui::compute_view_with_cell_size(
-                &mut self.app.state,
-                &self.app.terminal_runtimes,
-                area,
-                client.cell_size,
-            );
-        } else {
-            crate::ui::compute_view_with_runtime_registry(
-                &mut self.app.state,
-                &self.app.terminal_runtimes,
-                area,
-            );
-        }
-
-        // Shared runtime size changes affect pane wrapping and foreground-driven
-        // rendering semantics. Force one fresh frame to every remaining client
-        // even if the next rendered buffer compares equal to its cached frame.
+    fn adopt_server_workspace_for_unclaimed_clients(&mut self) -> bool {
+        let active_workspace_id = self.app_state_active_workspace_id();
+        let selected_workspace_id = self.selected_workspace_id();
+        let mut changed = false;
         for client in self.clients.values_mut() {
-            client.request_full_redraw();
-        }
-        if !start_pending_agent_resumes {
-            self.app.pending_agent_resume_deadline = None;
-            return;
-        }
-        let now = Instant::now();
-        self.app.sync_pending_agent_resume_deadline(now);
-        if self
-            .app
-            .start_pending_agent_resumes(self.app.pending_agent_resume_due(now))
-        {
-            for client in self.clients.values_mut() {
+            if !client.is_full_app_client() {
+                continue;
+            }
+            let Some(surface) = client.surface.as_mut() else {
+                continue;
+            };
+            if surface.workspace_claimed {
+                continue;
+            }
+            if surface.active_workspace_id != active_workspace_id
+                || surface.selected_workspace_id != selected_workspace_id
+                || surface.mode != self.app.state.mode
+            {
+                *surface = ClientSurfaceState::new(&self.app.state);
                 client.request_full_redraw();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn pane_workspace_id(&self, pane_id: crate::layout::PaneId) -> Option<String> {
+        self.app.state.workspaces.iter().find_map(|ws| {
+            ws.tabs
+                .iter()
+                .any(|tab| tab.panes.contains_key(&pane_id))
+                .then(|| ws.id.clone())
+        })
+    }
+
+    fn latest_app_client_viewing_workspace(&self, workspace_id: &str) -> Option<u64> {
+        self.clients
+            .iter()
+            .filter(|(_, client)| {
+                client.is_full_app_client()
+                    && client
+                        .surface
+                        .as_ref()
+                        .and_then(ClientSurfaceState::active_workspace_id)
+                        == Some(workspace_id)
+            })
+            .max_by_key(|(_, client)| client.last_activity)
+            .map(|(&client_id, _)| client_id)
+    }
+
+    fn notify_workspace_geometry_owner_disconnect(&mut self, client_id: u64) {
+        let workspace_ids = self
+            .workspace_geometries
+            .iter()
+            .filter(|(_, geometry)| geometry.owner_client_id == client_id)
+            .map(|(workspace_id, _)| workspace_id.clone())
+            .collect::<Vec<_>>();
+        for workspace_id in workspace_ids {
+            if let Some(next_owner) = self.latest_app_client_viewing_workspace(&workspace_id) {
+                if let (Some(client), Some(geometry)) = (
+                    self.clients.get(&next_owner),
+                    self.workspace_geometries.get_mut(&workspace_id),
+                ) {
+                    geometry.owner_client_id = next_owner;
+                    geometry.terminal_size = client.terminal_size;
+                    geometry.cell_size = client.cell_size;
+                }
             }
         }
     }
 
-    fn sync_foreground_client_state(&mut self) {
-        let Some(client_id) = self.foreground_client_id else {
-            self.effective_size = (MIN_COLS, MIN_ROWS);
+    fn active_or_last_workspace_geometry(&self) -> Option<WorkspaceClientGeometry> {
+        self.app_state_active_workspace_id()
+            .and_then(|workspace_id| self.workspace_geometries.get(&workspace_id).copied())
+            .or_else(|| self.workspace_geometries.values().next().copied())
+    }
+
+    fn with_app_client_surface<R>(
+        &mut self,
+        client_id: u64,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        if !self
+            .clients
+            .get(&client_id)
+            .is_some_and(ClientConnection::is_full_app_client)
+        {
+            return None;
+        }
+        let needs_surface_init = self.clients.get(&client_id).is_some_and(|client| {
+            client.surface.as_ref().is_none_or(|surface| {
+                !surface.workspace_claimed
+                    && surface.active_workspace_id.is_none()
+                    && surface.selected_workspace_id.is_none()
+                    && surface.mode == crate::app::Mode::Navigate
+            })
+        });
+        if needs_surface_init {
+            let surface = ClientSurfaceState::new(&self.app.state);
+            if let Some(client) = self.clients.get_mut(&client_id) {
+                client.surface = Some(surface);
+            }
+        }
+        let mut surface = {
+            let client = self.clients.get_mut(&client_id)?;
+            client
+                .surface
+                .take()
+                .unwrap_or_else(|| ClientSurfaceState::new(&self.app.state))
+        };
+        surface.swap_with_app_state(&mut self.app.state);
+        let result = f(self);
+        surface.swap_with_app_state(&mut self.app.state);
+        if let Some(client) = self.clients.get_mut(&client_id) {
+            client.surface = Some(surface);
+        }
+        Some(result)
+    }
+
+    fn sync_client_host_state(&mut self, client_id: Option<u64>) {
+        let Some(client_id) = client_id else {
+            self.effective_size = self
+                .active_or_last_workspace_geometry()
+                .map(|geometry| geometry.terminal_size)
+                .unwrap_or((MIN_COLS, MIN_ROWS));
             self.app.state.outer_terminal_focus = None;
             let server_keybindings = self.server_keybindings.clone();
             apply_keybindings(&mut self.app, &server_keybindings);
             self.sync_visible_server_config_diagnostic(false);
             return;
         };
+        let needs_surface_init = self
+            .clients
+            .get(&client_id)
+            .is_some_and(|client| client.is_full_app_client() && client.surface.is_none());
+        if needs_surface_init {
+            let surface = ClientSurfaceState::new(&self.app.state);
+            if let Some(client) = self.clients.get_mut(&client_id) {
+                client.surface = Some(surface);
+            }
+        }
         let Some(client) = self.clients.get(&client_id) else {
-            self.foreground_client_id = None;
-            self.effective_size = (MIN_COLS, MIN_ROWS);
-            self.app.state.outer_terminal_focus = None;
-            let server_keybindings = self.server_keybindings.clone();
-            apply_keybindings(&mut self.app, &server_keybindings);
-            self.sync_visible_server_config_diagnostic(false);
+            self.sync_client_host_state(None);
             return;
         };
 
@@ -882,6 +976,113 @@ impl HeadlessServer {
             host_terminal_appearance_explicit,
         );
         self.app.set_host_terminal_theme(host_terminal_theme);
+    }
+
+    fn resize_app_client_workspace_to_client(
+        &mut self,
+        client_id: u64,
+        start_pending_agent_resumes: bool,
+    ) {
+        let needs_surface_init = self
+            .clients
+            .get(&client_id)
+            .is_some_and(|client| client.is_full_app_client() && client.surface.is_none());
+        if needs_surface_init {
+            let surface = ClientSurfaceState::new(&self.app.state);
+            if let Some(client) = self.clients.get_mut(&client_id) {
+                client.surface = Some(surface);
+            }
+        }
+        let Some((terminal_size, cell_size, workspace_id)) =
+            self.clients.get(&client_id).map(|client| {
+                let workspace_id = client
+                    .surface
+                    .as_ref()
+                    .and_then(ClientSurfaceState::active_workspace_id)
+                    .map(str::to_owned);
+                (client.terminal_size, client.cell_size, workspace_id)
+            })
+        else {
+            if !start_pending_agent_resumes {
+                self.app.pending_agent_resume_deadline = None;
+            }
+            return;
+        };
+        if let Some(workspace_id) = workspace_id {
+            self.workspace_geometries.insert(
+                workspace_id,
+                WorkspaceClientGeometry {
+                    owner_client_id: client_id,
+                    terminal_size,
+                    cell_size,
+                },
+            );
+        }
+        let _ = self.with_app_client_surface(client_id, |this| {
+            this.sync_client_host_state(Some(client_id));
+            let (cols, rows) = terminal_size;
+            let area = Rect::new(0, 0, cols, rows);
+            if this.app.state.kitty_graphics_enabled && cell_size.is_known() {
+                crate::ui::compute_view_with_cell_size(
+                    &mut this.app.state,
+                    &this.app.terminal_runtimes,
+                    area,
+                    cell_size,
+                );
+            } else {
+                crate::ui::compute_view_with_runtime_registry(
+                    &mut this.app.state,
+                    &this.app.terminal_runtimes,
+                    area,
+                );
+            }
+            for client in this.clients.values_mut() {
+                client.request_full_redraw();
+            }
+            if !start_pending_agent_resumes {
+                this.app.pending_agent_resume_deadline = None;
+                return;
+            }
+            let now = Instant::now();
+            this.app.sync_pending_agent_resume_deadline(now);
+            if this
+                .app
+                .start_pending_agent_resumes(this.app.pending_agent_resume_due(now))
+            {
+                for client in this.clients.values_mut() {
+                    client.request_full_redraw();
+                }
+            }
+        });
+        self.sync_foreground_client_state();
+    }
+
+    fn resize_shared_runtime_to_effective_size(&mut self) {
+        self.resize_shared_runtime_to_effective_size_with_pending_agent_resumes(true);
+    }
+
+    fn resize_shared_runtime_to_effective_size_before_input(&mut self) {
+        self.resize_shared_runtime_to_effective_size_with_pending_agent_resumes(false);
+    }
+
+    fn resize_shared_runtime_to_effective_size_with_pending_agent_resumes(
+        &mut self,
+        start_pending_agent_resumes: bool,
+    ) {
+        let Some(client_id) = self.foreground_client_id else {
+            return;
+        };
+        self.resize_app_client_workspace_to_client(client_id, start_pending_agent_resumes);
+    }
+
+    fn sync_foreground_client_state(&mut self) {
+        if self
+            .foreground_client_id
+            .is_some_and(|client_id| !self.clients.contains_key(&client_id))
+        {
+            self.foreground_client_id = None;
+        }
+        self.sync_client_host_state(self.foreground_client_id);
     }
 
     #[cfg(unix)]
@@ -1190,15 +1391,38 @@ impl HeadlessServer {
         report
     }
 
-    fn foreground_client_outer_focus(&self) -> Option<bool> {
-        let client_id = self.foreground_client_id?;
+    fn workspace_client_outer_focus(&self, workspace_id: Option<&str>) -> Option<bool> {
+        let client_id = workspace_id
+            .and_then(|workspace_id| self.latest_app_client_viewing_workspace(workspace_id))
+            .or(self.foreground_client_id)
+            .or_else(|| latest_app_client(&self.clients))?;
         self.clients.get(&client_id)?.outer_terminal_focus
     }
 
-    fn active_tab_suppresses_notifications(&self, is_active_tab: bool) -> bool {
+    fn pane_is_in_workspace_active_tab(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) -> bool {
+        self.app
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|ws| {
+                ws.find_tab_index_for_pane(pane_id)
+                    .map(|tab_idx| (ws, tab_idx))
+            })
+            .is_some_and(|(ws, tab_idx)| ws.active_tab_index() == tab_idx)
+    }
+
+    fn active_tab_suppresses_notifications_for_workspace(
+        &self,
+        workspace_id: Option<&str>,
+        is_active_tab: bool,
+    ) -> bool {
         crate::app::actions::active_tab_suppresses_notifications(
             is_active_tab,
-            self.foreground_client_outer_focus(),
+            self.workspace_client_outer_focus(workspace_id),
         )
     }
 
@@ -1238,7 +1462,25 @@ impl HeadlessServer {
         let was_foreground = self.foreground_client_id == Some(client_id);
         self.send_client_graphics_cleanup(client_id);
         let removed = self.clients.remove(&client_id);
+        self.notify_workspace_geometry_owner_disconnect(client_id);
         if let Some(removed) = removed {
+            if removed.is_full_app_client() {
+                let workspace_id = removed
+                    .surface
+                    .as_ref()
+                    .and_then(ClientSurfaceState::active_workspace_id)
+                    .map(str::to_owned)
+                    .or_else(|| self.app_state_active_workspace_id());
+                if let Some(workspace_id) = workspace_id {
+                    self.workspace_geometries.entry(workspace_id).or_insert(
+                        WorkspaceClientGeometry {
+                            owner_client_id: client_id,
+                            terminal_size: removed.terminal_size,
+                            cell_size: removed.cell_size,
+                        },
+                    );
+                }
+            }
             crate::server::clipboard_image::remove_files(removed.staged_clipboard_files);
             if let ClientConnectionMode::TerminalAttach { terminal_id } = removed.mode {
                 self.terminal_attach_owners.remove(&terminal_id);
@@ -1438,16 +1680,22 @@ impl HeadlessServer {
         }
 
         let foreground_changed = self.promote_client_to_foreground(client_id);
-        if foreground_changed {
-            self.resize_shared_runtime_to_effective_size_before_input();
-        }
         if let Some(client) = self.clients.get_mut(&client_id) {
             client.request_semantic_redraw_after_input();
         }
-        self.app.route_client_events(
-            vec![crate::raw_input::RawInputEvent::Paste(path)],
-            self.foreground_client_id == Some(client_id),
-        );
+        let routed_as_foreground = self.foreground_client_id == Some(client_id);
+        let _ = self.with_app_client_surface(client_id, |this| {
+            this.sync_client_host_state(Some(client_id));
+            this.app.route_client_events(
+                vec![crate::raw_input::RawInputEvent::Paste(path)],
+                routed_as_foreground,
+            );
+        });
+        if foreground_changed {
+            self.resize_app_client_workspace_to_client(client_id, false);
+        } else {
+            self.sync_foreground_client_state();
+        }
         true
     }
 
@@ -1503,6 +1751,7 @@ impl HeadlessServer {
             terminal_id: terminal_id.clone(),
         };
         client.pending_terminal_attach = false;
+        client.surface = None;
         client.render_state.reset_baseline();
         client.last_activity = stamp;
         let was_foreground = self.foreground_client_id == Some(client_id);
@@ -1592,13 +1841,13 @@ impl HeadlessServer {
             return;
         }
 
-        let is_active_tab = self
-            .app
-            .state
-            .pane_is_in_active_tab(update.ws_idx, update.pane_id);
-        let suppress_active_tab_notifications =
-            self.active_tab_suppresses_notifications(is_active_tab);
-
+        let Some(ws) = self.app.state.workspaces.get(update.ws_idx) else {
+            return;
+        };
+        let workspace_id = ws.id.clone();
+        let is_active_tab = self.pane_is_in_workspace_active_tab(update.ws_idx, update.pane_id);
+        let suppress_active_tab_notifications = self
+            .active_tab_suppresses_notifications_for_workspace(Some(&workspace_id), is_active_tab);
         if self.app.state.sound.allows(update.known_agent) {
             if let Some(sound) =
                 crate::app::actions::notification_sound_for_state_change_with_agent_labels(
@@ -1609,7 +1858,8 @@ impl HeadlessServer {
                     update.agent_label.as_deref(),
                 )
             {
-                self.send_notify_to_foreground_client(
+                self.send_notify_to_workspace_client_or_foreground(
+                    &workspace_id,
                     protocol::NotifyKind::Sound,
                     sound_notify_message(sound),
                     None,
@@ -1645,7 +1895,8 @@ impl HeadlessServer {
             update.ws_idx,
             update.pane_id,
         );
-        self.send_notify_to_foreground_client(
+        self.send_notify_to_workspace_client_or_foreground(
+            &workspace_id,
             toast_notify_kind(self.app.state.toast_config.delivery)
                 .expect("toast forwarding requires a client notification kind"),
             format!("{agent_label} {event_text}"),
@@ -1658,7 +1909,8 @@ impl HeadlessServer {
         delivery: &crate::app::state::AgentNotificationDelivery,
     ) {
         if let Some(sound) = delivery.sound {
-            self.send_notify_to_foreground_client(
+            self.send_notify_to_workspace_client_or_foreground(
+                &delivery.workspace_id,
                 protocol::NotifyKind::Sound,
                 sound_notify_message(sound),
                 None,
@@ -1667,7 +1919,8 @@ impl HeadlessServer {
 
         if should_forward_toast_to_clients(self.app.state.toast_config.delivery) {
             if let Some(toast) = &delivery.client_notification {
-                self.send_notify_to_foreground_client(
+                self.send_notify_to_workspace_client_or_foreground(
+                    &delivery.workspace_id,
                     toast_notify_kind(self.app.state.toast_config.delivery)
                         .expect("toast forwarding requires a client notification kind"),
                     &toast.title,
@@ -1697,6 +1950,21 @@ impl HeadlessServer {
     ) -> bool {
         let (title, body) = crate::terminal_notify::split_message(message.as_ref());
         self.send_notify_to_foreground_client(kind, title, body.map(str::to_string))
+    }
+
+    fn send_flat_toast_to_workspace_client_or_foreground(
+        &mut self,
+        workspace_id: &str,
+        kind: protocol::NotifyKind,
+        message: impl AsRef<str>,
+    ) -> bool {
+        let (title, body) = crate::terminal_notify::split_message(message.as_ref());
+        self.send_notify_to_workspace_client_or_foreground(
+            workspace_id,
+            kind,
+            title,
+            body.map(str::to_string),
+        )
     }
 
     fn handle_notification_show_api(
@@ -1837,8 +2105,12 @@ impl HeadlessServer {
                 // Clipboard writes are client-local side effects. Forward them only to
                 // the foreground client instead of broadcasting to every attached client.
                 let data = base64::engine::general_purpose::STANDARD.encode(content.as_slice());
-                if self.send_to_foreground_client(ServerMessage::Clipboard { data }) {
-                    self.app.show_clipboard_feedback();
+                let client_id = self.foreground_or_latest_app_client_id();
+                if let Some(client_id) = client_id {
+                    if self.send_to_client(client_id, ServerMessage::Clipboard { data }) {
+                        self.app.show_clipboard_feedback();
+                        self.move_copy_feedback_to_client(client_id);
+                    }
                 }
                 true
             }
@@ -1861,6 +2133,7 @@ impl HeadlessServer {
                 // not raw fallback reports that may be masked by hook authority.
                 let prev_state = self.pane_effective_state(pane_id_val);
                 let prev_agent_label = self.pane_effective_agent_label(pane_id_val);
+                let workspace_id = self.pane_workspace_id(pane_id_val);
 
                 // Handle the state change (updates pane state, sets toast on AppState).
                 // Headless mode disables local sound playback separately from the
@@ -1869,18 +2142,24 @@ impl HeadlessServer {
                 self.app.handle_internal_event(ev);
 
                 // Forward sound notification to clients when server-side sound policy allows it.
-                let is_active_tab = self
-                    .app
-                    .state
-                    .active
-                    .and_then(|ws_idx| self.app.state.workspaces.get(ws_idx))
-                    .is_some_and(|ws| {
-                        ws.find_tab_index_for_pane(pane_id_val)
-                            .is_some_and(|tab_idx| ws.active_tab_index() == tab_idx)
+                let is_active_tab = workspace_id
+                    .as_deref()
+                    .and_then(|workspace_id| {
+                        self.app
+                            .state
+                            .workspaces
+                            .iter()
+                            .position(|ws| ws.id == workspace_id)
+                    })
+                    .is_some_and(|ws_idx| {
+                        self.pane_is_in_workspace_active_tab(ws_idx, pane_id_val)
                     });
 
-                let suppress_active_tab_notifications =
-                    self.active_tab_suppresses_notifications(is_active_tab);
+                let suppress_active_tab_notifications = self
+                    .active_tab_suppresses_notifications_for_workspace(
+                        workspace_id.as_deref(),
+                        is_active_tab,
+                    );
 
                 let next_state = self.pane_effective_state(pane_id_val);
                 let next_agent_label = self.pane_effective_agent_label(pane_id_val);
@@ -1897,11 +2176,20 @@ impl HeadlessServer {
                             next_agent_label.as_deref(),
                         )
                     {
-                        self.send_notify_to_foreground_client(
-                            protocol::NotifyKind::Sound,
-                            sound_notify_message(sound),
-                            None,
-                        );
+                        if let Some(workspace_id) = workspace_id.as_deref() {
+                            self.send_notify_to_workspace_client_or_foreground(
+                                workspace_id,
+                                protocol::NotifyKind::Sound,
+                                sound_notify_message(sound),
+                                None,
+                            );
+                        } else {
+                            self.send_notify_to_foreground_client(
+                                protocol::NotifyKind::Sound,
+                                sound_notify_message(sound),
+                                None,
+                            );
+                        }
                     }
                 }
 
@@ -1930,10 +2218,24 @@ impl HeadlessServer {
                 };
 
                 if let Some(msg) = toast_msg {
-                    self.send_flat_toast_to_foreground_client(
-                        toast_notify_kind(self.app.state.toast_config.delivery)
-                            .expect("toast forwarding requires a client notification kind"),
-                        msg,
+                    if let Some(workspace_id) = workspace_id.as_deref() {
+                        self.send_flat_toast_to_workspace_client_or_foreground(
+                            workspace_id,
+                            toast_notify_kind(self.app.state.toast_config.delivery)
+                                .expect("toast forwarding requires a client notification kind"),
+                            msg,
+                        );
+                    } else {
+                        self.send_flat_toast_to_foreground_client(
+                            toast_notify_kind(self.app.state.toast_config.delivery)
+                                .expect("toast forwarding requires a client notification kind"),
+                            msg,
+                        );
+                    }
+                }
+                if self.app.state.toast.is_some() && self.app.state.toast != toast_before {
+                    self.mirror_global_toast_to_workspace_client_or_foreground(
+                        workspace_id.as_deref(),
                     );
                 }
 
@@ -1955,24 +2257,31 @@ impl HeadlessServer {
                 // produce a second notification path.
                 let prev_state = self.pane_effective_state(pane_id_val);
                 let prev_agent_label = self.pane_effective_agent_label(pane_id_val);
+                let workspace_id = self.pane_workspace_id(pane_id_val);
 
                 self.sync_foreground_client_state();
                 self.app.handle_internal_event(ev);
 
                 // Forward sound notification based on the effective transition when
                 // server-side sound policy allows it.
-                let is_active_tab = self
-                    .app
-                    .state
-                    .active
-                    .and_then(|ws_idx| self.app.state.workspaces.get(ws_idx))
-                    .is_some_and(|ws| {
-                        ws.find_tab_index_for_pane(pane_id_val)
-                            .is_some_and(|tab_idx| ws.active_tab_index() == tab_idx)
+                let is_active_tab = workspace_id
+                    .as_deref()
+                    .and_then(|workspace_id| {
+                        self.app
+                            .state
+                            .workspaces
+                            .iter()
+                            .position(|ws| ws.id == workspace_id)
+                    })
+                    .is_some_and(|ws_idx| {
+                        self.pane_is_in_workspace_active_tab(ws_idx, pane_id_val)
                     });
 
-                let suppress_active_tab_notifications =
-                    self.active_tab_suppresses_notifications(is_active_tab);
+                let suppress_active_tab_notifications = self
+                    .active_tab_suppresses_notifications_for_workspace(
+                        workspace_id.as_deref(),
+                        is_active_tab,
+                    );
 
                 let next_state = self.pane_effective_state(pane_id_val);
                 let next_agent_label = self.pane_effective_agent_label(pane_id_val);
@@ -1989,11 +2298,20 @@ impl HeadlessServer {
                             next_agent_label.as_deref(),
                         )
                     {
-                        self.send_notify_to_foreground_client(
-                            protocol::NotifyKind::Sound,
-                            sound_notify_message(sound),
-                            None,
-                        );
+                        if let Some(workspace_id) = workspace_id.as_deref() {
+                            self.send_notify_to_workspace_client_or_foreground(
+                                workspace_id,
+                                protocol::NotifyKind::Sound,
+                                sound_notify_message(sound),
+                                None,
+                            );
+                        } else {
+                            self.send_notify_to_foreground_client(
+                                protocol::NotifyKind::Sound,
+                                sound_notify_message(sound),
+                                None,
+                            );
+                        }
                     }
                 }
 
@@ -2022,10 +2340,24 @@ impl HeadlessServer {
                 };
 
                 if let Some(msg) = toast_msg {
-                    self.send_flat_toast_to_foreground_client(
-                        toast_notify_kind(self.app.state.toast_config.delivery)
-                            .expect("toast forwarding requires a client notification kind"),
-                        msg,
+                    if let Some(workspace_id) = workspace_id.as_deref() {
+                        self.send_flat_toast_to_workspace_client_or_foreground(
+                            workspace_id,
+                            toast_notify_kind(self.app.state.toast_config.delivery)
+                                .expect("toast forwarding requires a client notification kind"),
+                            msg,
+                        );
+                    } else {
+                        self.send_flat_toast_to_foreground_client(
+                            toast_notify_kind(self.app.state.toast_config.delivery)
+                                .expect("toast forwarding requires a client notification kind"),
+                            msg,
+                        );
+                    }
+                }
+                if self.app.state.toast.is_some() && self.app.state.toast != toast_before {
+                    self.mirror_global_toast_to_workspace_client_or_foreground(
+                        workspace_id.as_deref(),
                     );
                 }
 
@@ -2065,6 +2397,9 @@ impl HeadlessServer {
                             .expect("toast forwarding requires a client notification kind"),
                         msg,
                     );
+                }
+                if self.app.state.toast.is_some() && self.app.state.toast != toast_before {
+                    self.mirror_global_toast_to_workspace_client_or_foreground(None);
                 }
 
                 true
@@ -2211,12 +2546,87 @@ impl HeadlessServer {
         }
     }
 
-    /// Sends a client-local side effect to the foreground client only.
+    fn foreground_or_latest_app_client_id(&self) -> Option<u64> {
+        self.foreground_client_id
+            .or_else(|| latest_app_client(&self.clients))
+    }
+
+    fn workspace_client_or_foreground_id(&self, workspace_id: &str) -> Option<u64> {
+        self.latest_app_client_viewing_workspace(workspace_id)
+            .or(self.foreground_client_id)
+            .or_else(|| latest_app_client(&self.clients))
+    }
+
+    /// Sends a client-local side effect to the foreground client, falling back to latest app client.
     fn send_to_foreground_client(&mut self, msg: ServerMessage) -> bool {
-        let Some(client_id) = self.foreground_client_id else {
+        let Some(client_id) = self.foreground_or_latest_app_client_id() else {
             return false;
         };
         self.send_to_client(client_id, msg)
+    }
+
+    fn send_to_workspace_client_or_foreground(
+        &mut self,
+        workspace_id: &str,
+        msg: ServerMessage,
+    ) -> bool {
+        let Some(client_id) = self.workspace_client_or_foreground_id(workspace_id) else {
+            return false;
+        };
+        self.send_to_client(client_id, msg)
+    }
+
+    fn move_copy_feedback_to_client(&mut self, client_id: u64) {
+        let feedback = self.app.state.copy_feedback.take();
+        if let Some(surface) = self
+            .clients
+            .get_mut(&client_id)
+            .and_then(|client| client.surface.as_mut())
+        {
+            surface.copy_feedback = feedback;
+        } else {
+            self.app.state.copy_feedback = feedback;
+        }
+    }
+
+    fn mirror_global_toast_to_client(&mut self, client_id: u64) {
+        let toast = self.app.state.toast.clone();
+        if let Some(surface) = self
+            .clients
+            .get_mut(&client_id)
+            .and_then(|client| client.surface.as_mut())
+        {
+            surface.toast = toast;
+        }
+    }
+
+    fn mirror_global_toast_to_workspace_client_or_foreground(
+        &mut self,
+        workspace_id: Option<&str>,
+    ) {
+        let client_id = workspace_id
+            .and_then(|workspace_id| self.workspace_client_or_foreground_id(workspace_id))
+            .or_else(|| self.foreground_or_latest_app_client_id());
+        if let Some(client_id) = client_id {
+            self.mirror_global_toast_to_client(client_id);
+        }
+    }
+
+    fn send_notify_to_workspace_client_or_foreground(
+        &mut self,
+        workspace_id: &str,
+        kind: protocol::NotifyKind,
+        message: impl Into<String>,
+        body: Option<String>,
+    ) -> bool {
+        self.send_to_workspace_client_or_foreground(
+            workspace_id,
+            ServerMessage::Notify {
+                kind,
+                message: message.into(),
+                body,
+            },
+        )
     }
 
     /// Sends a message to a specific client. Returns false if the client
@@ -2368,6 +2778,7 @@ impl HeadlessServer {
             terminal_id: terminal_id.clone(),
         };
         client.pending_terminal_attach = false;
+        client.surface = None;
         client.render_state.reset_baseline();
         client.last_activity = stamp;
         let was_foreground = self.foreground_client_id == Some(client_id);
@@ -2425,22 +2836,42 @@ impl HeadlessServer {
         } else {
             false
         };
-        if foreground_changed {
-            self.resize_shared_runtime_to_effective_size_before_input();
-        }
         let theme_changed = self.update_client_host_theme_from_events(client_id, &events);
-        self.app
-            .route_client_events(events, self.foreground_client_id == Some(client_id));
-        if self.app.take_config_reloaded_from_disk() {
-            self.reload_server_config(false);
-        } else {
-            self.sync_foreground_client_state();
+        let routed_as_foreground = self.foreground_client_id == Some(client_id);
+        let workspace_before_input = self
+            .clients
+            .get(&client_id)
+            .and_then(|client| client.surface.as_ref())
+            .and_then(ClientSurfaceState::active_workspace_id)
+            .map(str::to_owned);
+        let mut detached = false;
+        let mut deferred_changed = false;
+        let _ = self.with_app_client_surface(client_id, |this| {
+            this.sync_client_host_state(Some(client_id));
+            this.app.route_client_events(events, routed_as_foreground);
+            deferred_changed |= this.drain_internal_events_with_forwarding();
+            if this.app.take_config_reloaded_from_disk() {
+                this.reload_server_config(false);
+            } else {
+                this.sync_client_host_state(Some(client_id));
+            }
+            if this.app.state.detach_requested {
+                this.app.state.detach_requested = false;
+                detached = true;
+            }
+            deferred_changed |= this.handle_deferred_requests_headless();
+        });
+        if interaction {
+            if let Some(surface) = self
+                .clients
+                .get_mut(&client_id)
+                .and_then(|client| client.surface.as_mut())
+            {
+                surface.workspace_claimed = true;
+            }
         }
-
-        if self.app.state.detach_requested {
-            self.app.state.detach_requested = false;
+        if detached {
             info!(client_id, "client detach requested via keybind");
-
             self.send_client_graphics_cleanup(client_id);
             self.send_to_client(
                 client_id,
@@ -2448,15 +2879,24 @@ impl HeadlessServer {
                     reason: Some("detached".to_owned()),
                 },
             );
-
             if let Some(client) = self.clients.get_mut(&client_id) {
                 client.writer = None;
             }
-
-            false
-        } else {
-            foreground_changed || theme_changed || interaction
+            self.sync_foreground_client_state();
+            return false;
         }
+        let workspace_after_input = self
+            .clients
+            .get(&client_id)
+            .and_then(|client| client.surface.as_ref())
+            .and_then(ClientSurfaceState::active_workspace_id)
+            .map(str::to_owned);
+        if foreground_changed || workspace_before_input != workspace_after_input {
+            self.resize_app_client_workspace_to_client(client_id, false);
+        } else {
+            self.sync_foreground_client_state();
+        }
+        foreground_changed || theme_changed || interaction || deferred_changed
     }
 
     fn handle_server_event(&mut self, ev: ServerEvent) -> bool {
@@ -2500,24 +2940,25 @@ impl HeadlessServer {
                     "client connected"
                 );
                 let last_activity = self.allocate_activity_stamp();
-                self.clients.insert(
-                    client_id,
-                    ClientConnection::new_with_mode(
-                        ClientConnectionMode::App,
-                        keybindings,
-                        (cols, rows),
-                        crate::kitty_graphics::HostCellSize {
-                            width_px: cell_width_px,
-                            height_px: cell_height_px,
-                        },
-                        crate::terminal_theme::TerminalTheme::default(),
-                        None,
-                        last_activity,
-                        render_encoding,
-                        direct_attach_requested,
-                        Some(writer),
-                    ),
+                let mut connection = ClientConnection::new_with_mode(
+                    ClientConnectionMode::App,
+                    keybindings,
+                    (cols, rows),
+                    crate::kitty_graphics::HostCellSize {
+                        width_px: cell_width_px,
+                        height_px: cell_height_px,
+                    },
+                    crate::terminal_theme::TerminalTheme::default(),
+                    None,
+                    last_activity,
+                    render_encoding,
+                    direct_attach_requested,
+                    Some(writer),
                 );
+                if !direct_attach_requested {
+                    connection.surface = Some(ClientSurfaceState::new(&self.app.state));
+                }
+                self.clients.insert(client_id, connection);
                 if !direct_attach_requested {
                     self.foreground_client_id = Some(client_id);
                 }
@@ -2701,9 +3142,10 @@ impl HeadlessServer {
                         width_px: cell_width_px,
                         height_px: cell_height_px,
                     };
+                    client.render_state.reset_baseline();
                 }
                 self.promote_client_to_foreground(client_id);
-                self.resize_shared_runtime_to_effective_size();
+                self.resize_app_client_workspace_to_client(client_id, true);
                 true
             }
             ServerEvent::ClientDetach { client_id } => {
@@ -2967,9 +3409,18 @@ impl HeadlessServer {
                 continue;
             }
 
-            let is_active_tab = self.app.state.pane_is_in_active_tab(*ws_idx, *pane_id);
-            let suppress_active_tab_notifications =
-                self.active_tab_suppresses_notifications(is_active_tab);
+            let workspace_id = self
+                .app
+                .state
+                .workspaces
+                .get(*ws_idx)
+                .map(|ws| ws.id.clone());
+            let is_active_tab = self.pane_is_in_workspace_active_tab(*ws_idx, *pane_id);
+            let suppress_active_tab_notifications = self
+                .active_tab_suppresses_notifications_for_workspace(
+                    workspace_id.as_deref(),
+                    is_active_tab,
+                );
 
             let agent = terminal_after.effective_known_agent();
             let agent_label = terminal_after.effective_agent_label().map(str::to_string);
@@ -3018,12 +3469,22 @@ impl HeadlessServer {
                             *ws_idx,
                             *pane_id,
                         );
-                        self.send_notify_to_foreground_client(
-                            toast_notify_kind(self.app.state.toast_config.delivery)
-                                .expect("toast forwarding requires a client notification kind"),
-                            format!("{agent_label} {event_text}"),
-                            non_empty_body(&context),
-                        );
+                        if let Some(workspace_id) = workspace_id.as_deref() {
+                            self.send_notify_to_workspace_client_or_foreground(
+                                workspace_id,
+                                toast_notify_kind(self.app.state.toast_config.delivery)
+                                    .expect("toast forwarding requires a client notification kind"),
+                                format!("{agent_label} {event_text}"),
+                                non_empty_body(&context),
+                            );
+                        } else {
+                            self.send_notify_to_foreground_client(
+                                toast_notify_kind(self.app.state.toast_config.delivery)
+                                    .expect("toast forwarding requires a client notification kind"),
+                                format!("{agent_label} {event_text}"),
+                                non_empty_body(&context),
+                            );
+                        }
                     }
                 }
             }
@@ -3042,48 +3503,70 @@ impl HeadlessServer {
                     )
                 {
                     debug!(sound = ?sound, "forwarding sound notification from API request");
-                    self.send_notify_to_foreground_client(
-                        protocol::NotifyKind::Sound,
-                        sound_notify_message(sound),
-                        None,
-                    );
+                    if let Some(workspace_id) = workspace_id.as_deref() {
+                        self.send_notify_to_workspace_client_or_foreground(
+                            workspace_id,
+                            protocol::NotifyKind::Sound,
+                            sound_notify_message(sound),
+                            None,
+                        );
+                    } else {
+                        self.send_notify_to_foreground_client(
+                            protocol::NotifyKind::Sound,
+                            sound_notify_message(sound),
+                            None,
+                        );
+                    }
                 }
             }
         }
 
-        if !skip_default_workspace && latest_app_client(&self.clients).is_some() {
-            changed |= self.app.ensure_default_workspace();
+        if !skip_default_workspace
+            && latest_app_client(&self.clients).is_some()
+            && self.app.ensure_default_workspace()
+        {
+            changed = true;
+        }
+        if changed {
+            changed |= self.adopt_server_workspace_for_unclaimed_clients();
         }
 
         changed
     }
 
     fn stream_host_mouse_capture_mode(&mut self) {
-        let enabled = self
-            .app
-            .state
-            .should_capture_host_mouse_from(&self.app.terminal_runtimes);
-        let serialized = match Self::frame_server_message(&ServerMessage::MouseCapture { enabled })
-        {
-            Ok(framed) => framed,
-            Err(err) => {
-                warn!(err = %err, "failed to serialize mouse capture mode for clients");
-                return;
-            }
-        };
-
+        let client_ids = self
+            .clients
+            .iter()
+            .filter_map(|(&client_id, client)| client.is_full_app_client().then_some(client_id))
+            .collect::<Vec<_>>();
         let mut broken_clients: Vec<u64> = Vec::new();
-        for (&client_id, client) in &mut self.clients {
-            if !client.is_full_app_client() {
+        for client_id in client_ids {
+            let Some(enabled) = self.with_app_client_surface(client_id, |this| {
+                this.app
+                    .state
+                    .should_capture_host_mouse_from(&this.app.terminal_runtimes)
+            }) else {
                 continue;
-            }
+            };
+            let serialized =
+                match Self::frame_server_message(&ServerMessage::MouseCapture { enabled }) {
+                    Ok(framed) => framed,
+                    Err(err) => {
+                        warn!(err = %err, "failed to serialize mouse capture mode for clients");
+                        return;
+                    }
+                };
+            let Some(client) = self.clients.get_mut(&client_id) else {
+                continue;
+            };
             if client.host_mouse_capture_active == Some(enabled) {
                 continue;
             }
             let Some(writer) = &client.writer else {
                 continue;
             };
-            if writer.control.send(serialized.clone()).is_err() {
+            if writer.control.send(serialized).is_err() {
                 debug!(
                     client_id,
                     "client writer channel closed during mouse capture update"
@@ -3097,6 +3580,7 @@ impl HeadlessServer {
         for client_id in broken_clients {
             self.remove_client_and_resize_if_needed(client_id);
         }
+        self.sync_foreground_client_state();
     }
 
     /// Renders the current state to client-sized virtual buffers and streams
@@ -3111,18 +3595,6 @@ impl HeadlessServer {
                 return false;
             }};
         }
-        macro_rules! retained_success {
-            ($reason:literal) => {{
-                crate::render_prof::event("retained.success");
-                crate::render_prof::event(concat!("retained_success.", $reason));
-                crate::render_prof::duration_since("retained.total", retained_started);
-                return true;
-            }};
-        }
-
-        if !self.retained_pty_update_allowed_by_app_state() {
-            retained_fallback!("unsafe_app_state");
-        }
 
         let render_targets = render_targets(&self.clients, self.foreground_client_id);
         let [(client_id, (cols, rows), cell_size, _is_foreground, mode)] =
@@ -3133,97 +3605,124 @@ impl HeadlessServer {
         if !matches!(mode, ClientConnectionMode::App) {
             retained_fallback!("not_app_client");
         }
-        let Some(client) = self.clients.get(client_id) else {
-            retained_fallback!("client_missing");
-        };
-        if client.render_pending {
-            retained_fallback!("render_pending");
-        }
-        if self.app.state.kitty_graphics_enabled && !client.graphics_cache.is_empty() {
-            retained_fallback!("graphics_cache_active");
-        }
-        if client.graphics_surface_reset_pending {
-            retained_fallback!("graphics_surface_reset");
-        }
-        if self.app.state.kitty_graphics_enabled
-            && cell_size.is_known()
-            && crate::kitty_graphics::has_visible_pane_graphics(
-                &self.app.state,
-                &self.app.terminal_runtimes,
-                *cell_size,
-            )
-        {
-            retained_fallback!("visible_kitty_graphics");
-        }
-        let Some(mut frame) = client.render_state.last_frame().cloned() else {
-            retained_fallback!("no_last_frame");
-        };
-        if frame.width != *cols || frame.height != *rows {
-            retained_fallback!("frame_size_mismatch");
-        }
-        frame.graphics.clear();
+        let client_id = *client_id;
+        let (cols, rows) = (*cols, *rows);
+        let cell_size = *cell_size;
 
-        let Some(ws_idx) = self.app.state.active else {
-            retained_fallback!("no_active_workspace");
-        };
-        let pane_infos = self.app.state.view.pane_infos.clone();
-        if pane_infos.is_empty() {
-            retained_fallback!("no_pane_info");
-        }
-
-        let mut touched = false;
-        for info in pane_infos {
-            if !rect_fits_frame(info.inner_rect, &frame) {
-                retained_fallback!("pane_rect_outside_frame");
+        self.with_app_client_surface(client_id, |this| {
+            macro_rules! retained_fallback {
+                ($reason:literal) => {{
+                    crate::render_prof::event(concat!("retained_fallback.", $reason));
+                    crate::render_prof::duration_since("retained.total", retained_started);
+                    return false;
+                }};
             }
-            let Some(runtime) = self.app.state.runtime_for_pane_in_workspace(
-                &self.app.terminal_runtimes,
-                ws_idx,
-                info.id,
-            ) else {
-                retained_fallback!("missing_runtime");
+            macro_rules! retained_success {
+                ($reason:literal) => {{
+                    crate::render_prof::event("retained.success");
+                    crate::render_prof::event(concat!("retained_success.", $reason));
+                    crate::render_prof::duration_since("retained.total", retained_started);
+                    return true;
+                }};
+            }
+
+            if !this.retained_pty_update_allowed_by_app_state() {
+                retained_fallback!("unsafe_app_state");
+            }
+
+            let Some(client) = this.clients.get(&client_id) else {
+                retained_fallback!("client_missing");
             };
-            match runtime.collect_dirty_patch(info.inner_rect.width, info.inner_rect.height) {
-                crate::pane::TerminalDirtyPatchOutcome::Clean => {
-                    crate::render_prof::event("retained.pane_clean");
+            if client.render_pending {
+                retained_fallback!("render_pending");
+            }
+            if this.app.state.kitty_graphics_enabled && !client.graphics_cache.is_empty() {
+                retained_fallback!("graphics_cache_active");
+            }
+            if client.graphics_surface_reset_pending {
+                retained_fallback!("graphics_surface_reset");
+            }
+            if this.app.state.kitty_graphics_enabled
+                && cell_size.is_known()
+                && crate::kitty_graphics::has_visible_pane_graphics(
+                    &this.app.state,
+                    &this.app.terminal_runtimes,
+                    cell_size,
+                )
+            {
+                retained_fallback!("visible_kitty_graphics");
+            }
+            let Some(mut frame) = client.render_state.last_frame().cloned() else {
+                retained_fallback!("no_last_frame");
+            };
+            if frame.width != cols || frame.height != rows {
+                retained_fallback!("frame_size_mismatch");
+            }
+            frame.graphics.clear();
+
+            let Some(ws_idx) = this.app.state.active else {
+                retained_fallback!("no_active_workspace");
+            };
+            let pane_infos = this.app.state.view.pane_infos.clone();
+            if pane_infos.is_empty() {
+                retained_fallback!("no_pane_info");
+            }
+
+            let mut touched = false;
+            for info in pane_infos {
+                if !rect_fits_frame(info.inner_rect, &frame) {
+                    retained_fallback!("pane_rect_outside_frame");
                 }
-                crate::pane::TerminalDirtyPatchOutcome::Fallback => {
-                    retained_fallback!("dirty_patch_fallback");
-                }
-                crate::pane::TerminalDirtyPatchOutcome::Patch(patch) => {
-                    crate::render_prof::event("retained.pane_patch");
-                    crate::render_prof::counter("retained.patch_rows", patch.rows.len() as u64);
-                    if dirty_patch_intersects_hyperlinks(&frame, info.inner_rect, &patch) {
-                        retained_fallback!("hyperlink_intersection");
+                let Some(runtime) = this.app.state.runtime_for_pane_in_workspace(
+                    &this.app.terminal_runtimes,
+                    ws_idx,
+                    info.id,
+                ) else {
+                    retained_fallback!("missing_runtime");
+                };
+                match runtime.collect_dirty_patch(info.inner_rect.width, info.inner_rect.height) {
+                    crate::pane::TerminalDirtyPatchOutcome::Clean => {
+                        crate::render_prof::event("retained.pane_clean");
                     }
-                    if !apply_terminal_dirty_patch(&mut frame, info.inner_rect, patch) {
-                        retained_fallback!("patch_apply_failed");
+                    crate::pane::TerminalDirtyPatchOutcome::Fallback => {
+                        retained_fallback!("dirty_patch_fallback");
                     }
-                    touched = true;
+                    crate::pane::TerminalDirtyPatchOutcome::Patch(patch) => {
+                        crate::render_prof::event("retained.pane_patch");
+                        crate::render_prof::counter("retained.patch_rows", patch.rows.len() as u64);
+                        if dirty_patch_intersects_hyperlinks(&frame, info.inner_rect, &patch) {
+                            retained_fallback!("hyperlink_intersection");
+                        }
+                        if !apply_terminal_dirty_patch(&mut frame, info.inner_rect, patch) {
+                            retained_fallback!("patch_apply_failed");
+                        }
+                        touched = true;
+                    }
                 }
             }
-        }
 
-        let previous_cursor = frame.cursor.clone();
-        frame.cursor = crate::server::render_stream::focused_terminal_cursor(
-            &self.app.state,
-            &self.app.terminal_runtimes,
-        );
-        let cursor_changed = frame.cursor != previous_cursor;
+            let previous_cursor = frame.cursor.clone();
+            frame.cursor = crate::server::render_stream::focused_terminal_cursor(
+                &this.app.state,
+                &this.app.terminal_runtimes,
+            );
+            let cursor_changed = frame.cursor != previous_cursor;
 
-        if !touched && !cursor_changed {
-            retained_success!("clean_no_cursor_change");
-        }
+            if !touched && !cursor_changed {
+                retained_success!("clean_no_cursor_change");
+            }
 
-        let mut broken_clients = Vec::new();
-        let sent = self.send_retained_frame_to_client(*client_id, frame, &mut broken_clients);
-        for broken_client in broken_clients {
-            self.remove_client_and_resize_if_needed(broken_client);
-        }
-        if sent {
-            retained_success!("sent");
-        }
-        retained_fallback!("send_failed");
+            let mut broken_clients = Vec::new();
+            let sent = this.send_retained_frame_to_client(client_id, frame, &mut broken_clients);
+            for broken_client in broken_clients {
+                this.remove_client_and_resize_if_needed(broken_client);
+            }
+            if sent {
+                retained_success!("sent");
+            }
+            retained_fallback!("send_failed");
+        })
+        .unwrap_or(false)
     }
 
     fn retained_pty_update_allowed_by_app_state(&self) -> bool {
@@ -3234,6 +3733,52 @@ impl HeadlessServer {
             && self.app.state.toast.is_none()
             && self.app.state.copy_feedback.is_none()
             && !self.app.full_redraw_pending
+    }
+
+    fn render_app_frame_for_client(
+        &mut self,
+        client_id: u64,
+        area: Rect,
+        cell_size: crate::kitty_graphics::HostCellSize,
+        resize_panes: bool,
+    ) -> Option<FrameData> {
+        self.with_app_client_surface(client_id, |this| {
+            this.sync_client_host_state(Some(client_id));
+            let render_started = crate::render_prof::timer();
+            let (buffer, cursor) = if this.app.state.kitty_graphics_enabled && cell_size.is_known()
+            {
+                crate::server::render_stream::render_virtual_with_runtime_registry(
+                    &mut this.app.state,
+                    &this.app.terminal_runtimes,
+                    area,
+                    resize_panes,
+                    cell_size,
+                )
+            } else {
+                crate::server::render_stream::render_virtual_with_runtime_registry(
+                    &mut this.app.state,
+                    &this.app.terminal_runtimes,
+                    area,
+                    resize_panes,
+                    crate::kitty_graphics::HostCellSize::default(),
+                )
+            };
+            crate::render_prof::duration_since("full_render.render_virtual", render_started);
+            let hyperlinks_started = crate::render_prof::timer();
+            let hyperlinks = crate::server::render_stream::visible_hyperlinks(
+                &this.app.state,
+                &this.app.terminal_runtimes,
+            );
+            crate::render_prof::duration_since(
+                "full_render.visible_hyperlinks",
+                hyperlinks_started,
+            );
+            let frame_started = crate::render_prof::timer();
+            let frame =
+                FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, cursor, &hyperlinks);
+            crate::render_prof::duration_since("full_render.frame_build", frame_started);
+            frame
+        })
     }
 
     fn send_retained_frame_to_client(
@@ -3317,16 +3862,22 @@ impl HeadlessServer {
         let render_targets = render_targets(&self.clients, self.foreground_client_id);
 
         if render_targets.is_empty() {
-            let (cols, rows) = self.effective_size;
+            let geometry = self.active_or_last_workspace_geometry();
+            let (cols, rows) = geometry
+                .map(|geometry| geometry.terminal_size)
+                .unwrap_or(self.effective_size);
+            let cell_size = geometry
+                .map(|geometry| geometry.cell_size)
+                .unwrap_or_default();
             let area = Rect::new(0, 0, cols, rows);
-            let resize_panes = self.app.state.view.pane_infos.is_empty();
+            let resize_panes = geometry.is_some() || self.app.state.view.pane_infos.is_empty();
             let render_started = crate::render_prof::timer();
             let _ = crate::server::render_stream::render_virtual_with_runtime_registry(
                 &mut self.app.state,
                 &self.app.terminal_runtimes,
                 area,
                 resize_panes,
-                crate::kitty_graphics::HostCellSize::default(),
+                cell_size,
             );
             crate::render_prof::duration_since("full_render.render_virtual", render_started);
             self.app.full_redraw_pending = false;
@@ -3345,45 +3896,19 @@ impl HeadlessServer {
             let is_app_client = matches!(mode, ClientConnectionMode::App);
             let mut frame = match mode {
                 ClientConnectionMode::App => {
-                    let render_started = crate::render_prof::timer();
-                    let (buffer, cursor) =
-                        if self.app.state.kitty_graphics_enabled && cell_size.is_known() {
-                            crate::server::render_stream::render_virtual_with_runtime_registry(
-                                &mut self.app.state,
-                                &self.app.terminal_runtimes,
-                                area,
-                                is_foreground,
-                                cell_size,
-                            )
-                        } else {
-                            crate::server::render_stream::render_virtual_with_runtime_registry(
-                                &mut self.app.state,
-                                &self.app.terminal_runtimes,
-                                area,
-                                is_foreground,
-                                crate::kitty_graphics::HostCellSize::default(),
-                            )
-                        };
-                    crate::render_prof::duration_since(
-                        "full_render.render_virtual",
-                        render_started,
-                    );
-                    let hyperlinks_started = crate::render_prof::timer();
-                    let hyperlinks = crate::server::render_stream::visible_hyperlinks(
-                        &self.app.state,
-                        &self.app.terminal_runtimes,
-                    );
-                    crate::render_prof::duration_since(
-                        "full_render.visible_hyperlinks",
-                        hyperlinks_started,
-                    );
-                    let frame_started = crate::render_prof::timer();
-                    let frame = FrameData::from_ratatui_buffer_with_hyperlinks(
-                        &buffer,
-                        cursor,
-                        &hyperlinks,
-                    );
-                    crate::render_prof::duration_since("full_render.frame_build", frame_started);
+                    let resize_panes = self
+                        .clients
+                        .get(&client_id)
+                        .and_then(|client| client.surface.as_ref())
+                        .and_then(ClientSurfaceState::active_workspace_id)
+                        .and_then(|workspace_id| self.workspace_geometries.get(workspace_id))
+                        .is_some_and(|geometry| geometry.owner_client_id == client_id)
+                        || is_foreground;
+                    let Some(frame) =
+                        self.render_app_frame_for_client(client_id, area, cell_size, resize_panes)
+                    else {
+                        continue;
+                    };
                     frame
                 }
                 ClientConnectionMode::TerminalAttach { terminal_id }
@@ -3424,29 +3949,40 @@ impl HeadlessServer {
                 }
             };
 
-            let Some(client) = self.clients.get_mut(&client_id) else {
+            let Some((mut next_graphics_cache, graphics_surface_reset_pending)) =
+                self.clients.get(&client_id).map(|client| {
+                    (
+                        client.graphics_cache.clone(),
+                        client.graphics_surface_reset_pending,
+                    )
+                })
+            else {
                 continue;
             };
-            let mut next_graphics_cache = client.graphics_cache.clone();
-            let graphics_surface_reset_pending = client.graphics_surface_reset_pending;
             if is_app_client && self.app.state.kitty_graphics_enabled && cell_size.is_known() {
                 if graphics_surface_reset_pending {
                     frame.graphics = next_graphics_cache.clear_bytes();
                 }
                 let graphics_started = crate::render_prof::timer();
-                frame
-                    .graphics
-                    .extend(crate::kitty_graphics::encode_local_pane_graphics(
-                        &self.app.state,
-                        &self.app.terminal_runtimes,
-                        cell_size,
-                        &mut next_graphics_cache,
-                    ));
+                let graphics = self
+                    .with_app_client_surface(client_id, |this| {
+                        crate::kitty_graphics::encode_local_pane_graphics(
+                            &this.app.state,
+                            &this.app.terminal_runtimes,
+                            cell_size,
+                            &mut next_graphics_cache,
+                        )
+                    })
+                    .unwrap_or_default();
+                frame.graphics.extend(graphics);
                 crate::render_prof::duration_since("full_render.graphics_encode", graphics_started);
             } else {
                 frame.graphics = next_graphics_cache.clear_bytes();
             }
 
+            let Some(client) = self.clients.get_mut(&client_id) else {
+                continue;
+            };
             let Some(writer) = client.writer.as_ref().cloned() else {
                 crate::render_prof::event("full_render.writer_missing");
                 continue;
@@ -3586,6 +4122,7 @@ impl HeadlessServer {
             }
         }
 
+        self.sync_foreground_client_state();
         let (cols, rows) = self.effective_size;
         if !deferred_frame {
             self.app.full_redraw_pending = false;
@@ -3623,6 +4160,11 @@ impl HeadlessServer {
         {
             self.app.toast_deadline = None;
             self.app.state.toast = None;
+            for client in self.clients.values_mut() {
+                if let Some(surface) = client.surface.as_mut() {
+                    surface.toast = None;
+                }
+            }
             changed = true;
         }
 
@@ -3652,6 +4194,11 @@ impl HeadlessServer {
         {
             self.app.copy_feedback_deadline = None;
             self.app.state.copy_feedback = None;
+            for client in self.clients.values_mut() {
+                if let Some(surface) = client.surface.as_mut() {
+                    surface.copy_feedback = None;
+                }
+            }
             changed = true;
         }
 
@@ -4205,6 +4752,7 @@ mod tests {
             server_config_diagnostic: None,
             server_config_diagnostic_without_keybindings: None,
             terminal_attach_owners: HashMap::new(),
+            workspace_geometries: HashMap::new(),
             next_activity_stamp: 1,
             effective_size: (MIN_COLS, MIN_ROWS),
             shutting_down: false,
@@ -4374,6 +4922,257 @@ mod tests {
         )
     }
 
+    fn connect_test_app_client(
+        server: &mut HeadlessServer,
+        client_id: u64,
+        cols: u16,
+        rows: u16,
+    ) -> (
+        std::sync::mpsc::Receiver<Vec<u8>>,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
+        let (writer, control_rx, render_rx) = test_client_writer();
+        assert!(server.handle_server_event(ServerEvent::ClientConnected {
+            client_id,
+            cols,
+            rows,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            render_encoding: RenderEncoding::SemanticFrame,
+            keybindings: None,
+            direct_attach_requested: false,
+            writer,
+        }));
+        (control_rx, render_rx)
+    }
+
+    fn client_active_workspace_id(server: &HeadlessServer, client_id: u64) -> Option<String> {
+        server
+            .clients
+            .get(&client_id)
+            .and_then(|client| client.surface.as_ref())
+            .and_then(ClientSurfaceState::active_workspace_id)
+            .map(str::to_owned)
+    }
+
+    fn workspace_test_server(names: &[&str]) -> HeadlessServer {
+        let mut server = test_headless_server();
+        server.app.state.workspaces = names
+            .iter()
+            .map(|name| crate::workspace::Workspace::test_new(name))
+            .collect();
+        server.app.state.ensure_test_terminals();
+        server.app.state.active = (!server.app.state.workspaces.is_empty()).then_some(0);
+        server.app.state.selected = 0;
+        server.app.state.mode = crate::app::Mode::Terminal;
+        server
+    }
+
+    #[test]
+    fn app_clients_keep_independent_workspaces_across_input_and_render() {
+        let mut server = workspace_test_server(&["w1", "w2"]);
+        let w1 = server.app.state.workspaces[0].id.clone();
+        let w2 = server.app.state.workspaces[1].id.clone();
+        let _client1 = connect_test_app_client(&mut server, 1, 80, 24);
+        let _client2 = connect_test_app_client(&mut server, 2, 90, 30);
+
+        let _ = server.with_app_client_surface(2, |server| server.app.state.switch_workspace(1));
+        assert_eq!(
+            client_active_workspace_id(&server, 1).as_deref(),
+            Some(w1.as_str())
+        );
+        assert_eq!(
+            client_active_workspace_id(&server, 2).as_deref(),
+            Some(w2.as_str())
+        );
+
+        assert!(server.handle_server_event(ServerEvent::ClientInputEvents {
+            client_id: 2,
+            events: vec![protocol::ClientInputEvent::FocusGained],
+        }));
+        server.render_and_stream();
+
+        assert_eq!(
+            client_active_workspace_id(&server, 1).as_deref(),
+            Some(w1.as_str())
+        );
+        assert_eq!(
+            client_active_workspace_id(&server, 2).as_deref(),
+            Some(w2.as_str())
+        );
+    }
+
+    #[test]
+    fn claimed_single_app_client_ignores_default_workspace_focus() {
+        let mut server = workspace_test_server(&["client", "api"]);
+        let client_workspace = server.app.state.workspaces[0].id.clone();
+        let api_workspace = server.app.state.workspaces[1].id.clone();
+        let _client = connect_test_app_client(&mut server, 1, 80, 24);
+        server
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap()
+            .workspace_claimed = true;
+
+        let (respond_to, response_rx) = std::sync::mpsc::channel();
+        assert!(
+            server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+                request: api::schema::Request {
+                    id: "focus_api_workspace".into(),
+                    method: api::schema::Method::WorkspaceFocus(api::schema::WorkspaceTarget {
+                        workspace_id: api_workspace,
+                    }),
+                },
+                respond_to,
+            })
+        );
+        let response: serde_json::Value = serde_json::from_str(
+            &response_rx
+                .recv_timeout(Duration::from_millis(100))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(response["result"]["workspace"]["focused"], true);
+
+        server.render_and_stream();
+
+        assert_eq!(
+            client_active_workspace_id(&server, 1).as_deref(),
+            Some(client_workspace.as_str())
+        );
+    }
+
+    #[test]
+    fn same_workspace_clients_share_tab_and_pane_focus() {
+        let mut server = workspace_test_server(&["shared"]);
+        let second_pane =
+            server.app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        server.app.state.workspaces[0].test_add_tab(Some("two"));
+        let _client1 = connect_test_app_client(&mut server, 1, 80, 24);
+        let _client2 = connect_test_app_client(&mut server, 2, 80, 24);
+
+        let _ = server.with_app_client_surface(1, |server| {
+            server.app.state.workspaces[0].switch_tab(1);
+            server.app.state.workspaces[0].switch_tab(0);
+            server.app.state.focus_pane_in_workspace(0, second_pane);
+        });
+
+        let _ = server.with_app_client_surface(2, |server| {
+            assert_eq!(server.app.state.workspaces[0].active_tab, 0);
+            assert_eq!(
+                server.app.state.workspaces[0].focused_pane_id(),
+                Some(second_pane)
+            );
+        });
+    }
+
+    #[test]
+    fn app_client_resize_scopes_geometry_to_viewed_workspace() {
+        let mut server = workspace_test_server(&["w1", "w2"]);
+        let w1 = server.app.state.workspaces[0].id.clone();
+        let w2 = server.app.state.workspaces[1].id.clone();
+        let _client1 = connect_test_app_client(&mut server, 1, 80, 24);
+        let _client2 = connect_test_app_client(&mut server, 2, 100, 40);
+        let _ = server.with_app_client_surface(2, |server| server.app.state.switch_workspace(1));
+        server.resize_app_client_workspace_to_client(2, false);
+        let w2_before = server.workspace_geometries.get(&w2).copied();
+
+        assert!(server.handle_server_event(ServerEvent::ClientResize {
+            client_id: 1,
+            cols: 120,
+            rows: 50,
+            cell_width_px: 0,
+            cell_height_px: 0,
+        }));
+
+        assert_eq!(
+            server
+                .workspace_geometries
+                .get(&w1)
+                .map(|geometry| geometry.terminal_size),
+            Some((120, 50))
+        );
+        assert_eq!(
+            server
+                .workspace_geometries
+                .get(&w2)
+                .map(|geometry| geometry.terminal_size),
+            w2_before.map(|geometry| geometry.terminal_size)
+        );
+    }
+
+    #[test]
+    fn terminal_observe_is_multi_client_but_control_has_one_owner() {
+        let mut server = workspace_test_server(&["term"]);
+        let terminal_id = server.app.state.workspaces[0].tabs[0]
+            .panes
+            .values()
+            .next()
+            .expect("pane")
+            .attached_terminal_id
+            .to_string();
+        for client_id in [1, 2, 3] {
+            let (writer, _control_rx, _render_rx) = test_client_writer();
+            assert!(server.handle_server_event(ServerEvent::ClientConnected {
+                client_id,
+                cols: 80,
+                rows: 24,
+                cell_width_px: 0,
+                cell_height_px: 0,
+                render_encoding: RenderEncoding::SemanticFrame,
+                keybindings: None,
+                direct_attach_requested: true,
+                writer,
+            }));
+        }
+
+        assert!(
+            server.handle_server_event(ServerEvent::ClientObserveTerminal {
+                client_id: 1,
+                target: terminal_id.clone(),
+            })
+        );
+        assert!(
+            server.handle_server_event(ServerEvent::ClientObserveTerminal {
+                client_id: 2,
+                target: terminal_id.clone(),
+            })
+        );
+        assert!(server.terminal_attach_owners.is_empty());
+        assert!(
+            server.handle_server_event(ServerEvent::ClientControlTerminal {
+                client_id: 3,
+                target: terminal_id.clone(),
+                takeover: false,
+            })
+        );
+        assert_eq!(server.terminal_attach_owners.get(&terminal_id), Some(&3));
+
+        let (writer, _control_rx, _render_rx) = test_client_writer();
+        assert!(server.handle_server_event(ServerEvent::ClientConnected {
+            client_id: 4,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            render_encoding: RenderEncoding::SemanticFrame,
+            keybindings: None,
+            direct_attach_requested: true,
+            writer,
+        }));
+        assert!(
+            !server.handle_server_event(ServerEvent::ClientControlTerminal {
+                client_id: 4,
+                target: terminal_id.clone(),
+                takeover: false,
+            })
+        );
+        assert_eq!(server.terminal_attach_owners.get(&terminal_id), Some(&3));
+    }
+
     fn retained_test_server(
         initial_screen: &[u8],
     ) -> (
@@ -4407,8 +5206,6 @@ mod tests {
             ),
         );
         server.foreground_client_id = Some(1);
-        server.sync_foreground_client_state();
-        server.resize_shared_runtime_to_effective_size();
 
         (server, client_rx, pane_id)
     }
@@ -4585,28 +5382,32 @@ next_tab = ""
             direct_attach_requested: false,
             writer,
         }));
-        server.app.state.mode = crate::app::Mode::Settings;
-        server.app.state.settings.section = crate::app::state::SettingsSection::Toast;
-        server.app.state.settings.list.selected = 1;
+        let _ = server.with_app_client_surface(1, |server| {
+            server.app.state.mode = crate::app::Mode::Settings;
+            server.app.state.settings.section = crate::app::state::SettingsSection::Toast;
+            server.app.state.settings.list.selected = 1;
+        });
 
         assert!(server.handle_server_event(ServerEvent::ClientInput {
             client_id: 1,
             data: b"\r".to_vec(),
         }));
 
-        assert_eq!(
-            server.app.state.prefix_code,
-            crossterm::event::KeyCode::Char('a')
-        );
-        assert!(server
-            .app
-            .state
-            .keybinds
-            .new_workspace
-            .bindings
-            .iter()
-            .any(|binding| binding.label == "prefix+n"));
-        assert!(server.app.state.toast.is_none());
+        let _ = server.with_app_client_surface(1, |server| {
+            assert_eq!(
+                server.app.state.prefix_code,
+                crossterm::event::KeyCode::Char('a')
+            );
+            assert!(server
+                .app
+                .state
+                .keybinds
+                .new_workspace
+                .bindings
+                .iter()
+                .any(|binding| binding.label == "prefix+n"));
+            assert!(server.app.state.toast.is_none());
+        });
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("delivery = \"axis\""));
 
@@ -4660,9 +5461,11 @@ next_tab = ""
             direct_attach_requested: false,
             writer: writer_a,
         }));
-        server.app.state.mode = crate::app::Mode::Settings;
-        server.app.state.settings.section = crate::app::state::SettingsSection::Toast;
-        server.app.state.settings.list.selected = 1;
+        let _ = server.with_app_client_surface(1, |server| {
+            server.app.state.mode = crate::app::Mode::Settings;
+            server.app.state.settings.section = crate::app::state::SettingsSection::Toast;
+            server.app.state.settings.list.selected = 1;
+        });
 
         assert!(server.handle_server_event(ServerEvent::ClientInput {
             client_id: 1,
@@ -6437,7 +7240,9 @@ next_tab = ""
             data: b"\x1b".to_vec(),
         }));
 
-        assert_eq!(server.app.state.mode, crate::app::Mode::Terminal);
+        let _ = server.with_app_client_surface(1, |server| {
+            assert_eq!(server.app.state.mode, crate::app::Mode::Terminal);
+        });
     }
 
     #[test]
@@ -6468,11 +7273,13 @@ next_tab = ""
             }],
         }));
 
-        assert_eq!(server.app.state.mode, crate::app::Mode::Settings);
-        assert_eq!(
-            server.app.state.settings.section,
-            crate::app::state::SettingsSection::Integrations
-        );
+        let _ = server.with_app_client_surface(1, |server| {
+            assert_eq!(server.app.state.mode, crate::app::Mode::Settings);
+            assert_eq!(
+                server.app.state.settings.section,
+                crate::app::state::SettingsSection::Integrations
+            );
+        });
     }
 
     #[test]
@@ -6504,7 +7311,9 @@ next_tab = ""
             }],
         }));
 
-        assert_eq!(server.app.state.mode, crate::app::Mode::Navigate);
+        let _ = server.with_app_client_surface(1, |server| {
+            assert_eq!(server.app.state.mode, crate::app::Mode::Navigate);
+        });
     }
 
     #[test]
@@ -6514,7 +7323,7 @@ next_tab = ""
         server.clients.insert(
             1,
             ClientConnection::new(
-                (100, 30),
+                (100, 10),
                 crate::kitty_graphics::HostCellSize::default(),
                 crate::terminal_theme::TerminalTheme::default(),
                 Some(true),
@@ -6527,7 +7336,9 @@ next_tab = ""
         server.sync_foreground_client_state();
         server.resize_shared_runtime_to_effective_size();
 
-        assert!(server.app.state.keybind_help_max_scroll() > 0);
+        let _ = server.with_app_client_surface(1, |server| {
+            assert!(server.app.state.keybind_help_max_scroll() > 0);
+        });
         assert!(server.handle_server_event(ServerEvent::ClientInputEvents {
             client_id: 1,
             events: vec![crate::protocol::ClientInputEvent::Key {
@@ -6537,8 +7348,10 @@ next_tab = ""
             }],
         }));
 
-        assert_eq!(server.app.state.mode, crate::app::Mode::KeybindHelp);
-        assert_eq!(server.app.state.keybind_help.scroll, 1);
+        let _ = server.with_app_client_surface(1, |server| {
+            assert_eq!(server.app.state.mode, crate::app::Mode::KeybindHelp);
+            assert_eq!(server.app.state.keybind_help.scroll, 1);
+        });
     }
 
     #[tokio::test]
@@ -6682,26 +7495,28 @@ next_tab = ""
         server.sync_foreground_client_state();
         server.resize_shared_runtime_to_effective_size();
 
-        let terminal_area = server.app.state.view.terminal_area;
-        let expected = (terminal_area.height, terminal_area.width.saturating_sub(1));
-        assert_eq!(
-            server
-                .app
-                .state
-                .runtime_for_pane(&server.app.terminal_runtimes, active_pane)
-                .unwrap()
-                .current_size(),
-            expected
-        );
-        assert_eq!(
-            server
-                .app
-                .state
-                .runtime_for_pane(&server.app.terminal_runtimes, background_pane)
-                .unwrap()
-                .current_size(),
-            expected
-        );
+        let _ = server.with_app_client_surface(1, |server| {
+            let terminal_area = server.app.state.view.terminal_area;
+            let expected = (terminal_area.height, terminal_area.width.saturating_sub(1));
+            assert_eq!(
+                server
+                    .app
+                    .state
+                    .runtime_for_pane(&server.app.terminal_runtimes, active_pane)
+                    .unwrap()
+                    .current_size(),
+                expected
+            );
+            assert_eq!(
+                server
+                    .app
+                    .state
+                    .runtime_for_pane(&server.app.terminal_runtimes, background_pane)
+                    .unwrap()
+                    .current_size(),
+                expected
+            );
+        });
     }
 
     #[test]
@@ -7257,8 +8072,14 @@ next_tab = ""
             "expected initial full frame to include toast text"
         );
 
-        let toast_row = server.app.state.view.toast_hit_area.y;
-        let inner_rect = server.app.state.view.pane_infos[0].inner_rect;
+        let (toast_row, inner_rect) = server
+            .with_app_client_surface(1, |server| {
+                (
+                    server.app.state.view.toast_hit_area.y,
+                    server.app.state.view.pane_infos[0].inner_rect,
+                )
+            })
+            .unwrap();
         let pane_row = toast_row
             .checked_sub(inner_rect.y)
             .expect("toast should overlap the pane")
@@ -7300,7 +8121,9 @@ next_tab = ""
             .lines()
             .position(|line| line.contains("copied to clipboard"))
             .expect("copy feedback row") as u16;
-        let inner_rect = server.app.state.view.pane_infos[0].inner_rect;
+        let inner_rect = server
+            .with_app_client_surface(1, |server| server.app.state.view.pane_infos[0].inner_rect)
+            .unwrap();
         let pane_row = feedback_row
             .checked_sub(inner_rect.y)
             .expect("copy feedback should overlap the pane")
@@ -7433,11 +8256,15 @@ next_tab = ""
             .expect("runtime");
         runtime.test_process_pty_bytes(b"\rZ");
 
-        server.app.state.mode = crate::app::Mode::Navigate;
+        let _ = server.with_app_client_surface(1, |server| {
+            server.app.state.mode = crate::app::Mode::Navigate;
+        });
         assert!(!server.render_retained_pty_update_and_stream());
         assert!(client_rx.recv_timeout(Duration::from_millis(50)).is_err());
 
-        server.app.state.mode = crate::app::Mode::Terminal;
+        let _ = server.with_app_client_surface(1, |server| {
+            server.app.state.mode = crate::app::Mode::Terminal;
+        });
         assert!(server.render_retained_pty_update_and_stream());
         let patched = read_server_frame(
             client_rx
@@ -7475,7 +8302,9 @@ next_tab = ""
         let _ = client_rx
             .recv_timeout(Duration::from_millis(100))
             .expect("initial frame");
-        let inner_rect = server.app.state.view.pane_infos[0].inner_rect;
+        let inner_rect = server
+            .with_app_client_surface(1, |server| server.app.state.view.pane_infos[0].inner_rect)
+            .unwrap();
         let client = server.clients.get_mut(&1).unwrap();
         let mut frame = client.render_state.last_frame().unwrap().clone();
         frame.hyperlinks = vec!["https://example.com".to_owned()];
@@ -7708,13 +8537,24 @@ next_tab = ""
         assert!(changed);
         assert_eq!(
             server
-                .app
-                .state
-                .copy_feedback
-                .as_ref()
+                .clients
+                .get(&2)
+                .and_then(|client| client.surface.as_ref())
+                .and_then(|surface| surface.copy_feedback.as_ref())
                 .map(|feedback| feedback.message.as_str()),
             Some("copied to clipboard")
         );
+        let deadline = server
+            .app
+            .copy_feedback_deadline
+            .expect("copy feedback deadline");
+        assert!(server.handle_scheduled_tasks_headless(deadline, false));
+        assert!(server
+            .clients
+            .get(&2)
+            .and_then(|client| client.surface.as_ref())
+            .and_then(|surface| surface.copy_feedback.as_ref())
+            .is_none());
         match read_server_message(
             foreground_control_rx
                 .recv_timeout(Duration::from_millis(100))

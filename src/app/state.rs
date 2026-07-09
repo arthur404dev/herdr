@@ -727,6 +727,7 @@ pub enum ViewLayout {
     Mobile,
 }
 
+#[derive(Clone)]
 pub struct ViewState {
     pub layout: ViewLayout,
     pub sidebar_rect: Rect,
@@ -742,6 +743,27 @@ pub struct ViewState {
     pub toast_hit_area: Rect,
     pub pane_infos: Vec<PaneInfo>,
     pub split_borders: Vec<SplitBorder>,
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        Self {
+            layout: ViewLayout::Desktop,
+            sidebar_rect: Rect::default(),
+            workspace_card_areas: Vec::new(),
+            tab_bar_rect: Rect::default(),
+            tab_hit_areas: Vec::new(),
+            tab_scroll_left_hit_area: Rect::default(),
+            tab_scroll_right_hit_area: Rect::default(),
+            new_tab_hit_area: Rect::default(),
+            terminal_area: Rect::default(),
+            mobile_header_rect: Rect::default(),
+            mobile_menu_hit_area: Rect::default(),
+            toast_hit_area: Rect::default(),
+            pane_infos: Vec::new(),
+            split_borders: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1015,6 +1037,7 @@ pub struct ThemeRuntimeConfig {
     pub legacy_accent: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct SettingsState {
     /// Which section tab is active.
     pub section: SettingsSection,
@@ -1026,6 +1049,18 @@ pub struct SettingsState {
     pub original_theme: Option<String>,
 }
 
+impl Default for SettingsState {
+    fn default() -> Self {
+        Self {
+            section: SettingsSection::Theme,
+            list: SelectionListState::new(0),
+            original_palette: None,
+            original_theme: None,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) enum DragTarget {
     WorkspaceReorder {
         source_ws_idx: usize,
@@ -1066,16 +1101,19 @@ pub(crate) enum DragTarget {
 }
 
 /// Active mouse drag on a split border or sidebar divider.
+#[derive(Clone)]
 pub(crate) struct DragState {
     pub target: DragTarget,
 }
 
+#[derive(Clone)]
 pub(crate) struct WorkspacePressState {
     pub ws_idx: usize,
     pub start_col: u16,
     pub start_row: u16,
 }
 
+#[derive(Clone)]
 pub(crate) struct TabPressState {
     pub ws_idx: usize,
     pub tab_idx: usize,
@@ -1108,6 +1146,7 @@ pub enum ContextMenuKind {
 }
 
 /// Right-click context menu state.
+#[derive(Clone)]
 pub struct ContextMenuState {
     pub kind: ContextMenuKind,
     pub x: u16,
@@ -1255,6 +1294,7 @@ pub struct CopyFeedback {
     pub message: String,
 }
 
+#[derive(Clone)]
 pub struct ReleaseNotesState {
     pub version: String,
     pub body: String,
@@ -1262,6 +1302,7 @@ pub struct ReleaseNotesState {
     pub preview: bool,
 }
 
+#[derive(Clone)]
 pub struct ProductAnnouncementState {
     pub version: String,
     pub id: String,
@@ -1271,6 +1312,7 @@ pub struct ProductAnnouncementState {
     pub preview: bool,
 }
 
+#[derive(Clone)]
 pub struct KeybindHelpState {
     pub scroll: u16,
 }
@@ -1696,22 +1738,7 @@ impl AppState {
             tab_scroll: 0,
             tab_scroll_follow_active: true,
             mobile_switcher_scroll: 0,
-            view: ViewState {
-                layout: ViewLayout::Desktop,
-                sidebar_rect: Rect::default(),
-                workspace_card_areas: Vec::new(),
-                tab_bar_rect: Rect::default(),
-                tab_hit_areas: Vec::new(),
-                tab_scroll_left_hit_area: Rect::default(),
-                tab_scroll_right_hit_area: Rect::default(),
-                new_tab_hit_area: Rect::default(),
-                terminal_area: Rect::default(),
-                mobile_header_rect: Rect::default(),
-                mobile_menu_hit_area: Rect::default(),
-                toast_hit_area: Rect::default(),
-                pane_infos: Vec::new(),
-                split_borders: Vec::new(),
-            },
+            view: ViewState::default(),
             drag: None,
             workspace_press: None,
             tab_press: None,
@@ -1784,12 +1811,7 @@ impl AppState {
             },
             host_terminal_appearance: None,
             host_terminal_appearance_explicit: false,
-            settings: SettingsState {
-                section: SettingsSection::Theme,
-                list: SelectionListState::new(0),
-                original_palette: None,
-                original_theme: None,
-            },
+            settings: SettingsState::default(),
             integration_recommendations: Vec::new(),
             agent_manifest_summaries: Vec::new(),
             agent_manifest_update_status:

@@ -1,6 +1,14 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::app::state::{
+    ContextMenuState, CopyFeedback, CopyModeState, DragState, KeybindHelpState, NavigatorState,
+    ProductAnnouncementState, ReleaseNotesState, RightClickPassthroughGesture, SettingsState,
+    SidebarWidthSource, TabPressState, ToastNotification, ViewState, WorkspacePressState,
+    WorktreeCreateState, WorktreeOpenState, WorktreeRemoveState,
+};
+use crate::app::Mode;
+
 use crate::protocol::RenderEncoding;
 use crate::server::client_transport::ClientWriter;
 use crate::server::render_stream::ClientRenderState;
@@ -19,6 +27,328 @@ pub(crate) type RenderTarget = (
     bool,
     ClientConnectionMode,
 );
+
+/// Client-local presentation state for a full app client.
+pub(crate) struct ClientSurfaceState {
+    pub(crate) active_workspace_id: Option<String>,
+    pub(crate) selected_workspace_id: Option<String>,
+    pub(crate) workspace_claimed: bool,
+    pub(crate) mode: Mode,
+    pub(crate) detach_requested: bool,
+    pub(crate) request_complete_onboarding: bool,
+    pub(crate) request_new_workspace: bool,
+    pub(crate) request_new_tab: bool,
+    pub(crate) request_new_linked_worktree: Option<usize>,
+    pub(crate) request_open_existing_worktree: Option<usize>,
+    pub(crate) request_new_workspace_cwd: Option<PathBuf>,
+    pub(crate) request_remove_linked_worktree: Option<usize>,
+    pub(crate) request_submit_worktree_create: bool,
+    pub(crate) request_submit_worktree_open: bool,
+    pub(crate) request_submit_worktree_remove: bool,
+    pub(crate) request_reload_config: bool,
+    pub(crate) request_clipboard_write: Option<Vec<u8>>,
+    pub(crate) creating_new_tab: bool,
+    pub(crate) requested_new_tab_name: Option<String>,
+    pub(crate) rename_pane_target: Option<crate::layout::PaneId>,
+    pub(crate) worktree_create: Option<WorktreeCreateState>,
+    pub(crate) worktree_open: Option<WorktreeOpenState>,
+    pub(crate) worktree_remove: Option<WorktreeRemoveState>,
+    pub(crate) name_input: String,
+    pub(crate) name_input_replace_on_type: bool,
+    pub(crate) release_notes: Option<ReleaseNotesState>,
+    pub(crate) product_announcement: Option<ProductAnnouncementState>,
+    pub(crate) keybind_help: KeybindHelpState,
+    pub(crate) navigator: NavigatorState,
+    pub(crate) copy_mode: Option<CopyModeState>,
+    pub(crate) workspace_scroll: usize,
+    pub(crate) agent_panel_scroll: usize,
+    pub(crate) tab_scroll: usize,
+    pub(crate) tab_scroll_follow_active: bool,
+    pub(crate) mobile_switcher_scroll: usize,
+    pub(crate) collapsed_space_keys: std::collections::HashSet<String>,
+    pub(crate) sidebar_width: u16,
+    pub(crate) sidebar_width_source: SidebarWidthSource,
+    pub(crate) sidebar_width_auto: bool,
+    pub(crate) sidebar_collapsed: bool,
+    pub(crate) sidebar_section_split: f32,
+    pub(crate) selection: Option<crate::selection::Selection>,
+    pub(crate) selection_autoscroll: Option<crate::app::state::SelectionAutoscroll>,
+    pub(crate) context_menu: Option<ContextMenuState>,
+    pub(crate) drag: Option<DragState>,
+    pub(crate) workspace_press: Option<WorkspacePressState>,
+    pub(crate) tab_press: Option<TabPressState>,
+    pub(crate) right_click_passthrough: Option<RightClickPassthroughGesture>,
+    pub(crate) copy_feedback: Option<CopyFeedback>,
+    pub(crate) toast: Option<ToastNotification>,
+    pub(crate) settings: SettingsState,
+    pub(crate) global_menu: crate::app::state::MenuListState,
+    pub(crate) view: ViewState,
+}
+
+impl ClientSurfaceState {
+    pub(crate) fn new(state: &crate::app::state::AppState) -> Self {
+        Self {
+            active_workspace_id: state
+                .active
+                .and_then(|idx| state.workspaces.get(idx))
+                .map(|ws| ws.id.clone()),
+            selected_workspace_id: state.workspaces.get(state.selected).map(|ws| ws.id.clone()),
+            workspace_claimed: false,
+            mode: state.mode,
+            detach_requested: state.detach_requested,
+            request_complete_onboarding: state.request_complete_onboarding,
+            request_new_workspace: state.request_new_workspace,
+            request_new_tab: state.request_new_tab,
+            request_new_linked_worktree: state.request_new_linked_worktree,
+            request_open_existing_worktree: state.request_open_existing_worktree,
+            request_new_workspace_cwd: state.request_new_workspace_cwd.clone(),
+            request_remove_linked_worktree: state.request_remove_linked_worktree,
+            request_submit_worktree_create: state.request_submit_worktree_create,
+            request_submit_worktree_open: state.request_submit_worktree_open,
+            request_submit_worktree_remove: state.request_submit_worktree_remove,
+            request_reload_config: state.request_reload_config,
+            request_clipboard_write: state.request_clipboard_write.clone(),
+            creating_new_tab: state.creating_new_tab,
+            requested_new_tab_name: state.requested_new_tab_name.clone(),
+            rename_pane_target: state.rename_pane_target,
+            worktree_create: state.worktree_create.clone(),
+            worktree_open: state.worktree_open.clone(),
+            worktree_remove: state.worktree_remove.clone(),
+            name_input: state.name_input.clone(),
+            name_input_replace_on_type: state.name_input_replace_on_type,
+            release_notes: state.release_notes.clone(),
+            product_announcement: state.product_announcement.clone(),
+            keybind_help: state.keybind_help.clone(),
+            navigator: state.navigator.clone(),
+            copy_mode: state.copy_mode,
+            workspace_scroll: state.workspace_scroll,
+            agent_panel_scroll: state.agent_panel_scroll,
+            tab_scroll: state.tab_scroll,
+            tab_scroll_follow_active: state.tab_scroll_follow_active,
+            mobile_switcher_scroll: state.mobile_switcher_scroll,
+            collapsed_space_keys: state.collapsed_space_keys.clone(),
+            sidebar_width: state.sidebar_width,
+            sidebar_width_source: state.sidebar_width_source,
+            sidebar_width_auto: state.sidebar_width_auto,
+            sidebar_collapsed: state.sidebar_collapsed,
+            sidebar_section_split: state.sidebar_section_split,
+            selection: state.selection.clone(),
+            selection_autoscroll: state.selection_autoscroll.clone(),
+            context_menu: state.context_menu.clone(),
+            drag: state.drag.clone(),
+            workspace_press: state.workspace_press.clone(),
+            tab_press: state.tab_press.clone(),
+            right_click_passthrough: state.right_click_passthrough.clone(),
+            copy_feedback: state.copy_feedback.clone(),
+            toast: state.toast.clone(),
+            settings: state.settings.clone(),
+            global_menu: state.global_menu,
+            view: state.view.clone(),
+        }
+    }
+
+    pub(crate) fn empty() -> Self {
+        Self {
+            active_workspace_id: None,
+            selected_workspace_id: None,
+            workspace_claimed: false,
+            mode: Mode::Navigate,
+            detach_requested: false,
+            request_complete_onboarding: false,
+            request_new_workspace: false,
+            request_new_tab: false,
+            request_new_linked_worktree: None,
+            request_open_existing_worktree: None,
+            request_new_workspace_cwd: None,
+            request_remove_linked_worktree: None,
+            request_submit_worktree_create: false,
+            request_submit_worktree_open: false,
+            request_submit_worktree_remove: false,
+            request_reload_config: false,
+            request_clipboard_write: None,
+            creating_new_tab: false,
+            requested_new_tab_name: None,
+            rename_pane_target: None,
+            worktree_create: None,
+            worktree_open: None,
+            worktree_remove: None,
+            name_input: String::new(),
+            name_input_replace_on_type: false,
+            release_notes: None,
+            product_announcement: None,
+            keybind_help: KeybindHelpState { scroll: 0 },
+            navigator: NavigatorState::default(),
+            copy_mode: None,
+            workspace_scroll: 0,
+            agent_panel_scroll: 0,
+            tab_scroll: 0,
+            tab_scroll_follow_active: true,
+            mobile_switcher_scroll: 0,
+            collapsed_space_keys: std::collections::HashSet::new(),
+            sidebar_width: 24,
+            sidebar_width_source: SidebarWidthSource::ConfigDefault,
+            sidebar_width_auto: true,
+            sidebar_collapsed: false,
+            sidebar_section_split: 0.5,
+            selection: None,
+            selection_autoscroll: None,
+            context_menu: None,
+            drag: None,
+            workspace_press: None,
+            tab_press: None,
+            right_click_passthrough: None,
+            copy_feedback: None,
+            toast: None,
+            settings: SettingsState::default(),
+            global_menu: crate::app::state::MenuListState::new(0),
+            view: ViewState::default(),
+        }
+    }
+
+    pub(crate) fn active_workspace_id(&self) -> Option<&str> {
+        self.active_workspace_id.as_deref()
+    }
+
+    pub(crate) fn swap_with_app_state(&mut self, state: &mut crate::app::state::AppState) {
+        let app_active_workspace_id = state
+            .active
+            .and_then(|idx| state.workspaces.get(idx))
+            .map(|ws| ws.id.clone());
+        let app_selected_workspace_id =
+            state.workspaces.get(state.selected).map(|ws| ws.id.clone());
+
+        state.active = self
+            .active_workspace_id
+            .as_deref()
+            .and_then(|id| state.workspaces.iter().position(|ws| ws.id == id));
+        if state.active.is_none() && !state.workspaces.is_empty() {
+            state.active = Some(0);
+        }
+        state.selected = self
+            .selected_workspace_id
+            .as_deref()
+            .and_then(|id| state.workspaces.iter().position(|ws| ws.id == id))
+            .or(state.active)
+            .unwrap_or(0);
+
+        self.active_workspace_id = app_active_workspace_id;
+        self.selected_workspace_id = app_selected_workspace_id;
+
+        std::mem::swap(&mut self.mode, &mut state.mode);
+        std::mem::swap(&mut self.detach_requested, &mut state.detach_requested);
+        std::mem::swap(
+            &mut self.request_complete_onboarding,
+            &mut state.request_complete_onboarding,
+        );
+        std::mem::swap(
+            &mut self.request_new_workspace,
+            &mut state.request_new_workspace,
+        );
+        std::mem::swap(&mut self.request_new_tab, &mut state.request_new_tab);
+        std::mem::swap(
+            &mut self.request_new_linked_worktree,
+            &mut state.request_new_linked_worktree,
+        );
+        std::mem::swap(
+            &mut self.request_open_existing_worktree,
+            &mut state.request_open_existing_worktree,
+        );
+        std::mem::swap(
+            &mut self.request_new_workspace_cwd,
+            &mut state.request_new_workspace_cwd,
+        );
+        std::mem::swap(
+            &mut self.request_remove_linked_worktree,
+            &mut state.request_remove_linked_worktree,
+        );
+        std::mem::swap(
+            &mut self.request_submit_worktree_create,
+            &mut state.request_submit_worktree_create,
+        );
+        std::mem::swap(
+            &mut self.request_submit_worktree_open,
+            &mut state.request_submit_worktree_open,
+        );
+        std::mem::swap(
+            &mut self.request_submit_worktree_remove,
+            &mut state.request_submit_worktree_remove,
+        );
+        std::mem::swap(
+            &mut self.request_reload_config,
+            &mut state.request_reload_config,
+        );
+        std::mem::swap(
+            &mut self.request_clipboard_write,
+            &mut state.request_clipboard_write,
+        );
+        std::mem::swap(&mut self.creating_new_tab, &mut state.creating_new_tab);
+        std::mem::swap(
+            &mut self.requested_new_tab_name,
+            &mut state.requested_new_tab_name,
+        );
+        std::mem::swap(&mut self.rename_pane_target, &mut state.rename_pane_target);
+        std::mem::swap(&mut self.worktree_create, &mut state.worktree_create);
+        std::mem::swap(&mut self.worktree_open, &mut state.worktree_open);
+        std::mem::swap(&mut self.worktree_remove, &mut state.worktree_remove);
+        std::mem::swap(&mut self.name_input, &mut state.name_input);
+        std::mem::swap(
+            &mut self.name_input_replace_on_type,
+            &mut state.name_input_replace_on_type,
+        );
+        std::mem::swap(&mut self.release_notes, &mut state.release_notes);
+        std::mem::swap(
+            &mut self.product_announcement,
+            &mut state.product_announcement,
+        );
+        std::mem::swap(&mut self.keybind_help, &mut state.keybind_help);
+        std::mem::swap(&mut self.navigator, &mut state.navigator);
+        std::mem::swap(&mut self.copy_mode, &mut state.copy_mode);
+        std::mem::swap(&mut self.workspace_scroll, &mut state.workspace_scroll);
+        std::mem::swap(&mut self.agent_panel_scroll, &mut state.agent_panel_scroll);
+        std::mem::swap(&mut self.tab_scroll, &mut state.tab_scroll);
+        std::mem::swap(
+            &mut self.tab_scroll_follow_active,
+            &mut state.tab_scroll_follow_active,
+        );
+        std::mem::swap(
+            &mut self.mobile_switcher_scroll,
+            &mut state.mobile_switcher_scroll,
+        );
+        std::mem::swap(
+            &mut self.collapsed_space_keys,
+            &mut state.collapsed_space_keys,
+        );
+        std::mem::swap(&mut self.sidebar_width, &mut state.sidebar_width);
+        std::mem::swap(
+            &mut self.sidebar_width_source,
+            &mut state.sidebar_width_source,
+        );
+        std::mem::swap(&mut self.sidebar_width_auto, &mut state.sidebar_width_auto);
+        std::mem::swap(&mut self.sidebar_collapsed, &mut state.sidebar_collapsed);
+        std::mem::swap(
+            &mut self.sidebar_section_split,
+            &mut state.sidebar_section_split,
+        );
+        std::mem::swap(&mut self.selection, &mut state.selection);
+        std::mem::swap(
+            &mut self.selection_autoscroll,
+            &mut state.selection_autoscroll,
+        );
+        std::mem::swap(&mut self.context_menu, &mut state.context_menu);
+        std::mem::swap(&mut self.drag, &mut state.drag);
+        std::mem::swap(&mut self.workspace_press, &mut state.workspace_press);
+        std::mem::swap(&mut self.tab_press, &mut state.tab_press);
+        std::mem::swap(
+            &mut self.right_click_passthrough,
+            &mut state.right_click_passthrough,
+        );
+        std::mem::swap(&mut self.copy_feedback, &mut state.copy_feedback);
+        std::mem::swap(&mut self.toast, &mut state.toast);
+        std::mem::swap(&mut self.settings, &mut state.settings);
+        std::mem::swap(&mut self.global_menu, &mut state.global_menu);
+        std::mem::swap(&mut self.view, &mut state.view);
+    }
+}
 
 /// A connected client tracked by the server.
 pub(crate) struct ClientConnection {
@@ -40,6 +370,8 @@ pub(crate) struct ClientConnection {
     pub(crate) host_terminal_appearance_explicit: bool,
     /// Last reported focus state for this client's outer terminal.
     pub(crate) outer_terminal_focus: Option<bool>,
+    /// Client-local presentation state for full app clients.
+    pub(crate) surface: Option<ClientSurfaceState>,
     /// Stateful parser for app-client input split across transport reads.
     pub(crate) raw_input: crate::raw_input::RawInputFramer,
     /// Monotonic activity stamp used to choose the fallback foreground client.
@@ -97,6 +429,7 @@ impl ClientConnection {
         pending_terminal_attach: bool,
         writer: Option<ClientWriter>,
     ) -> Self {
+        let is_app_surface = matches!(mode, ClientConnectionMode::App) && !pending_terminal_attach;
         Self {
             mode,
             pending_terminal_attach,
@@ -109,6 +442,7 @@ impl ClientConnection {
             host_terminal_appearance_explicit: false,
             host_terminal_theme,
             outer_terminal_focus,
+            surface: is_app_surface.then(ClientSurfaceState::empty),
             raw_input: crate::raw_input::RawInputFramer::default(),
             last_activity,
             render_state: ClientRenderState::new(render_encoding),
