@@ -1,14 +1,14 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: herdr maintainers <maintainers@herdr.dev>
+From: axis maintainers <maintainers@axis.dev>
 Date: Tue, 23 Jun 2026 00:00:00 +0000
 Subject: [PATCH] force system ConPTY
 
-Herdr should use the ConPTY functions exported by kernel32.dll and must not
+Axis should use the ConPTY functions exported by kernel32.dll and must not
 load a bare conpty.dll from PATH. portable-pty's sideload probe is intentional
-for WezTerm's bundled OpenConsole.exe/conpty.dll pair, but Herdr does not ship
+for WezTerm's bundled OpenConsole.exe/conpty.dll pair, but Axis does not ship
 that pair.
 
-Herdr issue: https://github.com/ogulcancelik/herdr/issues/761
+Axis issue: https://github.com/ogulcancelik/axis/issues/761
 Vendored base: portable-pty 0.9.0
 ---
  vendor/portable-pty/src/win/psuedocon.rs | 9 +--------

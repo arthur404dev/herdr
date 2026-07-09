@@ -26,16 +26,16 @@ class MemoryKV {
 function repo(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     id: 1,
-    full_name: "ogulcancelik/herdr-plugin-example",
+    full_name: "ogulcancelik/axis-plugin-example",
     owner: { login: "ogulcancelik" },
-    name: "herdr-plugin-example",
+    name: "axis-plugin-example",
     description: "Example plugin",
-    html_url: "https://github.com/ogulcancelik/herdr-plugin-example",
+    html_url: "https://github.com/ogulcancelik/axis-plugin-example",
     stargazers_count: 5,
     forks_count: 1,
     open_issues_count: 0,
     language: "TypeScript",
-    topics: ["herdr-plugin"],
+    topics: ["axis-plugin"],
     created_at: "2026-06-01T00:00:00Z",
     updated_at: "2026-06-02T00:00:00Z",
     pushed_at: "2026-06-03T00:00:00Z",
@@ -62,16 +62,16 @@ describe("normalizeRepositories", () => {
 
     expect(plugin).toEqual({
       id: 1,
-      fullName: "ogulcancelik/herdr-plugin-example",
+      fullName: "ogulcancelik/axis-plugin-example",
       owner: "ogulcancelik",
-      name: "herdr-plugin-example",
+      name: "axis-plugin-example",
       description: "Example plugin",
-      url: "https://github.com/ogulcancelik/herdr-plugin-example",
+      url: "https://github.com/ogulcancelik/axis-plugin-example",
       stars: 5,
       forks: 1,
       openIssues: 0,
       language: "TypeScript",
-      topics: ["herdr-plugin"],
+      topics: ["axis-plugin"],
       createdAt: "2026-06-01T00:00:00Z",
       updatedAt: "2026-06-02T00:00:00Z",
       pushedAt: "2026-06-03T00:00:00Z",
@@ -113,7 +113,7 @@ describe("normalizeRepositories", () => {
 
   test("drops unsafe urls, archived repositories, forks, disabled repositories, and private repositories", () => {
     const plugins = normalizeRepositories([
-      repo({ html_url: "https://example.com/ogulcancelik/herdr-plugin-example" }),
+      repo({ html_url: "https://example.com/ogulcancelik/axis-plugin-example" }),
       repo({ archived: true }),
       repo({ fork: true }),
       repo({ disabled: true }),
@@ -195,7 +195,7 @@ describe("refreshPlugins", () => {
     expect(snapshot.generatedAt).toBe("2026-06-20T12:00:00.000Z");
     expect(snapshot.source).toMatchObject({
       provider: "github",
-      query: "topic:herdr-plugin is:public",
+      query: "topic:axis-plugin is:public",
       totalCount: 2,
       collectedCount: 2,
       truncated: false,
@@ -220,10 +220,10 @@ describe("refreshPlugins", () => {
           }),
           repo({
             id: 2,
-            full_name: "ogulcancelik/herdr-plugin-example",
+            full_name: "ogulcancelik/axis-plugin-example",
             owner: { login: "ogulcancelik" },
-            name: "herdr-plugin-example",
-            html_url: "https://github.com/ogulcancelik/herdr-plugin-example",
+            name: "axis-plugin-example",
+            html_url: "https://github.com/ogulcancelik/axis-plugin-example",
           }),
         ],
       });
@@ -237,7 +237,7 @@ describe("refreshPlugins", () => {
     expect(result.ok).toBe(true);
     const snapshot = JSON.parse(bucket.objects.get("plugins/index.json")?.value ?? "");
     expect(snapshot.plugins.map((plugin: { fullName: string }) => plugin.fullName)).toEqual([
-      "ogulcancelik/herdr-plugin-example",
+      "ogulcancelik/axis-plugin-example",
     ]);
   });
 
@@ -329,7 +329,7 @@ describe("refreshPlugins", () => {
 
 describe("fetch handler", () => {
   test("does not expose a public Worker API", async () => {
-    const response = await worker.fetch(new Request("https://herdr.dev/api/plugins"), env());
+    const response = await worker.fetch(new Request("https://axis.dev/api/plugins"), env());
 
     expect(response.status).toBe(404);
     expect(response.headers.get("Cache-Control")).toBe("no-store");

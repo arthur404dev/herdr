@@ -2,7 +2,7 @@
   "rules": [
     {
       "allowed": {
-        "origins": ["https://herdr.dev"],
+        "origins": ["https://axis.dev"],
         "methods": ["GET", "HEAD"],
         "headers": ["*"]
       },

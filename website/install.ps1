@@ -1,8 +1,8 @@
 [CmdletBinding()]
 param(
-    [string]$Channel = $env:HERDR_CHANNEL,
-    [string]$ManifestUrl = $env:HERDR_MANIFEST_URL,
-    [string]$InstallDir = $env:HERDR_INSTALL_DIR,
+    [string]$Channel = $env:AXIS_CHANNEL,
+    [string]$ManifestUrl = $env:AXIS_MANIFEST_URL,
+    [string]$InstallDir = $env:AXIS_INSTALL_DIR,
     [int]$Retain = 3
 )
 
@@ -15,7 +15,7 @@ if ([string]::IsNullOrWhiteSpace($Channel)) {
 }
 
 if ($Channel -notin @("stable", "preview")) {
-    Write-Error "Invalid Herdr channel '$Channel'. Use 'preview'."
+    Write-Error "Invalid Axis channel '$Channel'. Use 'preview'."
     exit 1
 }
 
@@ -29,8 +29,8 @@ function Write-WarningStep {
     Write-Warning $Message
 }
 
-function Get-HerdrCommandSource {
-    $existing = Get-Command herdr -ErrorAction SilentlyContinue
+function Get-AxisCommandSource {
+    $existing = Get-Command axis -ErrorAction SilentlyContinue
     if ($null -eq $existing) {
         return $null
     }
@@ -155,7 +155,7 @@ function Test-FileDigest {
         $sha256.Dispose()
     }
     if ($actual -ne $ExpectedDigest.ToLowerInvariant()) {
-        throw "Downloaded Herdr checksum did not match. Expected $ExpectedDigest but got $actual."
+        throw "Downloaded Axis checksum did not match. Expected $ExpectedDigest but got $actual."
     }
 }
 
@@ -203,7 +203,7 @@ function Set-ManagedJunction {
         [string]$LinkPath,
         [string]$TargetPath,
         [string]$ManagedTargetPrefix,
-        [bool]$AllowLegacyHerdrBinMigration = $false
+        [bool]$AllowLegacyAxisBinMigration = $false
     )
 
     if (Test-Path -LiteralPath $LinkPath) {
@@ -222,7 +222,7 @@ function Set-ManagedJunction {
             Remove-Item -LiteralPath $LinkPath -Recurse -Force
         } elseif ($item.PSIsContainer) {
             if ((Get-ChildItem -LiteralPath $LinkPath -Force | Select-Object -First 1) -ne $null) {
-                if (-not (Move-LegacyHerdrBinDirectory -Path $LinkPath -AllowMigration $AllowLegacyHerdrBinMigration)) {
+                if (-not (Move-LegacyAxisBinDirectory -Path $LinkPath -AllowMigration $AllowLegacyAxisBinMigration)) {
                     throw "Refusing to replace non-empty directory at $LinkPath with a junction."
                 }
             } else {
@@ -237,7 +237,7 @@ function Set-ManagedJunction {
     New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath | Out-Null
 }
 
-function Move-LegacyHerdrBinDirectory {
+function Move-LegacyAxisBinDirectory {
     param(
         [string]$Path,
         [bool]$AllowMigration
@@ -252,13 +252,13 @@ function Move-LegacyHerdrBinDirectory {
         return $false
     }
 
-    if (($entries | Where-Object { $_.Name -ieq "herdr.exe" } | Select-Object -First 1) -eq $null) {
+    if (($entries | Where-Object { $_.Name -ieq "axis.exe" } | Select-Object -First 1) -eq $null) {
         return $false
     }
 
     $legacyPath = "$Path.legacy.$([System.Guid]::NewGuid().ToString("N"))"
     Move-Item -LiteralPath $Path -Destination $legacyPath
-    Write-Step "Moved legacy Herdr bin directory to $legacyPath."
+    Write-Step "Moved legacy Axis bin directory to $legacyPath."
     return $true
 }
 
@@ -303,7 +303,7 @@ function Remove-OldReleases {
     }
 }
 
-function Resolve-HerdrVersion {
+function Resolve-AxisVersion {
     param(
         [object]$Manifest,
         [string]$SelectedChannel
@@ -322,12 +322,12 @@ function Resolve-HerdrVersion {
     return [string]$Manifest.version
 }
 
-function Get-HerdrConfigPath {
-    if (-not [string]::IsNullOrWhiteSpace($env:HERDR_CONFIG_PATH)) {
-        return $env:HERDR_CONFIG_PATH
+function Get-AxisConfigPath {
+    if (-not [string]::IsNullOrWhiteSpace($env:AXIS_CONFIG_PATH)) {
+        return $env:AXIS_CONFIG_PATH
     }
 
-    $appDir = "herdr"
+    $appDir = "axis"
     if (-not [string]::IsNullOrWhiteSpace($env:XDG_CONFIG_HOME)) {
         return Join-Path (Join-Path $env:XDG_CONFIG_HOME $appDir) "config.toml"
     }
@@ -344,10 +344,10 @@ function Get-HerdrConfigPath {
     return Join-Path (Join-Path ([System.IO.Path]::GetTempPath()) $appDir) "config.toml"
 }
 
-function Set-HerdrUpdateChannelConfig {
+function Set-AxisUpdateChannelConfig {
     param([string]$SelectedChannel)
 
-    $configPath = Get-HerdrConfigPath
+    $configPath = Get-AxisConfigPath
     $configDir = Split-Path -Parent $configPath
     if (-not [string]::IsNullOrWhiteSpace($configDir)) {
         New-Item -ItemType Directory -Force -Path $configDir | Out-Null
@@ -377,7 +377,7 @@ function Set-HerdrUpdateChannelConfig {
     }
 
     Set-Content -LiteralPath $configPath -Value $updated -NoNewline
-    Write-Step "Herdr update channel set to $SelectedChannel in $configPath."
+    Write-Step "Axis update channel set to $SelectedChannel in $configPath."
 }
 
 if ($env:OS -ne "Windows_NT") {
@@ -386,7 +386,7 @@ if ($env:OS -ne "Windows_NT") {
 }
 
 if (-not [Environment]::Is64BitOperatingSystem) {
-    Write-Error "Herdr requires 64-bit Windows."
+    Write-Error "Axis requires 64-bit Windows."
     exit 1
 }
 
@@ -414,23 +414,23 @@ switch ($architecture) {
 
 if ([string]::IsNullOrWhiteSpace($ManifestUrl)) {
     $ManifestUrl = if ($Channel -eq "preview") {
-        "https://herdr.dev/preview.json"
+        "https://axis.dev/preview.json"
     } else {
-        "https://herdr.dev/latest.json"
+        "https://axis.dev/latest.json"
     }
 }
 
-$herdrHome = if ([string]::IsNullOrWhiteSpace($env:HERDR_HOME)) {
-    Join-Path $env:USERPROFILE ".herdr"
+$axisHome = if ([string]::IsNullOrWhiteSpace($env:AXIS_HOME)) {
+    Join-Path $env:USERPROFILE ".axis"
 } else {
-    $env:HERDR_HOME
+    $env:AXIS_HOME
 }
-$standaloneRoot = Join-Path $herdrHome "packages\standalone"
+$standaloneRoot = Join-Path $axisHome "packages\standalone"
 $releasesDir = Join-Path $standaloneRoot "releases"
 $currentDir = Join-Path $standaloneRoot "current"
 $lockPath = Join-Path $standaloneRoot "install.lock"
 
-$defaultVisibleBinDir = Join-Path $env:LOCALAPPDATA "Programs\Herdr\bin"
+$defaultVisibleBinDir = Join-Path $env:LOCALAPPDATA "Programs\Axis\bin"
 $visibleBinDir = if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $defaultVisibleBinDir
 } else {
@@ -446,51 +446,51 @@ try {
     $allowLegacyVisibleBinMigration = $false
 }
 
-$existingHerdr = Get-HerdrCommandSource
-if (-not [string]::IsNullOrWhiteSpace($existingHerdr) -and -not (Test-PathStartsWith -Path $existingHerdr -Prefix $visibleBinDir)) {
-    Write-Step "Detected existing Herdr command at $existingHerdr"
-    Write-WarningStep "PATH order decides which Herdr runs. This installer will put $visibleBinDir first for future and current PowerShell sessions."
+$existingAxis = Get-AxisCommandSource
+if (-not [string]::IsNullOrWhiteSpace($existingAxis) -and -not (Test-PathStartsWith -Path $existingAxis -Prefix $visibleBinDir)) {
+    Write-Step "Detected existing Axis command at $existingAxis"
+    Write-WarningStep "PATH order decides which Axis runs. This installer will put $visibleBinDir first for future and current PowerShell sessions."
 }
 
-Write-Step "Fetching Herdr $Channel manifest"
+Write-Step "Fetching Axis $Channel manifest"
 $manifest = ConvertTo-ManifestObject -Manifest (Invoke-RestMethod -Uri $ManifestUrl)
-$versionIdentity = Resolve-HerdrVersion -Manifest $manifest -SelectedChannel $Channel
+$versionIdentity = Resolve-AxisVersion -Manifest $manifest -SelectedChannel $Channel
 $asset = Get-ManifestAsset -Manifest $manifest -Target $target
 $safeVersionIdentity = $versionIdentity -replace '[^0-9A-Za-z._-]', '-'
 $releaseName = "$safeVersionIdentity-$targetTriple"
 $releaseDir = Join-Path $releasesDir $releaseName
 
-Write-Step "Installing Herdr $versionIdentity for $targetTriple"
-$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("herdr-install-" + [System.Guid]::NewGuid().ToString("N"))
+Write-Step "Installing Axis $versionIdentity for $targetTriple"
+$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("axis-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
 
 try {
     Invoke-WithInstallLock -LockPath $lockPath -Script {
         Remove-StaleInstallArtifacts -ReleasesDir $releasesDir
 
-        if (-not (Test-Path -LiteralPath (Join-Path $releaseDir "herdr.exe") -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath (Join-Path $releaseDir "axis.exe") -PathType Leaf)) {
             if (Test-Path -LiteralPath $releaseDir) {
                 Remove-Item -LiteralPath $releaseDir -Recurse -Force
             }
 
-            $downloadPath = Join-Path $tempDir "herdr.exe"
+            $downloadPath = Join-Path $tempDir "axis.exe"
             $stagingDir = Join-Path $releasesDir ".staging.$releaseName.$PID"
-            Write-Step "Downloading Herdr"
+            Write-Step "Downloading Axis"
             Invoke-WebRequest -Uri $asset.Url -OutFile $downloadPath
             Test-FileDigest -Path $downloadPath -ExpectedDigest $asset.Sha256
 
             New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
-            Copy-Item -LiteralPath $downloadPath -Destination (Join-Path $stagingDir "herdr.exe")
+            Copy-Item -LiteralPath $downloadPath -Destination (Join-Path $stagingDir "axis.exe")
             Move-Item -LiteralPath $stagingDir -Destination $releaseDir
         }
 
         Set-ManagedJunction -LinkPath $currentDir -TargetPath $releaseDir -ManagedTargetPrefix $releasesDir
-        Set-ManagedJunction -LinkPath $visibleBinDir -TargetPath $releaseDir -ManagedTargetPrefix $standaloneRoot -AllowLegacyHerdrBinMigration $allowLegacyVisibleBinMigration
+        Set-ManagedJunction -LinkPath $visibleBinDir -TargetPath $releaseDir -ManagedTargetPrefix $standaloneRoot -AllowLegacyAxisBinMigration $allowLegacyVisibleBinMigration
 
-        $herdrCommand = Join-Path $visibleBinDir "herdr.exe"
-        & $herdrCommand --version *> $null
+        $axisCommand = Join-Path $visibleBinDir "axis.exe"
+        & $axisCommand --version *> $null
         if ($LASTEXITCODE -ne 0) {
-            throw "Installed Herdr command failed verification: $herdrCommand --version"
+            throw "Installed Axis command failed verification: $axisCommand --version"
         }
 
         Remove-OldReleases -ReleasesDir $releasesDir -CurrentReleaseDir $releaseDir -Keep $Retain
@@ -499,7 +499,7 @@ try {
     Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Set-HerdrUpdateChannelConfig -SelectedChannel $Channel
+Set-AxisUpdateChannelConfig -SelectedChannel $Channel
 
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 $newUserPath = Prepend-PathEntry -PathValue $userPath -Entry $visibleBinDir
@@ -515,11 +515,11 @@ if ($newProcessPath -cne $env:Path) {
     $env:Path = $newProcessPath
 }
 
-$resolvedHerdr = Get-HerdrCommandSource
-if (-not (Test-PathStartsWith -Path $resolvedHerdr -Prefix $visibleBinDir)) {
-    Write-WarningStep "PowerShell still resolves herdr to $resolvedHerdr. Open a new PowerShell window or inspect PATH order manually."
+$resolvedAxis = Get-AxisCommandSource
+if (-not (Test-PathStartsWith -Path $resolvedAxis -Prefix $visibleBinDir)) {
+    Write-WarningStep "PowerShell still resolves axis to $resolvedAxis. Open a new PowerShell window or inspect PATH order manually."
 }
 
-Write-Step "Current PowerShell session: herdr"
-Write-Step "Future PowerShell windows: open a new PowerShell window and run: herdr"
-Write-Host "Herdr $versionIdentity installed successfully."
+Write-Step "Current PowerShell session: axis"
+Write-Step "Future PowerShell windows: open a new PowerShell window and run: axis"
+Write-Host "Axis $versionIdentity installed successfully."

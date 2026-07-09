@@ -50,7 +50,7 @@
     --logo-opacity: 0.72;
 }
 
-[data-palette="herdr"] {
+[data-palette="axis"] {
   --bg: #0c0c0b; --bg-elevated: #131312; --ink: #f0ece0; --ink-soft: #dedad0;
   --muted: #8a8a80; --muted-2: #5c5c55; --line: #252522; --line-strong: #2e2e2b;
   --terminal: #0c0c0b; --terminal-2: #131312; --accent: #4a9eff;
@@ -271,7 +271,7 @@
   --term-dim: #7e7e7e; --term-blue: #ffc799; --term-green-bright: #99ffe4;
 }
 
-[data-palette="herdr"],
+[data-palette="axis"],
 [data-palette="taat"],
 [data-palette="catppuccin"],
 [data-palette="terminal"],
@@ -387,8 +387,8 @@ samp {
     position: absolute;
     inset: 2px;
     background: var(--ink);
-    -webkit-mask: url("/assets/agent-icons/herdr-mask.svg") center / contain no-repeat;
-    mask: url("/assets/agent-icons/herdr-mask.svg") center / contain no-repeat;
+    -webkit-mask: url("/assets/agent-icons/axis-mask.svg") center / contain no-repeat;
+    mask: url("/assets/agent-icons/axis-mask.svg") center / contain no-repeat;
 }
 
 .logo-menu {
@@ -1203,7 +1203,7 @@ samp {
     font-family: var(--mono);
 }
 
-.herdr-ui-mock {
+.axis-ui-mock {
     display: grid;
     grid-template-columns: minmax(120px, 17%) minmax(0, 1fr);
     overflow: hidden;
@@ -1283,7 +1283,7 @@ samp {
     min-height: 4rem;
 }
 
-.herdr-ui-mock .mock-sidebar-spacer {
+.axis-ui-mock .mock-sidebar-spacer {
     flex: 1 1 0;
     min-height: 0.5rem;
 }
@@ -1405,35 +1405,35 @@ samp {
     color: var(--accent);
 }
 
-.herdr-ui-mock .cmd {
+.axis-ui-mock .cmd {
     color: var(--term-cmd);
 }
 
-.herdr-ui-mock .str {
+.axis-ui-mock .str {
     color: var(--term-str);
 }
 
-.herdr-ui-mock pre {
+.axis-ui-mock pre {
     margin: 0.55rem 0 0.75rem;
     color: var(--term-text);
     white-space: pre;
 }
 
-.herdr-ui-mock .dim,
-.herdr-ui-mock .time {
+.axis-ui-mock .dim,
+.axis-ui-mock .time {
     color: var(--term-dim);
 }
 
-.herdr-ui-mock .blue,
-.herdr-ui-mock .url-line span {
+.axis-ui-mock .blue,
+.axis-ui-mock .url-line span {
     color: var(--term-blue);
 }
 
-.herdr-ui-mock .green {
+.axis-ui-mock .green {
     color: var(--term-green-bright);
 }
 
-.herdr-ui-mock .badge {
+.axis-ui-mock .badge {
     display: inline-block;
     padding: 0.1rem 0.45rem;
     background: var(--term-green-bright);
@@ -2624,12 +2624,12 @@ td:last-child {
         font-weight: 600;
     }
 
-    .compare-cards .herdr {
+    .compare-cards .axis {
         background: var(--accent-soft);
         color: var(--accent);
     }
 
-    .compare-cards .herdr b {
+    .compare-cards .axis b {
         color: var(--accent);
     }
 
@@ -2703,7 +2703,7 @@ td:last-child {
         font-size: 0.68rem;
     }
 
-    .herdr-ui-mock {
+    .axis-ui-mock {
         grid-template-columns: 96px minmax(0, 1fr);
         aspect-ratio: 16 / 10;
         font-size: 0.38rem;
@@ -2726,7 +2726,7 @@ td:last-child {
         padding: 0.24rem 0.45rem;
     }
 
-    .herdr-ui-mock .mock-sidebar-spacer {
+    .axis-ui-mock .mock-sidebar-spacer {
         flex: 0 0 0.35rem;
     }
 
@@ -3286,7 +3286,7 @@ td:last-child {
     display: grid;
 }
 
-.herdr-ui-mock .mock-main {
+.axis-ui-mock .mock-main {
     grid-template-rows: minmax(0, 1fr);
 }
 
@@ -3304,14 +3304,14 @@ td:last-child {
     margin-top: auto;
 }
 
-.herdr-ui-mock .mock-space,
-.herdr-ui-mock .mock-agent,
-.herdr-ui-mock .mock-tabs span {
+.axis-ui-mock .mock-space,
+.axis-ui-mock .mock-agent,
+.axis-ui-mock .mock-tabs span {
     cursor: pointer;
 }
 
-.herdr-ui-mock .mock-space:hover,
-.herdr-ui-mock .mock-agent:hover {
+.axis-ui-mock .mock-space:hover,
+.axis-ui-mock .mock-agent:hover {
     background: var(--term-active-bg);
 }
 
@@ -3391,38 +3391,38 @@ td:last-child {
     font-weight: 700;
 }
 
-.herdr-ui-mock .dim {
+.axis-ui-mock .dim {
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
 }
 
 /* sidebar rows must scale with the mock's clamped font size */
-.herdr-ui-mock .mock-sidebar-title {
+.axis-ui-mock .mock-sidebar-title {
     padding: 0.55em 1.1em;
 }
 
-.herdr-ui-mock .mock-space {
+.axis-ui-mock .mock-space {
     padding: 0.55em 1.1em;
     gap: 0.7em;
 }
 
-.herdr-ui-mock .mock-sidebar-row,
-.herdr-ui-mock .mock-agent-title {
+.axis-ui-mock .mock-sidebar-row,
+.axis-ui-mock .mock-agent-title {
     padding: 0.45em 1.1em;
 }
 
-.herdr-ui-mock .mock-agent {
+.axis-ui-mock .mock-agent {
     padding: 0.38em 1.1em;
     gap: 0.6em;
 }
 
-.herdr-ui-mock .mock-space small,
-.herdr-ui-mock .mock-agent small {
+.axis-ui-mock .mock-space small,
+.axis-ui-mock .mock-agent small {
     margin-top: 0.18em;
 }
 
-.herdr-ui-mock .mock-sidebar-spacer {
+.axis-ui-mock .mock-sidebar-spacer {
     min-height: 0.2rem;
 }
 
@@ -3447,28 +3447,28 @@ td:last-child {
     }
 }
 
-.herdr-ui-mock .mock-sidebar > * {
+.axis-ui-mock .mock-sidebar > * {
     animation: mock-attach 0.3s ease backwards;
 }
 
-.herdr-ui-mock .mock-sidebar > *:nth-child(1) { animation-delay: 0.05s; }
-.herdr-ui-mock .mock-sidebar > *:nth-child(2) { animation-delay: 0.12s; }
-.herdr-ui-mock .mock-sidebar > *:nth-child(3) { animation-delay: 0.19s; }
-.herdr-ui-mock .mock-sidebar > *:nth-child(4) { animation-delay: 0.26s; }
-.herdr-ui-mock .mock-sidebar > *:nth-child(6) { animation-delay: 0.33s; }
-.herdr-ui-mock .mock-sidebar > *:nth-child(7) { animation-delay: 0.4s; }
-.herdr-ui-mock .mock-sidebar > *:nth-child(8) { animation-delay: 0.47s; }
-.herdr-ui-mock .mock-sidebar > *:nth-child(9) { animation-delay: 0.54s; }
-.herdr-ui-mock .mock-sidebar > *:nth-child(10) { animation-delay: 0.61s; }
-.herdr-ui-mock .mock-sidebar > *:nth-child(11) { animation-delay: 0.68s; }
-.herdr-ui-mock .mock-sidebar > *:nth-child(12) { animation-delay: 0.75s; }
+.axis-ui-mock .mock-sidebar > *:nth-child(1) { animation-delay: 0.05s; }
+.axis-ui-mock .mock-sidebar > *:nth-child(2) { animation-delay: 0.12s; }
+.axis-ui-mock .mock-sidebar > *:nth-child(3) { animation-delay: 0.19s; }
+.axis-ui-mock .mock-sidebar > *:nth-child(4) { animation-delay: 0.26s; }
+.axis-ui-mock .mock-sidebar > *:nth-child(6) { animation-delay: 0.33s; }
+.axis-ui-mock .mock-sidebar > *:nth-child(7) { animation-delay: 0.4s; }
+.axis-ui-mock .mock-sidebar > *:nth-child(8) { animation-delay: 0.47s; }
+.axis-ui-mock .mock-sidebar > *:nth-child(9) { animation-delay: 0.54s; }
+.axis-ui-mock .mock-sidebar > *:nth-child(10) { animation-delay: 0.61s; }
+.axis-ui-mock .mock-sidebar > *:nth-child(11) { animation-delay: 0.68s; }
+.axis-ui-mock .mock-sidebar > *:nth-child(12) { animation-delay: 0.75s; }
 
 .mock-view.active .mock-panes.active .mock-pane {
     animation: mock-swap 0.18s ease backwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .herdr-ui-mock .mock-sidebar > *,
+    .axis-ui-mock .mock-sidebar > *,
     .mock-view.active .mock-tabs,
     .mock-view.active .mock-pane {
         animation: none;

@@ -1,17 +1,17 @@
 ---
 title: エージェントスキルファイル
-description: Claude Code などのコーディングエージェントに Herdr の使い方をインストールします。
+description: Claude Code などのコーディングエージェントに Axis の使い方をインストールします。
 ---
 
-Herdr は再利用可能なエージェントスキルファイルを [`SKILL.md`](https://github.com/ogulcancelik/herdr/blob/master/SKILL.md) として提供しています。
+Axis は再利用可能なエージェントスキルファイルを [`SKILL.md`](https://github.com/ogulcancelik/axis/blob/master/SKILL.md) として提供しています。
 
-このファイルを、再利用可能なスキルやカスタム指示に対応した任意のコーディングエージェントにインストールしてください。このスキルは、Herdr のペイン内から Herdr を制御する方法をエージェントに教えます。
+このファイルを、再利用可能なスキルやカスタム指示に対応した任意のコーディングエージェントにインストールしてください。このスキルは、Axis のペイン内から Axis を制御する方法をエージェントに教えます。
 
-Herdr は別の用途向けに [`herdr.dev/agent-guide.md`](https://herdr.dev/agent-guide.md) というガイドも提供しています。こちらは、人間が Herdr を学習・セットアップ・トラブルシューティングするのをエージェントが手伝うためのものです。スキルは Herdr を操作するエージェントのため、ガイドは人間に教えるエージェントのためのものです。
+Axis は別の用途向けに [`axis.dev/agent-guide.md`](https://axis.dev/agent-guide.md) というガイドも提供しています。こちらは、人間が Axis を学習・セットアップ・トラブルシューティングするのをエージェントが手伝うためのものです。スキルは Axis を操作するエージェントのため、ガイドは人間に教えるエージェントのためのものです。
 
 ## スキルがすること
 
-このスキルは、`HERDR_ENV=1` が設定されているときに `herdr` CLI を使うようエージェントに指示します。これは、エージェントが Herdr 管理下のペイン内で動作しており、ローカルの Herdr ソケットと安全に通信できることを意味します。
+このスキルは、`AXIS_ENV=1` が設定されているときに `axis` CLI を使うようエージェントに指示します。これは、エージェントが Axis 管理下のペイン内で動作しており、ローカルの Axis ソケットと安全に通信できることを意味します。
 
 スキルをインストールすると、エージェントは次のことができます:
 
@@ -28,7 +28,7 @@ Herdr は別の用途向けに [`herdr.dev/agent-guide.md`](https://herdr.dev/ag
 `npx skills` でスキルをインストールします:
 
 ```bash
-npx skills add ogulcancelik/herdr --skill herdr -g
+npx skills add ogulcancelik/axis --skill axis -g
 ```
 
 `-g` フラグは、対応エージェントにグローバルインストールします。現在のプロジェクトにインストールする場合は `-g` を省略してください。
@@ -36,25 +36,25 @@ npx skills add ogulcancelik/herdr --skill herdr -g
 手動でのフォールバックおよび信頼できるソースとしては、リポジトリのコピーを使ってください:
 
 ```text
-https://github.com/ogulcancelik/herdr/blob/master/SKILL.md
+https://github.com/ogulcancelik/axis/blob/master/SKILL.md
 ```
 
-スキルシステムを持つエージェントには、このファイルを `herdr` という名前のスキルとしてインストールしてください。スキルシステムを持たないエージェントには、ファイルの内容をプロジェクト指示またはユーザー指示に貼り付けてください。
+スキルシステムを持つエージェントには、このファイルを `axis` という名前のスキルとしてインストールしてください。スキルシステムを持たないエージェントには、ファイルの内容をプロジェクト指示またはユーザー指示に貼り付けてください。
 
-インストール後、Herdr の中でエージェントを起動します:
+インストール後、Axis の中でエージェントを起動します:
 
 ```bash
-herdr
+axis
 claude
 ```
 
-他のコーディングエージェントを Herdr のペインで使っても構いません。重要なのは、エージェントのプロセスが Herdr 内で動作していて `HERDR_ENV=1` が利用できることです。
+他のコーディングエージェントを Axis のペインで使っても構いません。重要なのは、エージェントのプロセスが Axis 内で動作していて `AXIS_ENV=1` が利用できることです。
 
 ## 安全ルール
 
-このスキルはひとつのガードレールから始まります: `HERDR_ENV=1` が設定されていない場合、エージェントは停止して、Herdr 管理下のペイン内で動作していないと伝えるべきです。
+このスキルはひとつのガードレールから始まります: `AXIS_ENV=1` が設定されていない場合、エージェントは停止して、Axis 管理下のペイン内で動作していないと伝えるべきです。
 
-これにより、Herdr の外にいるエージェントが自分のものではないセッションを制御しようとするのを防ぎます。
+これにより、Axis の外にいるエージェントが自分のものではないセッションを制御しようとするのを防ぎます。
 
 ## エージェント向けリファレンス
 
@@ -62,4 +62,4 @@ claude
 
 ソースファイルはこちら:
 
-[GitHub で `SKILL.md` を開く →](https://github.com/ogulcancelik/herdr/blob/master/SKILL.md)
+[GitHub で `SKILL.md` を開く →](https://github.com/ogulcancelik/axis/blob/master/SKILL.md)

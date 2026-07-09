@@ -280,9 +280,9 @@ mod tests {
                 plugin_id: "example.links".into(),
                 name: "Links".into(),
                 version: "0.1.0".into(),
-                min_herdr_version: "0.6.10".into(),
+                min_axis_version: "0.6.10".into(),
                 description: None,
-                manifest_path: plugin_root.join("herdr-plugin.toml").display().to_string(),
+                manifest_path: plugin_root.join("axis-plugin.toml").display().to_string(),
                 plugin_root: plugin_root.display().to_string(),
                 enabled: true,
                 platforms: None,
@@ -517,7 +517,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn ctrl_click_url_invokes_plugin_link_handler_but_super_click_does_not() {
-        let line = "see https://github.com/ogulcancelik/herdr/issues/398";
+        let line = "see https://github.com/ogulcancelik/axis/issues/398";
         let col = line.find("github").expect("url host") as u16;
 
         let (mut ctrl_app, ctrl_info) = app_with_screen_bytes(line.as_bytes());

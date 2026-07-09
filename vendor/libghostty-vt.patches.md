@@ -10,7 +10,7 @@ status: active
 
 patch: `vendor/patches/libghostty-vt/0001-backport-resizecols-cursor-subtraction.patch`
 
-herdr issue: https://github.com/ogulcancelik/herdr/issues/465
+axis issue: https://github.com/ogulcancelik/axis/issues/465
 
 upstream discussion: https://github.com/ghostty-org/ghostty/discussions/12905
 
@@ -45,7 +45,7 @@ status: active
 
 patch: `vendor/patches/libghostty-vt/0002-expose-kitty-image-transmit-time-ns.patch`
 
-herdr issue: https://github.com/ogulcancelik/herdr/issues/947
+axis issue: https://github.com/ogulcancelik/axis/issues/947
 
 upstream discussion: https://github.com/ghostty-org/ghostty/discussions/13177
 (proposes extending the kitty graphics inspection C API from
@@ -61,12 +61,12 @@ local files:
 - `vendor/libghostty-vt/include/ghostty/vt/kitty_graphics.h`
 - `vendor/libghostty-vt/src/terminal/c/kitty_graphics.zig`
 
-reason: herdr fingerprints kitty image data to decide when to re-encode an
+reason: axis fingerprints kitty image data to decide when to re-encode an
 image for render clients. Hashing the full payload on every render is too
 expensive for multi-megabyte images, and sampling windows misses small
 changes, freezing streaming sources. The image's transmit time already
 refreshes on every (re)transmission, so exposing it as
-`GHOSTTY_KITTY_IMAGE_DATA_TRANSMIT_TIME_NS` gives herdr an exact, O(1) change
+`GHOSTTY_KITTY_IMAGE_DATA_TRANSMIT_TIME_NS` gives axis an exact, O(1) change
 serial to invalidate a cached full-data fingerprint.
 
 remove when: the vendored source commit exposes the image transmit time (or an

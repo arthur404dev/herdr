@@ -20,9 +20,9 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
 
 pub fn app_dir_name() -> &'static str {
     if cfg!(debug_assertions) {
-        "herdr-dev"
+        "axis-dev"
     } else {
-        "herdr"
+        "axis"
     }
 }
 
@@ -568,10 +568,10 @@ mod tests {
     #[test]
     fn remove_section_key_removes_matching_key_from_section() {
         let content =
-            "[ui.toast]\nenabled = true\ndelivery = \"herdr\"\n[ui.sound]\nenabled = true\n";
+            "[ui.toast]\nenabled = true\ndelivery = \"axis\"\n[ui.sound]\nenabled = true\n";
         let updated = remove_section_key(content, "ui.toast", "enabled");
         assert!(!updated.contains("[ui.toast]\nenabled = true"));
-        assert!(updated.contains("delivery = \"herdr\""));
+        assert!(updated.contains("delivery = \"axis\""));
         assert!(updated.contains("[ui.sound]\nenabled = true"));
     }
 
@@ -614,7 +614,7 @@ resume_agents_on_restore = true
 delivery = "system"
 
 [ui.toast]
-delivery = "herdr"
+delivery = "axis"
 "#,
         )
         .unwrap();
@@ -626,7 +626,7 @@ delivery = "herdr"
         assert!(loaded.invalid_sections.is_empty());
         assert_eq!(
             loaded.config.ui.toast.delivery,
-            super::super::ToastDelivery::Herdr
+            super::super::ToastDelivery::Axis
         );
     }
 
@@ -637,7 +637,7 @@ delivery = "herdr"
 plugin = []
 
 [ui.toast]
-delivery = "herdr"
+delivery = "axis"
 "#,
         )
         .unwrap();
@@ -645,7 +645,7 @@ delivery = "herdr"
         assert!(loaded.diagnostics.is_empty());
         assert_eq!(
             loaded.config.ui.toast.delivery,
-            super::super::ToastDelivery::Herdr
+            super::super::ToastDelivery::Axis
         );
     }
 
@@ -653,7 +653,7 @@ delivery = "herdr"
     fn startup_config_load_warns_about_unknown_top_level_sections() {
         let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let path = std::env::temp_dir().join(format!(
-            "herdr-config-unknown-section-{}.toml",
+            "axis-config-unknown-section-{}.toml",
             std::process::id()
         ));
         std::fs::write(
