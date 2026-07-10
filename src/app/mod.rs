@@ -115,6 +115,7 @@ pub struct App {
     pub(crate) pending_api_worktree_remove_paths: HashMap<std::path::PathBuf, u64>,
     pub(crate) next_api_worktree_operation_id: u64,
     pub(crate) last_sidebar_divider_click: Option<Instant>,
+    pub(crate) last_sidebar_section_divider_click: Option<Instant>,
     pub(crate) last_pane_click: Option<PaneClickState>,
     pub(crate) next_resize_poll: Instant,
     pub(crate) next_animation_tick: Option<Instant>,
@@ -380,7 +381,7 @@ impl App {
                 0,
                 config.ui.sidebar_width,
                 state::SidebarWidthSource::ConfigDefault,
-                0.5_f32,
+                None,
                 std::collections::HashSet::new(),
             )
         } else if let Some(snap) = crate::persist::load() {
@@ -416,7 +417,7 @@ impl App {
                     } else {
                         state::SidebarWidthSource::ConfigDefault
                     },
-                    snap.sidebar_section_split.unwrap_or(0.5),
+                    snap.sidebar_section_split,
                     snap.collapsed_space_keys,
                 )
             } else {
@@ -433,7 +434,7 @@ impl App {
                     } else {
                         state::SidebarWidthSource::ConfigDefault
                     },
-                    snap.sidebar_section_split.unwrap_or(0.5),
+                    snap.sidebar_section_split,
                     snap.collapsed_space_keys,
                 )
             }
@@ -444,12 +445,12 @@ impl App {
                 0,
                 config.ui.sidebar_width,
                 state::SidebarWidthSource::ConfigDefault,
-                0.5_f32,
+                None,
                 std::collections::HashSet::new(),
             )
         };
 
-        let agent_panel_sort = agent_panel_sort_from_config(config.ui.agent_panel_sort);
+        let agent_panel_sort = agent_panel_sort_from_config(config.ui.attention_sort());
 
         // Validate sidebar bounds before they reach any `u16::clamp(min, max)`
         // call: `clamp` panics when `min > max`. On bad config, fall back to
@@ -504,6 +505,7 @@ impl App {
             direct_attach_resize_locks: std::collections::HashSet::new(),
             pane_id_aliases: std::collections::HashMap::new(),
             public_pane_id_aliases: std::collections::HashMap::new(),
+            attention: crate::attention::AttentionRegistry::default(),
             workspaces,
             active,
             previous_pane_focus: None,
@@ -558,6 +560,9 @@ impl App {
                 layout: state::ViewLayout::Desktop,
                 sidebar_rect: Rect::default(),
                 right_sidebar_rect: Rect::default(),
+                workspace_list_rect: Rect::default(),
+                attention_rect: Rect::default(),
+                sidebar_section_divider_rect: Rect::default(),
                 workspace_card_areas: Vec::new(),
                 tab_bar_rect: Rect::default(),
                 tab_hit_areas: Vec::new(),
@@ -601,6 +606,8 @@ impl App {
             bottom_bar: config.ui.bottom_bar.clone(),
             left_sidebar: config.ui.left_sidebar.clone(),
             right_sidebar: config.ui.right_sidebar.clone(),
+            workspaces_component: config.ui.components.workspaces.clone(),
+            attention_component: config.ui.resolved_attention_component(),
             sidebar_section_split,
             agent_panel_sort,
             next_agent_state_change_seq: 0,
@@ -712,6 +719,7 @@ impl App {
             pending_api_worktree_remove_paths: HashMap::new(),
             next_api_worktree_operation_id: 1,
             last_sidebar_divider_click: None,
+            last_sidebar_section_divider_click: None,
             last_pane_click: None,
             next_resize_poll: Instant::now() + RESIZE_POLL_INTERVAL,
             next_animation_tick: None,
@@ -800,9 +808,7 @@ impl App {
             app.state.sidebar_width = width;
             app.state.sidebar_width_source = state::SidebarWidthSource::Persisted;
         }
-        if let Some(split) = snapshot.sidebar_section_split {
-            app.state.sidebar_section_split = split;
-        }
+        app.state.sidebar_section_split = snapshot.sidebar_section_split;
         app.state.collapsed_space_keys = snapshot.collapsed_space_keys.clone();
         app.state.mode = if app.state.active.is_some() {
             state::Mode::Terminal
@@ -1367,6 +1373,8 @@ impl App {
                 self.state.bottom_bar = config.ui.bottom_bar.clone();
                 self.state.left_sidebar = config.ui.left_sidebar.clone();
                 self.state.right_sidebar = config.ui.right_sidebar.clone();
+                self.state.workspaces_component = config.ui.components.workspaces.clone();
+                self.state.attention_component = config.ui.resolved_attention_component();
                 self.state.mobile_width_threshold = config.ui.mobile_width_threshold;
                 // Re-clamp the live width to the new bounds. No source guard — bounds
                 // always apply, including to widths owned by Persisted or Manual.
@@ -1394,7 +1402,7 @@ impl App {
                     config.ui.show_agent_labels_on_pane_borders;
                 self.state.hide_tab_bar_when_single_tab = config.ui.hide_tab_bar_when_single_tab;
                 self.state.agent_panel_sort =
-                    agent_panel_sort_from_config(config.ui.agent_panel_sort);
+                    agent_panel_sort_from_config(config.ui.attention_sort());
                 self.state.agent_panel_scroll = 0;
                 self.state.accent = crate::config::parse_color(&config.ui.accent);
                 if !self.state.local_sound_playback && self.state.sound != config.ui.sound {
@@ -2334,14 +2342,18 @@ mod tests {
     }
 
     #[test]
-    fn startup_uses_configured_agent_panel_sort() {
+    fn startup_uses_configured_attention_sort() {
         let mut config = Config::default();
-        config.ui.agent_panel_sort = crate::config::AgentPanelSortConfig::Priority;
+        config.ui.components.attention.sort = crate::config::AgentPanelSortConfig::Spaces;
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let app = App::new(&config, true, None, api_rx, crate::api::EventHub::default());
 
-        assert_eq!(app.state.agent_panel_sort, state::AgentPanelSort::Priority);
+        assert_eq!(app.state.agent_panel_sort, state::AgentPanelSort::Spaces);
+        assert_eq!(
+            app.state.attention_component.sort,
+            crate::config::AgentPanelSortConfig::Spaces
+        );
     }
 
     #[test]
@@ -2589,6 +2601,63 @@ mod tests {
         assert_eq!(toast.kind, crate::app::state::ToastKind::UpdateInstalled);
         assert_eq!(toast.title, "reloaded config");
         assert_eq!(toast.context, "using config.toml");
+
+        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn reload_config_applies_resolved_workbench_settings_and_legacy_sort_alias() {
+        let _guard = config_env_lock().lock().unwrap();
+        let path = temp_config_path("reload-config-workbench");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"
+[ui]
+preset = "workbench"
+agent_panel_sort = "spaces"
+
+[ui.left_sidebar]
+components = ["attention"]
+
+[ui.components.workspaces]
+title = "projects"
+
+[ui.components.attention]
+density = "detailed"
+"#,
+        )
+        .unwrap();
+        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
+
+        let mut app = test_app();
+        let report = app.reload_config();
+
+        assert_eq!(report.status, crate::config::ConfigReloadStatus::Applied);
+        assert_eq!(
+            app.state.left_sidebar.components,
+            vec![crate::config::UiComponentId::Attention]
+        );
+        assert_eq!(
+            app.state.left_sidebar.sizing,
+            crate::config::UiSectionSizing::Adaptive
+        );
+        assert_eq!(app.state.left_sidebar.primary_max_percent, 50);
+        assert_eq!(app.state.workspaces_component.title, "projects");
+        assert_eq!(
+            app.state.workspaces_component.density,
+            crate::config::UiComponentDensity::Compact
+        );
+        assert_eq!(
+            app.state.attention_component.density,
+            crate::config::UiComponentDensity::Detailed
+        );
+        assert_eq!(
+            app.state.attention_component.sort,
+            crate::config::AgentPanelSortConfig::Spaces
+        );
+        assert_eq!(app.state.agent_panel_sort, state::AgentPanelSort::Spaces);
 
         std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -2992,13 +3061,13 @@ mod tests {
         std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut app = test_app();
-        assert_eq!(app.state.agent_panel_sort, state::AgentPanelSort::Spaces);
-
-        app.save_agent_panel_sort(state::AgentPanelSort::Priority);
-
         assert_eq!(app.state.agent_panel_sort, state::AgentPanelSort::Priority);
+
+        app.save_agent_panel_sort(state::AgentPanelSort::Spaces);
+
+        assert_eq!(app.state.agent_panel_sort, state::AgentPanelSort::Spaces);
         let content = std::fs::read_to_string(&path).unwrap();
-        assert!(content.contains("agent_panel_sort = \"priority\""));
+        assert!(content.contains("agent_panel_sort = \"spaces\""));
         assert!(app.state.config_diagnostic.is_none());
 
         std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
@@ -3560,6 +3629,40 @@ mod tests {
 
         assert_eq!(resolved.pane_id, pane);
         assert_eq!(resolved.terminal_id, terminal_id);
+    }
+
+    #[test]
+    fn public_target_resolution_uses_adversarial_stable_ids_not_positions() {
+        let mut app = test_app();
+        app.state = crate::app::state::AppState::test_with_adversarial_identity_state();
+        app.state.assert_invariants_for_test();
+
+        let workspace = &app.state.workspaces[0];
+        let workspace_id = workspace.id.clone();
+        let tab_idx = workspace.active_tab;
+        let tab_number = workspace.tabs[tab_idx].number;
+        let tab_id = crate::workspace::public_tab_id_for_number(&workspace_id, tab_number);
+        let (pane_id, pane_number) = workspace
+            .public_pane_numbers
+            .iter()
+            .find_map(|(pane_id, public_number)| {
+                (pane_id.raw() as usize != *public_number).then_some((*pane_id, *public_number))
+            })
+            .expect("adversarial pane identity");
+        let pane_tab_idx = workspace.find_tab_index_for_pane(pane_id).unwrap();
+        let pane_public_id =
+            crate::workspace::public_pane_id_for_number(&workspace_id, pane_number);
+
+        assert_ne!(tab_idx + 1, tab_number);
+        assert_eq!(app.parse_workspace_id(&workspace_id), Some(0));
+        assert_eq!(app.parse_tab_id(&tab_id), Some((0, tab_idx)));
+        assert_eq!(app.parse_pane_id(&pane_public_id), Some((0, pane_id)));
+        let resolved = app.resolve_terminal_target(&pane_public_id).unwrap();
+        assert_eq!(
+            (resolved.ws_idx, resolved.tab_idx, resolved.pane_id),
+            (0, pane_tab_idx, pane_id)
+        );
+        app.state.assert_invariants_for_test();
     }
 
     #[test]

@@ -178,7 +178,42 @@ impl App {
                     context.focused_pane_id = Some(pane_id.clone());
                     context
                 }),
+            EventData::AttentionRaised { item }
+            | EventData::AttentionUpdated { item }
+            | EventData::AttentionCleared { item } => {
+                self.plugin_context_for_attention_item(item, correlation_id)
+            }
         }
+    }
+
+    fn plugin_context_for_attention_item(
+        &self,
+        item: &crate::api::schema::AttentionItem,
+        correlation_id: &str,
+    ) -> PluginInvocationContext {
+        if let Some(context) = item
+            .pane_id
+            .as_deref()
+            .and_then(|pane_id| self.plugin_context_for_public_pane_id(pane_id, correlation_id))
+            .or_else(|| {
+                item.tab_id
+                    .as_deref()
+                    .and_then(|tab_id| self.plugin_context_for_tab_id(tab_id, correlation_id))
+            })
+            .or_else(|| {
+                item.workspace_id.as_deref().and_then(|workspace_id| {
+                    self.plugin_context_for_workspace_id(workspace_id, correlation_id)
+                })
+            })
+        {
+            return context;
+        }
+
+        let mut context = empty_plugin_context(correlation_id);
+        context.workspace_id = item.workspace_id.clone();
+        context.tab_id = item.tab_id.clone();
+        context.focused_pane_id = item.pane_id.clone();
+        context
     }
 
     fn plugin_context_for_workspace_id(

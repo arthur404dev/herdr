@@ -5,6 +5,12 @@ description: Understand Axis workspaces, tabs, panes, agents, sessions, and mode
 
 Axis is a terminal workspace manager. It keeps real terminal processes running and adds structure around them.
 
+## Workbench
+
+Workbench is the default desktop UI preset. Its left sidebar has a compact Workspaces section and a compact Attention section. Workspaces grows to fit its rows up to half the sidebar height; Attention receives the remainder. Dragging their divider overrides that automatic split for the session, and double-clicking it restores automatic sizing.
+
+The right sidebar is reserved for later work. It remains zero-width and does not provide a file tree.
+
 ## Workspace
 
 A workspace is the top-level project container. Use one workspace per repo, task, or investigation.
@@ -47,6 +53,12 @@ Agent states are:
 | `done` | The agent finished and you have not looked at it yet. |
 | `idle` | The agent is finished or waiting and has been seen. |
 | `unknown` | Axis cannot confidently classify the state. |
+
+## Attention
+
+Attention is one queue built from two sources: projected agent rows and explicit items raised through the CLI or socket API. Priority mode deterministically combines agent state with explicit `critical`, `warning`, and `info` severity; grouped mode keeps agents in workspace order. Optional workspace, tab, or pane targets make an item focusable. Untargeted items do not invent a navigation destination.
+
+Explicit items are server-owned, in-memory state keyed by `(source, key)`. Raising the same identity updates it. The registry holds at most 256 identities, lives only for the server process, and removes items only through explicit clear or server shutdown. It is not persisted and has no TTL, expiry, or history.
 
 ## Session
 

@@ -6,21 +6,19 @@ use super::ScrollbarClickTarget;
 
 impl AppState {
     pub(super) fn workspace_list_rect(&self) -> Rect {
-        let sidebar = self.view.sidebar_rect;
-        if self.sidebar_collapsed || sidebar.width <= 1 || sidebar.height == 0 {
-            return Rect::default();
+        if self.sidebar_collapsed {
+            Rect::default()
+        } else {
+            self.view.workspace_list_rect
         }
-        crate::ui::workspace_list_rect(sidebar, self.sidebar_section_split)
     }
 
     pub(super) fn agent_panel_rect(&self) -> Rect {
-        let sidebar = self.view.sidebar_rect;
-        if self.sidebar_collapsed || sidebar.width <= 1 || sidebar.height == 0 {
-            return Rect::default();
+        if self.sidebar_collapsed {
+            Rect::default()
+        } else {
+            self.view.attention_rect
         }
-        let (_, detail_area) =
-            crate::ui::expanded_sidebar_sections(sidebar, self.sidebar_section_split);
-        detail_area
     }
 
     pub(super) fn workspace_list_scrollbar_target_at(
@@ -69,37 +67,28 @@ impl AppState {
         self.workspace_scroll = metrics
             .max_offset_from_bottom
             .saturating_sub(offset_from_bottom);
-        self.workspace_scroll = crate::ui::normalized_workspace_scroll(
-            self,
-            self.view.sidebar_rect,
-            self.workspace_scroll,
-        );
+        self.workspace_scroll =
+            crate::ui::normalized_workspace_scroll(self, area, self.workspace_scroll);
     }
 
     pub(super) fn scroll_workspace_list(&mut self, delta: i16) {
+        let area = self.workspace_list_rect();
         if delta.is_negative() {
             self.workspace_scroll = self
                 .workspace_scroll
                 .saturating_sub(delta.unsigned_abs() as usize);
-            self.workspace_scroll = crate::ui::normalized_workspace_scroll(
-                self,
-                self.view.sidebar_rect,
-                self.workspace_scroll,
-            );
+            self.workspace_scroll =
+                crate::ui::normalized_workspace_scroll(self, area, self.workspace_scroll);
             return;
         }
 
-        let area = self.workspace_list_rect();
         let metrics = crate::ui::workspace_list_scroll_metrics(self, area);
         self.workspace_scroll = self
             .workspace_scroll
             .saturating_add(delta as usize)
             .min(metrics.max_offset_from_bottom);
-        self.workspace_scroll = crate::ui::normalized_workspace_scroll(
-            self,
-            self.view.sidebar_rect,
-            self.workspace_scroll,
-        );
+        self.workspace_scroll =
+            crate::ui::normalized_workspace_scroll(self, area, self.workspace_scroll);
     }
 
     pub(super) fn agent_panel_scrollbar_target_at(
@@ -166,17 +155,29 @@ impl AppState {
     }
 
     pub(crate) fn sidebar_footer_rect(&self) -> Rect {
-        let ws_area = self.workspace_list_rect();
-        if ws_area == Rect::default() {
+        let mut area = self.workspace_list_rect();
+        if area == Rect::default() && !self.sidebar_collapsed {
+            let sidebar = self.view.sidebar_rect;
+            area = Rect::new(
+                sidebar.x,
+                sidebar.y,
+                sidebar.width.saturating_sub(1),
+                sidebar.height,
+            );
+        }
+        if area == Rect::default() {
             return Rect::default();
         }
-        let y = ws_area.y + ws_area.height.saturating_sub(1);
-        Rect::new(ws_area.x, y, ws_area.width, 1)
+        let y = area.y + area.height.saturating_sub(1);
+        Rect::new(area.x, y, area.width, 1)
     }
 
     pub(crate) fn sidebar_new_button_rect(&self) -> Rect {
         let footer = self.sidebar_footer_rect();
-        let width = 5u16.min(footer.width.max(1));
+        if footer == Rect::default() {
+            return Rect::default();
+        }
+        let width = 5u16.min(footer.width);
         Rect::new(footer.x, footer.y, width, footer.height)
     }
 
@@ -186,13 +187,17 @@ impl AppState {
         }
 
         let footer = self.sidebar_footer_rect();
+        if footer == Rect::default() {
+            return Rect::default();
+        }
+        let available_width = footer.width.saturating_sub(1);
         let width = if self.global_menu_attention_badge_visible() {
             8
         } else {
             6
         }
-        .min(footer.width.max(1));
-        let x = footer.x + footer.width.saturating_sub(width);
+        .min(available_width);
+        let x = footer.x + available_width.saturating_sub(width);
         Rect::new(x, footer.y, width, footer.height)
     }
 
@@ -229,7 +234,14 @@ impl AppState {
         let max_x = screen.x + screen.width.saturating_sub(menu_w);
         let desired_x = launcher.x + launcher.width.saturating_sub(menu_w);
         let x = desired_x.min(max_x);
-        let y = launcher.y.saturating_sub(menu_h);
+        let y = if launcher.y >= menu_h {
+            launcher.y - menu_h
+        } else {
+            launcher
+                .y
+                .saturating_add(launcher.height)
+                .min(screen.y + screen.height.saturating_sub(menu_h))
+        };
         Rect::new(x, y, menu_w, menu_h)
     }
 
@@ -276,10 +288,7 @@ impl AppState {
         if self.sidebar_collapsed {
             return false;
         }
-        let rect = crate::ui::sidebar_section_divider_rect(
-            self.view.sidebar_rect,
-            self.sidebar_section_split,
-        );
+        let rect = self.view.sidebar_section_divider_rect;
         rect.width > 0
             && col >= rect.x
             && col < rect.x + rect.width
@@ -295,7 +304,7 @@ impl AppState {
         }
         let relative_y = row.saturating_sub(sidebar.y);
         let ratio = (relative_y as f32) / (content_height as f32);
-        self.sidebar_section_split = ratio.clamp(0.1, 0.9);
+        self.sidebar_section_split = Some(ratio.clamp(0.1, 0.9));
         self.mark_session_dirty();
     }
 
@@ -306,7 +315,7 @@ impl AppState {
         }
 
         let cards = if self.view.workspace_card_areas.is_empty() {
-            crate::ui::compute_workspace_card_areas(self, self.view.sidebar_rect)
+            crate::ui::compute_workspace_card_areas(self, self.view.workspace_list_rect)
         } else {
             self.view.workspace_card_areas.clone()
         };
@@ -321,7 +330,7 @@ impl AppState {
             return None;
         }
 
-        let (ws_area, _, _) = crate::ui::collapsed_sidebar_sections(self.view.sidebar_rect);
+        let ws_area = self.view.workspace_list_rect;
         if ws_area == Rect::default() || row < ws_area.y || row >= ws_area.y + ws_area.height {
             return None;
         }
@@ -330,15 +339,15 @@ impl AppState {
         (idx < self.workspaces.len()).then_some(idx)
     }
 
-    pub(super) fn collapsed_agent_detail_target_at(
+    pub(super) fn collapsed_attention_target_at(
         &self,
         row: u16,
-    ) -> Option<(usize, usize, crate::layout::PaneId)> {
+    ) -> Option<crate::ui::AttentionPanelTarget> {
         if !self.sidebar_collapsed {
             return None;
         }
 
-        let (_, _, detail_area) = crate::ui::collapsed_sidebar_sections(self.view.sidebar_rect);
+        let detail_area = self.view.attention_rect;
         let detail_content_area = Rect::new(
             detail_area.x,
             detail_area.y,
@@ -353,9 +362,9 @@ impl AppState {
         }
 
         let detail_idx = (row - detail_content_area.y) as usize;
-        let details = crate::ui::agent_panel_entries(self);
-        let detail = details.get(detail_idx)?;
-        Some((detail.ws_idx, detail.tab_idx, detail.pane_id))
+        Some(attention_target(
+            crate::ui::attention_panel_entries(self).get(detail_idx)?,
+        ))
     }
 
     pub(super) fn workspace_drop_index_at_row(&self, row: u16) -> Option<usize> {
@@ -366,7 +375,7 @@ impl AppState {
         }
 
         let cards = if self.view.workspace_card_areas.is_empty() {
-            crate::ui::compute_workspace_card_areas(self, self.view.sidebar_rect)
+            crate::ui::compute_workspace_card_areas(self, self.view.workspace_list_rect)
         } else {
             self.view.workspace_card_areas.clone()
         };
@@ -402,9 +411,7 @@ impl AppState {
             };
             let distance = row.abs_diff(slot_row);
             match best {
-                Some((best_idx, best_distance))
-                    if distance > best_distance
-                        || (distance == best_distance && insert_idx < best_idx) => {}
+                Some((_, best_distance)) if distance >= best_distance => {}
                 _ => best = Some((insert_idx, distance)),
             }
         }
@@ -417,11 +424,8 @@ impl AppState {
             return false;
         }
 
-        let (_, detail_area) = crate::ui::expanded_sidebar_sections(
-            self.view.sidebar_rect,
-            self.sidebar_section_split,
-        );
-        let rect = crate::ui::agent_panel_toggle_rect(detail_area, self.agent_panel_sort);
+        let rect =
+            crate::ui::agent_panel_toggle_rect(self.view.attention_rect, self.agent_panel_sort);
         rect.width > 0
             && col >= rect.x
             && col < rect.x + rect.width
@@ -429,10 +433,10 @@ impl AppState {
             && row < rect.y + rect.height
     }
 
-    pub(super) fn agent_detail_target_at(
+    pub(super) fn attention_detail_target_at(
         &self,
         row: u16,
-    ) -> Option<(usize, usize, crate::layout::PaneId)> {
+    ) -> Option<crate::ui::AttentionPanelTarget> {
         if self.sidebar_collapsed {
             return None;
         }
@@ -443,20 +447,35 @@ impl AppState {
             detail_area,
             crate::ui::should_show_scrollbar(metrics),
         );
-        if body.height < 2 || row < body.y || row >= body.y + body.height {
+        if body.height == 0 || row < body.y || row >= body.y + body.height {
             return None;
         }
 
+        let compact = matches!(
+            self.attention_component.density,
+            crate::config::UiComponentDensity::Compact
+        );
         let mut row_y = body.y;
-        for detail in crate::ui::agent_panel_entries(self)
-            .into_iter()
+        for detail in crate::ui::attention_panel_entries(self)
+            .iter()
             .skip(self.agent_panel_scroll)
         {
+            if compact {
+                if row_y >= body.y + body.height {
+                    break;
+                }
+                if row == row_y {
+                    return Some(attention_target(detail));
+                }
+                row_y = row_y.saturating_add(1);
+                continue;
+            }
+
             if row_y.saturating_add(1) >= body.y + body.height {
                 break;
             }
             if row == row_y || row == row_y + 1 {
-                return Some((detail.ws_idx, detail.tab_idx, detail.pane_id));
+                return Some(attention_target(detail));
             }
             row_y = row_y.saturating_add(2);
             if row_y < body.y + body.height {
@@ -464,6 +483,23 @@ impl AppState {
             }
         }
         None
+    }
+}
+
+fn attention_target(entry: &crate::ui::AttentionPanelEntry) -> crate::ui::AttentionPanelTarget {
+    match entry {
+        crate::ui::AttentionPanelEntry::Agent(entry) => crate::ui::AttentionPanelTarget::Agent {
+            ws_idx: entry.ws_idx,
+            tab_idx: entry.tab_idx,
+            pane_id: entry.pane_id,
+        },
+        crate::ui::AttentionPanelEntry::Explicit { item, .. } => {
+            crate::ui::AttentionPanelTarget::Explicit {
+                workspace_id: item.workspace_id.clone(),
+                tab_id: item.tab_id.clone(),
+                pane_id: item.pane_id.clone(),
+            }
+        }
     }
 }
 
@@ -681,7 +717,14 @@ mod tests {
             detail_area,
             crate::ui::should_show_scrollbar(metrics),
         );
-        assert_eq!(app.state.agent_detail_target_at(body.y), Some((0, 0, pane)));
+        assert_eq!(
+            app.state.attention_detail_target_at(body.y),
+            Some(crate::ui::AttentionPanelTarget::Agent {
+                ws_idx: 0,
+                tab_idx: 0,
+                pane_id: pane,
+            })
+        );
     }
 
     #[test]
@@ -693,14 +736,28 @@ mod tests {
         app.state.active = Some(0);
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
+        app.state
+            .attention
+            .raise(
+                crate::attention::AttentionInput {
+                    source: "ci".into(),
+                    key: "hidden".into(),
+                    title: "hidden".into(),
+                    body: None,
+                    severity: crate::attention::AttentionSeverity::Critical,
+                },
+                crate::attention::AttentionTarget::default(),
+                1,
+            )
+            .unwrap();
 
         crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
 
         assert!(app.state.view.workspace_card_areas.is_empty());
         assert_eq!(app.state.workspace_at_row(1), None);
         assert_eq!(app.state.agent_panel_rect(), Rect::default());
-        assert_eq!(app.state.agent_detail_target_at(1), None);
-        assert_eq!(app.state.collapsed_agent_detail_target_at(1), None);
+        assert_eq!(app.state.attention_detail_target_at(1), None);
+        assert_eq!(app.state.collapsed_attention_target_at(1), None);
     }
 
     #[test]
@@ -732,8 +789,14 @@ mod tests {
         app.state.active = Some(0);
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let body = crate::ui::agent_panel_body_rect(app.state.view.attention_rect, false);
 
-        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, 16));
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            body.x + 2,
+            body.y + 1,
+        ));
 
         assert_eq!(app.state.workspaces[0].active_tab, 1);
         assert_eq!(
@@ -757,19 +820,19 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
         app.state.agent_panel_scroll = 3;
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
 
-        let (_, detail_area) = crate::ui::expanded_sidebar_sections(
-            app.state.view.sidebar_rect,
-            app.state.sidebar_section_split,
+        let toggle = crate::ui::agent_panel_toggle_rect(
+            app.state.view.attention_rect,
+            app.state.agent_panel_sort,
         );
-        let toggle = crate::ui::agent_panel_toggle_rect(detail_area, app.state.agent_panel_sort);
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             toggle.x,
             toggle.y,
         ));
 
-        assert_eq!(app.state.agent_panel_sort, AgentPanelSort::Priority);
+        assert_eq!(app.state.agent_panel_sort, AgentPanelSort::Spaces);
         assert_eq!(app.state.agent_panel_scroll, 0);
     }
 
@@ -803,15 +866,14 @@ mod tests {
         app.state.active = Some(0);
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
 
-        let (_, detail_area) = crate::ui::expanded_sidebar_sections(
-            app.state.view.sidebar_rect,
-            app.state.sidebar_section_split,
-        );
+        let detail_area = app.state.view.attention_rect;
+        let body = crate::ui::agent_panel_body_rect(detail_area, false);
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             detail_area.x + 2,
-            detail_area.y + 6,
+            body.y + 1,
         ));
 
         assert_eq!(app.state.active, Some(1));
@@ -821,6 +883,168 @@ mod tests {
             app.state.workspaces[1].tabs[0].layout.focused(),
             second_pane
         );
+    }
+
+    #[test]
+    fn clicking_explicit_attention_focuses_public_workspace_and_tab_targets() {
+        let mut app = app_for_mouse_test();
+        let first = Workspace::test_new("one");
+        let mut second = Workspace::test_new("two");
+        let target_tab = second.test_add_tab(Some("tests"));
+        let target_workspace_id = second.id.clone();
+        let target_tab_id = crate::workspace::public_tab_id_for_number(
+            &target_workspace_id,
+            second.public_tab_number(target_tab).unwrap(),
+        );
+        app.state.workspaces = vec![first, second];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state
+            .attention
+            .raise(
+                crate::attention::AttentionInput {
+                    source: "ci".into(),
+                    key: "workspace".into(),
+                    title: "workspace needs review".into(),
+                    body: None,
+                    severity: crate::attention::AttentionSeverity::Critical,
+                },
+                crate::attention::AttentionTarget {
+                    workspace_id: Some(target_workspace_id.clone()),
+                    tab_id: None,
+                    pane_id: None,
+                },
+                1,
+            )
+            .unwrap();
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let body = crate::ui::agent_panel_body_rect(app.state.view.attention_rect, false);
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            body.x + 1,
+            body.y,
+        ));
+        assert_eq!(app.state.active, Some(1));
+
+        app.state.attention.clear("ci", "workspace").unwrap();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state
+            .attention
+            .raise(
+                crate::attention::AttentionInput {
+                    source: "ci".into(),
+                    key: "tab".into(),
+                    title: "tests failed".into(),
+                    body: None,
+                    severity: crate::attention::AttentionSeverity::Critical,
+                },
+                crate::attention::AttentionTarget {
+                    workspace_id: Some(target_workspace_id),
+                    tab_id: Some(target_tab_id),
+                    pane_id: None,
+                },
+                2,
+            )
+            .unwrap();
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let body = crate::ui::agent_panel_body_rect(app.state.view.attention_rect, false);
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            body.x + 1,
+            body.y,
+        ));
+        assert_eq!(app.state.active, Some(1));
+        assert_eq!(app.state.workspaces[1].active_tab, target_tab);
+    }
+
+    #[test]
+    fn clicking_targeted_explicit_attention_focuses_public_pane_target() {
+        let mut app = app_for_mouse_test();
+        let first = Workspace::test_new("one");
+        let second = Workspace::test_new("two");
+        let target_pane = second.tabs[0].root_pane;
+        let target_workspace_id = second.id.clone();
+        let target_pane_id = crate::workspace::public_pane_id_for_number(
+            &target_workspace_id,
+            second.public_pane_number(target_pane).unwrap(),
+        );
+        let target_tab_id = crate::workspace::public_tab_id_for_number(
+            &target_workspace_id,
+            second.public_tab_number(0).unwrap(),
+        );
+        app.state.workspaces = vec![first, second];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state
+            .attention
+            .raise(
+                crate::attention::AttentionInput {
+                    source: "ci".into(),
+                    key: "tests".into(),
+                    title: "tests failed".into(),
+                    body: None,
+                    severity: crate::attention::AttentionSeverity::Critical,
+                },
+                crate::attention::AttentionTarget {
+                    workspace_id: Some(target_workspace_id),
+                    tab_id: Some(target_tab_id),
+                    pane_id: Some(target_pane_id),
+                },
+                1,
+            )
+            .unwrap();
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let body = crate::ui::agent_panel_body_rect(app.state.view.attention_rect, false);
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            body.x + 1,
+            body.y,
+        ));
+
+        assert_eq!(app.state.active, Some(1));
+        assert_eq!(app.state.selected, 1);
+        assert_eq!(app.state.workspaces[1].focused_pane_id(), Some(target_pane));
+    }
+
+    #[test]
+    fn clicking_untargeted_explicit_attention_does_not_invent_navigation() {
+        let mut app = app_for_mouse_test();
+        app.state.workspaces = vec![Workspace::test_new("one"), Workspace::test_new("two")];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state
+            .attention
+            .raise(
+                crate::attention::AttentionInput {
+                    source: "ci".into(),
+                    key: "tests".into(),
+                    title: "tests failed".into(),
+                    body: None,
+                    severity: crate::attention::AttentionSeverity::Critical,
+                },
+                crate::attention::AttentionTarget::default(),
+                1,
+            )
+            .unwrap();
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let body = crate::ui::agent_panel_body_rect(app.state.view.attention_rect, false);
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            body.x + 1,
+            body.y,
+        ));
+
+        assert_eq!(app.state.active, Some(0));
+        assert_eq!(app.state.selected, 0);
     }
 
     #[test]
@@ -834,6 +1058,8 @@ mod tests {
             ("logs", Agent::Claude),
             ("review", Agent::Codex),
             ("ops", Agent::Gemini),
+            ("more", Agent::Claude),
+            ("extra", Agent::Codex),
         ] {
             let tab_idx = ws.test_add_tab(Some(tab_name));
             let pane_id = ws.tabs[tab_idx].root_pane;
@@ -863,6 +1089,8 @@ mod tests {
         app.state.active = Some(0);
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
+        app.state.attention_component.density = crate::config::UiComponentDensity::Detailed;
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
 
         let detail_area = app.state.agent_panel_rect();
         assert!(crate::ui::should_show_scrollbar(
@@ -943,6 +1171,115 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_workspaces_only_uses_full_height_for_hit_areas() {
+        let mut app = app_for_mouse_test();
+        app.state.left_sidebar = crate::config::UiSectionConfig::new(
+            true,
+            vec![crate::config::UiComponentId::Workspaces],
+        );
+        app.state.workspaces = (0..12)
+            .map(|idx| Workspace::test_new(&format!("workspace-{idx}")))
+            .collect();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.sidebar_collapsed = true;
+
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+
+        assert_eq!(app.state.view.workspace_list_rect, Rect::new(0, 0, 3, 20));
+        assert_eq!(app.state.view.attention_rect, Rect::default());
+        assert_eq!(app.state.view.sidebar_section_divider_rect, Rect::default());
+        assert_eq!(app.state.collapsed_workspace_at_row(10), Some(10));
+        assert_eq!(app.state.collapsed_attention_target_at(0), None);
+    }
+
+    #[test]
+    fn collapsed_attention_only_uses_full_height_for_hit_areas() {
+        let mut app = app_for_mouse_test();
+        let workspace = Workspace::test_new("target");
+        let workspace_id = workspace.id.clone();
+        app.state.left_sidebar = crate::config::UiSectionConfig::new(
+            true,
+            vec![crate::config::UiComponentId::Attention],
+        );
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state
+            .attention
+            .raise(
+                crate::attention::AttentionInput {
+                    source: "ci".into(),
+                    key: "target".into(),
+                    title: "target".into(),
+                    body: None,
+                    severity: crate::attention::AttentionSeverity::Critical,
+                },
+                crate::attention::AttentionTarget {
+                    workspace_id: Some(workspace_id.clone()),
+                    tab_id: None,
+                    pane_id: None,
+                },
+                1,
+            )
+            .unwrap();
+        app.state.sidebar_collapsed = true;
+
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+
+        assert_eq!(app.state.view.workspace_list_rect, Rect::default());
+        assert_eq!(app.state.view.attention_rect, Rect::new(0, 0, 3, 20));
+        assert_eq!(app.state.view.sidebar_section_divider_rect, Rect::default());
+        assert_eq!(app.state.collapsed_workspace_at_row(0), None);
+        assert_eq!(
+            app.state.collapsed_attention_target_at(0),
+            Some(crate::ui::AttentionPanelTarget::Explicit {
+                workspace_id: Some(workspace_id),
+                tab_id: None,
+                pane_id: None,
+            })
+        );
+    }
+
+    #[test]
+    fn collapsed_attention_hit_area_uses_unified_explicit_target() {
+        let mut app = app_for_mouse_test();
+        let workspace = Workspace::test_new("target");
+        let workspace_id = workspace.id.clone();
+        app.state.workspaces = vec![workspace];
+        app.state
+            .attention
+            .raise(
+                crate::attention::AttentionInput {
+                    source: "ci".into(),
+                    key: "target".into(),
+                    title: "target".into(),
+                    body: None,
+                    severity: crate::attention::AttentionSeverity::Critical,
+                },
+                crate::attention::AttentionTarget {
+                    workspace_id: Some(workspace_id.clone()),
+                    tab_id: None,
+                    pane_id: None,
+                },
+                1,
+            )
+            .unwrap();
+        app.state.sidebar_collapsed = true;
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let detail_area = app.state.view.attention_rect;
+
+        assert_eq!(
+            app.state.collapsed_attention_target_at(detail_area.y),
+            Some(crate::ui::AttentionPanelTarget::Explicit {
+                workspace_id: Some(workspace_id),
+                tab_id: None,
+                pane_id: None,
+            })
+        );
+    }
+
+    #[test]
     fn clicking_collapsed_agent_row_switches_to_correct_tab_and_pane() {
         let mut app = app_for_mouse_test();
         let mut ws = Workspace::test_new("test");
@@ -971,11 +1308,9 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
         app.state.sidebar_collapsed = true;
-        app.state.view.sidebar_rect = Rect::new(0, 0, 4, 20);
-        app.state.view.terminal_area = Rect::new(4, 0, 80, 20);
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
 
-        let (_, _, detail_area) =
-            crate::ui::collapsed_sidebar_sections(app.state.view.sidebar_rect);
+        let detail_area = app.state.view.attention_rect;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             detail_area.x,
@@ -1018,9 +1353,9 @@ mod tests {
         };
         set_state(&mut app, 0, first_pane, AgentState::Working);
         set_state(&mut app, 1, second_pane, AgentState::Blocked);
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
 
-        let (_, _, detail_area) =
-            crate::ui::collapsed_sidebar_sections(app.state.view.sidebar_rect);
+        let detail_area = app.state.view.attention_rect;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             detail_area.x,
@@ -1211,6 +1546,26 @@ mod tests {
         app.handle_mouse(mouse(MouseEventKind::ScrollDown, list.x + 1, list.y + 1));
 
         assert_eq!(app.state.selected, 2);
+    }
+
+    #[test]
+    fn wheel_workspace_list_scrolls_when_default_section_overflows() {
+        let mut app = app_for_mouse_test();
+        app.state.workspaces = (0..8)
+            .map(|idx| Workspace::test_new(&format!("workspace-{idx}")))
+            .collect();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let list = app.state.workspace_list_rect();
+        assert!(crate::ui::should_show_scrollbar(
+            crate::ui::workspace_list_scroll_metrics(&app.state, list)
+        ));
+
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, list.x + 1, list.y + 3));
+
+        assert_eq!(app.state.workspace_scroll, 1);
+        assert_eq!(app.state.selected, 0);
     }
 
     #[test]
@@ -1487,7 +1842,7 @@ mod tests {
 
         let last = cards.last().unwrap().rect;
         assert_eq!(bottom_slot, last.y + last.height);
-        assert!(bottom_slot < app.state.sidebar_footer_rect().y.saturating_sub(1));
+        assert!(bottom_slot < app.state.sidebar_footer_rect().y);
     }
 
     #[test]
@@ -1617,10 +1972,19 @@ mod tests {
     #[test]
     fn dragging_sidebar_section_divider_sets_split_ratio() {
         let mut app = app_for_mouse_test();
-        let divider = crate::ui::sidebar_section_divider_rect(
-            app.state.view.sidebar_rect,
-            app.state.sidebar_section_split,
-        );
+        app.state.workspaces = (0..8)
+            .map(|idx| Workspace::test_new(&format!("workspace-{idx}")))
+            .collect();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let divider = app.state.view.sidebar_section_divider_rect;
+        assert!(app
+            .state
+            .on_sidebar_section_divider(divider.x + 1, divider.y));
+        assert!(!app
+            .state
+            .on_sidebar_section_divider(divider.x + 1, divider.y.saturating_sub(1)));
 
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -1633,12 +1997,48 @@ mod tests {
             divider.y + 4,
         ));
 
-        assert!(app.state.sidebar_section_split > 0.5);
+        assert!(app
+            .state
+            .sidebar_section_split
+            .is_some_and(|split| split > 0.5));
         let snapshot = capture_snapshot(&app.state);
         assert_eq!(
             snapshot.sidebar_section_split,
-            Some(app.state.sidebar_section_split)
+            app.state.sidebar_section_split
         );
+    }
+
+    #[test]
+    fn double_clicking_sidebar_section_divider_resets_automatic_sizing() {
+        let mut app = app_for_mouse_test();
+        app.state.workspaces = (0..8)
+            .map(|idx| Workspace::test_new(&format!("workspace-{idx}")))
+            .collect();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.sidebar_section_split = Some(0.7);
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let divider = app.state.view.sidebar_section_divider_rect;
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            divider.x + 1,
+            divider.y,
+        ));
+        app.handle_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            divider.x + 1,
+            divider.y,
+        ));
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            divider.x + 1,
+            divider.y,
+        ));
+
+        assert_eq!(app.state.sidebar_section_split, None);
+        assert!(app.state.drag.is_none());
+        assert_eq!(capture_snapshot(&app.state).sidebar_section_split, None);
     }
 
     #[test]

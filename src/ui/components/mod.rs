@@ -8,7 +8,7 @@
 
 use crate::config::UiComponentId;
 
-pub(crate) mod agents;
+pub(crate) mod attention;
 pub(crate) mod pane_status;
 pub(crate) mod tabs;
 pub(crate) mod workspaces;
@@ -17,7 +17,7 @@ pub(crate) const BUILT_IN_COMPONENTS: [UiComponentId; 4] = [
     UiComponentId::Tabs,
     UiComponentId::PaneStatus,
     UiComponentId::Workspaces,
-    UiComponentId::Agents,
+    UiComponentId::Attention,
 ];
 
 pub(crate) fn component_name(component: UiComponentId) -> &'static str {
@@ -25,7 +25,7 @@ pub(crate) fn component_name(component: UiComponentId) -> &'static str {
         UiComponentId::Tabs => "tabs",
         UiComponentId::PaneStatus => "pane_status",
         UiComponentId::Workspaces => "workspaces",
-        UiComponentId::Agents => "agents",
+        UiComponentId::Attention => "attention",
     }
 }
 
@@ -40,6 +40,6 @@ mod tests {
             .map(component_name)
             .collect();
 
-        assert_eq!(names, ["tabs", "pane_status", "workspaces", "agents"]);
+        assert_eq!(names, ["tabs", "pane_status", "workspaces", "attention"]);
     }
 }

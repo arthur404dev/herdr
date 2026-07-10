@@ -79,6 +79,73 @@
           ],
           "type": "string"
         },
+        "AttentionItem": {
+          "properties": {
+            "body": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "created_at_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "key": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "severity": {
+              "$ref": "#/schemas/event/$defs/AttentionSeverity"
+            },
+            "source": {
+              "type": "string"
+            },
+            "tab_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": "string"
+            },
+            "updated_at_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "workspace_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "source",
+            "key",
+            "title",
+            "severity",
+            "created_at_unix_ms",
+            "updated_at_unix_ms"
+          ],
+          "type": "object"
+        },
+        "AttentionSeverity": {
+          "enum": [
+            "info",
+            "warning",
+            "critical"
+          ],
+          "type": "string"
+        },
         "EventData": {
           "oneOf": [
             {
@@ -652,6 +719,54 @@
                 "layout"
               ],
               "type": "object"
+            },
+            {
+              "properties": {
+                "item": {
+                  "$ref": "#/schemas/event/$defs/AttentionItem"
+                },
+                "type": {
+                  "const": "attention_raised",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "item"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "item": {
+                  "$ref": "#/schemas/event/$defs/AttentionItem"
+                },
+                "type": {
+                  "const": "attention_updated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "item"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "item": {
+                  "$ref": "#/schemas/event/$defs/AttentionItem"
+                },
+                "type": {
+                  "const": "attention_cleared",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "item"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -679,7 +794,10 @@
             "pane_exited",
             "pane_agent_detected",
             "pane_agent_status_changed",
-            "layout_updated"
+            "layout_updated",
+            "attention_raised",
+            "attention_updated",
+            "attention_cleared"
           ],
           "type": "string"
         },
@@ -1261,6 +1379,76 @@
             "target"
           ],
           "type": "object"
+        },
+        "AttentionClearParams": {
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "key"
+          ],
+          "type": "object"
+        },
+        "AttentionRaiseParams": {
+          "properties": {
+            "body": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "key": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "severity": {
+              "$ref": "#/schemas/request/$defs/AttentionSeverity",
+              "default": "warning"
+            },
+            "source": {
+              "type": "string"
+            },
+            "tab_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": "string"
+            },
+            "workspace_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "source",
+            "key",
+            "title"
+          ],
+          "type": "object"
+        },
+        "AttentionSeverity": {
+          "enum": [
+            "info",
+            "warning",
+            "critical"
+          ],
+          "type": "string"
         },
         "ClientWindowTitleSetParams": {
           "properties": {
@@ -3416,6 +3604,42 @@
                 "type"
               ],
               "type": "object"
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "attention.raised",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "attention.updated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "attention.cleared",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -3835,6 +4059,54 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/NotificationShowParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attention.raise",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttentionRaiseParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attention.clear",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttentionClearParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attention.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
             }
           },
           "required": [
@@ -5443,6 +5715,73 @@
           ],
           "type": "string"
         },
+        "AttentionItem": {
+          "properties": {
+            "body": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "created_at_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "key": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "severity": {
+              "$ref": "#/schemas/success_response/$defs/AttentionSeverity"
+            },
+            "source": {
+              "type": "string"
+            },
+            "tab_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": "string"
+            },
+            "updated_at_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "workspace_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "source",
+            "key",
+            "title",
+            "severity",
+            "created_at_unix_ms",
+            "updated_at_unix_ms"
+          ],
+          "type": "object"
+        },
+        "AttentionSeverity": {
+          "enum": [
+            "info",
+            "warning",
+            "critical"
+          ],
+          "type": "string"
+        },
         "ClientWindowTitleReason": {
           "enum": [
             "set",
@@ -6032,6 +6371,54 @@
                 "layout"
               ],
               "type": "object"
+            },
+            {
+              "properties": {
+                "item": {
+                  "$ref": "#/schemas/success_response/$defs/AttentionItem"
+                },
+                "type": {
+                  "const": "attention_raised",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "item"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "item": {
+                  "$ref": "#/schemas/success_response/$defs/AttentionItem"
+                },
+                "type": {
+                  "const": "attention_updated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "item"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "item": {
+                  "$ref": "#/schemas/success_response/$defs/AttentionItem"
+                },
+                "type": {
+                  "const": "attention_cleared",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "item"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -6074,7 +6461,10 @@
             "pane_exited",
             "pane_agent_detected",
             "pane_agent_status_changed",
-            "layout_updated"
+            "layout_updated",
+            "attention_raised",
+            "attention_updated",
+            "attention_cleared"
           ],
           "type": "string"
         },
@@ -8249,6 +8639,71 @@
                 "type",
                 "shown",
                 "reason"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "created": {
+                  "type": "boolean"
+                },
+                "item": {
+                  "$ref": "#/schemas/success_response/$defs/AttentionItem"
+                },
+                "type": {
+                  "const": "attention_raised",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "item",
+                "created"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "cleared": {
+                  "type": "boolean"
+                },
+                "item": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/AttentionItem"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "const": "attention_cleared",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "cleared"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "items": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/AttentionItem"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "attention_list",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "items"
               ],
               "type": "object"
             },

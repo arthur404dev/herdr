@@ -93,13 +93,13 @@ mod tests {
     #[test]
     fn section_model_distinguishes_placement_from_component_content() {
         let mut config = Config::default();
-        config.ui.left_sidebar = UiSectionConfig::new(false, vec![UiComponentId::Agents]);
+        config.ui.left_sidebar = UiSectionConfig::new(false, vec![UiComponentId::Attention]);
 
         let section = section_definition(&config, UiSectionId::LeftSidebar);
 
         assert_eq!(section.placement, UiSectionId::LeftSidebar);
         assert!(!section.config.enabled);
-        assert_eq!(section.components(), [UiComponentId::Agents]);
+        assert_eq!(section.components(), [UiComponentId::Attention]);
     }
 
     #[test]
@@ -116,7 +116,7 @@ mod tests {
         );
         assert_eq!(
             section_definition(&config, UiSectionId::LeftSidebar).components(),
-            [UiComponentId::Workspaces, UiComponentId::Agents]
+            [UiComponentId::Workspaces, UiComponentId::Attention]
         );
         assert!(section_definition(&config, UiSectionId::RightSidebar)
             .components()

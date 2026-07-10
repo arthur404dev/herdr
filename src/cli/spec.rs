@@ -34,6 +34,7 @@ pub(super) fn command() -> Command {
         .subcommand(worktree_command())
         .subcommand(tab_command())
         .subcommand(notification_command())
+        .subcommand(attention_command())
         .subcommand(agent_command())
         .subcommand(pane_command())
         .subcommand(wait_command())
@@ -251,6 +252,30 @@ fn notification_command() -> Command {
                 ]))
                 .arg(option("sound", "SOUND").value_parser(["none", "done", "request"])),
         )
+}
+
+fn attention_command() -> Command {
+    Command::new("attention")
+        .about("Manage explicit runtime attention items")
+        .subcommand(
+            Command::new("raise")
+                .about("Raise or update an attention item")
+                .arg(required("key", "KEY"))
+                .arg(Arg::new("title").value_name("TITLE"))
+                .arg(option("source", "SOURCE"))
+                .arg(option("body", "TEXT"))
+                .arg(option("severity", "SEVERITY").value_parser(["info", "warning", "critical"]))
+                .arg(option("workspace", "ID"))
+                .arg(option("tab", "ID"))
+                .arg(option("pane", "ID")),
+        )
+        .subcommand(
+            Command::new("clear")
+                .about("Clear an attention item")
+                .arg(required("key", "KEY"))
+                .arg(option("source", "SOURCE")),
+        )
+        .subcommand(Command::new("list").about("List explicit attention items"))
 }
 
 fn agent_command() -> Command {
@@ -913,6 +938,24 @@ mod tests {
     }
 
     #[test]
+    fn spec_includes_attention_commands_options_and_values() {
+        let cmd = super::command();
+        let attention = command_path(&cmd, &["attention"]);
+        assert!(attention
+            .get_subcommands()
+            .map(Command::get_name)
+            .eq(["raise", "clear", "list"]));
+        let raise = command_path(attention, &["raise"]);
+        for option in ["source", "body", "severity", "workspace", "tab", "pane"] {
+            assert!(has_option(raise, option), "missing --{option}");
+        }
+        assert_eq!(
+            option_values(raise, "severity"),
+            ["info", "warning", "critical"]
+        );
+    }
+
+    #[test]
     fn spec_includes_agent_status_values() {
         let cmd = super::command();
         let wait = command_path(&cmd, &["agent", "wait"]);
@@ -959,6 +1002,8 @@ mod tests {
         assert!(script.contains("'completion:Generate shell completion scripts'"));
         assert!(script.contains("bash elvish fish powershell zsh"));
         assert!(script.contains("'pane:Control terminal panes'"));
+        assert!(script.contains("'attention:Manage explicit runtime attention items'"));
+        assert!(script.contains("info warning critical"));
         assert!(script.contains("idle working blocked done unknown"));
         assert!(!script.contains("live-handoff"));
     }

@@ -6,19 +6,21 @@ use ratatui::{
     Frame,
 };
 
-use super::components::{agents, workspaces};
+use super::components::{attention, workspaces};
 use super::scrollbar::{render_scrollbar, should_show_scrollbar};
 use super::status::{agent_icon, state_dot, state_label, state_label_color};
 use super::text::{display_width, display_width_u16, truncate_end};
 use crate::app::state::{AgentPanelSort, Palette};
 use crate::app::{AppState, Mode};
-use crate::config::UiComponentId;
+use crate::attention::{AttentionItem, AttentionSeverity};
+use crate::config::{UiComponentDensity, UiComponentId};
 use crate::detect::AgentState;
 use crate::terminal::TerminalRuntimeRegistry;
 
 const WORKSPACE_SECTION_HEADER_ROWS: u16 = 2;
 const AGENT_PANEL_HEADER_ROWS: u16 = 3;
 
+#[derive(Clone)]
 pub(crate) struct AgentPanelEntry {
     pub ws_idx: usize,
     pub tab_idx: usize,
@@ -31,6 +33,29 @@ pub(crate) struct AgentPanelEntry {
     pub last_agent_state_change_seq: Option<u64>,
     pub custom_status: Option<String>,
     pub state_labels: std::collections::HashMap<String, String>,
+}
+
+#[derive(Clone)]
+pub(crate) enum AttentionPanelEntry {
+    Agent(AgentPanelEntry),
+    Explicit {
+        item: AttentionItem,
+        primary_label: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AttentionPanelTarget {
+    Agent {
+        ws_idx: usize,
+        tab_idx: usize,
+        pane_id: crate::layout::PaneId,
+    },
+    Explicit {
+        workspace_id: Option<String>,
+        tab_id: Option<String>,
+        pane_id: Option<String>,
+    },
 }
 
 fn sidebar_section_heights(total_h: u16, split_ratio: f32) -> (u16, u16) {
@@ -50,7 +75,8 @@ fn sidebar_section_heights(total_h: u16, split_ratio: f32) -> (u16, u16) {
     (ws_h, detail_h)
 }
 
-pub(crate) fn expanded_sidebar_sections(area: Rect, split_ratio: f32) -> (Rect, Rect) {
+#[cfg(test)]
+fn expanded_sidebar_sections(area: Rect, split_ratio: f32) -> (Rect, Rect) {
     let content = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
     if content.width == 0 || content.height == 0 {
         return (Rect::default(), Rect::default());
@@ -62,7 +88,8 @@ pub(crate) fn expanded_sidebar_sections(area: Rect, split_ratio: f32) -> (Rect, 
     (ws_area, detail_area)
 }
 
-pub(crate) fn sidebar_section_divider_rect(area: Rect, split_ratio: f32) -> Rect {
+#[cfg(test)]
+fn sidebar_section_divider_rect(area: Rect, split_ratio: f32) -> Rect {
     let content = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
     if content.width == 0 || content.height < 6 {
         return Rect::default();
@@ -70,6 +97,105 @@ pub(crate) fn sidebar_section_divider_rect(area: Rect, split_ratio: f32) -> Rect
 
     let (ws_h, _) = sidebar_section_heights(content.height, split_ratio);
     Rect::new(content.x, content.y + ws_h, content.width, 1)
+}
+
+fn workspace_list_requested_height(app: &AppState) -> u16 {
+    let entries = workspace_list_entries(app);
+    let entry_rows = entries
+        .iter()
+        .enumerate()
+        .map(|(entry_idx, entry)| match entry {
+            WorkspaceListEntry::Workspace { ws_idx, indented } => {
+                let row_height = app
+                    .workspaces
+                    .get(*ws_idx)
+                    .map(|workspace| {
+                        if *indented {
+                            1
+                        } else {
+                            workspace_row_height(app, workspace)
+                        }
+                    })
+                    .unwrap_or(0);
+                let gap = u16::from(
+                    !(*indented && next_entry_is_indented_workspace(&entries, entry_idx)),
+                );
+                row_height.saturating_add(gap)
+            }
+        })
+        .fold(0u16, u16::saturating_add);
+
+    WORKSPACE_SECTION_HEADER_ROWS
+        .saturating_add(entry_rows)
+        .saturating_add(1)
+}
+
+pub(crate) fn computed_expanded_sidebar_sections(app: &AppState, area: Rect) -> (Rect, Rect, Rect) {
+    let content = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
+    if content.width == 0 || content.height == 0 {
+        return (Rect::default(), Rect::default(), Rect::default());
+    }
+
+    let has_workspaces = sidebar_component_enabled(app, UiComponentId::Workspaces);
+    let has_attention = sidebar_component_enabled(app, UiComponentId::Attention);
+    match (has_workspaces, has_attention) {
+        (true, false) => return (content, Rect::default(), Rect::default()),
+        (false, true) => {
+            let attention = Rect::new(
+                content.x,
+                content.y,
+                content.width,
+                content.height.saturating_sub(1),
+            );
+            return (Rect::default(), attention, Rect::default());
+        }
+        (false, false) => return (Rect::default(), Rect::default(), Rect::default()),
+        (true, true) => {}
+    }
+
+    let (workspace_height, attention_height) = match app.sidebar_section_split {
+        Some(split_ratio) => sidebar_section_heights(content.height, split_ratio),
+        None if app.left_sidebar.sizing == crate::config::UiSectionSizing::Adaptive => {
+            let configured_max = ((u32::from(content.height)
+                * u32::from(app.left_sidebar.primary_max_percent.min(100)))
+                / 100) as u16;
+            let max_height = if content.height >= 6 {
+                let minimum = if content.height >= 8 { 4 } else { 3 };
+                configured_max.clamp(minimum, content.height - minimum)
+            } else {
+                configured_max
+            };
+            let workspace_height = workspace_list_requested_height(app).min(max_height);
+            (
+                workspace_height,
+                content.height.saturating_sub(workspace_height),
+            )
+        }
+        None => sidebar_section_heights(
+            content.height,
+            f32::from(app.left_sidebar.primary_max_percent.min(100)) / 100.0,
+        ),
+    };
+
+    let workspace_area = Rect::new(content.x, content.y, content.width, workspace_height);
+    let attention_area = Rect::new(
+        content.x,
+        content.y.saturating_add(workspace_height),
+        content.width,
+        attention_height,
+    );
+    let divider = if content.height >= 6 {
+        Rect::new(
+            content.x,
+            content.y.saturating_add(workspace_height),
+            content.width,
+            1,
+        )
+    } else {
+        Rect::default()
+    };
+
+    (workspace_area, attention_area, divider)
 }
 
 fn agent_panel_sort_label(sort: AgentPanelSort) -> &'static str {
@@ -155,6 +281,131 @@ fn agent_panel_entries_with_runtimes(
     entries
 }
 
+pub(crate) fn attention_panel_entries(app: &AppState) -> Vec<AttentionPanelEntry> {
+    attention_panel_entries_with_runtimes(app, None)
+}
+
+fn attention_panel_entries_from(
+    app: &AppState,
+    terminal_runtimes: &TerminalRuntimeRegistry,
+) -> Vec<AttentionPanelEntry> {
+    attention_panel_entries_with_runtimes(app, Some(terminal_runtimes))
+}
+
+fn attention_panel_entries_with_runtimes(
+    app: &AppState,
+    terminal_runtimes: Option<&TerminalRuntimeRegistry>,
+) -> Vec<AttentionPanelEntry> {
+    let agents = match terminal_runtimes {
+        Some(runtimes) => agent_panel_entries_from(app, runtimes),
+        None => agent_panel_entries(app),
+    };
+    let mut entries = agents
+        .into_iter()
+        .map(AttentionPanelEntry::Agent)
+        .collect::<Vec<_>>();
+
+    entries.extend(app.attention.list().into_iter().map(|item| {
+        let primary_label = item
+            .workspace_id
+            .as_deref()
+            .and_then(|workspace_id| {
+                app.workspaces
+                    .iter()
+                    .find(|workspace| workspace.id == workspace_id)
+            })
+            .map(|workspace| match terminal_runtimes {
+                Some(runtimes) => workspace.display_name_from(&app.terminals, runtimes),
+                None => workspace.display_name(),
+            })
+            .unwrap_or_else(|| item.source.clone());
+        AttentionPanelEntry::Explicit {
+            item,
+            primary_label,
+        }
+    }));
+
+    if matches!(app.agent_panel_sort, AgentPanelSort::Priority) {
+        entries.sort_by_key(|entry| std::cmp::Reverse(attention_entry_priority(entry)));
+    }
+    entries
+}
+
+fn attention_entry_priority(entry: &AttentionPanelEntry) -> u8 {
+    match entry {
+        AttentionPanelEntry::Explicit { item, .. } => match item.severity {
+            AttentionSeverity::Critical => 7,
+            AttentionSeverity::Warning => 5,
+            AttentionSeverity::Info => 3,
+        },
+        AttentionPanelEntry::Agent(entry) => match (entry.state, entry.seen) {
+            (AgentState::Blocked, _) => 6,
+            (AgentState::Idle, false) => 4,
+            (AgentState::Working, _) => 2,
+            (AgentState::Idle | AgentState::Unknown, true) => 1,
+            (AgentState::Unknown, false) => 1,
+        },
+    }
+}
+
+fn safe_attention_text(value: &str) -> String {
+    value.chars().filter(|ch| !ch.is_control()).collect()
+}
+
+fn explicit_severity_label(severity: AttentionSeverity) -> &'static str {
+    match severity {
+        AttentionSeverity::Info => "info",
+        AttentionSeverity::Warning => "warning",
+        AttentionSeverity::Critical => "critical",
+    }
+}
+
+fn explicit_severity_color(
+    severity: AttentionSeverity,
+    palette: &Palette,
+) -> ratatui::style::Color {
+    match severity {
+        AttentionSeverity::Info => palette.blue,
+        AttentionSeverity::Warning => palette.yellow,
+        AttentionSeverity::Critical => palette.red,
+    }
+}
+
+fn compact_attention_label(entry: &AttentionPanelEntry, max_width: usize) -> String {
+    let (primary, detail) = match entry {
+        AttentionPanelEntry::Agent(entry) => {
+            let status = entry
+                .custom_status
+                .as_deref()
+                .or_else(|| {
+                    entry
+                        .state_labels
+                        .get(agent_panel_status_key(entry.state, entry.seen))
+                        .map(String::as_str)
+                })
+                .unwrap_or_else(|| state_label(entry.state, entry.seen));
+            (entry.primary_label.as_str(), status)
+        }
+        AttentionPanelEntry::Explicit {
+            item,
+            primary_label,
+        } => (primary_label.as_str(), item.title.as_str()),
+    };
+    let primary = safe_attention_text(primary);
+    let detail = safe_attention_text(detail);
+    let separator = " / ";
+    let detail_width = display_width(&detail);
+    let separator_width = display_width(separator);
+    if detail_width.saturating_add(separator_width) >= max_width {
+        return truncate_end(&detail, max_width);
+    }
+    let primary = truncate_end(
+        &primary,
+        max_width.saturating_sub(detail_width + separator_width),
+    );
+    format!("{primary}{separator}{detail}")
+}
+
 pub(super) fn agent_panel_status_key(state: AgentState, seen: bool) -> &'static str {
     match (state, seen) {
         (AgentState::Idle, false) => "done",
@@ -209,8 +460,12 @@ fn format_agent_panel_primary_label(entry: &AgentPanelEntry, max_width: usize) -
     )
 }
 
-fn workspace_row_height(ws: &crate::workspace::Workspace) -> u16 {
-    if ws.branch().is_some() {
+fn workspace_row_height(app: &AppState, ws: &crate::workspace::Workspace) -> u16 {
+    if matches!(
+        app.workspaces_component.density,
+        UiComponentDensity::Detailed
+    ) && ws.branch().is_some()
+    {
         2
     } else {
         1
@@ -290,8 +545,7 @@ pub(crate) fn next_entry_is_indented_workspace(entries: &[WorkspaceListEntry], i
 }
 
 pub(crate) fn normalized_workspace_scroll(app: &AppState, area: Rect, requested: usize) -> usize {
-    let ws_area = workspace_list_rect(area, app.sidebar_section_split);
-    let body = workspace_list_body_rect(ws_area, false);
+    let body = workspace_list_body_rect(area, false);
     if body.height == 0 {
         return requested;
     }
@@ -415,11 +669,6 @@ fn workspace_list_entries_inner(app: &AppState, force_expanded: bool) -> Vec<Wor
     entries
 }
 
-pub(crate) fn workspace_list_rect(area: Rect, split_ratio: f32) -> Rect {
-    let (ws_area, _) = expanded_sidebar_sections(area, split_ratio);
-    ws_area
-}
-
 pub(crate) fn workspace_list_body_rect(area: Rect, has_scrollbar: bool) -> Rect {
     if area.width == 0 || area.height <= WORKSPACE_SECTION_HEADER_ROWS {
         return Rect::default();
@@ -450,7 +699,7 @@ fn workspace_list_visible_count(app: &AppState, area: Rect, scroll: usize) -> us
                 let row_height = if *indented {
                     1
                 } else {
-                    workspace_row_height(ws)
+                    workspace_row_height(app, ws)
                 };
                 let gap = u16::from(
                     !(*indented && next_entry_is_indented_workspace(&entries, entry_idx)),
@@ -509,10 +758,13 @@ pub(crate) fn agent_panel_body_rect(area: Rect, has_scrollbar: bool) -> Rect {
     Rect::new(area.x, body_y, body_width, body_height)
 }
 
-fn agent_panel_visible_count(area: Rect) -> usize {
+fn agent_panel_visible_count(app: &AppState, area: Rect) -> usize {
     let body = agent_panel_body_rect(area, false);
-    if body.width == 0 || body.height < 2 {
+    if body.width == 0 || body.height == 0 {
         return 0;
+    }
+    if matches!(app.attention_component.density, UiComponentDensity::Compact) {
+        return body.height as usize;
     }
 
     let mut used_rows = 0u16;
@@ -528,8 +780,8 @@ fn agent_panel_visible_count(area: Rect) -> usize {
 }
 
 pub(crate) fn agent_panel_scroll_metrics(app: &AppState, area: Rect) -> crate::pane::ScrollMetrics {
-    let viewport_rows = agent_panel_visible_count(area);
-    let total_rows = agent_panel_entries(app).len();
+    let viewport_rows = agent_panel_visible_count(app, area);
+    let total_rows = attention_panel_entries(app).len();
     let max_offset_from_bottom = total_rows.saturating_sub(viewport_rows);
     let offset_from_bottom = total_rows
         .saturating_sub(app.agent_panel_scroll)
@@ -557,13 +809,12 @@ pub(crate) fn compute_workspace_list_areas(
     app: &AppState,
     area: Rect,
 ) -> (Vec<crate::app::state::WorkspaceCardArea>, Vec<()>) {
-    let ws_area = workspace_list_rect(area, app.sidebar_section_split);
-    if ws_area == Rect::default() {
+    if area == Rect::default() {
         return (Vec::new(), Vec::new());
     }
 
-    let metrics = workspace_list_scroll_metrics(app, ws_area);
-    let body = workspace_list_body_rect(ws_area, should_show_scrollbar(metrics));
+    let metrics = workspace_list_scroll_metrics(app, area);
+    let body = workspace_list_body_rect(area, should_show_scrollbar(metrics));
     if body.width == 0 || body.height == 0 {
         return (Vec::new(), Vec::new());
     }
@@ -584,7 +835,7 @@ pub(crate) fn compute_workspace_list_areas(
                 let row_height = if *indented {
                     1
                 } else {
-                    workspace_row_height(ws)
+                    workspace_row_height(app, ws)
                 };
                 let gap = u16::from(
                     !(*indented && next_entry_is_indented_workspace(&entries, entry_idx)),
@@ -613,27 +864,39 @@ pub(crate) fn compute_workspace_card_areas(
 }
 
 /// Auto-scale sidebar width based on workspace identity + agent summary.
-pub(crate) fn collapsed_sidebar_sections(area: Rect) -> (Rect, Option<u16>, Rect) {
+pub(crate) fn collapsed_sidebar_sections(app: &AppState, area: Rect) -> (Rect, Rect, Rect) {
     let content = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
     if content.width == 0 || content.height == 0 {
-        return (Rect::default(), None, Rect::default());
+        return (Rect::default(), Rect::default(), Rect::default());
+    }
+
+    match (
+        sidebar_component_enabled(app, UiComponentId::Workspaces),
+        sidebar_component_enabled(app, UiComponentId::Attention),
+    ) {
+        (true, false) => return (content, Rect::default(), Rect::default()),
+        (false, true) => return (Rect::default(), content, Rect::default()),
+        (false, false) => return (Rect::default(), Rect::default(), Rect::default()),
+        (true, true) => {}
     }
 
     if content.height < 7 {
-        return (content, None, Rect::default());
+        return (content, Rect::default(), Rect::default());
     }
 
     let total_h = content.height as usize;
-    let ws_h = total_h.div_ceil(2);
-    let detail_h = total_h.saturating_sub(ws_h + 1);
-    if ws_h == 0 || detail_h == 0 {
-        return (content, None, Rect::default());
+    let workspace_height = total_h.div_ceil(2) as u16;
+    let attention_height = total_h.saturating_sub(workspace_height as usize + 1) as u16;
+    if attention_height == 0 {
+        return (content, Rect::default(), Rect::default());
     }
 
-    let divider_y = content.y + ws_h as u16;
-    let ws_area = Rect::new(content.x, content.y, content.width, ws_h as u16);
-    let detail_area = Rect::new(content.x, divider_y + 1, content.width, detail_h as u16);
-    (ws_area, Some(divider_y), detail_area)
+    let divider_y = content.y + workspace_height;
+    (
+        Rect::new(content.x, content.y, content.width, workspace_height),
+        Rect::new(content.x, divider_y + 1, content.width, attention_height),
+        Rect::new(content.x, divider_y, content.width, 1),
+    )
 }
 
 /// Collapsed sidebar: workspace glance on top, compact agent list below.
@@ -645,29 +908,22 @@ pub(super) fn render_sidebar_collapsed(app: &AppState, frame: &mut Frame, area: 
     let p = &app.palette;
     render_sidebar_separator(app, frame, area);
 
-    let (ws_area, divider_y, detail_area) = collapsed_sidebar_sections(area);
-    if ws_area == Rect::default() {
-        render_sidebar_toggle(app, frame, area, true, p);
-        return;
-    }
-
+    let ws_area = app.view.workspace_list_rect;
+    let attention_area = app.view.attention_rect;
     for component in &app.left_sidebar.components {
         match component {
             UiComponentId::Workspaces => workspaces::render_collapsed(app, frame, ws_area),
-            UiComponentId::Agents => agents::render_collapsed(app, frame, detail_area),
+            UiComponentId::Attention => attention::render_collapsed(app, frame, attention_area),
             UiComponentId::Tabs | UiComponentId::PaneStatus => {}
         }
     }
 
-    if sidebar_component_enabled(app, UiComponentId::Workspaces)
-        && sidebar_component_enabled(app, UiComponentId::Agents)
-    {
-        if let Some(divider_y) = divider_y {
-            let buf = frame.buffer_mut();
-            for x in ws_area.x..ws_area.x + ws_area.width {
-                buf[(x, divider_y)].set_symbol("─");
-                buf[(x, divider_y)].set_style(Style::default().fg(p.surface_dim));
-            }
+    let divider = app.view.sidebar_section_divider_rect;
+    if divider != Rect::default() {
+        let buf = frame.buffer_mut();
+        for x in divider.x..divider.x + divider.width {
+            buf[(x, divider.y)].set_symbol("─");
+            buf[(x, divider.y)].set_style(Style::default().fg(p.surface_dim));
         }
     }
 
@@ -742,29 +998,45 @@ pub(in crate::ui) fn render_collapsed_workspace_list(
     }
 }
 
-pub(in crate::ui) fn render_collapsed_agent_list(app: &AppState, frame: &mut Frame, area: Rect) {
+pub(in crate::ui) fn render_collapsed_attention_list(
+    app: &AppState,
+    frame: &mut Frame,
+    area: Rect,
+) {
     let p = &app.palette;
     let detail_content_area = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
     if detail_content_area == Rect::default() {
         return;
     }
 
-    for (detail_idx, detail) in agent_panel_entries(app).iter().enumerate() {
+    for (detail_idx, detail) in attention_panel_entries(app).iter().enumerate() {
         let y = detail_content_area.y + detail_idx as u16;
         if y >= detail_content_area.y + detail_content_area.height {
             break;
         }
-        let pane_num = app
-            .workspaces
-            .get(detail.ws_idx)
-            .and_then(|ws| ws.public_pane_number(detail.pane_id))
-            .unwrap_or(detail_idx + 1);
-        let pane_style = Style::default().fg(p.overlay0);
-        let (icon, icon_style) = agent_icon(detail.state, detail.seen, app.spinner_tick, p);
+        let (number, icon, icon_style) = match detail {
+            AttentionPanelEntry::Agent(detail) => {
+                let (icon, icon_style) = agent_icon(detail.state, detail.seen, app.spinner_tick, p);
+                (
+                    app.workspaces
+                        .get(detail.ws_idx)
+                        .and_then(|ws| ws.public_pane_number(detail.pane_id))
+                        .unwrap_or(detail_idx + 1),
+                    icon,
+                    icon_style,
+                )
+            }
+            AttentionPanelEntry::Explicit { item, .. } => (
+                detail_idx + 1,
+                "●",
+                Style::default().fg(explicit_severity_color(item.severity, p)),
+            ),
+        };
+        let number_style = Style::default().fg(p.overlay0);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(format!("{pane_num}"), pane_style),
-                Span::styled(" ", pane_style),
+                Span::styled(number.to_string(), number_style),
+                Span::styled(" ", number_style),
                 Span::styled(icon, icon_style),
             ])),
             Rect::new(detail_content_area.x, y, detail_content_area.width, 1),
@@ -817,18 +1089,22 @@ pub(super) fn render_sidebar(
     let is_navigating = matches!(app.mode, Mode::Navigate);
     render_sidebar_separator(app, frame, area);
 
-    let (ws_area, detail_area) = expanded_sidebar_sections(area, app.sidebar_section_split);
+    let ws_area = app.view.workspace_list_rect;
+    let detail_area = app.view.attention_rect;
 
     for component in &app.left_sidebar.components {
         match component {
             UiComponentId::Workspaces => {
                 workspaces::render_expanded(app, terminal_runtimes, frame, ws_area, is_navigating)
             }
-            UiComponentId::Agents => {
-                agents::render_expanded(app, terminal_runtimes, frame, detail_area)
+            UiComponentId::Attention => {
+                attention::render_expanded(app, terminal_runtimes, frame, detail_area)
             }
             UiComponentId::Tabs | UiComponentId::PaneStatus => {}
         }
+    }
+    if !sidebar_component_enabled(app, UiComponentId::Workspaces) {
+        render_sidebar_footer(app, frame);
     }
     render_sidebar_toggle(app, frame, area, false, p);
 }
@@ -859,7 +1135,7 @@ pub(in crate::ui) fn render_workspace_list(
     if area.height > 0 {
         frame.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(
-                " spaces",
+                format!(" {}", safe_attention_text(&app.workspaces_component.title)),
                 Style::default().fg(p.overlay0).add_modifier(Modifier::BOLD),
             )])),
             Rect::new(area.x, area.y, area.width, 1),
@@ -1012,41 +1288,48 @@ pub(in crate::ui) fn render_workspace_list(
         render_scrollbar(frame, metrics, track, p.surface_dim, p.overlay0, "▕");
     }
 
-    if app.mouse_capture && list_bottom > area.y {
-        let new_rect = app.sidebar_new_button_rect();
-        frame.render_widget(
-            Paragraph::new(Span::styled(" new", Style::default().fg(p.overlay0))),
-            new_rect,
-        );
-
-        let menu_rect = app.global_launcher_rect();
-        let menu_line = if app.global_menu_attention_badge_visible() {
-            Line::from(vec![
-                Span::styled(
-                    "● ",
-                    Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("menu", Style::default().fg(p.overlay0)),
-            ])
-        } else {
-            Line::from(vec![Span::styled("menu", Style::default().fg(p.overlay0))])
-        };
-        frame.render_widget(
-            Paragraph::new(menu_line).alignment(Alignment::Right),
-            menu_rect,
-        );
+    if list_bottom > area.y {
+        render_sidebar_footer(app, frame);
     }
 }
 
-pub(in crate::ui) fn render_agent_detail(
+fn render_sidebar_footer(app: &AppState, frame: &mut Frame) {
+    let footer = app.sidebar_footer_rect();
+    if !app.mouse_capture || footer == Rect::default() {
+        return;
+    }
+
+    let p = &app.palette;
+    frame.render_widget(
+        Paragraph::new(Span::styled(" new", Style::default().fg(p.overlay0))),
+        app.sidebar_new_button_rect(),
+    );
+
+    let menu_line = if app.global_menu_attention_badge_visible() {
+        Line::from(vec![
+            Span::styled(
+                "● ",
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("menu", Style::default().fg(p.overlay0)),
+        ])
+    } else {
+        Line::from(vec![Span::styled("menu", Style::default().fg(p.overlay0))])
+    };
+    frame.render_widget(
+        Paragraph::new(menu_line).alignment(Alignment::Right),
+        app.global_launcher_rect(),
+    );
+}
+
+pub(in crate::ui) fn render_attention(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
     frame: &mut Frame,
     area: Rect,
 ) {
     let p = &app.palette;
-
-    if area.height < 3 {
+    if area.height < 3 || area.width == 0 {
         return;
     }
 
@@ -1055,10 +1338,9 @@ pub(in crate::ui) fn render_agent_detail(
         Paragraph::new(Span::styled(&sep_line, Style::default().fg(p.surface_dim))),
         Rect::new(area.x, area.y, area.width, 1),
     );
-
     frame.render_widget(
         Paragraph::new(Line::from(vec![Span::styled(
-            " agents",
+            format!(" {}", safe_attention_text(&app.attention_component.title)),
             Style::default().fg(p.overlay0).add_modifier(Modifier::BOLD),
         )])),
         Rect::new(area.x, area.y + 1, area.width, 1),
@@ -1075,7 +1357,7 @@ pub(in crate::ui) fn render_agent_detail(
         );
     }
 
-    let details = agent_panel_entries_from(app, terminal_runtimes);
+    let entries = attention_panel_entries_from(app, terminal_runtimes);
     let metrics = agent_panel_scroll_metrics(app, area);
     let scrollbar_rect = agent_panel_scrollbar_rect(app, area);
     let body = agent_panel_body_rect(area, should_show_scrollbar(metrics));
@@ -1085,72 +1367,96 @@ pub(in crate::ui) fn render_agent_detail(
 
     let mut row_y = body.y;
     let body_bottom = body.y + body.height;
-    for detail in details.iter().skip(app.agent_panel_scroll) {
+    for entry in entries.iter().skip(app.agent_panel_scroll) {
+        if matches!(app.attention_component.density, UiComponentDensity::Compact) {
+            if row_y >= body_bottom {
+                break;
+            }
+            let (icon, icon_style, is_active) = match entry {
+                AttentionPanelEntry::Agent(detail) => {
+                    let (icon, style) = agent_icon(detail.state, detail.seen, app.spinner_tick, p);
+                    (
+                        icon,
+                        style,
+                        app.is_active_pane(detail.ws_idx, detail.tab_idx, detail.pane_id),
+                    )
+                }
+                AttentionPanelEntry::Explicit { item, .. } => (
+                    "●",
+                    Style::default().fg(explicit_severity_color(item.severity, p)),
+                    item.workspace_id.as_deref().is_some_and(|workspace_id| {
+                        app.active
+                            .and_then(|ws_idx| app.workspaces.get(ws_idx))
+                            .is_some_and(|workspace| workspace.id == workspace_id)
+                    }),
+                ),
+            };
+            let row_style = if is_active {
+                Style::default().bg(p.surface_dim)
+            } else {
+                Style::default()
+            };
+            let label_style = if is_active {
+                Style::default().fg(p.text).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.subtext0)
+            };
+            let label = compact_attention_label(entry, body.width.saturating_sub(3) as usize);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(" ", row_style),
+                    Span::styled(icon, icon_style),
+                    Span::styled(" ", row_style),
+                    Span::styled(label, label_style),
+                ]))
+                .style(row_style),
+                Rect::new(body.x, row_y, body.width, 1),
+            );
+            row_y += 1;
+            continue;
+        }
+
         if row_y.saturating_add(1) >= body_bottom {
             break;
         }
-
-        // Check if this agent entry corresponds to the active session
-        let is_active = app.is_active_pane(detail.ws_idx, detail.tab_idx, detail.pane_id);
-
-        let (icon, icon_style) = agent_icon(detail.state, detail.seen, app.spinner_tick, p);
-        let label_color = state_label_color(detail.state, detail.seen, p);
-        let label = detail
-            .state_labels
-            .get(agent_panel_status_key(detail.state, detail.seen))
-            .map(String::as_str)
-            .unwrap_or_else(|| state_label(detail.state, detail.seen));
-
-        let row_style = if is_active {
-            Style::default().bg(p.surface_dim)
-        } else {
-            Style::default()
-        };
-
-        let name_style = if is_active {
-            Style::default().fg(p.text).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(p.subtext0).add_modifier(Modifier::BOLD)
-        };
-        let status_style = if is_active {
-            Style::default().fg(label_color)
-        } else {
-            Style::default().fg(label_color).add_modifier(Modifier::DIM)
-        };
-        let agent_style = Style::default().fg(p.overlay0).add_modifier(Modifier::DIM);
-
-        let primary_label =
-            format_agent_panel_primary_label(detail, body.width.saturating_sub(3) as usize);
-        let name_line = Line::from(vec![
-            Span::styled(" ", Style::default()),
-            Span::styled(icon, icon_style),
-            Span::styled(" ", Style::default()),
-            Span::styled(primary_label, name_style),
-        ]);
-        frame.render_widget(
-            Paragraph::new(name_line).style(row_style),
-            Rect::new(body.x, row_y, body.width, 1),
-        );
-        row_y += 1;
-
-        let mut status_spans = vec![
-            Span::styled("   ", Style::default()),
-            Span::styled(label, status_style),
-        ];
-        if let Some(agent_label) = &detail.agent_label {
-            status_spans.push(Span::styled(" · ", agent_style));
-            status_spans.push(Span::styled(agent_label, agent_style));
+        match entry {
+            AttentionPanelEntry::Agent(detail) => {
+                render_detailed_agent_entry(app, frame, body, row_y, detail);
+            }
+            AttentionPanelEntry::Explicit {
+                item,
+                primary_label,
+            } => {
+                let color = explicit_severity_color(item.severity, p);
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::raw(" "),
+                        Span::styled("●", Style::default().fg(color)),
+                        Span::raw(" "),
+                        Span::styled(
+                            truncate_end(
+                                &safe_attention_text(primary_label),
+                                body.width.saturating_sub(3) as usize,
+                            ),
+                            Style::default().fg(p.subtext0).add_modifier(Modifier::BOLD),
+                        ),
+                    ])),
+                    Rect::new(body.x, row_y, body.width, 1),
+                );
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::raw("   "),
+                        Span::styled(safe_attention_text(&item.title), Style::default().fg(color)),
+                        Span::styled(
+                            format!(" · {}", explicit_severity_label(item.severity)),
+                            Style::default().fg(p.overlay0).add_modifier(Modifier::DIM),
+                        ),
+                    ])),
+                    Rect::new(body.x, row_y + 1, body.width, 1),
+                );
+            }
         }
-        if let Some(custom_status) = &detail.custom_status {
-            status_spans.push(Span::styled(" · ", agent_style));
-            status_spans.push(Span::styled(custom_status.clone(), agent_style));
-        }
-        frame.render_widget(
-            Paragraph::new(Line::from(status_spans)).style(row_style),
-            Rect::new(body.x, row_y, body.width, 1),
-        );
-        row_y += 1;
-
+        row_y += 2;
         if row_y < body_bottom {
             row_y += 1;
         }
@@ -1159,6 +1465,75 @@ pub(in crate::ui) fn render_agent_detail(
     if let Some(track) = scrollbar_rect {
         render_scrollbar(frame, metrics, track, p.surface_dim, p.overlay0, "▕");
     }
+}
+
+fn render_detailed_agent_entry(
+    app: &AppState,
+    frame: &mut Frame,
+    body: Rect,
+    row_y: u16,
+    detail: &AgentPanelEntry,
+) {
+    let p = &app.palette;
+    let is_active = app.is_active_pane(detail.ws_idx, detail.tab_idx, detail.pane_id);
+    let (icon, icon_style) = agent_icon(detail.state, detail.seen, app.spinner_tick, p);
+    let label_color = state_label_color(detail.state, detail.seen, p);
+    let label = detail
+        .state_labels
+        .get(agent_panel_status_key(detail.state, detail.seen))
+        .map(String::as_str)
+        .unwrap_or_else(|| state_label(detail.state, detail.seen));
+    let row_style = if is_active {
+        Style::default().bg(p.surface_dim)
+    } else {
+        Style::default()
+    };
+    let name_style = if is_active {
+        Style::default().fg(p.text).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.subtext0).add_modifier(Modifier::BOLD)
+    };
+    let status_style = if is_active {
+        Style::default().fg(label_color)
+    } else {
+        Style::default().fg(label_color).add_modifier(Modifier::DIM)
+    };
+    let metadata_style = Style::default().fg(p.overlay0).add_modifier(Modifier::DIM);
+    let primary_label =
+        format_agent_panel_primary_label(detail, body.width.saturating_sub(3) as usize);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(icon, icon_style),
+            Span::raw(" "),
+            Span::styled(safe_attention_text(&primary_label), name_style),
+        ]))
+        .style(row_style),
+        Rect::new(body.x, row_y, body.width, 1),
+    );
+
+    let mut status_spans = vec![
+        Span::raw("   "),
+        Span::styled(safe_attention_text(label), status_style),
+    ];
+    if let Some(agent_label) = &detail.agent_label {
+        status_spans.push(Span::styled(" · ", metadata_style));
+        status_spans.push(Span::styled(
+            safe_attention_text(agent_label),
+            metadata_style,
+        ));
+    }
+    if let Some(custom_status) = &detail.custom_status {
+        status_spans.push(Span::styled(" · ", metadata_style));
+        status_spans.push(Span::styled(
+            safe_attention_text(custom_status),
+            metadata_style,
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(status_spans)).style(row_style),
+        Rect::new(body.x, row_y + 1, body.width, 1),
+    );
 }
 
 pub(crate) fn collapsed_sidebar_toggle_rect(area: Rect) -> Rect {
@@ -1238,6 +1613,22 @@ mod tests {
 
         assert_eq!(toggle.x, area.x + area.width - 2);
         assert_eq!(toggle.y, area.y + area.height - 1);
+    }
+
+    #[test]
+    fn manual_expanded_sidebar_sections_split_evenly_without_overlap() {
+        let area = Rect::new(3, 2, 26, 20);
+
+        let (workspace_area, agent_area) = expanded_sidebar_sections(area, 0.5);
+
+        assert_eq!(workspace_area, Rect::new(3, 2, 25, 10));
+        assert_eq!(agent_area, Rect::new(3, 12, 25, 10));
+        assert_eq!(workspace_area.y + workspace_area.height, agent_area.y);
+        assert_eq!(agent_area.y + agent_area.height, area.y + area.height);
+        assert_eq!(
+            sidebar_section_divider_rect(area, 0.5),
+            Rect::new(3, 12, 25, 1)
+        );
     }
 
     #[test]
@@ -1321,6 +1712,270 @@ mod tests {
     }
 
     #[test]
+    fn unified_attention_entries_use_explicit_and_agent_priority_order() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.workspaces = vec![
+            Workspace::test_new("blocked"),
+            Workspace::test_new("done"),
+            Workspace::test_new("working"),
+            Workspace::test_new("idle"),
+        ];
+        app.ensure_test_terminals();
+        app.active = Some(0);
+        app.selected = 0;
+
+        let set_state = |app: &mut crate::app::state::AppState, ws_idx: usize, state| {
+            let pane = app.workspaces[ws_idx].tabs[0].root_pane;
+            let terminal_id = app.workspaces[ws_idx].tabs[0].panes[&pane]
+                .attached_terminal_id
+                .clone();
+            let terminal = app.terminals.get_mut(&terminal_id).unwrap();
+            terminal.detected_agent = Some(Agent::Claude);
+            terminal.state = state;
+        };
+        set_state(&mut app, 0, AgentState::Blocked);
+        set_state(&mut app, 1, AgentState::Idle);
+        set_state(&mut app, 2, AgentState::Working);
+        set_state(&mut app, 3, AgentState::Idle);
+        let done_pane = app.workspaces[1].tabs[0].root_pane;
+        app.workspaces[1].tabs[0]
+            .panes
+            .get_mut(&done_pane)
+            .unwrap()
+            .seen = false;
+
+        for (key, severity, now) in [
+            ("info", crate::attention::AttentionSeverity::Info, 30),
+            ("warning", crate::attention::AttentionSeverity::Warning, 20),
+            (
+                "critical",
+                crate::attention::AttentionSeverity::Critical,
+                10,
+            ),
+        ] {
+            app.attention
+                .raise(
+                    crate::attention::AttentionInput {
+                        source: "ci".into(),
+                        key: key.into(),
+                        title: key.into(),
+                        body: None,
+                        severity,
+                    },
+                    crate::attention::AttentionTarget::default(),
+                    now,
+                )
+                .unwrap();
+        }
+
+        let labels = attention_panel_entries(&app)
+            .into_iter()
+            .map(|entry| match entry {
+                AttentionPanelEntry::Agent(entry) => entry.primary_label,
+                AttentionPanelEntry::Explicit { item, .. } => item.key,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            labels,
+            ["critical", "blocked", "warning", "done", "info", "working", "idle"]
+        );
+    }
+
+    #[test]
+    fn compact_attention_renders_unified_one_line_rows_and_configured_title() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.attention_component.title = "attention".into();
+        app.workspaces = vec![Workspace::test_new("axis")];
+        app.ensure_test_terminals();
+        let pane = app.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.workspaces[0].tabs[0].panes[&pane]
+            .attached_terminal_id
+            .clone();
+        app.terminals.get_mut(&terminal_id).unwrap().detected_agent = Some(Agent::Pi);
+        app.active = Some(0);
+        app.selected = 0;
+        app.attention
+            .raise(
+                crate::attention::AttentionInput {
+                    source: "dotts".into(),
+                    key: "idle".into(),
+                    title: "idle".into(),
+                    body: None,
+                    severity: crate::attention::AttentionSeverity::Info,
+                },
+                crate::attention::AttentionTarget::default(),
+                1,
+            )
+            .unwrap();
+
+        let area = Rect::new(0, 0, 25, 8);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        let runtimes = TerminalRuntimeRegistry::new();
+        terminal
+            .draw(|frame| render_attention(&app, &runtimes, frame, area))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y| {
+            (0..area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        };
+
+        assert_eq!(row(1), " attention       priority");
+        assert_eq!(row(3), " ● dotts / idle");
+        assert_eq!(row(4), " ○ axis / idle");
+    }
+
+    #[test]
+    fn empty_attention_renders_only_its_title() {
+        let app = crate::app::state::AppState::test_new();
+        let area = Rect::new(0, 0, 25, 7);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        let runtimes = TerminalRuntimeRegistry::new();
+
+        terminal
+            .draw(|frame| render_attention(&app, &runtimes, frame, area))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let body = agent_panel_body_rect(area, false);
+        let body_text = (body.y..body.y + body.height)
+            .flat_map(|y| (body.x..body.x + body.width).map(move |x| buffer[(x, y)].symbol()))
+            .collect::<String>();
+
+        assert_eq!(buffer[(1, 1)].symbol(), "a");
+        assert!(body_text.trim().is_empty());
+    }
+
+    #[test]
+    fn detailed_attention_keeps_existing_two_line_agent_renderer() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.attention_component.density = UiComponentDensity::Detailed;
+        app.workspaces = vec![Workspace::test_new("axis")];
+        app.ensure_test_terminals();
+        let pane = app.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.workspaces[0].tabs[0].panes[&pane]
+            .attached_terminal_id
+            .clone();
+        app.terminals.get_mut(&terminal_id).unwrap().detected_agent = Some(Agent::Pi);
+        app.active = Some(0);
+        app.selected = 0;
+        let area = Rect::new(0, 0, 25, 8);
+        let body = agent_panel_body_rect(area, false);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        let runtimes = TerminalRuntimeRegistry::new();
+
+        terminal
+            .draw(|frame| render_attention(&app, &runtimes, frame, area))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y| {
+            (0..area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+
+        assert!(row(body.y).contains("axis"));
+        assert!(row(body.y + 1).contains("idle · pi"));
+    }
+
+    #[test]
+    fn compact_explicit_attention_overflow_uses_shared_scrollbar() {
+        let mut app = crate::app::state::AppState::test_new();
+        for index in 0..6 {
+            app.attention
+                .raise(
+                    crate::attention::AttentionInput {
+                        source: "ci".into(),
+                        key: format!("item-{index}"),
+                        title: format!("item {index}"),
+                        body: None,
+                        severity: crate::attention::AttentionSeverity::Warning,
+                    },
+                    crate::attention::AttentionTarget::default(),
+                    index,
+                )
+                .unwrap();
+        }
+        let area = Rect::new(0, 0, 25, 8);
+        let metrics = agent_panel_scroll_metrics(&app, area);
+
+        assert_eq!(metrics.viewport_rows, 5);
+        assert_eq!(metrics.max_offset_from_bottom, 1);
+        assert_eq!(
+            agent_panel_scrollbar_rect(&app, area),
+            Some(Rect::new(24, 3, 1, 5))
+        );
+    }
+
+    #[test]
+    fn compact_agent_attention_prefers_custom_status() {
+        let entry = AttentionPanelEntry::Agent(AgentPanelEntry {
+            ws_idx: 0,
+            tab_idx: 0,
+            pane_id: crate::layout::PaneId::from_raw(1),
+            primary_label: "axis".into(),
+            primary_tab_label: None,
+            agent_label: Some("pi".into()),
+            state: AgentState::Working,
+            seen: true,
+            last_agent_state_change_seq: None,
+            custom_status: Some("tests".into()),
+            state_labels: std::collections::HashMap::new(),
+        });
+
+        assert_eq!(compact_attention_label(&entry, 30), "axis / tests");
+    }
+
+    #[test]
+    fn compact_attention_preserves_status_when_workspace_label_is_long() {
+        let entry = AttentionPanelEntry::Agent(AgentPanelEntry {
+            ws_idx: 0,
+            tab_idx: 0,
+            pane_id: crate::layout::PaneId::from_raw(1),
+            primary_label: "agent-persist".into(),
+            primary_tab_label: None,
+            agent_label: Some("pi".into()),
+            state: AgentState::Working,
+            seen: true,
+            last_agent_state_change_seq: None,
+            custom_status: None,
+            state_labels: std::collections::HashMap::new(),
+        });
+
+        let label = compact_attention_label(&entry, 22);
+
+        assert!(label.ends_with(" / working"), "{label}");
+        assert!(display_width(&label) <= 22);
+    }
+
+    #[test]
+    fn compact_attention_text_strips_terminal_controls() {
+        let entry = AttentionPanelEntry::Explicit {
+            item: crate::attention::AttentionItem {
+                source: "ci\u{1b}[31m".into(),
+                key: "unsafe".into(),
+                title: "failed\nnext".into(),
+                body: None,
+                severity: crate::attention::AttentionSeverity::Critical,
+                workspace_id: None,
+                tab_id: None,
+                pane_id: None,
+                created_at_unix_ms: 1,
+                updated_at_unix_ms: 1,
+            },
+            primary_label: "ci\u{1b}[31m".into(),
+        };
+
+        let label = compact_attention_label(&entry, 30);
+
+        assert_eq!(label, "ci[31m / failednext");
+        assert!(!label.chars().any(char::is_control));
+    }
+
+    #[test]
     fn collapsed_sidebar_uses_all_workspaces_agent_panel_order() {
         let mut app = crate::app::state::AppState::test_new();
         app.workspaces = vec![Workspace::test_new("one"), Workspace::test_new("two")];
@@ -1341,11 +1996,14 @@ mod tests {
         set_state(&mut app, 0, AgentState::Working);
         set_state(&mut app, 1, AgentState::Blocked);
 
-        let area = Rect::new(0, 0, 5, 12);
-        let (_, _, detail_area) = collapsed_sidebar_sections(area);
+        app.sidebar_collapsed = true;
+        app.mobile_width_threshold = 1;
+        crate::ui::compute_view(&mut app, Rect::new(0, 0, 30, 12));
+        let area = app.view.sidebar_rect;
+        let detail_area = app.view.attention_rect;
         let first_detail_y = detail_area.y;
-        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height))
-            .expect("test terminal should initialize");
+        let mut terminal =
+            Terminal::new(TestBackend::new(30, 12)).expect("test terminal should initialize");
 
         terminal
             .draw(|frame| render_sidebar_collapsed(&app, frame, area))

@@ -8986,6 +8986,60 @@ next_tab = ""
     }
 
     #[test]
+    fn explicit_attention_api_uses_shared_headless_state() {
+        let mut server = test_headless_server();
+        let (respond_to, response_rx) = std::sync::mpsc::channel();
+        let changed = server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+            request: api::schema::Request {
+                id: "attention-raise".into(),
+                method: api::schema::Method::AttentionRaise(api::schema::AttentionRaiseParams {
+                    source: "plugin".into(),
+                    key: "review".into(),
+                    title: "Review".into(),
+                    body: None,
+                    severity: api::schema::AttentionSeverity::Warning,
+                    workspace_id: None,
+                    tab_id: None,
+                    pane_id: None,
+                }),
+            },
+            respond_to,
+        });
+        assert!(changed);
+        let response: api::schema::SuccessResponse = serde_json::from_str(
+            &response_rx
+                .recv_timeout(Duration::from_millis(100))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            response.result,
+            api::schema::ResponseResult::AttentionRaised { created: true, .. }
+        ));
+        assert_eq!(server.app.state.attention.list().len(), 1);
+
+        let (respond_to, response_rx) = std::sync::mpsc::channel();
+        let changed = server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+            request: api::schema::Request {
+                id: "attention-list".into(),
+                method: api::schema::Method::AttentionList(api::schema::EmptyParams::default()),
+            },
+            respond_to,
+        });
+        assert!(!changed);
+        let response: api::schema::SuccessResponse = serde_json::from_str(
+            &response_rx
+                .recv_timeout(Duration::from_millis(100))
+                .unwrap(),
+        )
+        .unwrap();
+        let api::schema::ResponseResult::AttentionList { items } = response.result else {
+            panic!("expected attention list");
+        };
+        assert_eq!(items, server.app.state.attention.list());
+    }
+
+    #[test]
     fn notification_show_api_forwards_system_notification_to_foreground_client() {
         let mut server = test_headless_server();
         let (client_tx, client_control_rx, _client_rx) = test_client_writer();

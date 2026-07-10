@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::attention::AttentionItem;
 use super::common::{AgentStatus, ReadSource};
 use super::panes::{PaneInfo, PaneReadResult, PaneScrollInfo};
 use super::tabs::TabInfo;
@@ -76,6 +77,12 @@ pub enum Subscription {
     PaneScrollChanged { pane_id: String },
     #[serde(rename = "layout.updated")]
     LayoutUpdated {},
+    #[serde(rename = "attention.raised")]
+    AttentionRaised {},
+    #[serde(rename = "attention.updated")]
+    AttentionUpdated {},
+    #[serde(rename = "attention.cleared")]
+    AttentionCleared {},
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -209,6 +216,9 @@ pub enum EventKind {
     PaneAgentDetected,
     PaneAgentStatusChanged,
     LayoutUpdated,
+    AttentionRaised,
+    AttentionUpdated,
+    AttentionCleared,
 }
 
 impl EventKind {
@@ -237,6 +247,9 @@ impl EventKind {
             EventKind::PaneAgentDetected => "pane.agent_detected",
             EventKind::PaneAgentStatusChanged => "pane.agent_status_changed",
             EventKind::LayoutUpdated => "layout.updated",
+            EventKind::AttentionRaised => "attention.raised",
+            EventKind::AttentionUpdated => "attention.updated",
+            EventKind::AttentionCleared => "attention.cleared",
         }
     }
 }
@@ -266,6 +279,9 @@ pub const KNOWN_EVENT_KINDS: &[EventKind] = &[
     EventKind::PaneAgentDetected,
     EventKind::PaneAgentStatusChanged,
     EventKind::LayoutUpdated,
+    EventKind::AttentionRaised,
+    EventKind::AttentionUpdated,
+    EventKind::AttentionCleared,
 ];
 
 pub const PLUGIN_HOOK_EVENT_KINDS: &[EventKind] = &[
@@ -290,6 +306,9 @@ pub const PLUGIN_HOOK_EVENT_KINDS: &[EventKind] = &[
     EventKind::PaneExited,
     EventKind::PaneAgentDetected,
     EventKind::PaneAgentStatusChanged,
+    EventKind::AttentionRaised,
+    EventKind::AttentionUpdated,
+    EventKind::AttentionCleared,
 ];
 
 #[cfg(test)]
@@ -337,6 +356,9 @@ mod known_event_name_tests {
         assert!(!names.contains(&"pane.output_changed"));
         assert!(!names.contains(&"layout.updated"));
         assert!(names.contains(&"pane.moved"));
+        assert!(names.contains(&"attention.raised"));
+        assert!(names.contains(&"attention.updated"));
+        assert!(names.contains(&"attention.cleared"));
     }
 }
 
@@ -522,5 +544,14 @@ pub enum EventData {
     },
     LayoutUpdated {
         layout: super::panes::PaneLayoutSnapshot,
+    },
+    AttentionRaised {
+        item: AttentionItem,
+    },
+    AttentionUpdated {
+        item: AttentionItem,
+    },
+    AttentionCleared {
+        item: AttentionItem,
     },
 }

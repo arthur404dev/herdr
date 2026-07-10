@@ -607,6 +607,78 @@ resume_agents_on_restore = true
     }
 
     #[test]
+    fn startup_and_live_config_resolve_workbench_identically() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "axis-config-workbench-resolution-{}.toml",
+            std::process::id()
+        ));
+        let content = r#"
+[ui]
+preset = "workbench"
+sidebar_width = 31
+
+[ui.left_sidebar]
+components = ["attention"]
+primary_max_percent = 40
+
+[ui.components.workspaces]
+title = "projects"
+
+[ui.components.attention]
+density = "detailed"
+sort = "spaces"
+"#;
+        std::fs::write(&path, content).unwrap();
+        std::env::set_var(CONFIG_PATH_ENV_VAR, &path);
+
+        let startup = Config::load();
+        let live = load_live_config().unwrap();
+
+        assert!(startup.diagnostics.is_empty());
+        assert!(live.diagnostics.is_empty());
+        assert_eq!(startup.config.ui.preset, live.config.ui.preset);
+        assert_eq!(
+            startup.config.ui.sidebar_width,
+            live.config.ui.sidebar_width
+        );
+        assert_eq!(startup.config.ui.left_sidebar, live.config.ui.left_sidebar);
+        assert_eq!(startup.config.ui.components, live.config.ui.components);
+
+        std::env::remove_var(CONFIG_PATH_ENV_VAR);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn unknown_workbench_preset_uses_existing_safe_diagnostics() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "axis-config-unknown-preset-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "[ui]\npreset = \"unknown\"\n").unwrap();
+        std::env::set_var(CONFIG_PATH_ENV_VAR, &path);
+
+        let startup = Config::load();
+        let live = load_live_config().unwrap();
+
+        assert_eq!(startup.config.ui.preset, super::super::UiPreset::Workbench);
+        assert_eq!(startup.diagnostics.len(), 1);
+        assert!(startup.diagnostics[0].starts_with("config parse error:"));
+        assert!(startup.diagnostics[0].contains("unknown variant `unknown`"));
+        assert!(startup.diagnostics[0].ends_with("using defaults"));
+        assert_eq!(live.config.ui.preset, super::super::UiPreset::Workbench);
+        assert_eq!(live.invalid_sections, vec!["ui"]);
+        assert_eq!(live.diagnostics.len(), 1);
+        assert!(live.diagnostics[0].starts_with("invalid ui config:"));
+        assert!(live.diagnostics[0].contains("unknown variant `unknown`"));
+        assert!(live.diagnostics[0].ends_with("keeping current ui settings"));
+
+        std::env::remove_var(CONFIG_PATH_ENV_VAR);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn load_live_config_warns_about_unknown_top_level_sections() {
         let loaded = load_live_config_from_str(
             r#"

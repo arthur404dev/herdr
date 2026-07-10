@@ -85,12 +85,13 @@ pub(crate) use self::{
     },
     sidebar::{
         agent_panel_body_rect, agent_panel_entries, agent_panel_scroll_metrics,
-        agent_panel_scrollbar_rect, agent_panel_toggle_rect, collapsed_sidebar_sections,
-        collapsed_sidebar_toggle_rect, compute_workspace_card_areas, expanded_sidebar_sections,
-        expanded_sidebar_toggle_rect, normalized_workspace_scroll, sidebar_section_divider_rect,
-        workspace_drop_indicator_row, workspace_list_entries, workspace_list_entries_expanded,
-        workspace_list_rect, workspace_list_scroll_metrics, workspace_list_scrollbar_rect,
-        workspace_parent_group_state, WorkspaceListEntry,
+        agent_panel_scrollbar_rect, agent_panel_toggle_rect, attention_panel_entries,
+        collapsed_sidebar_sections, collapsed_sidebar_toggle_rect, compute_workspace_card_areas,
+        computed_expanded_sidebar_sections, expanded_sidebar_toggle_rect,
+        normalized_workspace_scroll, workspace_drop_indicator_row, workspace_list_entries,
+        workspace_list_entries_expanded, workspace_list_scroll_metrics,
+        workspace_list_scrollbar_rect, workspace_parent_group_state, AttentionPanelEntry,
+        AttentionPanelTarget, WorkspaceListEntry,
     },
 };
 use crate::app::state::ViewLayout;
@@ -281,10 +282,20 @@ fn compute_view_internal(
         .map(|ws| desktop_tab_bar_and_terminal_area(app, ws, main_area, top_bar_enabled))
         .unwrap_or((Rect::default(), main_area));
 
+    let (workspace_list_rect, attention_rect, sidebar_section_divider_rect) =
+        if sidebar_area.width == 0 {
+            (Rect::default(), Rect::default(), Rect::default())
+        } else if app.sidebar_collapsed {
+            collapsed_sidebar_sections(app, sidebar_area)
+        } else {
+            computed_expanded_sidebar_sections(app, sidebar_area)
+        };
+
     if sidebar_area.width > 0 && !app.sidebar_collapsed {
-        app.workspace_scroll = normalized_workspace_scroll(app, sidebar_area, app.workspace_scroll);
-        let (_, detail_area) = expanded_sidebar_sections(sidebar_area, app.sidebar_section_split);
-        let max_agent_scroll = agent_panel_scroll_metrics(app, detail_area).max_offset_from_bottom;
+        app.workspace_scroll =
+            normalized_workspace_scroll(app, workspace_list_rect, app.workspace_scroll);
+        let max_agent_scroll =
+            agent_panel_scroll_metrics(app, attention_rect).max_offset_from_bottom;
         app.agent_panel_scroll = app.agent_panel_scroll.min(max_agent_scroll);
     } else {
         app.workspace_scroll = app
@@ -293,10 +304,10 @@ fn compute_view_internal(
         app.agent_panel_scroll = 0;
     }
 
-    let workspace_card_areas = if app.sidebar_collapsed || sidebar_area.width == 0 {
+    let workspace_card_areas = if app.sidebar_collapsed || workspace_list_rect == Rect::default() {
         Vec::new()
     } else {
-        compute_workspace_card_areas(app, sidebar_area)
+        compute_workspace_card_areas(app, workspace_list_rect)
     };
 
     let tab_bar_view = app
@@ -363,6 +374,9 @@ fn compute_view_internal(
         layout: ViewLayout::Desktop,
         sidebar_rect: sidebar_area,
         right_sidebar_rect: right_sidebar_area,
+        workspace_list_rect,
+        attention_rect,
+        sidebar_section_divider_rect,
         workspace_card_areas,
         tab_bar_rect,
         tab_hit_areas: tab_bar_view.tab_hit_areas,
@@ -435,6 +449,9 @@ fn compute_mobile_view(
         layout: ViewLayout::Mobile,
         sidebar_rect: Rect::default(),
         right_sidebar_rect: Rect::default(),
+        workspace_list_rect: Rect::default(),
+        attention_rect: Rect::default(),
+        sidebar_section_divider_rect: Rect::default(),
         workspace_card_areas: Vec::new(),
         tab_bar_rect: Rect::default(),
         tab_hit_areas: Vec::new(),
@@ -730,6 +747,9 @@ mod tests {
 
         assert_eq!(app.view.layout, ViewLayout::Mobile);
         assert_eq!(app.view.sidebar_rect, Rect::default());
+        assert_eq!(app.view.workspace_list_rect, Rect::default());
+        assert_eq!(app.view.attention_rect, Rect::default());
+        assert_eq!(app.view.sidebar_section_divider_rect, Rect::default());
         assert_eq!(app.view.tab_bar_rect, Rect::default());
         assert_eq!(app.view.mobile_header_rect, Rect::new(0, 0, 44, 2));
         assert_eq!(app.view.terminal_area, Rect::new(0, 2, 44, 18));
@@ -865,10 +885,185 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_sidebar_fits_short_workspace_content_and_gives_attention_the_remainder() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.workspaces = vec![Workspace::test_new("one")];
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = Mode::Terminal;
+
+        compute_view(&mut app, Rect::new(0, 0, 80, 20));
+
+        assert_eq!(app.view.workspace_list_rect, Rect::new(0, 0, 25, 5));
+        assert_eq!(app.view.attention_rect, Rect::new(0, 5, 25, 15));
+        assert_eq!(
+            app.view.sidebar_section_divider_rect,
+            Rect::new(0, 5, 25, 1)
+        );
+        assert_eq!(
+            app.view.workspace_list_rect.y + app.view.workspace_list_rect.height,
+            app.view.attention_rect.y
+        );
+    }
+
+    #[test]
+    fn workspace_density_changes_intrinsic_sidebar_height() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.workspaces = vec![Workspace::test_new("one")];
+        app.active = Some(0);
+        app.selected = 0;
+        app.workspaces_component.density = crate::config::UiComponentDensity::Detailed;
+
+        compute_view(&mut app, Rect::new(0, 0, 80, 20));
+
+        assert_eq!(app.view.workspace_list_rect.height, 6);
+        assert_eq!(app.view.attention_rect.height, 14);
+    }
+
+    #[test]
+    fn adaptive_sidebar_keeps_both_components_usable_at_extreme_caps() {
+        for (percent, expected) in [(0, (4, 16)), (100, (16, 4))] {
+            let mut app = crate::app::state::AppState::test_new();
+            app.left_sidebar.primary_max_percent = percent;
+            app.workspaces = (0..12)
+                .map(|idx| Workspace::test_new(&format!("workspace-{idx}")))
+                .collect();
+            app.active = Some(0);
+            app.selected = 0;
+
+            compute_view(&mut app, Rect::new(0, 0, 80, 20));
+
+            assert_eq!(app.view.workspace_list_rect.height, expected.0);
+            assert_eq!(app.view.attention_rect.height, expected.1);
+        }
+    }
+
+    #[test]
+    fn adaptive_sidebar_caps_long_workspace_content_and_enables_scrolling() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.workspaces = (0..8)
+            .map(|idx| Workspace::test_new(&format!("workspace-{idx}")))
+            .collect();
+        app.active = Some(0);
+        app.selected = 0;
+        app.workspace_scroll = usize::MAX;
+
+        compute_view(&mut app, Rect::new(0, 0, 80, 20));
+
+        assert_eq!(app.view.workspace_list_rect, Rect::new(0, 0, 25, 10));
+        assert_eq!(app.view.attention_rect, Rect::new(0, 10, 25, 10));
+        assert!(workspace_list_scrollbar_rect(&app, app.view.workspace_list_rect).is_some());
+        assert!(app.workspace_scroll < app.workspaces.len());
+    }
+
+    #[test]
+    fn adaptive_sidebar_uses_configured_primary_cap() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.left_sidebar.primary_max_percent = 40;
+        app.workspaces = (0..8)
+            .map(|idx| Workspace::test_new(&format!("workspace-{idx}")))
+            .collect();
+        app.active = Some(0);
+        app.selected = 0;
+
+        compute_view(&mut app, Rect::new(0, 0, 80, 20));
+
+        assert_eq!(app.view.workspace_list_rect, Rect::new(0, 0, 25, 8));
+        assert_eq!(app.view.attention_rect, Rect::new(0, 8, 25, 12));
+    }
+
+    #[test]
+    fn manual_sidebar_section_split_overrides_adaptive_sizing() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.workspaces = vec![Workspace::test_new("one")];
+        app.active = Some(0);
+        app.selected = 0;
+        app.sidebar_section_split = Some(0.7);
+
+        compute_view(&mut app, Rect::new(0, 0, 80, 20));
+
+        assert_eq!(app.view.workspace_list_rect, Rect::new(0, 0, 25, 14));
+        assert_eq!(app.view.attention_rect, Rect::new(0, 14, 25, 6));
+        assert_eq!(
+            app.view.sidebar_section_divider_rect,
+            Rect::new(0, 14, 25, 1)
+        );
+    }
+
+    #[test]
+    fn single_left_sidebar_component_uses_the_full_height() {
+        let mut workspaces_only = crate::app::state::AppState::test_new();
+        workspaces_only.left_sidebar = crate::config::UiSectionConfig::new(
+            true,
+            vec![crate::config::UiComponentId::Workspaces],
+        );
+        workspaces_only.workspaces = vec![Workspace::test_new("one")];
+        workspaces_only.active = Some(0);
+        workspaces_only.selected = 0;
+        compute_view(&mut workspaces_only, Rect::new(0, 0, 80, 20));
+
+        assert_eq!(
+            workspaces_only.view.workspace_list_rect,
+            Rect::new(0, 0, 25, 20)
+        );
+        assert_eq!(workspaces_only.view.attention_rect, Rect::default());
+        assert_eq!(
+            workspaces_only.view.sidebar_section_divider_rect,
+            Rect::default()
+        );
+
+        let mut attention_only = crate::app::state::AppState::test_new();
+        attention_only.left_sidebar = crate::config::UiSectionConfig::new(
+            true,
+            vec![crate::config::UiComponentId::Attention],
+        );
+        attention_only.workspaces = vec![Workspace::test_new("one")];
+        attention_only.active = Some(0);
+        attention_only.selected = 0;
+        compute_view(&mut attention_only, Rect::new(0, 0, 80, 20));
+
+        assert_eq!(attention_only.view.workspace_list_rect, Rect::default());
+        assert_eq!(attention_only.view.attention_rect, Rect::new(0, 0, 25, 19));
+        assert_eq!(
+            attention_only.sidebar_footer_rect(),
+            Rect::new(0, 19, 25, 1)
+        );
+        assert_eq!(
+            attention_only.view.sidebar_section_divider_rect,
+            Rect::default()
+        );
+    }
+
+    #[test]
+    fn adaptive_sidebar_tiny_height_saturates_without_component_overlap() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.mobile_width_threshold = 1;
+        app.workspaces = vec![Workspace::test_new("one")];
+        app.active = Some(0);
+        app.selected = 0;
+
+        compute_view(&mut app, Rect::new(0, 0, 80, 5));
+
+        assert_eq!(app.view.workspace_list_rect, Rect::new(0, 0, 25, 2));
+        assert_eq!(app.view.attention_rect, Rect::new(0, 2, 25, 3));
+        assert_eq!(
+            app.view.workspace_list_rect.y + app.view.workspace_list_rect.height,
+            app.view.attention_rect.y
+        );
+        assert_eq!(
+            app.view.attention_rect.y + app.view.attention_rect.height,
+            app.view.sidebar_rect.y + app.view.sidebar_rect.height
+        );
+        assert_eq!(app.view.sidebar_section_divider_rect, Rect::default());
+    }
+
+    #[test]
     fn left_sidebar_render_dispatches_configured_components() {
         let mut app = crate::app::state::AppState::test_new();
-        app.left_sidebar =
-            crate::config::UiSectionConfig::new(true, vec![crate::config::UiComponentId::Agents]);
+        app.left_sidebar = crate::config::UiSectionConfig::new(
+            true,
+            vec![crate::config::UiComponentId::Attention],
+        );
         app.workspaces = vec![Workspace::test_new("one")];
         app.active = Some(0);
         app.selected = 0;
@@ -880,14 +1075,26 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| render(&app, frame)).unwrap();
         let buffer = terminal.backend().buffer();
-        let (workspace_area, agent_area) =
-            expanded_sidebar_sections(app.view.sidebar_rect, app.sidebar_section_split);
 
-        let workspace_header = buffer_row_text(buffer, workspace_area, workspace_area.y);
-        let agent_header = buffer_row_text(buffer, agent_area, agent_area.y + 1);
+        let workspace_header = buffer_row_text(
+            buffer,
+            app.view.workspace_list_rect,
+            app.view.workspace_list_rect.y,
+        );
+        let attention_header = buffer_row_text(
+            buffer,
+            app.view.attention_rect,
+            app.view.attention_rect.y + 1,
+        );
 
-        assert!(!workspace_header.contains("spaces"));
-        assert!(agent_header.contains("agents"));
+        assert!(!workspace_header.contains("workspaces"));
+        assert!(attention_header.contains("attention"));
+        let footer = app.sidebar_footer_rect();
+        let footer_text = buffer_row_text(buffer, footer, footer.y);
+        assert!(footer_text.contains("new"), "{footer_text:?}");
+        assert!(footer_text.contains("menu"), "{footer_text:?}");
+        assert_ne!(app.sidebar_new_button_rect(), Rect::default());
+        assert_ne!(app.global_launcher_rect(), Rect::default());
     }
 
     #[test]
@@ -903,6 +1110,9 @@ mod tests {
 
         assert_eq!(app.view.sidebar_rect, Rect::new(0, 0, 0, 20));
         assert_eq!(app.view.right_sidebar_rect.width, 0);
+        assert_eq!(app.view.workspace_list_rect, Rect::default());
+        assert_eq!(app.view.attention_rect, Rect::default());
+        assert_eq!(app.view.sidebar_section_divider_rect, Rect::default());
         assert!(app.view.workspace_card_areas.is_empty());
         assert_eq!(app.view.tab_bar_rect, Rect::new(0, 0, 80, 1));
         assert_eq!(app.view.terminal_area, Rect::new(0, 1, 80, 19));
@@ -949,8 +1159,10 @@ mod tests {
     #[test]
     fn right_sidebar_disabled_reserves_no_width() {
         let mut app = crate::app::state::AppState::test_new();
-        app.right_sidebar =
-            crate::config::UiSectionConfig::new(false, vec![crate::config::UiComponentId::Agents]);
+        app.right_sidebar = crate::config::UiSectionConfig::new(
+            false,
+            vec![crate::config::UiComponentId::Attention],
+        );
         app.workspaces = vec![Workspace::test_new("one")];
         app.active = Some(0);
         app.selected = 0;
@@ -982,8 +1194,10 @@ mod tests {
     #[test]
     fn right_sidebar_enabled_with_components_reserves_no_width_until_rendered() {
         let mut app = crate::app::state::AppState::test_new();
-        app.right_sidebar =
-            crate::config::UiSectionConfig::new(true, vec![crate::config::UiComponentId::Agents]);
+        app.right_sidebar = crate::config::UiSectionConfig::new(
+            true,
+            vec![crate::config::UiComponentId::Attention],
+        );
         app.workspaces = vec![Workspace::test_new("one")];
         app.active = Some(0);
         app.selected = 0;
@@ -1195,12 +1409,19 @@ mod tests {
 
         compute_view(&mut app, Rect::new(0, 0, 80, 20));
 
+        assert_eq!(app.view.workspace_list_rect, Rect::new(0, 0, 3, 10));
+        assert_eq!(app.view.attention_rect, Rect::new(0, 11, 3, 9));
+        assert_eq!(
+            app.view.sidebar_section_divider_rect,
+            Rect::new(0, 10, 3, 1)
+        );
+
         let backend = TestBackend::new(80, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| render(&app, frame)).unwrap();
         let buffer = terminal.backend().buffer();
 
-        let (ws_area, _, _) = collapsed_sidebar_sections(app.view.sidebar_rect);
+        let ws_area = app.view.workspace_list_rect;
         let active_row = ws_area.y + 1;
         let active_style = buffer[(ws_area.x, active_row)].style();
 
@@ -1208,8 +1429,9 @@ mod tests {
     }
 
     #[test]
-    fn expanded_sidebar_workspace_rows_show_state_before_name_without_numbers() {
+    fn expanded_detailed_workspace_rows_show_state_before_name_without_numbers() {
         let mut app = crate::app::state::AppState::test_new();
+        app.workspaces_component.density = crate::config::UiComponentDensity::Detailed;
         let mut ws = Workspace::test_new("one");
         let repo = temp_git_repo("main");
         ws.identity_cwd = repo.clone();
@@ -1232,10 +1454,16 @@ mod tests {
         terminal.draw(|frame| render(&app, frame)).unwrap();
         let buffer = terminal.backend().buffer();
 
+        let workspace_header = buffer_row_text(
+            buffer,
+            app.view.workspace_list_rect,
+            app.view.workspace_list_rect.y,
+        );
         let card = app.view.workspace_card_areas[0].rect;
         let line1 = buffer_row_text(buffer, card, card.y);
         let line2 = buffer_row_text(buffer, card, card.y + 1);
 
+        assert_eq!(workspace_header, " workspaces");
         assert!(line1.starts_with(" · one"));
         assert!(!line1.contains("1 one"));
         assert_eq!(line2, "   main");

@@ -117,6 +117,107 @@ fn generated_protocol_schema_artifact_is_current() {
 }
 
 #[test]
+fn attention_api_contract_round_trips() {
+    let request: Request = serde_json::from_value(serde_json::json!({
+        "id": "attention-raise",
+        "method": "attention.raise",
+        "params": {
+            "source": "plugin.build",
+            "key": "failed",
+            "title": "Build failed",
+            "body": "Inspect the build output",
+            "pane_id": "workspace:p2"
+        }
+    }))
+    .unwrap();
+    let Method::AttentionRaise(params) = request.method else {
+        panic!("expected attention.raise");
+    };
+    assert_eq!(params.severity, AttentionSeverity::Warning);
+    assert_eq!(params.pane_id.as_deref(), Some("workspace:p2"));
+
+    let item = AttentionItem {
+        source: "plugin.build".into(),
+        key: "failed".into(),
+        title: "Build failed".into(),
+        body: Some("Inspect the build output".into()),
+        severity: AttentionSeverity::Critical,
+        workspace_id: Some("workspace".into()),
+        tab_id: Some("workspace:t3".into()),
+        pane_id: Some("workspace:p2".into()),
+        created_at_unix_ms: 100,
+        updated_at_unix_ms: 101,
+    };
+    let response = SuccessResponse {
+        id: "attention-raise".into(),
+        result: ResponseResult::AttentionRaised {
+            item: item.clone(),
+            created: false,
+        },
+    };
+    let value = serde_json::to_value(response).unwrap();
+    assert_eq!(value["result"]["type"], "attention_raised");
+    assert_eq!(value["result"]["created"], false);
+    assert_eq!(value["result"]["item"]["severity"], "critical");
+    assert_eq!(value["result"]["item"]["created_at_unix_ms"], 100);
+
+    for method in [
+        Method::AttentionClear(AttentionClearParams {
+            source: "plugin.build".into(),
+            key: "failed".into(),
+        }),
+        Method::AttentionList(EmptyParams::default()),
+    ] {
+        let restored: Request = serde_json::from_value(
+            serde_json::to_value(Request {
+                id: "attention".into(),
+                method,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored.id, "attention");
+    }
+
+    let event = EventEnvelope {
+        event: EventKind::AttentionUpdated,
+        data: EventData::AttentionUpdated { item },
+    };
+    let value = serde_json::to_value(event).unwrap();
+    assert_eq!(value["event"], "attention_updated");
+    assert_eq!(value["data"]["type"], "attention_updated");
+    assert_eq!(value["data"]["item"]["body"], "Inspect the build output");
+}
+
+#[test]
+fn attention_event_subscriptions_round_trip() {
+    let request = Request {
+        id: "attention-events".into(),
+        method: Method::EventsSubscribe(EventsSubscribeParams {
+            subscriptions: vec![
+                Subscription::AttentionRaised {},
+                Subscription::AttentionUpdated {},
+                Subscription::AttentionCleared {},
+            ],
+        }),
+    };
+    let value = serde_json::to_value(&request).unwrap();
+    assert_eq!(
+        value["params"]["subscriptions"][0]["type"],
+        "attention.raised"
+    );
+    assert_eq!(
+        value["params"]["subscriptions"][1]["type"],
+        "attention.updated"
+    );
+    assert_eq!(
+        value["params"]["subscriptions"][2]["type"],
+        "attention.cleared"
+    );
+    assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
+}
+
+#[test]
 fn request_round_trips_for_server_stop() {
     let request = Request {
         id: "req_stop".into(),
@@ -532,6 +633,37 @@ fn success_response_round_trips() {
     let json = serde_json::to_string(&response).unwrap();
     let restored: SuccessResponse = serde_json::from_str(&json).unwrap();
     assert_eq!(restored, response);
+}
+
+#[test]
+fn success_response_encoding_keeps_id_and_tagged_result() {
+    let response = SuccessResponse {
+        id: "req_1".into(),
+        result: ResponseResult::Pong {
+            version: "0.1.2".into(),
+            protocol: 6,
+            capabilities: Some(ServerCapabilities {
+                live_handoff: true,
+                detached_server_daemon: true,
+            }),
+        },
+    };
+
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        serde_json::json!({
+            "id": "req_1",
+            "result": {
+                "type": "pong",
+                "version": "0.1.2",
+                "protocol": 6,
+                "capabilities": {
+                    "live_handoff": true,
+                    "detached_server_daemon": true
+                }
+            }
+        })
+    );
 }
 
 #[test]

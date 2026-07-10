@@ -24,6 +24,8 @@ pub(crate) fn request_changes_ui(request: &Request) -> bool {
         Method::ServerReloadConfig(_)
             | Method::ServerReloadAgentManifests(_)
             | Method::NotificationShow(_)
+            | Method::AttentionRaise(_)
+            | Method::AttentionClear(_)
             | Method::WorkspaceCreate(_)
             | Method::WorkspaceFocus(_)
             | Method::WorkspaceRename(_)
@@ -72,4 +74,41 @@ pub type ApiRequestSender = mpsc::UnboundedSender<ApiRequestMessage>;
 
 pub fn socket_path() -> PathBuf {
     crate::session::active_api_socket_path()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::schema::{
+        AttentionClearParams, AttentionRaiseParams, AttentionSeverity, EmptyParams,
+    };
+
+    #[test]
+    fn explicit_attention_mutations_request_client_redraws_but_list_does_not() {
+        let request = |method| Request {
+            id: "attention".into(),
+            method,
+        };
+        assert!(request_changes_ui(&request(Method::AttentionRaise(
+            AttentionRaiseParams {
+                source: "plugin".into(),
+                key: "review".into(),
+                title: "Review".into(),
+                body: None,
+                severity: AttentionSeverity::Warning,
+                workspace_id: None,
+                tab_id: None,
+                pane_id: None,
+            },
+        ))));
+        assert!(request_changes_ui(&request(Method::AttentionClear(
+            AttentionClearParams {
+                source: "plugin".into(),
+                key: "review".into(),
+            },
+        ))));
+        assert!(!request_changes_ui(&request(Method::AttentionList(
+            EmptyParams::default(),
+        ))));
+    }
 }

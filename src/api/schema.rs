@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod agents;
+pub mod attention;
 pub mod common;
 pub mod events;
 pub mod integrations;
@@ -14,6 +15,7 @@ pub mod workspaces;
 pub mod worktrees;
 
 pub use agents::*;
+pub use attention::*;
 pub use common::*;
 pub use events::*;
 pub use integrations::*;
@@ -57,6 +59,12 @@ pub enum Method {
     ServerReloadAgentManifests(EmptyParams),
     #[serde(rename = "notification.show")]
     NotificationShow(NotificationShowParams),
+    #[serde(rename = "attention.raise")]
+    AttentionRaise(AttentionRaiseParams),
+    #[serde(rename = "attention.clear")]
+    AttentionClear(AttentionClearParams),
+    #[serde(rename = "attention.list")]
+    AttentionList(EmptyParams),
     #[serde(rename = "client.window_title.set")]
     ClientWindowTitleSet(ClientWindowTitleSetParams),
     #[serde(rename = "client.window_title.clear")]

@@ -772,19 +772,37 @@ pub struct WorktreesConfig {
     pub directory: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiPreset {
+    #[default]
+    Workbench,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiComponentId {
     Tabs,
     PaneStatus,
     Workspaces,
-    Agents,
+    #[serde(alias = "agents")]
+    Attention,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiSectionSizing {
+    #[default]
+    Fixed,
+    Adaptive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UiSectionConfig {
     pub enabled: bool,
     pub components: Vec<UiComponentId>,
+    pub sizing: UiSectionSizing,
+    pub primary_max_percent: u8,
 }
 
 #[derive(Default, Deserialize)]
@@ -792,6 +810,8 @@ pub struct UiSectionConfig {
 struct UiSectionConfigPatch {
     enabled: Option<bool>,
     components: Option<Vec<UiComponentId>>,
+    sizing: Option<UiSectionSizing>,
+    primary_max_percent: Option<u8>,
 }
 
 impl UiSectionConfig {
@@ -799,7 +819,14 @@ impl UiSectionConfig {
         Self {
             enabled,
             components,
+            sizing: UiSectionSizing::Fixed,
+            primary_max_percent: 50,
         }
+    }
+
+    fn adaptive(mut self) -> Self {
+        self.sizing = UiSectionSizing::Adaptive;
+        self
     }
 }
 
@@ -818,7 +845,11 @@ fn default_bottom_bar_config() -> UiSectionConfig {
 }
 
 fn default_left_sidebar_config() -> UiSectionConfig {
-    UiSectionConfig::new(true, vec![UiComponentId::Workspaces, UiComponentId::Agents])
+    UiSectionConfig::new(
+        true,
+        vec![UiComponentId::Workspaces, UiComponentId::Attention],
+    )
+    .adaptive()
 }
 
 fn default_right_sidebar_config() -> UiSectionConfig {
@@ -831,6 +862,12 @@ fn patch_section_config(mut base: UiSectionConfig, patch: UiSectionConfigPatch) 
     }
     if let Some(components) = patch.components {
         base.components = components;
+    }
+    if let Some(sizing) = patch.sizing {
+        base.sizing = sizing;
+    }
+    if let Some(primary_max_percent) = patch.primary_max_percent {
+        base.primary_max_percent = primary_max_percent;
     }
     base
 }
@@ -876,11 +913,62 @@ where
     deserialize_section_config(deserializer, default_right_sidebar_config())
 }
 
-// Section config is parsed before follow-up render tasks start consuming it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiComponentDensity {
+    #[default]
+    Compact,
+    Detailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct WorkspacesComponentConfig {
+    pub title: String,
+    pub density: UiComponentDensity,
+}
+
+impl Default for WorkspacesComponentConfig {
+    fn default() -> Self {
+        Self {
+            title: "workspaces".into(),
+            density: UiComponentDensity::Compact,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct AttentionComponentConfig {
+    pub title: String,
+    pub density: UiComponentDensity,
+    pub sort: AgentPanelSortConfig,
+}
+
+impl Default for AttentionComponentConfig {
+    fn default() -> Self {
+        Self {
+            title: "attention".into(),
+            density: UiComponentDensity::Compact,
+            sort: AgentPanelSortConfig::Priority,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[serde(default)]
+pub struct UiComponentsConfig {
+    pub workspaces: WorkspacesComponentConfig,
+    #[serde(alias = "agents")]
+    pub attention: AttentionComponentConfig,
+}
+
+// Presets resolve here; render and input only receive the ordinary settings below.
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
+    pub preset: UiPreset,
     #[serde(
         default = "default_top_bar_config",
         deserialize_with = "deserialize_top_bar_config"
@@ -901,6 +989,7 @@ pub struct UiConfig {
         deserialize_with = "deserialize_right_sidebar_config"
     )]
     pub right_sidebar: UiSectionConfig,
+    pub components: UiComponentsConfig,
     pub sidebar_width: u16,
     /// Minimum sidebar width (columns) when expanded. Default: 18.
     pub sidebar_min_width: u16,
@@ -932,8 +1021,8 @@ pub struct UiConfig {
     pub show_agent_labels_on_pane_borders: bool,
     /// Hide the tab row when the workspace has one tab. Default: false.
     pub hide_tab_bar_when_single_tab: bool,
-    /// Agent sidebar ordering. Saved values are "spaces" or "priority". Default: "spaces".
-    pub agent_panel_sort: AgentPanelSortConfig,
+    /// Compatibility alias for `ui.components.attention.sort`.
+    pub agent_panel_sort: Option<AgentPanelSortConfig>,
     /// Accent color for highlights, borders, and navigation UI.
     /// Accepts hex (#89b4fa), named colors (cyan, blue), or RGB (rgb(137,180,250)).
     pub accent: String,
@@ -1109,10 +1198,12 @@ impl Default for WorktreesConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
+            preset: UiPreset::Workbench,
             top_bar: default_top_bar_config(),
             bottom_bar: default_bottom_bar_config(),
             left_sidebar: default_left_sidebar_config(),
             right_sidebar: default_right_sidebar_config(),
+            components: UiComponentsConfig::default(),
             sidebar_width: 26,
             sidebar_min_width: 18,
             sidebar_max_width: 36,
@@ -1129,7 +1220,7 @@ impl Default for UiConfig {
             pane_gaps: true,
             show_agent_labels_on_pane_borders: false,
             hide_tab_bar_when_single_tab: false,
-            agent_panel_sort: AgentPanelSortConfig::Spaces,
+            agent_panel_sort: None,
             accent: "cyan".into(),
             toast: ToastConfig::default(),
             sound: SoundConfig::default(),
@@ -1138,6 +1229,17 @@ impl Default for UiConfig {
 }
 
 impl UiConfig {
+    pub fn attention_sort(&self) -> AgentPanelSortConfig {
+        self.agent_panel_sort
+            .unwrap_or(self.components.attention.sort)
+    }
+
+    pub fn resolved_attention_component(&self) -> AttentionComponentConfig {
+        let mut attention = self.components.attention.clone();
+        attention.sort = self.attention_sort();
+        attention
+    }
+
     pub fn mouse_scroll_lines(&self) -> usize {
         self.mouse_scroll_lines
             .map(NonZeroUsize::get)
@@ -1307,31 +1409,39 @@ resume_agents_on_restore = false
 
     #[test]
     fn agent_panel_sort_config_parses_alias_and_defaults() {
-        assert_eq!(
-            Config::default().ui.agent_panel_sort,
-            AgentPanelSortConfig::Spaces
-        );
+        let default_ui = Config::default().ui;
+        assert_eq!(default_ui.agent_panel_sort, None);
+        assert_eq!(default_ui.attention_sort(), AgentPanelSortConfig::Priority);
 
         let toml = r#"
 [ui]
 agent_panel_sort = "priority"
 "#;
         let config: Config = toml::from_str(toml).unwrap();
-        assert_eq!(config.ui.agent_panel_sort, AgentPanelSortConfig::Priority);
+        assert_eq!(
+            config.ui.agent_panel_sort,
+            Some(AgentPanelSortConfig::Priority)
+        );
+        assert_eq!(config.ui.attention_sort(), AgentPanelSortConfig::Priority);
 
         let toml = r#"
 [ui]
 agent_panel_sort = "workspaces"
 "#;
         let config: Config = toml::from_str(toml).unwrap();
-        assert_eq!(config.ui.agent_panel_sort, AgentPanelSortConfig::Spaces);
+        assert_eq!(
+            config.ui.agent_panel_sort,
+            Some(AgentPanelSortConfig::Spaces)
+        );
+        assert_eq!(config.ui.attention_sort(), AgentPanelSortConfig::Spaces);
 
         let toml = r#"
 [ui]
 agent_panel_scope = "current"
 "#;
         let config: Config = toml::from_str(toml).unwrap();
-        assert_eq!(config.ui.agent_panel_sort, AgentPanelSortConfig::Spaces);
+        assert_eq!(config.ui.agent_panel_sort, None);
+        assert_eq!(config.ui.attention_sort(), AgentPanelSortConfig::Priority);
     }
 
     #[test]
@@ -1489,8 +1599,9 @@ sidebar_collapsed_mode = "hidden"
     }
 
     #[test]
-    fn ui_section_config_defaults_match_current_layout() {
+    fn ui_section_config_defaults_match_workbench_layout() {
         let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.ui.preset, UiPreset::Workbench);
         assert_eq!(
             config.ui.top_bar,
             UiSectionConfig::new(true, vec![UiComponentId::Tabs])
@@ -1499,19 +1610,96 @@ sidebar_collapsed_mode = "hidden"
             config.ui.bottom_bar,
             UiSectionConfig::new(true, vec![UiComponentId::PaneStatus])
         );
-        assert_eq!(
-            config.ui.left_sidebar,
-            UiSectionConfig::new(true, vec![UiComponentId::Workspaces, UiComponentId::Agents])
-        );
+        assert_eq!(config.ui.left_sidebar, default_left_sidebar_config());
         assert_eq!(
             config.ui.right_sidebar,
             UiSectionConfig::new(false, Vec::new())
         );
+        assert_eq!(
+            config.ui.components.workspaces,
+            WorkspacesComponentConfig::default()
+        );
+        assert_eq!(
+            config.ui.components.attention,
+            AttentionComponentConfig::default()
+        );
     }
 
     #[test]
-    fn ui_section_config_explicit_defaults_parse() {
+    fn explicit_workbench_matches_omitted_preset_and_config_default() {
+        let default = Config::default();
+        let omitted: Config = toml::from_str("").unwrap();
+        let explicit: Config = toml::from_str("[ui]\npreset = \"workbench\"\n").unwrap();
+
+        for config in [&omitted, &explicit] {
+            assert_eq!(config.ui.preset, default.ui.preset);
+            assert_eq!(config.ui.top_bar, default.ui.top_bar);
+            assert_eq!(config.ui.bottom_bar, default.ui.bottom_bar);
+            assert_eq!(config.ui.left_sidebar, default.ui.left_sidebar);
+            assert_eq!(config.ui.right_sidebar, default.ui.right_sidebar);
+            assert_eq!(config.ui.components, default.ui.components);
+        }
+    }
+
+    #[test]
+    fn workbench_user_overrides_deep_merge_tables_and_replace_arrays() {
+        let config: Config = toml::from_str(
+            r#"
+[ui]
+preset = "workbench"
+sidebar_width = 31
+
+[ui.left_sidebar]
+enabled = false
+components = ["attention"]
+primary_max_percent = 40
+
+[ui.components.workspaces]
+title = "projects"
+
+[ui.components.attention]
+density = "detailed"
+sort = "spaces"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.ui.sidebar_width, 31);
+        assert!(!config.ui.left_sidebar.enabled);
+        assert_eq!(
+            config.ui.left_sidebar.components,
+            vec![UiComponentId::Attention]
+        );
+        assert_eq!(config.ui.left_sidebar.sizing, UiSectionSizing::Adaptive);
+        assert_eq!(config.ui.left_sidebar.primary_max_percent, 40);
+        assert_eq!(config.ui.components.workspaces.title, "projects");
+        assert_eq!(
+            config.ui.components.workspaces.density,
+            UiComponentDensity::Compact
+        );
+        assert_eq!(
+            config.ui.components.attention.density,
+            UiComponentDensity::Detailed
+        );
+        assert_eq!(config.ui.attention_sort(), AgentPanelSortConfig::Spaces);
+    }
+
+    #[test]
+    fn unknown_ui_preset_is_rejected() {
+        let error = toml::from_str::<Config>("[ui]\npreset = \"unknown\"\n")
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("unknown variant `unknown`"));
+        assert!(error.contains("expected `workbench`"));
+    }
+
+    #[test]
+    fn ui_section_config_explicit_workbench_defaults_parse() {
         let toml = r#"
+[ui]
+preset = "workbench"
+
 [ui.top_bar]
 enabled = true
 components = ["tabs"]
@@ -1522,11 +1710,22 @@ components = ["pane_status"]
 
 [ui.left_sidebar]
 enabled = true
-components = ["workspaces", "agents"]
+components = ["workspaces", "attention"]
+sizing = "adaptive"
+primary_max_percent = 50
 
 [ui.right_sidebar]
 enabled = false
 components = []
+
+[ui.components.workspaces]
+title = "workspaces"
+density = "compact"
+
+[ui.components.attention]
+title = "attention"
+density = "compact"
+sort = "priority"
 "#;
         let config: Config = toml::from_str(toml).unwrap();
         assert_eq!(
@@ -1537,14 +1736,12 @@ components = []
             config.ui.bottom_bar,
             UiSectionConfig::new(true, vec![UiComponentId::PaneStatus])
         );
-        assert_eq!(
-            config.ui.left_sidebar,
-            UiSectionConfig::new(true, vec![UiComponentId::Workspaces, UiComponentId::Agents])
-        );
+        assert_eq!(config.ui.left_sidebar, default_left_sidebar_config());
         assert_eq!(
             config.ui.right_sidebar,
             UiSectionConfig::new(false, Vec::new())
         );
+        assert_eq!(config.ui.components, UiComponentsConfig::default());
     }
 
     #[test]
@@ -1571,13 +1768,9 @@ enabled = false
             config.ui.bottom_bar,
             UiSectionConfig::new(false, vec![UiComponentId::PaneStatus])
         );
-        assert_eq!(
-            config.ui.left_sidebar,
-            UiSectionConfig::new(
-                false,
-                vec![UiComponentId::Workspaces, UiComponentId::Agents]
-            )
-        );
+        let mut expected_left_sidebar = default_left_sidebar_config();
+        expected_left_sidebar.enabled = false;
+        assert_eq!(config.ui.left_sidebar, expected_left_sidebar);
         assert_eq!(
             config.ui.right_sidebar,
             UiSectionConfig::new(false, Vec::new())
@@ -1614,10 +1807,33 @@ components = ["agents"]
             config.ui.sidebar_collapsed_mode,
             SidebarCollapsedModeConfig::Hidden
         );
+        let mut expected_left_sidebar = default_left_sidebar_config();
+        expected_left_sidebar.enabled = false;
+        expected_left_sidebar.components = vec![UiComponentId::Attention];
+        assert_eq!(config.ui.left_sidebar, expected_left_sidebar);
+        let serialized = toml::to_string(&config.ui.left_sidebar).unwrap();
+        assert!(serialized.contains("components = [\"attention\"]"));
+        assert!(!serialized.contains("agents"));
+    }
+
+    #[test]
+    fn legacy_agents_component_options_table_aliases_attention() {
+        let config: Config = toml::from_str(
+            r#"
+[ui.components.agents]
+title = "queue"
+density = "detailed"
+sort = "spaces"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.ui.components.attention.title, "queue");
         assert_eq!(
-            config.ui.left_sidebar,
-            UiSectionConfig::new(false, vec![UiComponentId::Agents])
+            config.ui.components.attention.density,
+            UiComponentDensity::Detailed
         );
+        assert_eq!(config.ui.attention_sort(), AgentPanelSortConfig::Spaces);
     }
 
     #[test]

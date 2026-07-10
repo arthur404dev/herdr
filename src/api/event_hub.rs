@@ -44,3 +44,29 @@ impl EventHub {
         state.next_sequence
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::schema::{EventData, EventEnvelope, EventKind};
+
+    #[test]
+    fn events_after_preserves_push_order_and_monotonic_sequences() {
+        let hub = EventHub::default();
+        let event = |revision| EventEnvelope {
+            event: EventKind::PaneOutputChanged,
+            data: EventData::PaneOutputChanged {
+                pane_id: "w1:p1".into(),
+                workspace_id: "w1".into(),
+                revision,
+            },
+        };
+
+        hub.push(event(10));
+        hub.push(event(20));
+        hub.push(event(30));
+
+        assert_eq!(hub.current_sequence(), 3);
+        assert_eq!(hub.events_after(1), vec![(2, event(20)), (3, event(30))]);
+    }
+}

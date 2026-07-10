@@ -1978,6 +1978,91 @@ command = ["sh", "-c", "printf '%s' \"$AXIS_PLUGIN_CONTEXT_JSON\" > {}"]
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn attention_event_hooks_receive_target_context_without_logging_body() {
+        let mut app = test_app();
+        app.state.workspaces = vec![
+            crate::workspace::Workspace::test_new("active"),
+            crate::workspace::Workspace::test_new("attention-target"),
+        ];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        let target_pane = app.state.workspaces[1].tabs[0].root_pane;
+        let target_pane_id = app.public_pane_id(1, target_pane).unwrap();
+        let target_workspace_id = app.public_workspace_id(1);
+
+        let root = unique_temp_path("plugin-attention-event");
+        let context_capture = root.join("context.json");
+        let event_capture = root.join("event.json");
+        write_manifest_content(
+            &root,
+            &format!(
+                r#"
+id = "example.attention-event"
+name = "Attention Event"
+version = "0.1.0"
+min_axis_version = "0.6.10"
+platforms = ["linux", "macos"]
+
+[[events]]
+on = "attention.raised"
+command = ["sh", "-c", "printf '%s' \"$AXIS_PLUGIN_CONTEXT_JSON\" > {}; printf '%s' \"$AXIS_PLUGIN_EVENT_JSON\" > {}"]
+"#,
+                context_capture.display(),
+                event_capture.display()
+            ),
+        );
+        link_manifest(&mut app, &root);
+
+        let response = app.handle_api_request(Request {
+            id: "attention-hook".into(),
+            method: Method::AttentionRaise(crate::api::schema::AttentionRaiseParams {
+                source: "plugin.test".into(),
+                key: "review".into(),
+                title: "Review needed".into(),
+                body: Some("body-must-not-enter-command-log".into()),
+                severity: crate::api::schema::AttentionSeverity::Warning,
+                workspace_id: None,
+                tab_id: None,
+                pane_id: Some(target_pane_id.clone()),
+            }),
+        });
+        assert!(response.contains("attention_raised"), "{response}");
+
+        let context: PluginInvocationContext =
+            serde_json::from_str(&read_capture_when_ready(&context_capture, || {
+                app.drain_all_internal_events();
+            }))
+            .unwrap();
+        let event: crate::api::schema::EventEnvelope =
+            serde_json::from_str(&read_capture_when_ready(&event_capture, || {
+                app.drain_all_internal_events();
+            }))
+            .unwrap();
+        assert_eq!(
+            context.workspace_id.as_deref(),
+            Some(target_workspace_id.as_str())
+        );
+        assert_eq!(
+            context.focused_pane_id.as_deref(),
+            Some(target_pane_id.as_str())
+        );
+        let crate::api::schema::EventData::AttentionRaised { item } = event.data else {
+            panic!("expected attention raised plugin event");
+        };
+        assert_eq!(
+            item.body.as_deref(),
+            Some("body-must-not-enter-command-log")
+        );
+        let log_json =
+            serde_json::to_string(app.state.plugin_command_logs.last().unwrap()).unwrap();
+        assert!(!log_json.contains("body-must-not-enter-command-log"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn plugin_command_limit_rejects_and_logs() {
         let mut app = test_app();

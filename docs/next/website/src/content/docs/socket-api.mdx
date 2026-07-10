@@ -42,6 +42,7 @@ The socket API can:
 - list, inspect, split, swap, focus, resize, rename, read, close, and send input to panes
 - list, inspect, read, send to, rename, focus, start, and attach agents through CLI helpers
 - report custom agent state from hooks and plugins
+- raise, update, list, and clear explicit Attention items
 - subscribe to events and wait for output or state changes
 - install and uninstall built-in integrations
 - stop the server and reload config
@@ -98,6 +99,7 @@ Raw socket method names use dot notation:
 | --- | --- |
 | Server | `ping`, `server.stop`, `server.reload_config`, `server.agent_manifests`, `server.reload_agent_manifests` |
 | Notification | `notification.show` |
+| Attention | `attention.raise`, `attention.clear`, `attention.list` |
 | Client | `client.window_title.set`, `client.window_title.clear` |
 | Session | `session.snapshot` |
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.close` |
@@ -305,6 +307,43 @@ The response reports whether anything was shown:
 
 Possible reasons are `shown`, `disabled`, `rate_limited`, `no_foreground_client`, and `busy`. `disabled` means `ui.toast.delivery = "off"`. `busy` means an existing in-app toast was not replaced. Terminal and system delivery are best-effort through the current foreground attached Axis client.
 
+## Explicit Attention
+
+Raise or update an explicit Attention item:
+
+```json
+{"id":"req_attention_raise","method":"attention.raise","params":{"source":"ci","key":"build","title":"Build failed","body":"Inspect the test log","severity":"critical","pane_id":"w1:p1"}}
+```
+
+Items are upserted by `(source, key)`. `severity` is `info`, `warning`, or `critical` and defaults to `warning`. `body` and all targets are optional. A valid pane target resolves its canonical tab and workspace ids; a tab target resolves its workspace id. If multiple target ids are supplied by a raw client, they must refer to the same hierarchy. Targeted rows can focus that workspace, tab, or pane in the Axis UI; untargeted rows have no focus action.
+
+`source` and `key` must each contain 1–64 printable characters. After normalization, `title` must be a single non-empty line of at most 160 characters, and `body` may contain at most 1000 characters. NUL, terminal escape, and other unsupported control characters are rejected. Field failures use `invalid_attention_source`, `invalid_attention_key`, `invalid_attention_title`, or `invalid_attention_body`; contradictory targets use `invalid_attention_target`, missing targets use the existing workspace/tab/pane not-found codes, and a new identity at the 256-item limit uses `attention_capacity_reached`.
+
+The response is `type: "attention_raised"`. `created` distinguishes a new identity from an update, and `item` contains the normalized text, severity, canonical target ids, and creation/update timestamps:
+
+```json
+{"id":"req_attention_raise","result":{"type":"attention_raised","item":{"source":"ci","key":"build","title":"Build failed","body":"Inspect the test log","severity":"critical","workspace_id":"w1","tab_id":"w1:t1","pane_id":"w1:p1","created_at_unix_ms":1780000000000,"updated_at_unix_ms":1780000000000},"created":true}}
+```
+
+List or idempotently clear explicit items:
+
+```json
+{"id":"req_attention_list","method":"attention.list","params":{}}
+{"id":"req_attention_clear","method":"attention.clear","params":{"source":"ci","key":"build"}}
+```
+
+`attention.list` returns `type: "attention_list"` with current `items`, ordered deterministically by severity, most recent update, source, then key. `attention.clear` returns `type: "attention_cleared"`, `cleared`, and the removed `item` when one existed.
+
+The registry is server-owned, in-memory, and bounded to 256 distinct identities. Updating an existing identity still works at capacity. Items remain until explicitly cleared or the server process stops. They are not persisted and have no TTL, automatic expiry, or history.
+
+Subscribe with selector types `attention.raised`, `attention.updated`, and `attention.cleared`:
+
+```json
+{"id":"sub_attention","method":"events.subscribe","params":{"subscriptions":[{"type":"attention.raised"},{"type":"attention.updated"},{"type":"attention.cleared"}]}}
+```
+
+Raised, updated, and cleared events include the affected item. Event envelopes use the corresponding `event`/`data.type` values `attention_raised`, `attention_updated`, and `attention_cleared`. Plugin hooks use the dot-form lifecycle names.
+
 Set or clear the foreground client's outer terminal window title:
 
 ```json
@@ -489,7 +528,9 @@ returns `plugin_pane_focused`; close returns `plugin_pane_closed`.
 ## Socket transport
 
 Axis uses newline-delimited JSON over a local socket. On Unix, that socket is a
-Unix domain socket. On Windows, it is a named pipe.
+Unix domain socket with user-only permissions. On Windows, it is a named pipe.
+The API has no separate per-method token: access is bounded by the local session
+socket, so any process that can connect can exercise the same control surface.
 
 Send one request per line:
 
@@ -650,6 +691,8 @@ Layout event subscriptions include `layout.updated`. The event carries the
 updated `PaneLayoutSnapshot` for one tab. Clients that bootstrap with
 `session.snapshot` should replace the cached layout with the same
 `workspace_id` and `tab_id`.
+Attention event subscriptions include `attention.raised`, `attention.updated`,
+and `attention.cleared`; each carries the affected explicit item.
 
 Worktree event subscriptions include `worktree.created`, `worktree.opened`, and `worktree.removed`. Worktree events describe Git checkout lifecycle. `worktree.created` includes the opened `workspace` and created `worktree`. `worktree.opened` includes the target `workspace`, opened `worktree`, and `already_open`. `worktree.removed` includes the `workspace_id`, removed `worktree`, and `forced`.
 

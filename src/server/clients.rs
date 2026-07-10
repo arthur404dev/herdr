@@ -70,7 +70,7 @@ pub(crate) struct ClientSurfaceState {
     pub(crate) sidebar_width_source: SidebarWidthSource,
     pub(crate) sidebar_width_auto: bool,
     pub(crate) sidebar_collapsed: bool,
-    pub(crate) sidebar_section_split: f32,
+    pub(crate) sidebar_section_split: Option<f32>,
     pub(crate) selection: Option<crate::selection::Selection>,
     pub(crate) selection_autoscroll: Option<crate::app::state::SelectionAutoscroll>,
     pub(crate) context_menu: Option<ContextMenuState>,
@@ -189,7 +189,7 @@ impl ClientSurfaceState {
             sidebar_width_source: SidebarWidthSource::ConfigDefault,
             sidebar_width_auto: true,
             sidebar_collapsed: false,
-            sidebar_section_split: 0.5,
+            sidebar_section_split: None,
             selection: None,
             selection_autoscroll: None,
             context_menu: None,
@@ -601,4 +601,34 @@ pub(crate) fn render_targets(
 
     targets.sort_by_key(|(client_id, _, _, is_foreground, _)| (*is_foreground, *client_id));
     targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_surface_swaps_leave_server_attention_shared() {
+        let mut state = crate::app::state::AppState::test_new();
+        state
+            .attention
+            .raise(
+                crate::attention::AttentionInput {
+                    source: "plugin".into(),
+                    key: "review".into(),
+                    title: "Review".into(),
+                    body: None,
+                    severity: crate::attention::AttentionSeverity::Warning,
+                },
+                crate::attention::AttentionTarget::default(),
+                1,
+            )
+            .unwrap();
+        let mut surface = ClientSurfaceState::empty();
+
+        surface.swap_with_app_state(&mut state);
+        assert_eq!(state.attention.list().len(), 1);
+        surface.swap_with_app_state(&mut state);
+        assert_eq!(state.attention.list().len(), 1);
+    }
 }

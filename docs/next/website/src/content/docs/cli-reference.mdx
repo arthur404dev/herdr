@@ -101,6 +101,26 @@ axis notification show <title> [--body TEXT] [--position top-left|top-right|bott
 
 `notification show` uses the configured `[ui.toast]` delivery. `--position` only affects in-app Axis toasts. `--sound` defaults to `none`; `done` and `request` play the existing finished and needs-attention sounds only when the notification is shown.
 
+## Attention
+
+```bash
+axis attention raise <key> [title] [--source SOURCE] [--body TEXT] [--severity info|warning|critical] [--workspace ID | --tab ID | --pane ID]
+axis attention clear <key> [--source SOURCE]
+axis attention list
+```
+
+Raise a targeted build failure, inspect the current explicit items, then clear it:
+
+```bash
+axis attention raise build "Build failed" --source ci --body "Inspect the test log" --severity critical --pane w1:p1
+axis attention list
+axis attention clear build --source ci
+```
+
+`raise` upserts one item by `(source, key)`. The CLI defaults `source` to `cli` and severity to `warning`. Supply the title as one positional argument, or omit it and pipe exactly one non-empty line on stdin. At most one target option can be used; targets are optional. `clear` is idempotent and must use the same source and key.
+
+The list is server-owned and limited to 256 explicit items. Items last until cleared or the server stops; Axis does not persist them or provide TTL, expiry, or history.
+
 ## Sessions
 
 ```bash

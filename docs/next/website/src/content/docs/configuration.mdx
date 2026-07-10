@@ -299,6 +299,7 @@ Common options:
 
 ```toml
 [ui]
+preset = "workbench"
 sidebar_width = 32
 sidebar_min_width = 18
 sidebar_max_width = 36
@@ -315,13 +316,17 @@ pane_borders = true
 pane_gaps = true
 show_agent_labels_on_pane_borders = false
 hide_tab_bar_when_single_tab = false
-agent_panel_sort = "spaces"
 accent = "cyan"
 ```
 
-The desktop UI is split into sections. The defaults keep the current Axis layout: tabs on top, pane status at the bottom, workspaces and agents in the left sidebar, and no right sidebar.
+`workbench` is the default preset, including when `ui.preset` is omitted. Explicit values override the preset: section and component tables merge field by field, while a `components` array replaces that section's default list.
+
+The resolved Workbench shape is:
 
 ```toml
+[ui]
+preset = "workbench"
+
 [ui.top_bar]
 enabled = true
 components = ["tabs"]
@@ -332,14 +337,31 @@ components = ["pane_status"]
 
 [ui.left_sidebar]
 enabled = true
-components = ["workspaces", "agents"]
+components = ["workspaces", "attention"]
+sizing = "adaptive"
+primary_max_percent = 50
 
 [ui.right_sidebar]
 enabled = false
 components = []
+
+[ui.components.workspaces]
+title = "workspaces"
+density = "compact"
+
+[ui.components.attention]
+title = "attention"
+density = "compact"
+sort = "priority"
 ```
 
-The initial supported customization is enabling or disabling whole sections. The `components` lists are part of the forward-compatible section shape; they are not a full layout system yet. The right sidebar is scaffolded for future use and does not reserve space until it has rendered content.
+Set `enabled = false` to disable a section, or replace its `components` list. With both left-sidebar components enabled, `sizing = "adaptive"` fits Workspaces to its rows up to `primary_max_percent`; Workspaces scrolls after that cap and Attention receives the remaining height. `sizing = "fixed"` uses `primary_max_percent` as the split. A single enabled component uses the full sidebar height.
+
+Dragging the divider between Workspaces and Attention creates a session snapshot override between 10% and 90%. Double-click the divider to clear that override and return to configured automatic sizing.
+
+Component `title` values change the section labels. `density` can be `compact` or `detailed`. Attention combines explicit Attention items with projected agent rows. Its `sort` can be `priority` or `spaces`; `workspaces` is accepted as an alias for `spaces`. The older `ui.agent_panel_sort` remains an alias for `ui.components.attention.sort`, `[ui.components.agents]` remains an alias for the Attention component table, and `"agents"` remains an alias for the `"attention"` component id.
+
+The right sidebar is deferred: it remains zero-width and does not render a file tree, even if configured. Mobile layout behavior is unchanged.
 
 `sidebar_min_width` and `sidebar_max_width` control the expanded sidebar's resize bounds in columns. The defaults are 18 and 36.
 
@@ -347,7 +369,7 @@ The initial supported customization is enabling or disabling whole sections. The
 
 `mobile_width_threshold` controls the terminal width at or below which Axis uses the mobile single-column layout. The default is 64 columns; increase it for foldables, tablets, or wide phone terminals.
 
-The agent panel shows all agents across all spaces. `agent_panel_sort` can be `spaces` or `priority`; `workspaces` is accepted as an alias for `spaces`. `spaces` is the default and keeps agents grouped by space order. `priority` sorts by attention priority: blocked, done, working, idle, then unknown. Within the same status, agents that most recently changed state appear first.
+In Attention, `priority` deterministically interleaves explicit items by severity with agent state rows. `spaces` keeps agent rows grouped by workspace order, followed by explicit items in deterministic severity/update order. Click the sort label to switch modes; Axis writes the compatibility `agent_panel_sort` value when saving that choice.
 
 `confirm_close` controls whether closing a workspace asks for confirmation. `prompt_new_tab_name` controls whether new tabs ask for a label first.
 

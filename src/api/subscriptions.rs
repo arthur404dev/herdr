@@ -200,6 +200,18 @@ impl ActiveSubscription {
                 event_kind: crate::api::schema::EventKind::LayoutUpdated,
                 last_sequence: 0,
             })),
+            Subscription::AttentionRaised {} => Ok(Self::Event(ActiveEventSubscription {
+                event_kind: crate::api::schema::EventKind::AttentionRaised,
+                last_sequence: 0,
+            })),
+            Subscription::AttentionUpdated {} => Ok(Self::Event(ActiveEventSubscription {
+                event_kind: crate::api::schema::EventKind::AttentionUpdated,
+                last_sequence: 0,
+            })),
+            Subscription::AttentionCleared {} => Ok(Self::Event(ActiveEventSubscription {
+                event_kind: crate::api::schema::EventKind::AttentionCleared,
+                last_sequence: 0,
+            })),
             Subscription::PaneOutputMatched {
                 pane_id,
                 source,
@@ -649,6 +661,41 @@ mod tests {
             scroll,
             revision: 0,
         }
+    }
+
+    #[test]
+    fn explicit_attention_subscription_replays_matching_event() {
+        let event_hub = EventHub::default();
+        let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut subscription = ActiveSubscription::new(
+            Subscription::AttentionRaised {},
+            "attention-subscription",
+            0,
+            &api_tx,
+            &event_hub,
+        )
+        .unwrap();
+        let item = crate::api::schema::AttentionItem {
+            source: "plugin".into(),
+            key: "review".into(),
+            title: "Review needed".into(),
+            body: None,
+            severity: crate::api::schema::AttentionSeverity::Warning,
+            workspace_id: None,
+            tab_id: None,
+            pane_id: None,
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 1,
+        };
+        event_hub.push(EventEnvelope {
+            event: EventKind::AttentionRaised,
+            data: EventData::AttentionRaised { item: item.clone() },
+        });
+
+        let event = subscription.poll(&api_tx, &event_hub).unwrap();
+        assert_eq!(event["event"], "attention_raised");
+        assert_eq!(event["data"]["item"], serde_json::to_value(item).unwrap());
+        assert!(subscription.poll(&api_tx, &event_hub).is_none());
     }
 
     #[test]

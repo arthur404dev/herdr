@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 mod agents;
+mod attention;
 mod env;
 mod integrations;
 mod layouts;
@@ -884,6 +885,13 @@ impl App {
             Method::NotificationShow(params) => {
                 return self.handle_notification_show(request.id, params);
             }
+            Method::AttentionRaise(params) => {
+                return self.handle_attention_raise(request.id, params);
+            }
+            Method::AttentionClear(params) => {
+                return self.handle_attention_clear(request.id, params);
+            }
+            Method::AttentionList(_) => return self.handle_attention_list(request.id),
             Method::ClientWindowTitleSet(_) | Method::ClientWindowTitleClear(_) => {
                 return responses::encode_success(
                     request.id,

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::agents::AgentInfo;
+use super::attention::AttentionItem;
 use super::common::{ClientWindowTitleReason, NotificationShowReason};
 use super::events::EventEnvelope;
 use super::integrations::{
@@ -168,6 +169,18 @@ pub enum ResponseResult {
     NotificationShow {
         shown: bool,
         reason: NotificationShowReason,
+    },
+    AttentionRaised {
+        item: AttentionItem,
+        created: bool,
+    },
+    AttentionCleared {
+        cleared: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<AttentionItem>,
+    },
+    AttentionList {
+        items: Vec<AttentionItem>,
     },
     ClientWindowTitle {
         changed: bool,

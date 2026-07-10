@@ -1,5 +1,6 @@
 use crate::config::{
-    Keybinds, NewTerminalCwdConfig, SoundConfig, ToastConfig, ToastDelivery, UiSectionConfig,
+    AttentionComponentConfig, Keybinds, NewTerminalCwdConfig, SoundConfig, ToastConfig,
+    ToastDelivery, UiSectionConfig, WorkspacesComponentConfig,
 };
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Direction, Rect};
@@ -734,6 +735,9 @@ pub struct ViewState {
     pub layout: ViewLayout,
     pub sidebar_rect: Rect,
     pub right_sidebar_rect: Rect,
+    pub workspace_list_rect: Rect,
+    pub attention_rect: Rect,
+    pub sidebar_section_divider_rect: Rect,
     pub workspace_card_areas: Vec<WorkspaceCardArea>,
     pub tab_bar_rect: Rect,
     pub tab_hit_areas: Vec<Rect>,
@@ -754,6 +758,9 @@ impl Default for ViewState {
             layout: ViewLayout::Desktop,
             sidebar_rect: Rect::default(),
             right_sidebar_rect: Rect::default(),
+            workspace_list_rect: Rect::default(),
+            attention_rect: Rect::default(),
+            sidebar_section_divider_rect: Rect::default(),
             workspace_card_areas: Vec::new(),
             tab_bar_rect: Rect::default(),
             tab_hit_areas: Vec::new(),
@@ -1343,6 +1350,8 @@ pub struct AppState {
     pub direct_attach_resize_locks: std::collections::HashSet<crate::terminal::TerminalId>,
     pub(crate) pane_id_aliases: std::collections::HashMap<u32, PaneId>,
     pub(crate) public_pane_id_aliases: std::collections::HashMap<String, PaneId>,
+    /// Explicit runtime attention raised through the public API; never persisted.
+    pub(crate) attention: crate::attention::AttentionRegistry,
     pub workspaces: Vec<Workspace>,
     pub active: Option<usize>,
     pub(crate) previous_pane_focus: Option<PaneFocusTarget>,
@@ -1427,8 +1436,10 @@ pub struct AppState {
     pub bottom_bar: UiSectionConfig,
     pub left_sidebar: UiSectionConfig,
     pub right_sidebar: UiSectionConfig,
-    /// Ratio of sidebar height allocated to the workspaces section.
-    pub sidebar_section_split: f32,
+    pub workspaces_component: WorkspacesComponentConfig,
+    pub attention_component: AttentionComponentConfig,
+    /// Manual ratio of sidebar height allocated to Workspaces; `None` uses configured sizing.
+    pub sidebar_section_split: Option<f32>,
     pub agent_panel_sort: AgentPanelSort,
     pub next_agent_state_change_seq: u64,
     /// Capture mouse input for Axis's own mouse UI. When false, Axis only
@@ -1705,6 +1716,7 @@ impl AppState {
             direct_attach_resize_locks: std::collections::HashSet::new(),
             pane_id_aliases: std::collections::HashMap::new(),
             public_pane_id_aliases: std::collections::HashMap::new(),
+            attention: crate::attention::AttentionRegistry::default(),
             workspaces: Vec::new(),
             active: None,
             previous_pane_focus: None,
@@ -1777,8 +1789,10 @@ impl AppState {
             bottom_bar: crate::config::Config::default().ui.bottom_bar,
             left_sidebar: crate::config::Config::default().ui.left_sidebar,
             right_sidebar: crate::config::Config::default().ui.right_sidebar,
-            sidebar_section_split: 0.5,
-            agent_panel_sort: AgentPanelSort::Spaces,
+            workspaces_component: crate::config::WorkspacesComponentConfig::default(),
+            attention_component: crate::config::AttentionComponentConfig::default(),
+            sidebar_section_split: None,
+            agent_panel_sort: AgentPanelSort::Priority,
             next_agent_state_change_seq: 0,
             mouse_capture: true,
             right_click_passthrough_modifiers: None,

@@ -257,7 +257,7 @@ pub fn capture(
     active: Option<usize>,
     selected: usize,
     sidebar_width: u16,
-    sidebar_section_split: f32,
+    sidebar_section_split: Option<f32>,
     collapsed_space_keys: std::collections::HashSet<String>,
 ) -> SessionSnapshot {
     SessionSnapshot {
@@ -269,7 +269,7 @@ pub fn capture(
         active,
         selected,
         sidebar_width: Some(sidebar_width),
-        sidebar_section_split: Some(sidebar_section_split),
+        sidebar_section_split,
         collapsed_space_keys,
     }
 }
@@ -826,10 +826,19 @@ mod tests {
     }
 
     #[test]
+    fn capture_contract_preserves_automatic_sidebar_sizing() {
+        let state = state_with_workspaces(&["one"]);
+
+        let snapshot = capture_from_state(&state);
+
+        assert_eq!(snapshot.sidebar_section_split, None);
+    }
+
+    #[test]
     fn capture_contract_tracks_sidebar_state() {
         let mut state = state_with_workspaces(&["one"]);
         state.sidebar_width = 31;
-        state.sidebar_section_split = 0.4;
+        state.sidebar_section_split = Some(0.4);
         state.collapsed_space_keys.insert("repo-key".into());
 
         let snapshot = capture_from_state(&state);

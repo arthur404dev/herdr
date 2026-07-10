@@ -1042,10 +1042,11 @@ impl AppState {
 
         self.workspace_scroll = crate::ui::normalized_workspace_scroll(
             self,
-            self.view.sidebar_rect,
+            self.view.workspace_list_rect,
             self.workspace_scroll,
         );
-        let mut cards = crate::ui::compute_workspace_card_areas(self, self.view.sidebar_rect);
+        let mut cards =
+            crate::ui::compute_workspace_card_areas(self, self.view.workspace_list_rect);
         if cards.iter().any(|card| card.ws_idx == idx) {
             return;
         }
@@ -1063,13 +1064,13 @@ impl AppState {
             }
             self.workspace_scroll = crate::ui::normalized_workspace_scroll(
                 self,
-                self.view.sidebar_rect,
+                self.view.workspace_list_rect,
                 self.workspace_scroll,
             );
             if self.workspace_scroll == previous_scroll {
                 break;
             }
-            cards = crate::ui::compute_workspace_card_areas(self, self.view.sidebar_rect);
+            cards = crate::ui::compute_workspace_card_areas(self, self.view.workspace_list_rect);
             if cards.is_empty() {
                 break;
             }
@@ -1337,10 +1338,22 @@ impl AppState {
             return;
         }
 
-        let (_, detail_area) = crate::ui::expanded_sidebar_sections(
-            self.view.sidebar_rect,
-            self.sidebar_section_split,
-        );
+        let idx = crate::ui::agent_panel_entries(self)
+            .get(idx)
+            .and_then(|agent| {
+                crate::ui::attention_panel_entries(self)
+                    .iter()
+                    .position(|entry| {
+                        matches!(
+                            entry,
+                            crate::ui::AttentionPanelEntry::Agent(candidate)
+                                if candidate.ws_idx == agent.ws_idx
+                                    && candidate.pane_id == agent.pane_id
+                        )
+                    })
+            })
+            .unwrap_or(idx);
+        let detail_area = self.view.attention_rect;
         let metrics = crate::ui::agent_panel_scroll_metrics(self, detail_area);
         let visible = metrics.viewport_rows;
         if visible == 0 {

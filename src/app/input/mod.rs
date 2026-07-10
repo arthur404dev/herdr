@@ -249,6 +249,25 @@ impl App {
             }
         }
 
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && self
+                .state
+                .on_sidebar_section_divider(mouse.column, mouse.row)
+        {
+            let now = std::time::Instant::now();
+            let is_double_click = self
+                .last_sidebar_section_divider_click
+                .is_some_and(|last| now.duration_since(last) <= super::SIDEBAR_DOUBLE_CLICK_WINDOW);
+            self.last_sidebar_section_divider_click = Some(now);
+
+            if is_double_click {
+                self.state.sidebar_section_split = None;
+                self.state.mark_session_dirty();
+                self.state.drag = None;
+                return;
+            }
+        }
+
         if self.handle_modified_url_click(mouse) {
             return;
         }
@@ -306,6 +325,27 @@ impl App {
                     MouseAction::FocusTab { tab_idx } => self.focus_tab_idx_via_api(tab_idx),
                     MouseAction::FocusPane { ws_idx, pane_id } => {
                         self.focus_pane_internal_via_api(ws_idx, pane_id)
+                    }
+                    MouseAction::FocusAttentionTarget {
+                        workspace_id,
+                        tab_id,
+                        pane_id,
+                    } => {
+                        if let Some((ws_idx, pane_id)) =
+                            pane_id.as_deref().and_then(|id| self.parse_pane_id(id))
+                        {
+                            self.focus_pane_internal_via_api(ws_idx, pane_id);
+                        } else if let Some((ws_idx, tab_idx)) =
+                            tab_id.as_deref().and_then(|id| self.parse_tab_id(id))
+                        {
+                            self.focus_workspace_idx_via_api(ws_idx);
+                            self.focus_tab_idx_via_api(tab_idx);
+                        } else if let Some(ws_idx) = workspace_id
+                            .as_deref()
+                            .and_then(|id| self.parse_workspace_id(id))
+                        {
+                            self.focus_workspace_idx_via_api(ws_idx);
+                        }
                     }
                     MouseAction::FocusToastTarget => self.focus_toast_target_via_api(),
                     MouseAction::MoveWorkspace {
@@ -604,8 +644,7 @@ fn app_for_mouse_test() -> App {
     app.state.mode = Mode::Terminal;
     app.state.update_available = None;
     app.state.latest_release_notes_available = false;
-    app.state.view.sidebar_rect = ratatui::layout::Rect::new(0, 0, 26, 20);
-    app.state.view.terminal_area = ratatui::layout::Rect::new(26, 0, 80, 20);
+    crate::ui::compute_view(&mut app.state, ratatui::layout::Rect::new(0, 0, 106, 20));
     app
 }
 

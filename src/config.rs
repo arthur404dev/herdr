@@ -18,10 +18,11 @@ pub use self::{
         IndexedKeybind, Keybinds, LiveKeybindConfig,
     },
     model::{
-        validated_sidebar_bounds, AgentPanelSortConfig, Config, ConfigReloadReport,
-        ConfigReloadStatus, HostCursorModeConfig, NewTerminalCwdConfig, ShellModeConfig,
-        SidebarCollapsedModeConfig, ToastAxisPosition, ToastClipboardPosition, ToastConfig,
-        ToastDelivery, UpdateChannelConfig, MAX_TOAST_DELAY_SECONDS,
+        validated_sidebar_bounds, AgentPanelSortConfig, AttentionComponentConfig, Config,
+        ConfigReloadReport, ConfigReloadStatus, HostCursorModeConfig, NewTerminalCwdConfig,
+        ShellModeConfig, SidebarCollapsedModeConfig, ToastAxisPosition, ToastClipboardPosition,
+        ToastConfig, ToastDelivery, UpdateChannelConfig, WorkspacesComponentConfig,
+        MAX_TOAST_DELAY_SECONDS,
     },
     sound::SoundConfig,
     theme::{parse_color, CustomThemeColors, ThemeConfig},
@@ -29,7 +30,10 @@ pub use self::{
 
 // Section config lands before the render refactor imports these typed IDs.
 #[allow(unused_imports)]
-pub use self::model::{UiComponentId, UiSectionConfig};
+pub use self::model::{
+    UiComponentDensity, UiComponentId, UiComponentsConfig, UiPreset, UiSectionConfig,
+    UiSectionSizing,
+};
 
 pub(crate) use self::io::upsert_top_level_bool;
 pub(crate) use self::keybinds::parse_key_combo;

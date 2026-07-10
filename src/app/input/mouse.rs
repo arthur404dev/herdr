@@ -37,6 +37,11 @@ pub(super) enum MouseAction {
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
     },
+    FocusAttentionTarget {
+        workspace_id: Option<String>,
+        tab_id: Option<String>,
+        pane_id: Option<String>,
+    },
     FocusToastTarget,
     MoveWorkspace {
         source_ws_idx: usize,
@@ -63,6 +68,23 @@ enum MobileMouseResult {
     Ignored,
     Consumed,
     Action(MouseAction),
+}
+
+fn mouse_action_for_attention_target(target: crate::ui::AttentionPanelTarget) -> MouseAction {
+    match target {
+        crate::ui::AttentionPanelTarget::Agent {
+            ws_idx, pane_id, ..
+        } => MouseAction::FocusPane { ws_idx, pane_id },
+        crate::ui::AttentionPanelTarget::Explicit {
+            workspace_id,
+            tab_id,
+            pane_id,
+        } => MouseAction::FocusAttentionTarget {
+            workspace_id,
+            tab_id,
+            pane_id,
+        },
+    }
 }
 
 impl AppState {
@@ -520,11 +542,9 @@ impl AppState {
                             return Some(MouseAction::FocusWorkspace { ws_idx: idx });
                         }
 
-                        if let Some((ws_idx, _tab_idx, pane_id)) =
-                            self.collapsed_agent_detail_target_at(mouse.row)
-                        {
+                        if let Some(target) = self.collapsed_attention_target_at(mouse.row) {
                             self.mode = Mode::Terminal;
-                            return Some(MouseAction::FocusPane { ws_idx, pane_id });
+                            return Some(mouse_action_for_attention_target(target));
                         }
                         return None;
                     }
@@ -556,7 +576,7 @@ impl AppState {
                     }
 
                     let cards = if self.view.workspace_card_areas.is_empty() {
-                        crate::ui::compute_workspace_card_areas(self, self.view.sidebar_rect)
+                        crate::ui::compute_workspace_card_areas(self, self.view.workspace_list_rect)
                     } else {
                         self.view.workspace_card_areas.clone()
                     };
@@ -613,11 +633,9 @@ impl AppState {
                         return None;
                     }
 
-                    if let Some((ws_idx, _tab_idx, pane_id)) =
-                        self.agent_detail_target_at(mouse.row)
-                    {
+                    if let Some(target) = self.attention_detail_target_at(mouse.row) {
                         self.mode = Mode::Terminal;
-                        return Some(MouseAction::FocusPane { ws_idx, pane_id });
+                        return Some(mouse_action_for_attention_target(target));
                     }
                 } else if let Some(info) = self.pane_at(mouse.column, mouse.row).cloned() {
                     if self.mode != Mode::Terminal {

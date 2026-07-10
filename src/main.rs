@@ -57,6 +57,7 @@ fn set_host_color_scheme_reports(enabled: bool) -> io::Result<()> {
 mod agent_resume;
 mod api;
 mod app;
+mod attention;
 mod build_info;
 #[cfg(not(windows))]
 mod checksum;
@@ -237,6 +238,8 @@ const DEFAULT_CONFIG: &str = r##"# axis configuration
 # directory = "~/.axis/worktrees"
 
 [ui]
+preset = "workbench"
+
 # Sidebar width (auto-scaled based on workspace names, this sets the default)
 # sidebar_width = 26
 
@@ -295,30 +298,41 @@ const DEFAULT_CONFIG: &str = r##"# axis configuration
 # New tabs can still be created with the configured keybinding.
 # hide_tab_bar_when_single_tab = false
 
-# Agent panel ordering: "spaces" (grouped by space) or "priority" (attention queue).
+# Legacy alias for ui.components.attention.sort.
 # "workspaces" is accepted as an alias for "spaces".
-# agent_panel_sort = "spaces"
+# agent_panel_sort = "priority"
 
 # Accent color for highlights, borders, and navigation UI.
 # Accepts: hex (#89b4fa), named colors (cyan, blue, magenta), or rgb(r,g,b)
 # accent = "cyan"
 
 [ui.top_bar]
-# enabled = true
-# components = ["tabs"]
+enabled = true
+components = ["tabs"]
 
 [ui.bottom_bar]
-# enabled = true
-# components = ["pane_status"]
+enabled = true
+components = ["pane_status"]
 
 [ui.left_sidebar]
-# enabled = true
-# components = ["workspaces", "agents"]
+enabled = true
+components = ["workspaces", "attention"]
+sizing = "adaptive"
+primary_max_percent = 50
 
 [ui.right_sidebar]
 # Right sidebar rendering is scaffolded but has no content yet.
-# enabled = false
-# components = []
+enabled = false
+components = []
+
+[ui.components.workspaces]
+title = "workspaces"
+density = "compact"
+
+[ui.components.attention]
+title = "attention"
+density = "compact"
+sort = "priority"
 
 # Background notification popup delivery
 [ui.toast]
@@ -527,6 +541,7 @@ fn main() -> io::Result<()> {
         println!("       axis worktree <subcommand> ...");
         println!("       axis tab <subcommand> ...");
         println!("       axis notification <subcommand> ...");
+        println!("       axis attention <subcommand> ...");
         println!("       axis agent <subcommand> ...");
         println!("       axis pane <subcommand> ...");
         println!("       axis wait <subcommand> ...");
@@ -578,6 +593,10 @@ fn main() -> io::Result<()> {
             (
                 "axis notification <subcommand>",
                 "Notification helpers over the socket API",
+            ),
+            (
+                "axis attention <subcommand>",
+                "Manage explicit runtime attention items",
             ),
             (
                 "axis agent <subcommand>",
@@ -824,6 +843,25 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_config_prints_full_resolved_workbench_shape() {
+        let parsed: config::Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+
+        assert!(DEFAULT_CONFIG.contains("preset = \"workbench\""));
+        assert!(DEFAULT_CONFIG.contains("components = [\"workspaces\", \"attention\"]"));
+        assert!(DEFAULT_CONFIG.contains("sizing = \"adaptive\""));
+        assert!(DEFAULT_CONFIG.contains("primary_max_percent = 50"));
+        assert!(DEFAULT_CONFIG.contains("[ui.components.workspaces]"));
+        assert!(DEFAULT_CONFIG.contains("[ui.components.attention]"));
+        let default = config::Config::default();
+        assert_eq!(parsed.ui.preset, config::UiPreset::Workbench);
+        assert_eq!(parsed.ui.top_bar, default.ui.top_bar);
+        assert_eq!(parsed.ui.bottom_bar, default.ui.bottom_bar);
+        assert_eq!(parsed.ui.left_sidebar, default.ui.left_sidebar);
+        assert_eq!(parsed.ui.right_sidebar, default.ui.right_sidebar);
+        assert_eq!(parsed.ui.components, default.ui.components);
+    }
 
     #[test]
     fn nested_axis_blocks_when_env_is_set() {
