@@ -2647,7 +2647,7 @@ density = "detailed"
         assert_eq!(app.state.workspaces_component.title, "projects");
         assert_eq!(
             app.state.workspaces_component.density,
-            crate::config::UiComponentDensity::Compact
+            crate::config::UiComponentDensity::Detailed
         );
         assert_eq!(
             app.state.attention_component.density,

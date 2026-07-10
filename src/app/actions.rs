@@ -1359,16 +1359,33 @@ impl AppState {
         if visible == 0 {
             return;
         }
+        let body = crate::ui::agent_panel_body_rect(
+            detail_area,
+            crate::ui::should_show_scrollbar(metrics),
+        );
+        let entries = crate::ui::attention_panel_entries(self);
+        let Some(entry) = entries.get(idx) else {
+            return;
+        };
+        let entry_start = entries[..idx]
+            .iter()
+            .map(|entry| {
+                usize::from(crate::ui::attention_panel_entry_height(
+                    self, entry, body.width,
+                ))
+            })
+            .sum::<usize>();
+        let entry_end = entry_start.saturating_add(usize::from(
+            crate::ui::attention_panel_entry_height(self, entry, body.width),
+        ));
 
-        if idx < self.agent_panel_scroll {
-            self.agent_panel_scroll = idx;
-        } else if idx >= self.agent_panel_scroll.saturating_add(visible) {
-            self.agent_panel_scroll = idx.saturating_add(1).saturating_sub(visible);
+        if entry_start < self.agent_panel_scroll {
+            self.agent_panel_scroll = entry_start;
+        } else if entry_end > self.agent_panel_scroll.saturating_add(visible) {
+            self.agent_panel_scroll = entry_end.saturating_sub(visible);
         }
 
-        let max_scroll =
-            crate::ui::agent_panel_scroll_metrics(self, detail_area).max_offset_from_bottom;
-        self.agent_panel_scroll = self.agent_panel_scroll.min(max_scroll);
+        self.agent_panel_scroll = self.agent_panel_scroll.min(metrics.max_offset_from_bottom);
     }
 
     pub(crate) fn terminal_ids_for_workspace(

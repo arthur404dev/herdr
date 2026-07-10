@@ -327,10 +327,12 @@ components = []
 
 [ui.components.workspaces]
 title = "workspaces"
-density = "compact"
+# detailed shows the git branch below each workspace; compact uses one row.
+density = "detailed"
 
 [ui.components.attention]
 title = "attention"
+# detailed shows source and wrapped message on separate lines; compact uses source | message.
 density = "compact"
 sort = "priority"
 

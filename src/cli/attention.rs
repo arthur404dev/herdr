@@ -4,7 +4,7 @@ use crate::api::schema::{
     AttentionClearParams, AttentionRaiseParams, AttentionSeverity, EmptyParams, Method, Request,
 };
 
-const RAISE_USAGE: &str = "usage: axis attention raise <key> [title] [--source SOURCE] [--body TEXT] [--severity info|warning|critical] [--workspace ID | --tab ID | --pane ID]";
+const RAISE_USAGE: &str = "usage: axis attention raise <key> [title] [--source SOURCE] [--body TEXT] [--severity info|warning|critical] [--global | --workspace ID | --tab ID | --pane ID]";
 const CLEAR_USAGE: &str = "usage: axis attention clear <key> [--source SOURCE]";
 const LIST_USAGE: &str = "usage: axis attention list";
 
@@ -35,6 +35,10 @@ fn attention_raise(args: &[String]) -> io::Result<i32> {
             Ok(title) => title,
             Err(error) => return Ok(print_attention_arg_error(error, RAISE_USAGE)),
         };
+    let env_pane_id = std::env::var(crate::integration::AXIS_PANE_ID_ENV_VAR)
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    apply_implicit_pane_target(&mut parsed, env_pane_id.as_deref());
     super::print_response(&super::send_request(&attention_raise_request(
         parsed, title,
     ))?)
@@ -63,6 +67,7 @@ struct AttentionRaiseArgs {
     title: Option<String>,
     body: Option<String>,
     severity: AttentionSeverity,
+    global: bool,
     workspace_id: Option<String>,
     tab_id: Option<String>,
     pane_id: Option<String>,
@@ -84,6 +89,7 @@ fn parse_attention_raise_args(args: &[String]) -> Result<AttentionRaiseArgs, Att
         title: None,
         body: None,
         severity: AttentionSeverity::default(),
+        global: false,
         workspace_id: None,
         tab_id: None,
         pane_id: None,
@@ -126,13 +132,27 @@ fn parse_attention_raise_args(args: &[String]) -> Result<AttentionRaiseArgs, Att
                 let value = option_value(args, &mut index, option)?;
                 parsed.severity = parse_attention_severity(&value)?;
             }
-            "--workspace" | "--tab" | "--pane" => {
-                if parsed.workspace_id.is_some()
+            "--global" => {
+                if parsed.global
+                    || parsed.workspace_id.is_some()
                     || parsed.tab_id.is_some()
                     || parsed.pane_id.is_some()
                 {
                     return Err(AttentionArgError::Message(
-                        "only one of --workspace, --tab, or --pane may be used".into(),
+                        "only one of --global, --workspace, --tab, or --pane may be used".into(),
+                    ));
+                }
+                parsed.global = true;
+                index += 1;
+            }
+            "--workspace" | "--tab" | "--pane" => {
+                if parsed.global
+                    || parsed.workspace_id.is_some()
+                    || parsed.tab_id.is_some()
+                    || parsed.pane_id.is_some()
+                {
+                    return Err(AttentionArgError::Message(
+                        "only one of --global, --workspace, --tab, or --pane may be used".into(),
                     ));
                 }
                 let value = option_value(args, &mut index, option)?;
@@ -156,6 +176,16 @@ fn parse_attention_raise_args(args: &[String]) -> Result<AttentionRaiseArgs, Att
     Ok(parsed)
 }
 
+fn apply_implicit_pane_target(parsed: &mut AttentionRaiseArgs, env_pane_id: Option<&str>) {
+    if !parsed.global
+        && parsed.workspace_id.is_none()
+        && parsed.tab_id.is_none()
+        && parsed.pane_id.is_none()
+    {
+        parsed.pane_id = env_pane_id.map(super::normalize_pane_id);
+    }
+}
+
 fn option_value(
     args: &[String],
     index: &mut usize,
@@ -168,7 +198,7 @@ fn option_value(
     };
     if matches!(
         value.as_str(),
-        "--source" | "--body" | "--severity" | "--workspace" | "--tab" | "--pane"
+        "--source" | "--body" | "--severity" | "--global" | "--workspace" | "--tab" | "--pane"
     ) {
         return Err(AttentionArgError::Message(format!(
             "missing value for {option}"
@@ -353,6 +383,39 @@ mod tests {
     }
 
     #[test]
+    fn attention_raise_defaults_to_calling_pane_unless_global_or_explicit() {
+        let mut implicit = parse_attention_raise_args(&args(&["tests", "title"])).unwrap();
+        apply_implicit_pane_target(&mut implicit, Some("workspace:p2"));
+        let Method::AttentionRaise(implicit_params) =
+            attention_raise_request(implicit, "title".into()).method
+        else {
+            panic!("expected attention.raise");
+        };
+        assert_eq!(implicit_params.pane_id.as_deref(), Some("workspace:p2"));
+
+        let mut global =
+            parse_attention_raise_args(&args(&["tests", "title", "--global"])).unwrap();
+        apply_implicit_pane_target(&mut global, Some("workspace:p2"));
+        let Method::AttentionRaise(global_params) =
+            attention_raise_request(global, "title".into()).method
+        else {
+            panic!("expected attention.raise");
+        };
+        assert_eq!(global_params.pane_id, None);
+
+        let mut explicit =
+            parse_attention_raise_args(&args(&["tests", "title", "--workspace", "other"])).unwrap();
+        apply_implicit_pane_target(&mut explicit, Some("workspace:p2"));
+        let Method::AttentionRaise(explicit_params) =
+            attention_raise_request(explicit, "title".into()).method
+        else {
+            panic!("expected attention.raise");
+        };
+        assert_eq!(explicit_params.workspace_id.as_deref(), Some("other"));
+        assert_eq!(explicit_params.pane_id, None);
+    }
+
+    #[test]
     fn attention_raise_defaults_source_and_reads_single_line_stdin_title() {
         let parsed =
             parse_attention_raise_args(&args(&["tests", "--workspace", "workspace"])).unwrap();
@@ -409,7 +472,13 @@ mod tests {
             (
                 vec!["tests", "--workspace", "w1", "--tab", "w1:t1"],
                 AttentionArgError::Message(
-                    "only one of --workspace, --tab, or --pane may be used".into(),
+                    "only one of --global, --workspace, --tab, or --pane may be used".into(),
+                ),
+            ),
+            (
+                vec!["tests", "--global", "--pane", "w1:p1"],
+                AttentionArgError::Message(
+                    "only one of --global, --workspace, --tab, or --pane may be used".into(),
                 ),
             ),
             (

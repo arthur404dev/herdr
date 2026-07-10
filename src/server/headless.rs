@@ -5125,6 +5125,44 @@ mod tests {
     }
 
     #[test]
+    fn resizing_one_client_does_not_resize_another_owned_workspace() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _runtime_guard = rt.enter();
+        let mut server = workspace_test_server(&["w1", "w2"]);
+        let w2_pane = server.app.state.workspaces[1].tabs[0].root_pane;
+        server.app.state.workspaces[1].tabs[0].runtimes.insert(
+            w2_pane,
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b""),
+        );
+        let _client1 = connect_test_app_client(&mut server, 1, 80, 24);
+        let _client2 = connect_test_app_client(&mut server, 2, 100, 40);
+        let _ = server.with_app_client_surface(2, |server| server.app.state.switch_workspace(1));
+        server.resize_app_client_workspace_to_client(2, false);
+        let owner_size = server
+            .app
+            .state
+            .runtime_for_pane(&server.app.terminal_runtimes, w2_pane)
+            .expect("workspace 2 runtime")
+            .current_size();
+
+        server.resize_app_client_workspace_to_client(1, false);
+
+        assert_eq!(
+            server
+                .app
+                .state
+                .runtime_for_pane(&server.app.terminal_runtimes, w2_pane)
+                .expect("workspace 2 runtime")
+                .current_size(),
+            owner_size,
+            "resizing workspace 1 must not resize workspace 2 away from its owner's geometry"
+        );
+    }
+
+    #[test]
     fn workspace_geometry_owner_disconnect_transfers_and_redraws() {
         let mut server = workspace_test_server(&["shared"]);
         let workspace_id = server.app.state.workspaces[0].id.clone();

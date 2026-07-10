@@ -932,7 +932,7 @@ impl Default for WorkspacesComponentConfig {
     fn default() -> Self {
         Self {
             title: "workspaces".into(),
-            density: UiComponentDensity::Compact,
+            density: UiComponentDensity::Detailed,
         }
     }
 }
@@ -1642,6 +1642,20 @@ sidebar_collapsed_mode = "hidden"
     }
 
     #[test]
+    fn workbench_defaults_to_detailed_workspaces_and_compact_attention() {
+        let config = Config::default();
+
+        assert_eq!(
+            config.ui.components.workspaces.density,
+            UiComponentDensity::Detailed
+        );
+        assert_eq!(
+            config.ui.components.attention.density,
+            UiComponentDensity::Compact
+        );
+    }
+
+    #[test]
     fn workbench_user_overrides_deep_merge_tables_and_replace_arrays() {
         let config: Config = toml::from_str(
             r#"
@@ -1675,7 +1689,7 @@ sort = "spaces"
         assert_eq!(config.ui.components.workspaces.title, "projects");
         assert_eq!(
             config.ui.components.workspaces.density,
-            UiComponentDensity::Compact
+            UiComponentDensity::Detailed
         );
         assert_eq!(
             config.ui.components.attention.density,
@@ -1720,7 +1734,7 @@ components = []
 
 [ui.components.workspaces]
 title = "workspaces"
-density = "compact"
+density = "detailed"
 
 [ui.components.attention]
 title = "attention"

@@ -451,36 +451,27 @@ impl AppState {
             return None;
         }
 
-        let compact = matches!(
-            self.attention_component.density,
-            crate::config::UiComponentDensity::Compact
-        );
         let mut row_y = body.y;
-        for detail in crate::ui::attention_panel_entries(self)
-            .iter()
-            .skip(self.agent_panel_scroll)
-        {
-            if compact {
-                if row_y >= body.y + body.height {
-                    break;
-                }
-                if row == row_y {
-                    return Some(attention_target(detail));
-                }
-                row_y = row_y.saturating_add(1);
+        let body_bottom = body.y + body.height;
+        let mut skipped_rows = self.agent_panel_scroll;
+        for detail in &crate::ui::attention_panel_entries(self) {
+            let height = crate::ui::attention_panel_entry_height(self, detail, body.width);
+            if skipped_rows >= usize::from(height) {
+                skipped_rows -= usize::from(height);
                 continue;
             }
-
-            if row_y.saturating_add(1) >= body.y + body.height {
+            if row_y >= body_bottom {
                 break;
             }
-            if row == row_y || row == row_y + 1 {
+            let entry_offset = u16::try_from(skipped_rows).unwrap_or(u16::MAX);
+            skipped_rows = 0;
+            let visible_height = height
+                .saturating_sub(entry_offset)
+                .min(body_bottom.saturating_sub(row_y));
+            if row >= row_y && row < row_y.saturating_add(visible_height) {
                 return Some(attention_target(detail));
             }
-            row_y = row_y.saturating_add(2);
-            if row_y < body.y + body.height {
-                row_y = row_y.saturating_add(1);
-            }
+            row_y = row_y.saturating_add(visible_height);
         }
         None
     }
@@ -763,6 +754,7 @@ mod tests {
     #[test]
     fn clicking_agent_detail_row_switches_to_correct_tab_and_pane() {
         let mut app = app_for_mouse_test();
+        app.state.attention_component.density = crate::config::UiComponentDensity::Detailed;
         let mut ws = Workspace::test_new("test");
         ws.tabs[0].set_custom_name("main".into());
         let first_pane = ws.tabs[0].root_pane;
@@ -795,7 +787,7 @@ mod tests {
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             body.x + 2,
-            body.y + 1,
+            body.y + 2,
         ));
 
         assert_eq!(app.state.workspaces[0].active_tab, 1);
@@ -839,6 +831,7 @@ mod tests {
     #[test]
     fn clicking_all_workspaces_agent_row_switches_to_correct_workspace() {
         let mut app = app_for_mouse_test();
+        app.state.attention_component.density = crate::config::UiComponentDensity::Compact;
         let first = Workspace::test_new("one");
         let first_pane = first.tabs[0].root_pane;
 
@@ -888,6 +881,7 @@ mod tests {
     #[test]
     fn clicking_explicit_attention_focuses_public_workspace_and_tab_targets() {
         let mut app = app_for_mouse_test();
+        app.state.attention_component.density = crate::config::UiComponentDensity::Detailed;
         let first = Workspace::test_new("one");
         let mut second = Workspace::test_new("two");
         let target_tab = second.test_add_tab(Some("tests"));
@@ -907,7 +901,7 @@ mod tests {
                     source: "ci".into(),
                     key: "workspace".into(),
                     title: "workspace needs review".into(),
-                    body: None,
+                    body: Some("inspect details".into()),
                     severity: crate::attention::AttentionSeverity::Critical,
                 },
                 crate::attention::AttentionTarget {
@@ -924,7 +918,7 @@ mod tests {
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             body.x + 1,
-            body.y,
+            body.y + 2,
         ));
         assert_eq!(app.state.active, Some(1));
 

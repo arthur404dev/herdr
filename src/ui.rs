@@ -86,10 +86,10 @@ pub(crate) use self::{
     sidebar::{
         agent_panel_body_rect, agent_panel_entries, agent_panel_scroll_metrics,
         agent_panel_scrollbar_rect, agent_panel_toggle_rect, attention_panel_entries,
-        collapsed_sidebar_sections, collapsed_sidebar_toggle_rect, compute_workspace_card_areas,
-        computed_expanded_sidebar_sections, expanded_sidebar_toggle_rect,
-        normalized_workspace_scroll, workspace_drop_indicator_row, workspace_list_entries,
-        workspace_list_entries_expanded, workspace_list_scroll_metrics,
+        attention_panel_entry_height, collapsed_sidebar_sections, collapsed_sidebar_toggle_rect,
+        compute_workspace_card_areas, computed_expanded_sidebar_sections,
+        expanded_sidebar_toggle_rect, normalized_workspace_scroll, workspace_drop_indicator_row,
+        workspace_list_entries, workspace_list_entries_expanded, workspace_list_scroll_metrics,
         workspace_list_scrollbar_rect, workspace_parent_group_state, AttentionPanelEntry,
         AttentionPanelTarget, WorkspaceListEntry,
     },
@@ -166,13 +166,14 @@ fn resize_background_tab_panes_to_area(
     terminal_area: Rect,
     cell_size: crate::kitty_graphics::HostCellSize,
 ) {
-    for (ws_idx, ws) in app.workspaces.iter().enumerate() {
-        for (tab_idx, tab) in ws.tabs.iter().enumerate() {
-            if app.active == Some(ws_idx) && tab_idx == ws.active_tab_index() {
-                continue;
-            }
-            resize_tab_panes(app, terminal_runtimes, tab, terminal_area, true, cell_size);
+    let Some(ws) = app.active.and_then(|ws_idx| app.workspaces.get(ws_idx)) else {
+        return;
+    };
+    for (tab_idx, tab) in ws.tabs.iter().enumerate() {
+        if tab_idx == ws.active_tab_index() {
+            continue;
         }
+        resize_tab_panes(app, terminal_runtimes, tab, terminal_area, true, cell_size);
     }
 }
 
@@ -184,22 +185,22 @@ fn resize_background_tab_panes_for_desktop(
     pane_chrome_enabled: bool,
     cell_size: crate::kitty_graphics::HostCellSize,
 ) {
-    for (ws_idx, ws) in app.workspaces.iter().enumerate() {
-        let (_, terminal_area) =
-            desktop_tab_bar_and_terminal_area(app, ws, main_area, top_bar_enabled);
-        for (tab_idx, tab) in ws.tabs.iter().enumerate() {
-            if app.active == Some(ws_idx) && tab_idx == ws.active_tab_index() {
-                continue;
-            }
-            resize_tab_panes(
-                app,
-                terminal_runtimes,
-                tab,
-                terminal_area,
-                pane_chrome_enabled,
-                cell_size,
-            );
+    let Some(ws) = app.active.and_then(|ws_idx| app.workspaces.get(ws_idx)) else {
+        return;
+    };
+    let (_, terminal_area) = desktop_tab_bar_and_terminal_area(app, ws, main_area, top_bar_enabled);
+    for (tab_idx, tab) in ws.tabs.iter().enumerate() {
+        if tab_idx == ws.active_tab_index() {
+            continue;
         }
+        resize_tab_panes(
+            app,
+            terminal_runtimes,
+            tab,
+            terminal_area,
+            pane_chrome_enabled,
+            cell_size,
+        );
     }
 }
 
@@ -894,11 +895,11 @@ mod tests {
 
         compute_view(&mut app, Rect::new(0, 0, 80, 20));
 
-        assert_eq!(app.view.workspace_list_rect, Rect::new(0, 0, 25, 5));
-        assert_eq!(app.view.attention_rect, Rect::new(0, 5, 25, 15));
+        assert_eq!(app.view.workspace_list_rect, Rect::new(0, 0, 25, 6));
+        assert_eq!(app.view.attention_rect, Rect::new(0, 6, 25, 14));
         assert_eq!(
             app.view.sidebar_section_divider_rect,
-            Rect::new(0, 5, 25, 1)
+            Rect::new(0, 6, 25, 1)
         );
         assert_eq!(
             app.view.workspace_list_rect.y + app.view.workspace_list_rect.height,
@@ -912,12 +913,15 @@ mod tests {
         app.workspaces = vec![Workspace::test_new("one")];
         app.active = Some(0);
         app.selected = 0;
-        app.workspaces_component.density = crate::config::UiComponentDensity::Detailed;
 
         compute_view(&mut app, Rect::new(0, 0, 80, 20));
-
         assert_eq!(app.view.workspace_list_rect.height, 6);
         assert_eq!(app.view.attention_rect.height, 14);
+
+        app.workspaces_component.density = crate::config::UiComponentDensity::Compact;
+        compute_view(&mut app, Rect::new(0, 0, 80, 20));
+        assert_eq!(app.view.workspace_list_rect.height, 5);
+        assert_eq!(app.view.attention_rect.height, 15);
     }
 
     #[test]
@@ -1245,41 +1249,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hide_tab_bar_when_single_tab_resizes_background_tabs_per_workspace() {
+    async fn desktop_resizes_background_tabs_only_for_active_workspace() {
         let mut app = crate::app::state::AppState::test_new();
         app.hide_tab_bar_when_single_tab = true;
 
-        let mut one_tab_workspace = Workspace::test_new("one");
-        let one_tab_pane = one_tab_workspace.tabs[0].root_pane;
-        let one_tab_runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(10, 5, b"");
-        one_tab_workspace.tabs[0]
+        let mut active_workspace = Workspace::test_new("one");
+        let active_background_tab = active_workspace.test_add_tab(Some("logs"));
+        let active_background_pane = active_workspace.tabs[active_background_tab].root_pane;
+        active_workspace.tabs[active_background_tab]
             .runtimes
-            .insert(one_tab_pane, one_tab_runtime);
+            .insert(
+                active_background_pane,
+                crate::terminal::TerminalRuntime::test_with_screen_bytes(10, 5, b""),
+            );
 
-        let mut two_tab_workspace = Workspace::test_new("two");
-        let background_tab = two_tab_workspace.test_add_tab(Some("logs"));
-        let two_tab_pane = two_tab_workspace.tabs[background_tab].root_pane;
-        let two_tab_runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(10, 5, b"");
-        two_tab_workspace.tabs[background_tab]
+        let mut inactive_workspace = Workspace::test_new("two");
+        let inactive_background_tab = inactive_workspace.test_add_tab(Some("logs"));
+        let inactive_background_pane = inactive_workspace.tabs[inactive_background_tab].root_pane;
+        inactive_workspace.tabs[inactive_background_tab]
             .runtimes
-            .insert(two_tab_pane, two_tab_runtime);
+            .insert(
+                inactive_background_pane,
+                crate::terminal::TerminalRuntime::test_with_screen_bytes(10, 5, b""),
+            );
 
-        app.workspaces = vec![one_tab_workspace, two_tab_workspace];
+        app.workspaces = vec![active_workspace, inactive_workspace];
         app.active = Some(0);
         app.selected = 0;
         app.mode = Mode::Terminal;
 
         compute_view(&mut app, Rect::new(0, 0, 80, 20));
 
-        let one_tab_size = app.workspaces[0].tabs[0].runtimes[&one_tab_pane].current_size();
-        let two_tab_size =
-            app.workspaces[1].tabs[background_tab].runtimes[&two_tab_pane].current_size();
-        assert_eq!(one_tab_size, (20, 53));
-        assert_eq!(two_tab_size, (19, 53));
+        assert_eq!(
+            app.workspaces[0].tabs[active_background_tab].runtimes[&active_background_pane]
+                .current_size(),
+            (19, 53)
+        );
+        assert_eq!(
+            app.workspaces[1].tabs[inactive_background_tab].runtimes[&inactive_background_pane]
+                .current_size(),
+            (5, 10),
+            "unrelated workspace geometry belongs to its active client"
+        );
     }
 
     #[tokio::test]
-    async fn mobile_background_tabs_use_mobile_terminal_area() {
+    async fn mobile_resizes_background_tabs_only_for_active_workspace() {
         let mut app = crate::app::state::AppState::test_new();
 
         let mut workspace = Workspace::test_new("mobile");
@@ -1290,7 +1305,15 @@ mod tests {
             .runtimes
             .insert(background_pane, runtime);
 
-        app.workspaces = vec![workspace];
+        let mut inactive_workspace = Workspace::test_new("inactive");
+        let inactive_tab = inactive_workspace.test_add_tab(Some("logs"));
+        let inactive_pane = inactive_workspace.tabs[inactive_tab].root_pane;
+        inactive_workspace.tabs[inactive_tab].runtimes.insert(
+            inactive_pane,
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(10, 5, b""),
+        );
+
+        app.workspaces = vec![workspace, inactive_workspace];
         app.active = Some(0);
         app.selected = 0;
         app.mode = Mode::Terminal;
@@ -1302,6 +1325,11 @@ mod tests {
         assert_eq!(
             app.workspaces[0].tabs[background_tab].runtimes[&background_pane].current_size(),
             (18, 43)
+        );
+        assert_eq!(
+            app.workspaces[1].tabs[inactive_tab].runtimes[&inactive_pane].current_size(),
+            (5, 10),
+            "mobile clients must not overwrite another workspace owner's geometry"
         );
     }
 
@@ -1429,9 +1457,8 @@ mod tests {
     }
 
     #[test]
-    fn expanded_detailed_workspace_rows_show_state_before_name_without_numbers() {
+    fn default_detailed_workspace_rows_show_branch_below_name() {
         let mut app = crate::app::state::AppState::test_new();
-        app.workspaces_component.density = crate::config::UiComponentDensity::Detailed;
         let mut ws = Workspace::test_new("one");
         let repo = temp_git_repo("main");
         ws.identity_cwd = repo.clone();

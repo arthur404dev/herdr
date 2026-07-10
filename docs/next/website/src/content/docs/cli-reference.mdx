@@ -104,7 +104,7 @@ axis notification show <title> [--body TEXT] [--position top-left|top-right|bott
 ## Attention
 
 ```bash
-axis attention raise <key> [title] [--source SOURCE] [--body TEXT] [--severity info|warning|critical] [--workspace ID | --tab ID | --pane ID]
+axis attention raise <key> [title] [--source SOURCE] [--body TEXT] [--severity info|warning|critical] [--global | --workspace ID | --tab ID | --pane ID]
 axis attention clear <key> [--source SOURCE]
 axis attention list
 ```
@@ -117,7 +117,7 @@ axis attention list
 axis attention clear build --source ci
 ```
 
-`raise` upserts one item by `(source, key)`. The CLI defaults `source` to `cli` and severity to `warning`. Supply the title as one positional argument, or omit it and pipe exactly one non-empty line on stdin. At most one target option can be used; targets are optional. `clear` is idempotent and must use the same source and key.
+`raise` upserts one item by `(source, key)`. The CLI defaults `source` to `cli` and severity to `warning`. Supply the title as one positional argument, or omit it and pipe exactly one non-empty line on stdin. Inside an Axis pane, an omitted target defaults to that pane through `AXIS_PANE_ID`; use `--global` for an explicitly untargeted item. An explicit `--workspace`, `--tab`, or `--pane` target takes precedence. At most one of those target options or `--global` can be used. `clear` is idempotent and must use the same source and key.
 
 The list is server-owned and limited to 256 explicit items. Items last until cleared or the server stops; Axis does not persist them or provide TTL, expiry, or history.
 

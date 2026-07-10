@@ -347,7 +347,7 @@ components = []
 
 [ui.components.workspaces]
 title = "workspaces"
-density = "compact"
+density = "detailed"
 
 [ui.components.attention]
 title = "attention"
@@ -359,7 +359,7 @@ Set `enabled = false` to disable a section, or replace its `components` list. Wi
 
 Dragging the divider between Workspaces and Attention creates a session snapshot override between 10% and 90%. Double-click the divider to clear that override and return to configured automatic sizing.
 
-Component `title` values change the section labels. `density` can be `compact` or `detailed`. Attention combines explicit Attention items with projected agent rows. Its `sort` can be `priority` or `spaces`; `workspaces` is accepted as an alias for `spaces`. The older `ui.agent_panel_sort` remains an alias for `ui.components.attention.sort`, `[ui.components.agents]` remains an alias for the Attention component table, and `"agents"` remains an alias for the `"attention"` component id.
+Component `title` values change the section labels. `density` can be `compact` or `detailed`. Detailed Workspaces rows show the Git branch below the workspace name. Detailed Attention rows keep the source on top and wrap the title/body below it, while compact rows use `source | message`. Attention combines explicit Attention items with projected agent rows. Its `sort` can be `priority` or `spaces`; `workspaces` is accepted as an alias for `spaces`. The older `ui.agent_panel_sort` remains an alias for `ui.components.attention.sort`, `[ui.components.agents]` remains an alias for the Attention component table, and `"agents"` remains an alias for the `"attention"` component id.
 
 The right sidebar is deferred: it remains zero-width and does not render a file tree, even if configured. Mobile layout behavior is unchanged.
 
