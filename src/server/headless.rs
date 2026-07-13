@@ -582,7 +582,12 @@ impl HeadlessServer {
             };
 
             match event {
-                LoopEvent::Timer => {}
+                LoopEvent::Timer => {
+                    if self.app.poll_control_plane_jobs() {
+                        needs_render = true;
+                        needs_full_render = true;
+                    }
+                }
                 LoopEvent::Internal(ev) => {
                     if self.handle_internal_event_with_forwarding(ev) {
                         needs_render = true;
@@ -2996,7 +3001,7 @@ impl HeadlessServer {
                         .and_then(|index| self.app.state.workspaces.get(index))
                         .map(|workspace| workspace.id.clone())
                     {
-                        self.app.renew_workspace_lifecycle(
+                        let _ = self.app.renew_workspace_lifecycle(
                             &workspace_id,
                             crate::workspace_lifecycle::unix_now(),
                             "client_attach",
@@ -3463,6 +3468,15 @@ impl HeadlessServer {
         };
 
         self.sync_foreground_client_state();
+        if let api::schema::Method::WorkspaceCollect(target) = msg.request.method.clone() {
+            let _ = self.app.start_workspace_collection(
+                Some(msg.request.id),
+                Some(msg.respond_to),
+                target,
+                "manual_collect",
+            );
+            return true;
+        }
         if matches!(
             &msg.request.method,
             api::schema::Method::WorktreeCreate(_) | api::schema::Method::WorktreeRemove(_)

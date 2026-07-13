@@ -1,11 +1,517 @@
+use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+#[cfg(test)]
+use std::sync::Mutex;
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
 use crate::api::schema::{
-    AgentTarget, Method, PaneTarget, WorkspaceCandidatesParams, WorkspaceCreateParams,
-    WorkspaceExtendParams, WorkspaceTarget,
+    AgentTarget, Method, PaneTarget, WorkspaceCreateParams, WorkspaceExtendParams, WorkspaceTarget,
 };
 use crate::app::control_plane::{ControlPlaneRequest, ControlPlaneScope, ControlPlaneTarget};
 use crate::app::{App, Mode};
 use crate::control_plane::{HostRequest, SessionRef};
-use crate::control_plane_read::RuntimeAction;
+use crate::control_plane_read::{ControlPlaneCatalog, ControlPlaneClient};
+
+const CONTROL_PLANE_QUEUE_CAPACITY: usize = 8;
+const CONTROL_PLANE_WORKER_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct ControlPlaneJob {
+    generation: u64,
+    operation: ControlPlaneOperation,
+}
+
+#[derive(Debug)]
+enum ControlPlaneOperation {
+    Open,
+    Request(ControlPlaneRequest),
+    Poll,
+    Close,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlPlaneResultKind {
+    Snapshot,
+    Mutation,
+}
+
+struct ControlPlaneJobResult {
+    generation: u64,
+    kind: ControlPlaneResultKind,
+    changed: bool,
+    catalog: Option<ControlPlaneCatalog>,
+    error: Option<Option<String>>,
+}
+
+impl ControlPlaneJobResult {
+    fn unchanged(generation: u64) -> Self {
+        Self {
+            generation,
+            kind: ControlPlaneResultKind::Snapshot,
+            changed: false,
+            catalog: None,
+            error: None,
+        }
+    }
+
+    fn failed(generation: u64, kind: ControlPlaneResultKind, error: String) -> Self {
+        Self {
+            generation,
+            kind,
+            changed: true,
+            catalog: None,
+            error: Some(Some(error)),
+        }
+    }
+}
+
+trait ControlPlaneJobExecutor: Send + 'static {
+    fn execute(&mut self, operation: ControlPlaneOperation) -> ControlPlaneJobResult;
+}
+
+type ExecutorFactory = Arc<dyn Fn() -> Box<dyn ControlPlaneJobExecutor> + Send + Sync>;
+
+struct RealControlPlaneJobExecutor {
+    client: ControlPlaneClient,
+}
+
+impl RealControlPlaneJobExecutor {
+    fn new(client: ControlPlaneClient) -> Self {
+        Self { client }
+    }
+
+    fn refresh(&mut self, error: Option<String>) -> ControlPlaneJobResult {
+        self.client.refresh_sessions_only();
+        ControlPlaneJobResult {
+            generation: 0,
+            kind: ControlPlaneResultKind::Snapshot,
+            changed: true,
+            catalog: Some(self.client.catalog().clone()),
+            error: Some(error),
+        }
+    }
+
+    fn request(&mut self, request: ControlPlaneRequest) -> ControlPlaneJobResult {
+        let kind = if matches!(
+            &request,
+            ControlPlaneRequest::Refresh | ControlPlaneRequest::Retry
+        ) {
+            ControlPlaneResultKind::Snapshot
+        } else {
+            ControlPlaneResultKind::Mutation
+        };
+        let result = match request {
+            ControlPlaneRequest::Refresh | ControlPlaneRequest::Retry => Ok(()),
+            ControlPlaneRequest::CreateSession {
+                connection,
+                session,
+            } => self
+                .client
+                .execute_session_action(
+                    &SessionRef {
+                        connection,
+                        session: session.clone(),
+                    },
+                    HostRequest::SessionCreate { session },
+                )
+                .map(|_| ()),
+            ControlPlaneRequest::Stop(ControlPlaneTarget::Session(session)) => self
+                .client
+                .execute_session_action(
+                    &session,
+                    HostRequest::SessionStop {
+                        session: session.session.clone(),
+                    },
+                )
+                .map(|_| ()),
+            ControlPlaneRequest::DeleteSession(session) => self
+                .client
+                .execute_session_action(
+                    &session,
+                    HostRequest::SessionDelete {
+                        session: session.session.clone(),
+                    },
+                )
+                .map(|_| ()),
+            _ => Err("action is unavailable in Sessions".into()),
+        };
+        let mut refreshed = self.refresh(result.err());
+        refreshed.kind = kind;
+        refreshed
+    }
+}
+
+impl ControlPlaneJobExecutor for RealControlPlaneJobExecutor {
+    fn execute(&mut self, operation: ControlPlaneOperation) -> ControlPlaneJobResult {
+        match operation {
+            ControlPlaneOperation::Open | ControlPlaneOperation::Poll => self.refresh(None),
+            ControlPlaneOperation::Request(request) => self.request(request),
+            ControlPlaneOperation::Close => ControlPlaneJobResult::unchanged(0),
+        }
+    }
+}
+
+struct RunningControlPlaneJob {
+    generation: u64,
+    kind: ControlPlaneResultKind,
+    label: &'static str,
+    started: Instant,
+    result: mpsc::Receiver<ControlPlaneJobResult>,
+    worker: JoinHandle<()>,
+}
+
+pub(crate) struct ControlPlaneJobs {
+    factory: ExecutorFactory,
+    worker_timeout: Duration,
+    running: Option<RunningControlPlaneJob>,
+    // At most one timed-out worker may overlap its replacement. If that replacement also stalls,
+    // keep owning its handle and stop accepting work rather than detaching another worker.
+    retired: Option<JoinHandle<()>>,
+    circuit_worker: Option<JoinHandle<()>>,
+    circuit_error: Option<String>,
+    generation: u64,
+    busy: bool,
+    pending: VecDeque<ControlPlaneJob>,
+    ready: VecDeque<ControlPlaneJobResult>,
+}
+
+impl ControlPlaneJobs {
+    pub(crate) fn new(service: crate::connection::ConnectionService) -> Self {
+        Self::with_factory(CONTROL_PLANE_WORKER_TIMEOUT, executor_factory(service))
+    }
+
+    pub(crate) fn reload_service(&mut self, service: crate::connection::ConnectionService) {
+        self.factory = Arc::new(executor_factory(service));
+    }
+
+    #[cfg(test)]
+    fn with_executor(executor: impl ControlPlaneJobExecutor) -> Self {
+        struct SharedExecutor(Arc<Mutex<Box<dyn ControlPlaneJobExecutor>>>);
+        impl ControlPlaneJobExecutor for SharedExecutor {
+            fn execute(&mut self, operation: ControlPlaneOperation) -> ControlPlaneJobResult {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .execute(operation)
+            }
+        }
+
+        let executor: Arc<Mutex<Box<dyn ControlPlaneJobExecutor>>> =
+            Arc::new(Mutex::new(Box::new(executor)));
+        Self::with_factory(CONTROL_PLANE_WORKER_TIMEOUT, move || {
+            Box::new(SharedExecutor(Arc::clone(&executor)))
+        })
+    }
+
+    fn with_factory(
+        worker_timeout: Duration,
+        factory: impl Fn() -> Box<dyn ControlPlaneJobExecutor> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            factory: Arc::new(factory),
+            worker_timeout,
+            running: None,
+            retired: None,
+            circuit_worker: None,
+            circuit_error: None,
+            generation: 0,
+            busy: false,
+            pending: VecDeque::new(),
+            ready: VecDeque::new(),
+        }
+    }
+
+    fn submit(&mut self, operation: ControlPlaneOperation) -> Result<(), String> {
+        if let Some(error) = &self.circuit_error {
+            return Err(error.clone());
+        }
+        if operation_kind(&operation) == ControlPlaneResultKind::Mutation
+            && self.outstanding_mutations() > CONTROL_PLANE_QUEUE_CAPACITY
+        {
+            return Err("control-plane request queue is full; try again shortly".into());
+        }
+        if invalidates_scope(&operation) {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        if matches!(operation, ControlPlaneOperation::Close) {
+            self.cancel_queued_mutations();
+        }
+        let job = ControlPlaneJob {
+            generation: self.generation,
+            operation,
+        };
+        if self.busy || !self.pending.is_empty() {
+            self.queue_pending(job)?;
+        } else {
+            self.start(job);
+        }
+        Ok(())
+    }
+
+    fn outstanding_mutations(&self) -> usize {
+        usize::from(
+            self.running
+                .as_ref()
+                .is_some_and(|job| job.kind == ControlPlaneResultKind::Mutation),
+        ) + self
+            .pending
+            .iter()
+            .filter(|job| operation_kind(&job.operation) == ControlPlaneResultKind::Mutation)
+            .count()
+            + self
+                .ready
+                .iter()
+                .filter(|result| result.kind == ControlPlaneResultKind::Mutation)
+                .count()
+    }
+
+    fn cancel_queued_mutations(&mut self) {
+        let mut kept = VecDeque::with_capacity(self.pending.len());
+        while let Some(job) = self.pending.pop_front() {
+            if operation_kind(&job.operation) == ControlPlaneResultKind::Mutation {
+                self.ready.push_back(ControlPlaneJobResult::failed(
+                    self.generation,
+                    ControlPlaneResultKind::Mutation,
+                    format!(
+                        "{} was cancelled because Sessions closed before it started",
+                        operation_label(&job.operation)
+                    ),
+                ));
+            } else {
+                kept.push_back(job);
+            }
+        }
+        self.pending = kept;
+    }
+
+    fn queue_pending(&mut self, job: ControlPlaneJob) -> Result<(), String> {
+        if refresh_like(&job.operation) {
+            self.pending
+                .retain(|queued| !refresh_like(&queued.operation));
+        } else if self.pending.len() >= CONTROL_PLANE_QUEUE_CAPACITY {
+            if let Some(index) = self
+                .pending
+                .iter()
+                .position(|queued| refresh_like(&queued.operation))
+            {
+                self.pending.remove(index);
+            }
+        }
+        if self.pending.len() >= CONTROL_PLANE_QUEUE_CAPACITY {
+            return Err("control-plane request queue is full; try again shortly".into());
+        }
+        self.pending.push_back(job);
+        Ok(())
+    }
+
+    fn poll(&mut self) {
+        if self.circuit_error.is_none() && !self.busy && self.pending.is_empty() {
+            self.start(ControlPlaneJob {
+                generation: self.generation,
+                operation: ControlPlaneOperation::Poll,
+            });
+        }
+    }
+
+    fn start(&mut self, job: ControlPlaneJob) {
+        let generation = job.generation;
+        let kind = operation_kind(&job.operation);
+        let label = operation_label(&job.operation);
+        let factory = Arc::clone(&self.factory);
+        let (result_tx, result) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                let mut executor = factory();
+                executor.execute(job.operation)
+            }));
+            let mut result = match outcome {
+                Ok(result) => result,
+                Err(_) => ControlPlaneJobResult::failed(
+                    generation,
+                    kind,
+                    format!(
+                        "{label} worker panicked; the outcome is unknown, refresh before retrying"
+                    ),
+                ),
+            };
+            result.generation = generation;
+            result.kind = kind;
+            let _ = result_tx.send(result);
+        });
+        self.running = Some(RunningControlPlaneJob {
+            generation,
+            kind,
+            label,
+            started: Instant::now(),
+            result,
+            worker,
+        });
+        self.busy = true;
+    }
+
+    fn finish(&mut self, result: ControlPlaneJobResult) {
+        self.busy = false;
+        self.accept_result(result);
+        if self.circuit_error.is_none() {
+            if let Some(job) = self.pending.pop_front() {
+                self.start(job);
+            }
+        }
+    }
+
+    fn trip_circuit(&mut self, worker: JoinHandle<()>) {
+        let error = "control-plane worker circuit breaker tripped after a second timeout; reopen Axis before retrying".to_string();
+        self.circuit_worker = Some(worker);
+        self.circuit_error = Some(error.clone());
+        while let Some(job) = self.pending.pop_front() {
+            self.ready.push_back(ControlPlaneJobResult::failed(
+                job.generation,
+                operation_kind(&job.operation),
+                format!("{} was cancelled: {error}", operation_label(&job.operation)),
+            ));
+        }
+    }
+
+    fn accept_result(&mut self, mut result: ControlPlaneJobResult) {
+        if result.generation == self.generation {
+            self.ready.push_back(result);
+        } else if result.kind == ControlPlaneResultKind::Mutation {
+            result.catalog = None;
+            if result.error == Some(None) {
+                result.error = Some(Some(
+                    "a Sessions mutation completed after the view closed; refresh to confirm"
+                        .into(),
+                ));
+            }
+            self.ready.push_back(result);
+        }
+    }
+
+    fn reap_retired(&mut self) {
+        for worker in [&mut self.retired, &mut self.circuit_worker] {
+            if worker.as_ref().is_some_and(|worker| worker.is_finished()) {
+                if let Some(worker) = worker.take() {
+                    let _ = worker.join();
+                }
+            }
+        }
+    }
+
+    fn advance(&mut self) {
+        self.reap_retired();
+        let Some(running) = self.running.as_ref() else {
+            return;
+        };
+        let timed_out = running.started.elapsed() >= self.worker_timeout;
+        let outcome = match running.result.try_recv() {
+            Ok(result) => Some(Ok(result)),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(format!(
+                "{} worker stopped without returning a result",
+                running.label
+            ))),
+            Err(mpsc::TryRecvError::Empty) if timed_out => Some(Err(format!(
+                "{} timed out; the outcome is unknown, refresh before retrying",
+                running.label
+            ))),
+            Err(mpsc::TryRecvError::Empty) => None,
+        };
+        let Some(outcome) = outcome else {
+            return;
+        };
+        let running = self.running.take().expect("running job exists");
+        let result = match outcome {
+            Ok(result) => {
+                let _ = running.worker.join();
+                result
+            }
+            Err(error) if timed_out => {
+                if self.retired.is_none() {
+                    self.retired = Some(running.worker);
+                } else {
+                    self.trip_circuit(running.worker);
+                }
+                ControlPlaneJobResult::failed(running.generation, running.kind, error)
+            }
+            Err(error) => {
+                let _ = running.worker.join();
+                ControlPlaneJobResult::failed(running.generation, running.kind, error)
+            }
+        };
+        self.finish(result);
+    }
+
+    fn drain(&mut self, deliver: bool) -> Vec<ControlPlaneJobResult> {
+        self.advance();
+        if deliver {
+            self.ready.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+impl Drop for ControlPlaneJobs {
+    fn drop(&mut self) {
+        // Never join untrusted or OS work on the event-loop thread.
+        let _ = self.running.take();
+        let _ = self.retired.take();
+        let _ = self.circuit_worker.take();
+    }
+}
+
+fn invalidates_scope(operation: &ControlPlaneOperation) -> bool {
+    matches!(
+        operation,
+        ControlPlaneOperation::Open | ControlPlaneOperation::Close
+    )
+}
+
+fn operation_kind(operation: &ControlPlaneOperation) -> ControlPlaneResultKind {
+    match operation {
+        ControlPlaneOperation::Request(
+            ControlPlaneRequest::Refresh | ControlPlaneRequest::Retry,
+        )
+        | ControlPlaneOperation::Open
+        | ControlPlaneOperation::Poll
+        | ControlPlaneOperation::Close => ControlPlaneResultKind::Snapshot,
+        ControlPlaneOperation::Request(_) => ControlPlaneResultKind::Mutation,
+    }
+}
+
+fn operation_label(operation: &ControlPlaneOperation) -> &'static str {
+    match operation {
+        ControlPlaneOperation::Request(ControlPlaneRequest::CreateSession { .. }) => {
+            "session create"
+        }
+        ControlPlaneOperation::Request(ControlPlaneRequest::Stop(_)) => "session stop",
+        ControlPlaneOperation::Request(ControlPlaneRequest::DeleteSession(_)) => "session delete",
+        ControlPlaneOperation::Request(_) => "Sessions request",
+        ControlPlaneOperation::Open => "Sessions open",
+        ControlPlaneOperation::Poll => "Sessions refresh",
+        ControlPlaneOperation::Close => "Sessions close",
+    }
+}
+
+fn refresh_like(operation: &ControlPlaneOperation) -> bool {
+    matches!(
+        operation,
+        ControlPlaneOperation::Open
+            | ControlPlaneOperation::Close
+            | ControlPlaneOperation::Poll
+            | ControlPlaneOperation::Request(ControlPlaneRequest::Refresh)
+    )
+}
+
+fn executor_factory(
+    service: crate::connection::ConnectionService,
+) -> impl Fn() -> Box<dyn ControlPlaneJobExecutor> + Send + Sync + 'static {
+    move || {
+        Box::new(RealControlPlaneJobExecutor::new(ControlPlaneClient::new(
+            service.clone(),
+        )))
+    }
+}
 
 impl App {
     pub(crate) fn open_control_plane(&mut self, scope: ControlPlaneScope) {
@@ -17,21 +523,25 @@ impl App {
                     .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.into()),
             });
         }
-        let target = self.state.control_plane.current_session.clone();
         self.state.control_plane.open(scope);
         self.state.mode = Mode::ControlPlane;
         if scope == ControlPlaneScope::Finder {
+            if let Some(jobs) = self.control_plane_jobs.as_mut() {
+                if let Err(error) = jobs.submit(ControlPlaneOperation::Close) {
+                    self.state.control_plane.error = Some(error);
+                }
+            }
             self.seed_local_finder();
             self.state.control_plane.request = None;
             return;
         }
-        self.run_control_plane_request();
-        if let Some(target) = target {
-            if let Err(error) =
-                self.activate_control_plane_target(&target.connection, Some(&target.session))
-            {
+        self.state.control_plane.request = None;
+        if let Some(jobs) = self.control_plane_jobs.as_mut() {
+            if let Err(error) = jobs.submit(ControlPlaneOperation::Open) {
                 self.state.control_plane.error = Some(error);
             }
+        } else {
+            self.state.control_plane.error = Some("control plane is unavailable".into());
         }
     }
 
@@ -42,80 +552,63 @@ impl App {
         if target.connection != "local" {
             return;
         }
-        let workspaces = self.workspace_list_info();
-        let agents = self.collect_agent_infos();
-        if let Some(client) = self.control_plane_client.as_mut() {
-            client.seed_runtime(&target, workspaces, agents);
-            self.state.control_plane.catalog = client.catalog().clone();
-            self.state.control_plane.clamp();
-        }
+        self.state.control_plane.catalog.replace_runtime(
+            &target.connection,
+            &target.session,
+            self.workspace_list_info(),
+            self.collect_agent_infos(),
+            crate::control_plane_read::ControlPlaneCapabilities {
+                connection: crate::control_plane_read::Actions {
+                    inspect: false,
+                    focus: false,
+                    stop: false,
+                },
+                session: crate::control_plane_read::Actions {
+                    inspect: false,
+                    focus: false,
+                    stop: false,
+                },
+                runtime: crate::control_plane_read::Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: true,
+                },
+            },
+        );
+        self.state.control_plane.clamp();
     }
 
     pub(crate) fn close_control_plane(&mut self) {
-        self.control_plane_subscription = None;
-        if let Some(client) = self.control_plane_client.as_mut() {
-            client.disconnect();
+        if let Some(jobs) = self.control_plane_jobs.as_mut() {
+            if let Err(error) = jobs.submit(ControlPlaneOperation::Close) {
+                self.state.control_plane.error = Some(error);
+            }
         }
         self.state.mode = Mode::Terminal;
     }
 
-    pub(crate) fn activate_control_plane_target(
-        &mut self,
-        connection: &str,
-        session: Option<&str>,
-    ) -> Result<(), String> {
-        let client = self
-            .control_plane_client
-            .as_mut()
-            .ok_or_else(|| "control plane is unavailable".to_string())?;
-        let target = client.activate(connection, session)?;
-        self.control_plane_subscription = Some(client.start_subscription(&target)?);
-        self.state.control_plane.candidates = client
-            .workspace_candidates(
-                &target.connection,
-                &target.session,
-                WorkspaceCandidatesParams {
-                    roots: vec![".".into()],
-                    max_depth: Some(2),
-                    limit: Some(100),
-                    zoxide: true,
-                },
-            )
-            .unwrap_or_default();
-        self.state.control_plane.current_connection = Some(target.connection.clone());
-        self.state.control_plane.current_session = Some(target);
-        Ok(())
-    }
-
-    pub(crate) fn poll_control_plane_subscription(&mut self) -> bool {
-        let (Some(client), Some(subscription)) = (
-            self.control_plane_client.as_mut(),
-            self.control_plane_subscription.as_ref(),
-        ) else {
+    pub(crate) fn poll_control_plane_jobs(&mut self) -> bool {
+        let Some(jobs) = self.control_plane_jobs.as_mut() else {
             return false;
         };
-        match client.drain_subscription(subscription, 64) {
-            Ok(count) => {
-                let rebuild = client.take_subscription_rebuild_requested();
-                if rebuild {
-                    if let Some(target) = self.state.control_plane.current_session.clone() {
-                        client.refresh_active_runtime(&target);
-                        self.control_plane_subscription = client.start_subscription(&target).ok();
-                    }
+        let sessions_open = self.state.mode == Mode::ControlPlane
+            && self.state.control_plane.scope == ControlPlaneScope::Sessions;
+        let results = jobs.drain(sessions_open);
+        let mut changed = false;
+        if sessions_open {
+            for result in results {
+                changed |= result.changed;
+                if let Some(catalog) = result.catalog {
+                    self.state.control_plane.catalog = catalog;
                 }
-                if count == 0 && !rebuild {
-                    return false;
+                if let Some(error) = result.error {
+                    self.state.control_plane.error = error;
                 }
-                self.state.control_plane.catalog = client.catalog().clone();
                 self.state.control_plane.clamp();
-                true
             }
-            Err(error) => {
-                self.state.control_plane.error = Some(error);
-                self.control_plane_subscription = None;
-                true
-            }
+            jobs.poll();
         }
+        changed
     }
 
     fn run_local_finder_request(&mut self, request: ControlPlaneRequest) {
@@ -197,12 +690,16 @@ impl App {
                 );
             }
             ControlPlaneRequest::Collect(workspace) => {
-                self.dispatch_runtime_mutation(
-                    "tui.finder.workspace.collect",
-                    Method::WorkspaceCollect(WorkspaceTarget {
+                if let Err(error) = self.start_workspace_collection(
+                    None,
+                    None,
+                    WorkspaceTarget {
                         workspace_id: workspace.workspace_id,
-                    }),
-                );
+                    },
+                    "manual_collect",
+                ) {
+                    self.state.control_plane.error = Some(error);
+                }
             }
             _ => {
                 self.state.control_plane.error = Some("action is unavailable in Find".into());
@@ -219,194 +716,731 @@ impl App {
             self.seed_local_finder();
             return;
         }
-        let result = match request {
-            ControlPlaneRequest::Focus(ControlPlaneTarget::Connection(connection)) => self
-                .control_plane_client
-                .as_ref()
-                .ok_or_else(|| "control plane is unavailable".to_string())
-                .and_then(|client| client.reconnect_target(&connection, None))
-                .map(|target| self.pending_client_reconnect = Some(target)),
+        match request {
+            ControlPlaneRequest::Focus(ControlPlaneTarget::Connection(connection)) => {
+                let result = self
+                    .control_plane_service
+                    .as_ref()
+                    .ok_or_else(|| "control plane is unavailable".to_string())
+                    .and_then(|service| {
+                        service
+                            .default_session(&connection)
+                            .map_err(|error| error.message)
+                    })
+                    .map(|session| SessionRef {
+                        connection,
+                        session,
+                    });
+                match result {
+                    Ok(target) => {
+                        self.pending_client_reconnect = Some(target);
+                        self.state.control_plane.error = None;
+                    }
+                    Err(error) => self.state.control_plane.error = Some(error),
+                }
+            }
             ControlPlaneRequest::Focus(ControlPlaneTarget::Session(session)) => {
                 self.pending_client_reconnect = Some(session);
-                Ok(())
+                self.state.control_plane.error = None;
             }
             ControlPlaneRequest::Retry => {
                 if let Some(target) = self.state.control_plane.reconnect_retry_target.clone() {
                     self.pending_client_reconnect = Some(target);
-                    Ok(())
+                    self.state.control_plane.error = None;
                 } else {
-                    let client = self
-                        .control_plane_client
-                        .as_mut()
-                        .ok_or_else(|| "control plane is unavailable".to_string());
-                    client
-                        .and_then(|client| client.retry_attachment())
-                        .and_then(|target| {
-                            self.control_plane_subscription = Some(
-                                self.control_plane_client
-                                    .as_ref()
-                                    .ok_or_else(|| "control plane is unavailable".to_string())?
-                                    .start_subscription(&target)?,
-                            );
-                            self.state.control_plane.current_connection =
-                                Some(target.connection.clone());
-                            self.state.control_plane.current_session = Some(target);
-                            Ok(())
-                        })
+                    self.submit_control_plane_request(ControlPlaneRequest::Retry);
                 }
             }
-            other => {
-                let Some(client) = self.control_plane_client.as_mut() else {
-                    self.state.control_plane.error = Some("control plane is unavailable".into());
-                    return;
-                };
-                match other {
-                    ControlPlaneRequest::Refresh => {
-                        client.refresh();
-                        Ok(())
-                    }
-                    ControlPlaneRequest::Focus(ControlPlaneTarget::Workspace(workspace)) => client
-                        .execute_workspace_action(&workspace, RuntimeAction::Focus)
-                        .map(|_| ()),
-                    ControlPlaneRequest::Focus(ControlPlaneTarget::Candidate {
-                        session,
-                        candidate,
-                    }) => client
-                        .create_focused_candidate(&session.connection, &session.session, &candidate)
-                        .map(|_| ()),
-                    ControlPlaneRequest::Focus(ControlPlaneTarget::Agent(agent)) => client
-                        .execute_agent_action(&agent, RuntimeAction::Focus)
-                        .map(|_| ()),
-                    ControlPlaneRequest::CreateWorkspace { root } => (|| {
-                        let target = self
-                            .state
-                            .control_plane
-                            .current_session
-                            .clone()
-                            .ok_or_else(|| {
-                                "select a session before creating a workspace".to_string()
-                            })?;
-                        let candidates = client.workspace_candidates(
-                            &target.connection,
-                            &target.session,
-                            WorkspaceCandidatesParams {
-                                roots: vec![root.clone()],
-                                max_depth: Some(0),
-                                limit: Some(1),
-                                zoxide: false,
-                            },
-                        )?;
-                        let candidate = candidates
-                            .iter()
-                            .find(|candidate| candidate.path == root)
-                            .or_else(|| candidates.first())
-                            .ok_or_else(|| "no workspace candidate found".to_string())?;
-                        client
-                            .create_focused_candidate(
-                                &target.connection,
-                                &target.session,
-                                candidate,
-                            )
-                            .map(|_| ())
-                    })(),
-                    ControlPlaneRequest::CreateSession {
-                        connection,
-                        session,
-                    } => {
-                        let target = SessionRef {
-                            connection,
-                            session: session.clone(),
-                        };
-                        client
-                            .execute_session_action(&target, HostRequest::SessionCreate { session })
-                            .map(|_| ())
-                    }
-                    ControlPlaneRequest::Stop(ControlPlaneTarget::Session(session)) => client
-                        .execute_session_action(
-                            &session,
-                            HostRequest::SessionStop {
-                                session: session.session.clone(),
-                            },
-                        )
-                        .map(|_| ()),
-                    ControlPlaneRequest::Stop(ControlPlaneTarget::Workspace(workspace)) => client
-                        .execute_workspace_method(
-                            &workspace,
-                            Method::WorkspaceStop(WorkspaceTarget {
-                                workspace_id: workspace.workspace_id.clone(),
-                            }),
-                        )
-                        .map(|_| ()),
-                    ControlPlaneRequest::Stop(ControlPlaneTarget::Agent(agent)) => client
-                        .execute_agent_action(&agent, RuntimeAction::Stop)
-                        .map(|_| ()),
-                    ControlPlaneRequest::DeleteSession(session) => client
-                        .execute_session_action(
-                            &session,
-                            HostRequest::SessionDelete {
-                                session: session.session.clone(),
-                            },
-                        )
-                        .map(|_| ()),
-                    ControlPlaneRequest::DeleteWorkspace(workspace) => client
-                        .execute_workspace_method(
-                            &workspace,
-                            Method::WorkspaceClose(WorkspaceTarget {
-                                workspace_id: workspace.workspace_id.clone(),
-                            }),
-                        )
-                        .map(|_| ()),
-                    ControlPlaneRequest::Pin(workspace, pinned) => client
-                        .execute_workspace_method(
-                            &workspace,
-                            if pinned {
-                                Method::WorkspacePin(WorkspaceTarget {
-                                    workspace_id: workspace.workspace_id.clone(),
-                                })
-                            } else {
-                                Method::WorkspaceUnpin(WorkspaceTarget {
-                                    workspace_id: workspace.workspace_id.clone(),
-                                })
-                            },
-                        )
-                        .map(|_| ()),
-                    ControlPlaneRequest::Extend(workspace) => client
-                        .execute_workspace_method(
-                            &workspace,
-                            Method::WorkspaceExtend(WorkspaceExtendParams {
-                                workspace_id: workspace.workspace_id.clone(),
-                                seconds: 3600,
-                            }),
-                        )
-                        .map(|_| ()),
-                    ControlPlaneRequest::Collect(workspace) => client
-                        .execute_workspace_method(
-                            &workspace,
-                            Method::WorkspaceCollect(WorkspaceTarget {
-                                workspace_id: workspace.workspace_id.clone(),
-                            }),
-                        )
-                        .map(|_| ()),
-                    ControlPlaneRequest::Stop(
-                        ControlPlaneTarget::Connection(_) | ControlPlaneTarget::Candidate { .. },
-                    ) => Err("target cannot be stopped".into()),
-                    ControlPlaneRequest::Focus(ControlPlaneTarget::Connection(_))
-                    | ControlPlaneRequest::Focus(ControlPlaneTarget::Session(_))
-                    | ControlPlaneRequest::Retry => unreachable!("handled above"),
-                }
+            request => self.submit_control_plane_request(request),
+        }
+    }
+
+    fn submit_control_plane_request(&mut self, request: ControlPlaneRequest) {
+        if let Some(jobs) = self.control_plane_jobs.as_mut() {
+            if let Err(error) = jobs.submit(ControlPlaneOperation::Request(request)) {
+                self.state.control_plane.error = Some(error);
             }
-        };
-        if let Err(error) = result {
-            self.state.control_plane.error = Some(error);
         } else {
-            self.state.control_plane.error = None;
-            if let Some(client) = self.control_plane_client.as_mut() {
-                client.refresh();
+            self.state.control_plane.error = Some("control plane is unavailable".into());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::config::Config;
+
+    struct BlockingExecutor {
+        started: mpsc::SyncSender<()>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        output: Option<ControlPlaneJobResult>,
+    }
+
+    impl ControlPlaneJobExecutor for BlockingExecutor {
+        fn execute(&mut self, _operation: ControlPlaneOperation) -> ControlPlaneJobResult {
+            let _ = self.started.send(());
+            let (lock, wake) = &*self.gate;
+            let mut released = lock.lock().expect("gate lock");
+            while !*released {
+                released = wake.wait(released).expect("gate wait");
             }
+            self.output.take().unwrap_or_else(|| ControlPlaneJobResult {
+                generation: 0,
+                kind: ControlPlaneResultKind::Snapshot,
+                changed: true,
+                catalog: Some(ControlPlaneCatalog::default()),
+                error: Some(None),
+            })
         }
-        if let Some(client) = self.control_plane_client.as_ref() {
-            self.state.control_plane.catalog = client.catalog().clone();
-            self.state.control_plane.clamp();
+    }
+
+    fn test_app() -> App {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        App::new(
+            &Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        )
+    }
+
+    fn release(gate: &Arc<(Mutex<bool>, Condvar)>) {
+        let (lock, wake) = &**gate;
+        *lock.lock().expect("gate lock") = true;
+        wake.notify_all();
+    }
+
+    struct RecordingExecutor {
+        operations: mpsc::SyncSender<String>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        first: bool,
+    }
+
+    impl ControlPlaneJobExecutor for RecordingExecutor {
+        fn execute(&mut self, operation: ControlPlaneOperation) -> ControlPlaneJobResult {
+            let label = match operation {
+                ControlPlaneOperation::Open => "open".into(),
+                ControlPlaneOperation::Close => "close".into(),
+                ControlPlaneOperation::Poll => "poll".into(),
+                ControlPlaneOperation::Request(ControlPlaneRequest::Refresh) => "refresh".into(),
+                ControlPlaneOperation::Request(ControlPlaneRequest::CreateWorkspace { root }) => {
+                    root
+                }
+                ControlPlaneOperation::Request(_) => "mutation".into(),
+            };
+            let _ = self.operations.try_send(label.clone());
+            if self.first {
+                self.first = false;
+                let (lock, wake) = &*self.gate;
+                let mut released = lock.lock().expect("gate lock");
+                while !*released {
+                    released = wake.wait(released).expect("gate wait");
+                }
+            }
+            let mut result = ControlPlaneJobResult::unchanged(0);
+            if label == "first" {
+                result.error = Some(Some("first failed".into()));
+            } else if label == "second" {
+                result.error = Some(None);
+            }
+            result
         }
+    }
+
+    fn create_workspace(root: &str) -> ControlPlaneOperation {
+        ControlPlaneOperation::Request(ControlPlaneRequest::CreateWorkspace { root: root.into() })
+    }
+
+    struct BlockingMutationExecutor {
+        started: mpsc::SyncSender<()>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl ControlPlaneJobExecutor for BlockingMutationExecutor {
+        fn execute(&mut self, operation: ControlPlaneOperation) -> ControlPlaneJobResult {
+            if operation_kind(&operation) == ControlPlaneResultKind::Mutation {
+                let _ = self.started.send(());
+                let (lock, wake) = &*self.gate;
+                let mut released = lock.lock().expect("gate lock");
+                while !*released {
+                    released = wake.wait(released).expect("gate wait");
+                }
+            }
+            let mut result = ControlPlaneJobResult::unchanged(0);
+            result.error = Some(None);
+            result
+        }
+    }
+
+    struct PanicOnceExecutor {
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+        completed: mpsc::SyncSender<()>,
+    }
+
+    impl ControlPlaneJobExecutor for PanicOnceExecutor {
+        fn execute(&mut self, _operation: ControlPlaneOperation) -> ControlPlaneJobResult {
+            if self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                panic!("injected control-plane panic");
+            }
+            let _ = self.completed.send(());
+            ControlPlaneJobResult::unchanged(0)
+        }
+    }
+
+    struct StallOnceExecutor {
+        attempt: usize,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        completed: mpsc::SyncSender<usize>,
+    }
+
+    impl ControlPlaneJobExecutor for StallOnceExecutor {
+        fn execute(&mut self, _operation: ControlPlaneOperation) -> ControlPlaneJobResult {
+            if self.attempt == 0 {
+                let (lock, wake) = &*self.gate;
+                let mut released = lock.lock().expect("gate lock");
+                while !*released {
+                    released = wake.wait(released).expect("gate wait");
+                }
+            }
+            let _ = self.completed.send(self.attempt);
+            ControlPlaneJobResult::unchanged(0)
+        }
+    }
+
+    #[test]
+    fn sessions_jobs_ignore_an_unresponsive_runtime_socket() {
+        let _env_guard = crate::config::test_config_env_lock().lock().unwrap();
+        let previous_config_home = std::env::var_os("XDG_CONFIG_HOME");
+        let previous_socket = std::env::var_os(crate::api::SOCKET_PATH_ENV_VAR);
+        let temp = std::env::temp_dir().join(format!(
+            "axis-sessions-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &temp);
+        }
+        let socket = crate::session::api_socket_path_for(None);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let unresponsive_runtime = crate::ipc::bind_local_listener(&socket).unwrap();
+        unsafe {
+            std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, &socket);
+        }
+
+        let client = ControlPlaneClient::new(
+            crate::connection::ConnectionService::from_config(&Config::default()).unwrap(),
+        );
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut executor = RealControlPlaneJobExecutor::new(client);
+            let results = [
+                executor.execute(ControlPlaneOperation::Open),
+                executor.execute(ControlPlaneOperation::Poll),
+                executor.execute(ControlPlaneOperation::Request(ControlPlaneRequest::Refresh)),
+                executor.execute(create_workspace("must-stay-in-finder")),
+            ];
+            let _ = done_tx.send(results);
+        });
+        let results = done_rx.recv_timeout(Duration::from_secs(2));
+        drop(unresponsive_runtime);
+
+        match previous_config_home {
+            Some(value) => unsafe { std::env::set_var("XDG_CONFIG_HOME", value) },
+            None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
+        }
+        match previous_socket {
+            Some(value) => unsafe { std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, value) },
+            None => unsafe { std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR) },
+        }
+        let _ = std::fs::remove_dir_all(temp);
+
+        let results = results.expect("Sessions jobs must not query or subscribe to runtime APIs");
+        assert!(results.iter().all(|result| {
+            result
+                .catalog
+                .as_ref()
+                .is_some_and(|catalog| catalog.workspaces.is_empty() && catalog.agents.is_empty())
+        }));
+        assert_eq!(
+            results[3].error.as_ref().and_then(|error| error.as_deref()),
+            Some("action is unavailable in Sessions")
+        );
+    }
+
+    #[test]
+    fn sessions_open_and_timer_poll_do_not_wait_for_slow_job() {
+        let mut app = test_app();
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        app.control_plane_jobs = Some(ControlPlaneJobs::with_executor(BlockingExecutor {
+            started: started_tx,
+            gate: Arc::clone(&gate),
+            output: None,
+        }));
+
+        app.open_control_plane(ControlPlaneScope::Sessions);
+        assert_eq!(app.state.mode, Mode::ControlPlane);
+        started_rx.recv().expect("job started");
+        assert!(!app.poll_control_plane_jobs());
+
+        release(&gate);
+    }
+
+    #[test]
+    fn headless_escape_closes_control_plane_without_waiting_for_worker() {
+        let mut app = test_app();
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        app.control_plane_jobs = Some(ControlPlaneJobs::with_executor(BlockingExecutor {
+            started: started_tx,
+            gate: Arc::clone(&gate),
+            output: None,
+        }));
+        app.open_control_plane(ControlPlaneScope::Sessions);
+        started_rx.recv().expect("open started");
+
+        let started = std::time::Instant::now();
+        app.handle_non_terminal_key_headless(crate::input::TerminalKey::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(app.state.mode, Mode::Terminal);
+        let jobs = app.control_plane_jobs.as_ref().unwrap();
+        assert_eq!(jobs.generation, 2);
+        assert!(jobs
+            .pending
+            .iter()
+            .any(|job| matches!(job.operation, ControlPlaneOperation::Close)));
+        release(&gate);
+    }
+
+    #[test]
+    fn queued_mutation_is_cancelled_on_close_and_reported_after_reopen() {
+        let (operations_tx, operations_rx) = mpsc::sync_channel(8);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut app = test_app();
+        app.control_plane_jobs = Some(ControlPlaneJobs::with_executor(RecordingExecutor {
+            operations: operations_tx,
+            gate: Arc::clone(&gate),
+            first: true,
+        }));
+
+        app.open_control_plane(ControlPlaneScope::Sessions);
+        assert_eq!(operations_rx.recv().unwrap(), "open");
+        app.submit_control_plane_request(ControlPlaneRequest::CreateWorkspace {
+            root: "must-not-run".into(),
+        });
+        app.close_control_plane();
+        app.open_control_plane(ControlPlaneScope::Sessions);
+
+        assert!(app.poll_control_plane_jobs());
+        assert!(app
+            .state
+            .control_plane
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("cancelled")));
+        assert!(operations_rx
+            .try_iter()
+            .all(|operation| operation != "must-not-run"));
+        release(&gate);
+    }
+
+    #[test]
+    fn in_flight_mutation_result_is_reported_after_reopen() {
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut app = test_app();
+        app.control_plane_jobs = Some(ControlPlaneJobs::with_executor(BlockingMutationExecutor {
+            started: started_tx,
+            gate: Arc::clone(&gate),
+        }));
+        app.open_control_plane(ControlPlaneScope::Sessions);
+        while app.control_plane_jobs.as_ref().unwrap().busy {
+            app.control_plane_jobs.as_mut().unwrap().drain(true);
+            std::thread::yield_now();
+        }
+
+        app.submit_control_plane_request(ControlPlaneRequest::CreateWorkspace {
+            root: "second".into(),
+        });
+        started_rx.recv().unwrap();
+        app.close_control_plane();
+        app.open_control_plane(ControlPlaneScope::Sessions);
+        release(&gate);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while app.state.control_plane.error.is_none() && Instant::now() < deadline {
+            app.poll_control_plane_jobs();
+            std::thread::yield_now();
+        }
+
+        assert!(app
+            .state
+            .control_plane
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("completed after the view closed")));
+    }
+
+    #[test]
+    fn panic_result_is_visible_and_next_crud_runs() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (completed_tx, completed_rx) = mpsc::sync_channel(1);
+        let mut jobs = ControlPlaneJobs::with_factory(CONTROL_PLANE_WORKER_TIMEOUT, {
+            let attempts = Arc::clone(&attempts);
+            move || {
+                Box::new(PanicOnceExecutor {
+                    attempts: Arc::clone(&attempts),
+                    completed: completed_tx.clone(),
+                })
+            }
+        });
+        jobs.submit(create_workspace("panic")).unwrap();
+        jobs.submit(create_workspace("next")).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut errors = Vec::new();
+        while completed_rx.try_recv().is_err() && Instant::now() < deadline {
+            errors.extend(
+                jobs.drain(true)
+                    .into_iter()
+                    .filter_map(|result| result.error),
+            );
+            std::thread::yield_now();
+        }
+
+        assert!(errors.iter().any(|error| error
+            .as_deref()
+            .is_some_and(|error| error.contains("panicked"))));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn stalled_worker_is_bounded_and_replaced_for_future_crud() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (completed_tx, completed_rx) = mpsc::sync_channel(4);
+        let mut jobs = ControlPlaneJobs::with_factory(Duration::from_millis(20), {
+            let attempts = Arc::clone(&attempts);
+            let gate = Arc::clone(&gate);
+            move || {
+                Box::new(StallOnceExecutor {
+                    attempt: attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                    gate: Arc::clone(&gate),
+                    completed: completed_tx.clone(),
+                })
+            }
+        });
+        jobs.submit(create_workspace("stalled")).unwrap();
+        jobs.submit(create_workspace("next")).unwrap();
+        jobs.submit(create_workspace("last")).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut completed = Vec::new();
+        let mut errors = Vec::new();
+        while (completed.len() < 2 || jobs.running.is_some()) && Instant::now() < deadline {
+            errors.extend(
+                jobs.drain(true)
+                    .into_iter()
+                    .filter_map(|result| result.error),
+            );
+            completed.extend(completed_rx.try_iter());
+            std::thread::yield_now();
+        }
+
+        assert_eq!(completed, [1, 2]);
+        assert!(errors.iter().any(|error| error
+            .as_deref()
+            .is_some_and(|error| error.contains("timed out"))));
+        assert!(jobs.retired.is_some());
+        assert!(jobs.running.is_none());
+        release(&gate);
+    }
+
+    #[test]
+    fn second_stalled_worker_trips_circuit_and_drains_queue() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (completed_tx, _completed_rx) = mpsc::sync_channel(4);
+        let mut jobs = ControlPlaneJobs::with_factory(Duration::from_millis(20), {
+            let gate = Arc::clone(&gate);
+            move || {
+                Box::new(StallOnceExecutor {
+                    attempt: 0,
+                    gate: Arc::clone(&gate),
+                    completed: completed_tx.clone(),
+                })
+            }
+        });
+        jobs.submit(create_workspace("first")).unwrap();
+        jobs.submit(create_workspace("second")).unwrap();
+        jobs.submit(create_workspace("queued")).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut errors = Vec::new();
+        while jobs.circuit_error.is_none() && Instant::now() < deadline {
+            errors.extend(
+                jobs.drain(true)
+                    .into_iter()
+                    .filter_map(|result| result.error.flatten()),
+            );
+            std::thread::yield_now();
+        }
+        errors.extend(
+            jobs.drain(true)
+                .into_iter()
+                .filter_map(|result| result.error.flatten()),
+        );
+
+        assert!(jobs.circuit_error.is_some());
+        assert!(!jobs.busy);
+        assert!(jobs.running.is_none());
+        assert!(jobs.pending.is_empty());
+        assert!(jobs.submit(create_workspace("refused")).is_err());
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|error| error.contains("timed out"))
+                .count(),
+            2
+        );
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("cancelled") && error.contains("circuit breaker")));
+        release(&gate);
+    }
+
+    #[test]
+    fn job_result_and_error_are_applied_on_timer() {
+        let mut catalog = ControlPlaneCatalog::default();
+        catalog.disconnect("slow-host");
+        let output = ControlPlaneJobResult {
+            generation: 0,
+            kind: ControlPlaneResultKind::Snapshot,
+            changed: true,
+            catalog: Some(catalog),
+            error: Some(Some("probe failed".into())),
+        };
+        let mut app = test_app();
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        app.control_plane_jobs = Some(ControlPlaneJobs::with_executor(BlockingExecutor {
+            started: started_tx,
+            gate: Arc::clone(&gate),
+            output: Some(output),
+        }));
+
+        app.open_control_plane(ControlPlaneScope::Sessions);
+        started_rx.recv().expect("job started");
+        release(&gate);
+        while !app.poll_control_plane_jobs() {
+            std::thread::yield_now();
+        }
+
+        assert_eq!(
+            app.state.control_plane.error.as_deref(),
+            Some("probe failed")
+        );
+        assert_eq!(
+            app.state.control_plane.catalog.connections[0].id,
+            "slow-host"
+        );
+    }
+
+    #[test]
+    fn fifo_preserves_mutations_and_worker_continues_after_error() {
+        let (operations_tx, operations_rx) = mpsc::sync_channel(8);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut jobs = ControlPlaneJobs::with_executor(RecordingExecutor {
+            operations: operations_tx,
+            gate: Arc::clone(&gate),
+            first: true,
+        });
+        jobs.submit(ControlPlaneOperation::Open).unwrap();
+        assert_eq!(operations_rx.recv().unwrap(), "open");
+        jobs.submit(create_workspace("first")).unwrap();
+        jobs.submit(ControlPlaneOperation::Request(ControlPlaneRequest::Refresh))
+            .unwrap();
+        jobs.submit(create_workspace("second")).unwrap();
+        jobs.submit(ControlPlaneOperation::Request(ControlPlaneRequest::Refresh))
+            .unwrap();
+
+        release(&gate);
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let mut executed = Vec::new();
+        let mut applied_errors = Vec::new();
+        while (executed.len() < 3 || applied_errors.len() < 2)
+            && std::time::Instant::now() < deadline
+        {
+            applied_errors.extend(
+                jobs.drain(true)
+                    .into_iter()
+                    .filter_map(|result| result.error),
+            );
+            while let Ok(operation) = operations_rx.try_recv() {
+                executed.push(operation);
+            }
+            std::thread::yield_now();
+        }
+
+        assert_eq!(executed, ["first", "second", "refresh"]);
+        assert_eq!(applied_errors, [Some("first failed".into()), None]);
+    }
+
+    #[test]
+    fn queue_full_returns_user_visible_error() {
+        let (operations_tx, operations_rx) = mpsc::sync_channel(1);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut jobs = ControlPlaneJobs::with_executor(RecordingExecutor {
+            operations: operations_tx,
+            gate: Arc::clone(&gate),
+            first: true,
+        });
+        jobs.submit(ControlPlaneOperation::Open).unwrap();
+        operations_rx.recv().unwrap();
+        let mut app = test_app();
+        app.control_plane_jobs = Some(jobs);
+        for index in 0..CONTROL_PLANE_QUEUE_CAPACITY {
+            app.submit_control_plane_request(ControlPlaneRequest::CreateWorkspace {
+                root: format!("workspace-{index}"),
+            });
+        }
+        app.submit_control_plane_request(ControlPlaneRequest::CreateWorkspace {
+            root: "overflow".into(),
+        });
+
+        assert!(app
+            .state
+            .control_plane
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("queue is full")));
+        release(&gate);
+    }
+
+    #[test]
+    fn dropping_jobs_does_not_join_untrusted_executor() {
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut jobs = ControlPlaneJobs::with_executor(BlockingExecutor {
+            started: started_tx,
+            gate: Arc::clone(&gate),
+            output: None,
+        });
+        jobs.submit(ControlPlaneOperation::Open).unwrap();
+        started_rx.recv().unwrap();
+        let (dropped_tx, dropped_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            drop(jobs);
+            let _ = dropped_tx.send(started.elapsed());
+        });
+
+        let elapsed = dropped_rx.recv_timeout(Duration::from_millis(500));
+        release(&gate);
+        assert!(elapsed.is_ok_and(|elapsed| elapsed < Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn stale_generation_result_is_discarded() {
+        let mut stale_catalog = ControlPlaneCatalog::default();
+        stale_catalog.disconnect("stale-host");
+        let output = ControlPlaneJobResult {
+            generation: 0,
+            kind: ControlPlaneResultKind::Snapshot,
+            changed: true,
+            catalog: Some(stale_catalog),
+            error: Some(Some("stale error".into())),
+        };
+        let (started_tx, started_rx) = mpsc::sync_channel(2);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut jobs = ControlPlaneJobs::with_executor(BlockingExecutor {
+            started: started_tx,
+            gate: Arc::clone(&gate),
+            output: Some(output),
+        });
+
+        jobs.submit(ControlPlaneOperation::Open).unwrap();
+        started_rx.recv().expect("first job started");
+        jobs.submit(ControlPlaneOperation::Open).unwrap();
+        release(&gate);
+        let mut applied = Vec::new();
+        for _ in 0..10_000 {
+            applied.extend(jobs.drain(true));
+            if started_rx.try_recv().is_ok() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        assert!(applied.iter().all(|result| {
+            result.error != Some(Some("stale error".into()))
+                && result.catalog.as_ref().is_none_or(|catalog| {
+                    catalog
+                        .connections
+                        .iter()
+                        .all(|connection| connection.id != "stale-host")
+                })
+        }));
+    }
+
+    #[test]
+    fn stale_sessions_result_cannot_overwrite_new_finder_scope() {
+        let mut stale_catalog = ControlPlaneCatalog::default();
+        stale_catalog.disconnect("stale-host");
+        let output = ControlPlaneJobResult {
+            generation: 0,
+            kind: ControlPlaneResultKind::Snapshot,
+            changed: true,
+            catalog: Some(stale_catalog),
+            error: Some(Some("stale error".into())),
+        };
+        let mut app = test_app();
+        let (started_tx, started_rx) = mpsc::sync_channel(2);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        app.control_plane_jobs = Some(ControlPlaneJobs::with_executor(BlockingExecutor {
+            started: started_tx,
+            gate: Arc::clone(&gate),
+            output: Some(output),
+        }));
+
+        app.open_control_plane(ControlPlaneScope::Sessions);
+        started_rx.recv().expect("job started");
+        app.open_control_plane(ControlPlaneScope::Finder);
+        release(&gate);
+        for _ in 0..100 {
+            app.poll_control_plane_jobs();
+            if app
+                .control_plane_jobs
+                .as_ref()
+                .is_some_and(|jobs| !jobs.busy && jobs.pending.is_empty())
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        assert_eq!(app.state.control_plane.scope, ControlPlaneScope::Finder);
+        assert!(app.state.control_plane.error.is_none());
+        assert!(app
+            .state
+            .control_plane
+            .catalog
+            .connections
+            .iter()
+            .all(|connection| connection.id != "stale-host"));
     }
 }

@@ -28,11 +28,13 @@ impl App {
             .get(input.ws_idx)
             .map(|ws| ws.id.clone())
         {
-            self.renew_workspace_lifecycle(
+            if !self.renew_workspace_lifecycle(
                 &workspace_id,
                 crate::workspace_lifecycle::unix_now(),
                 "pane_input",
-            );
+            ) {
+                return;
+            }
         }
         if let Some(runtime) = self.lookup_runtime_sender(input.ws_idx, input.pane_id) {
             let _ = runtime.try_send_bytes(input.bytes);
@@ -214,11 +216,13 @@ impl App {
             .get(input.ws_idx)
             .map(|ws| ws.id.clone())
         {
-            self.renew_workspace_lifecycle(
+            if !self.renew_workspace_lifecycle(
                 &workspace_id,
                 crate::workspace_lifecycle::unix_now(),
                 "pane_input",
-            );
+            ) {
+                return;
+            }
         }
         if let Some(runtime) = self.lookup_runtime_sender(input.ws_idx, input.pane_id) {
             let _ = runtime.send_bytes(input.bytes).await;

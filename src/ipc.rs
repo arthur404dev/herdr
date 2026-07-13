@@ -25,19 +25,29 @@ pub(crate) struct SocketFileIdentity {
 pub(crate) fn connect_local_stream(path: &Path) -> io::Result<LocalStream> {
     #[cfg(unix)]
     {
-        use interprocess::local_socket::{prelude::*, GenericFilePath};
+        use interprocess::local_socket::{prelude::*, ConnectOptions, GenericFilePath};
+        use interprocess::ConnectWaitMode;
+        use std::time::Duration;
 
         let name = path.to_fs_name::<GenericFilePath>()?;
-        LocalStream::connect(name)
+        ConnectOptions::new()
+            .name(name)
+            .wait_mode(ConnectWaitMode::Timeout(Duration::from_secs(5)))
+            .connect_sync()
     }
 
     #[cfg(windows)]
     {
-        use interprocess::local_socket::{prelude::*, GenericNamespaced};
+        use interprocess::local_socket::{prelude::*, ConnectOptions, GenericNamespaced};
+        use interprocess::ConnectWaitMode;
+        use std::time::Duration;
 
         let name = path.to_string_lossy().to_string();
         let name = name.to_ns_name::<GenericNamespaced>()?;
-        LocalStream::connect(name)
+        ConnectOptions::new()
+            .name(name)
+            .wait_mode(ConnectWaitMode::Timeout(Duration::from_secs(5)))
+            .connect_sync()
     }
 }
 

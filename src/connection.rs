@@ -43,6 +43,7 @@ pub struct ConnectionError {
     pub message: String,
 }
 
+#[derive(Clone)]
 pub struct ConnectionService {
     configs: ConnectionConfigs,
     #[cfg(unix)]

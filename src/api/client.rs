@@ -2,7 +2,13 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::time::Duration;
+#[cfg(windows)]
+use std::{
+    sync::atomic::{AtomicUsize, Ordering},
+    sync::mpsc,
+};
 
+#[cfg(not(windows))]
 use interprocess::local_socket::traits::Stream as _;
 use serde::de::DeserializeOwned;
 
@@ -11,6 +17,12 @@ use crate::api::schema::{
     SubscriptionEventEnvelope, SuccessResponse,
 };
 use crate::ipc::LocalStream;
+
+const DEFAULT_API_IO_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(windows)]
+const WINDOWS_API_OPERATION_LIMIT: usize = 2;
+#[cfg(windows)]
+static WINDOWS_API_OPERATIONS: AtomicUsize = AtomicUsize::new(0);
 
 /// API connection target resolved by clients at the process edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,11 +66,7 @@ impl ApiClient {
     }
 
     pub fn request_value(&self, request: &Request) -> Result<serde_json::Value, ApiClientError> {
-        let mut stream = self.connect()?;
-        write_request(&mut stream, request)?;
-
-        let mut reader = BufReader::new(stream);
-        read_json_line(&mut reader)
+        self.request_value_with_timeout(request, DEFAULT_API_IO_TIMEOUT)
     }
 
     pub fn request_value_with_timeout(
@@ -66,13 +74,25 @@ impl ApiClient {
         request: &Request,
         timeout: Duration,
     ) -> Result<serde_json::Value, ApiClientError> {
-        let mut stream = self.connect()?;
-        set_timeout_best_effort(&stream, TimeoutKind::Send, timeout)?;
-        set_timeout_best_effort(&stream, TimeoutKind::Recv, timeout)?;
-        write_request(&mut stream, request)?;
+        #[cfg(windows)]
+        {
+            let client = self.clone();
+            let request = request.clone();
+            run_windows_operation(timeout, move || {
+                let mut stream = client.connect()?;
+                write_request(&mut stream, &request)?;
+                read_json_line(&mut BufReader::new(stream))
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let mut stream = self.connect()?;
+            set_timeout_best_effort(&stream, TimeoutKind::Send, timeout)?;
+            set_timeout_best_effort(&stream, TimeoutKind::Recv, timeout)?;
+            write_request(&mut stream, request)?;
 
-        let mut reader = BufReader::new(stream);
-        read_json_line(&mut reader)
+            read_json_line(&mut BufReader::new(stream))
+        }
     }
 
     #[allow(dead_code)] // Kept as the typed subscription API; CLI wait paths use subscribe_value to preserve raw ack errors.
@@ -95,15 +115,37 @@ impl ApiClient {
         request: &Request,
         read_timeout: Option<Duration>,
     ) -> Result<(serde_json::Value, EventStream), ApiClientError> {
-        let mut stream = self.connect()?;
-        write_request(&mut stream, request)?;
-        if let Some(timeout) = read_timeout {
-            set_timeout_best_effort(&stream, TimeoutKind::Recv, timeout)?;
+        #[cfg(windows)]
+        {
+            if read_timeout.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "timed API event streams are unsupported on Windows",
+                )
+                .into());
+            }
+            let client = self.clone();
+            let request = request.clone();
+            run_windows_operation(DEFAULT_API_IO_TIMEOUT, move || {
+                let mut stream = client.connect()?;
+                write_request(&mut stream, &request)?;
+                let mut reader = BufReader::new(stream);
+                let ack = read_json_line(&mut reader)?;
+                Ok((ack, EventStream { reader }))
+            })
         }
+        #[cfg(not(windows))]
+        {
+            let mut stream = self.connect()?;
+            set_timeout_best_effort(&stream, TimeoutKind::Send, DEFAULT_API_IO_TIMEOUT)?;
+            set_timeout_best_effort(&stream, TimeoutKind::Recv, DEFAULT_API_IO_TIMEOUT)?;
+            write_request(&mut stream, request)?;
 
-        let mut reader = BufReader::new(stream);
-        let ack = read_json_line(&mut reader)?;
-        Ok((ack, EventStream { reader }))
+            let mut reader = BufReader::new(stream);
+            let ack = read_json_line(&mut reader)?;
+            set_optional_timeout_best_effort(reader.get_ref(), TimeoutKind::Recv, read_timeout)?;
+            Ok((ack, EventStream { reader }))
+        }
     }
 
     pub fn status(&self) -> Result<crate::api::RuntimeStatus, ApiClientError> {
@@ -130,26 +172,71 @@ impl ApiClient {
     }
 }
 
+#[cfg(not(windows))]
 enum TimeoutKind {
     Send,
     Recv,
 }
 
+#[cfg(not(windows))]
 fn set_timeout_best_effort(
     stream: &LocalStream,
     kind: TimeoutKind,
     timeout: Duration,
 ) -> io::Result<()> {
-    let result = match kind {
-        TimeoutKind::Send => stream.set_send_timeout(Some(timeout)),
-        TimeoutKind::Recv => stream.set_recv_timeout(Some(timeout)),
-    };
-    match result {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(()),
-        Err(err) => Err(err),
+    set_optional_timeout_best_effort(stream, kind, Some(timeout))
+}
+
+#[cfg(not(windows))]
+fn set_optional_timeout_best_effort(
+    stream: &LocalStream,
+    kind: TimeoutKind,
+    timeout: Option<Duration>,
+) -> io::Result<()> {
+    match kind {
+        TimeoutKind::Send => stream.set_send_timeout(timeout),
+        TimeoutKind::Recv => stream.set_recv_timeout(timeout),
     }
+}
+
+#[cfg(windows)]
+fn run_windows_operation<T: Send + 'static>(
+    timeout: Duration,
+    operation: impl FnOnce() -> Result<T, ApiClientError> + Send + 'static,
+) -> Result<T, ApiClientError> {
+    WINDOWS_API_OPERATIONS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |outstanding| {
+            (outstanding < WINDOWS_API_OPERATION_LIMIT).then_some(outstanding + 1)
+        })
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Windows API operation circuit breaker is open",
+            )
+        })?;
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        struct OperationGuard;
+        impl Drop for OperationGuard {
+            fn drop(&mut self) {
+                WINDOWS_API_OPERATIONS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _guard = OperationGuard;
+        let _ = result_tx.send(operation());
+    });
+    result_rx
+        .recv_timeout(timeout)
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => ApiClientError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Windows API operation timed out; the blocking transaction was abandoned",
+            )),
+            mpsc::RecvTimeoutError::Disconnected => ApiClientError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Windows API operation stopped without a result",
+            )),
+        })?
 }
 
 pub struct EventStream {
@@ -269,5 +356,89 @@ mod tests {
         let path = PathBuf::from("/tmp/axis-test.sock");
         let client = ApiClient::for_target(ConnectionTarget::SocketPath(path.clone()));
         assert_eq!(client.socket_path(), path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_abandoned_operations_trip_a_bounded_circuit() {
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let (release_tx_2, release_rx_2) = mpsc::sync_channel(0);
+        let first = std::thread::spawn(move || {
+            run_windows_operation(Duration::from_millis(20), move || {
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        let second = std::thread::spawn(move || {
+            run_windows_operation(Duration::from_millis(20), move || {
+                release_rx_2.recv().unwrap();
+                Ok(())
+            })
+        });
+        assert!(
+            matches!(first.join().unwrap(), Err(ApiClientError::Io(ref error)) if error.kind() == io::ErrorKind::TimedOut)
+        );
+        assert!(
+            matches!(second.join().unwrap(), Err(ApiClientError::Io(ref error)) if error.kind() == io::ErrorKind::TimedOut)
+        );
+        assert!(matches!(
+            run_windows_operation(Duration::from_millis(20), || Ok(())),
+            Err(ApiClientError::Io(ref error)) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        release_tx.send(()).unwrap();
+        release_tx_2.send(()).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_timed_subscription_is_explicitly_unsupported() {
+        let client = ApiClient::for_target(ConnectionTarget::SocketPath("missing".into()));
+        let request = Request {
+            id: "events".into(),
+            method: Method::EventsSubscribe(EventsSubscribeParams {
+                subscriptions: Vec::new(),
+            }),
+        };
+        assert!(matches!(
+            client.subscribe_value(&request, Some(Duration::from_secs(1))),
+            Err(ApiClientError::Io(ref error)) if error.kind() == io::ErrorKind::Unsupported
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn request_read_is_bounded_by_timeout() {
+        use std::io::Read as _;
+
+        let path = std::env::temp_dir().join(format!(
+            "axis-api-timeout-{}-{:?}.sock",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind test socket");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept test client");
+            let mut request = [0; 256];
+            let _ = stream.read(&mut request);
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        let client = ApiClient::for_target(ConnectionTarget::SocketPath(path.clone()));
+        let request = Request {
+            id: "timeout".into(),
+            method: Method::Ping(PingParams::default()),
+        };
+
+        let error = client
+            .request_value_with_timeout(&request, Duration::from_millis(20))
+            .expect_err("silent server must time out");
+
+        assert!(matches!(
+            error,
+            ApiClientError::Io(ref error)
+                if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+        ));
+        server.join().expect("test server");
+        let _ = std::fs::remove_file(path);
     }
 }

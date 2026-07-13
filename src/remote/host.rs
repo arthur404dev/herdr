@@ -8,8 +8,9 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Write as _};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -761,35 +762,54 @@ pub(super) fn helper_command(helper: HelperCommand<'_>) -> String {
     }
 }
 
+const PROCESS_TERMINATE_GRACE: Duration = Duration::from_millis(250);
+
+fn child_exited_by(child: &mut Child, deadline: Instant) -> bool {
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => thread::sleep(Duration::from_millis(5)),
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn signal_process_group(child: &Child, signal: libc::c_int) {
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), signal);
+    }
+}
+
+pub(super) fn terminate_child(mut child: Child) {
+    signal_process_group(&child, libc::SIGTERM);
+    let _ = child_exited_by(&mut child, Instant::now() + PROCESS_TERMINATE_GRACE);
+    // The leader can exit before descendants that inherited its pipes.
+    signal_process_group(&child, libc::SIGKILL);
+    let _ = child.wait();
+}
+
 pub(super) fn execute_helper_command(
     mut command: Command,
     stdin: &[u8],
     control: HelperControl,
 ) -> Result<Output, TransportError> {
-    let mut child = command
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = command
         .spawn()
         .map_err(|err| TransportError::new(TransportErrorKind::Unavailable, err.to_string()))?;
-    let mut child_stdin = child.stdin.take().ok_or_else(|| {
-        TransportError::new(
+    let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let (Some(mut child_stdin), Some(mut child_stdout), Some(mut child_stderr)) = pipes else {
+        terminate_child(child);
+        return Err(TransportError::new(
             TransportErrorKind::Unavailable,
-            "remote helper stdin missing",
-        )
-    })?;
-    let mut child_stdout = child.stdout.take().ok_or_else(|| {
-        TransportError::new(
-            TransportErrorKind::Unavailable,
-            "remote helper stdout missing",
-        )
-    })?;
-    let mut child_stderr = child.stderr.take().ok_or_else(|| {
-        TransportError::new(
-            TransportErrorKind::Unavailable,
-            "remote helper stderr missing",
-        )
-    })?;
+            "remote helper pipe missing",
+        ));
+    };
     let input = stdin.to_vec();
     let upload = thread::spawn(move || child_stdin.write_all(&input));
     let stdout = thread::spawn(move || read_bounded(&mut child_stdout));
@@ -804,8 +824,8 @@ pub(super) fn execute_helper_command(
             None
         };
         if let Some(kind) = kind {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(child);
+            drain_helper_io(upload, stdout, stderr);
             return Err(TransportError::new(
                 kind,
                 if kind == TransportErrorKind::Cancelled {
@@ -819,8 +839,8 @@ pub(super) fn execute_helper_command(
             Ok(Some(status)) => break status,
             Ok(None) => thread::sleep(Duration::from_millis(10)),
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child(child);
+                drain_helper_io(upload, stdout, stderr);
                 return Err(TransportError::new(
                     TransportErrorKind::Connection,
                     err.to_string(),
@@ -828,9 +848,15 @@ pub(super) fn execute_helper_command(
             }
         }
     };
-    join_io(upload, "remote helper upload")?;
-    let stdout = join_io(stdout, "remote helper stdout reader")?;
-    let stderr = join_io(stderr, "remote helper stderr reader")?;
+    // The direct helper may exit while a descendant still owns its pipes.
+    // Killing the owned process group closes every inherited endpoint before joins.
+    signal_process_group(&child, libc::SIGKILL);
+    let upload = join_io(upload, "remote helper upload");
+    let stdout = join_io(stdout, "remote helper stdout reader");
+    let stderr = join_io(stderr, "remote helper stderr reader");
+    upload?;
+    let stdout = stdout?;
+    let stderr = stderr?;
     if stdout.len() > MAX_HELPER_MESSAGE_BYTES {
         return Err(TransportError::new(
             TransportErrorKind::Bounds,
@@ -849,6 +875,16 @@ pub(super) fn execute_helper_command(
         stdout,
         stderr,
     })
+}
+
+fn drain_helper_io(
+    upload: JoinHandle<io::Result<()>>,
+    stdout: JoinHandle<io::Result<Vec<u8>>>,
+    stderr: JoinHandle<io::Result<Vec<u8>>>,
+) {
+    let _ = upload.join();
+    let _ = stdout.join();
+    let _ = stderr.join();
 }
 
 pub(super) fn join_io<T>(
@@ -910,7 +946,7 @@ impl Drop for OpenSshTransport {
             return;
         }
 
-        let _ = self
+        let child = self
             .base_command()
             .arg("-O")
             .arg("exit")
@@ -920,7 +956,13 @@ impl Drop for OpenSshTransport {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .process_group(0)
+            .spawn();
+        if let Ok(mut child) = child {
+            if !child_exited_by(&mut child, Instant::now() + PROCESS_TERMINATE_GRACE) {
+                terminate_child(child);
+            }
+        }
     }
 }
 

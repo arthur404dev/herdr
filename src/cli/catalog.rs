@@ -11,7 +11,7 @@ pub(super) fn run_catalog_command(args: &[String]) -> std::io::Result<i32> {
     let service = crate::connection::ConnectionService::from_config(&config)
         .map_err(|error| std::io::Error::other(error.message))?;
     let mut client = ControlPlaneClient::new(service);
-    client.refresh();
+    client.refresh_sessions_only();
     println!(
         "{}",
         serde_json::to_string(client.catalog()).map_err(std::io::Error::other)?

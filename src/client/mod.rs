@@ -15,7 +15,7 @@
 mod input;
 
 use std::collections::HashSet;
-use std::io::{self, BufRead, Write as _};
+use std::io::{self, BufRead, Read as _, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -671,6 +671,7 @@ fn is_remote_client_process() -> bool {
 const LOCAL_HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(unix)]
 const REMOTE_HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const EVENT_LOOP_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn handshake_read_timeout() -> Duration {
     #[cfg(unix)]
@@ -694,31 +695,73 @@ fn requested_keybindings() -> ClientKeybindings {
     }
 }
 
-#[cfg(windows)]
-fn set_handshake_recv_timeout(
-    stream: &LocalStream,
-    timeout: Option<Duration>,
-    context: &'static str,
-) -> Result<(), ClientError> {
-    match stream.set_recv_timeout(timeout) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            debug!(err = %err, context, "client socket receive timeout unavailable");
-            Ok(())
-        }
-        Err(err) => Err(ClientError::ConnectionFailed(err)),
+fn read_server_message_with_timeout(
+    stream: &mut LocalStream,
+    max_frame_size: usize,
+    timeout: Duration,
+) -> Result<ServerMessage, protocol::FramingError> {
+    #[cfg(not(windows))]
+    {
+        stream.set_recv_timeout(Some(timeout))?;
+        let result = protocol::read_message(stream, max_frame_size);
+        stream.set_recv_timeout(None)?;
+        result
+    }
+
+    #[cfg(windows)]
+    {
+        wait_for_windows_frame(stream, max_frame_size, timeout)?;
+        protocol::read_message(stream, max_frame_size)
     }
 }
 
-#[cfg(not(windows))]
-fn set_handshake_recv_timeout(
+#[cfg(windows)]
+fn wait_for_windows_frame(
     stream: &LocalStream,
-    timeout: Option<Duration>,
-    _context: &'static str,
-) -> Result<(), ClientError> {
-    stream
-        .set_recv_timeout(timeout)
-        .map_err(ClientError::ConnectionFailed)
+    max_frame_size: usize,
+    timeout: Duration,
+) -> Result<(), protocol::FramingError> {
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+
+    let LocalStream::NamedPipe(pipe) = stream;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let mut prefix = [0_u8; 4];
+        let mut prefix_read = 0_u32;
+        let mut available = 0_u32;
+        let ok = unsafe {
+            windows_sys::Win32::System::Pipes::PeekNamedPipe(
+                pipe.as_handle().as_raw_handle(),
+                prefix.as_mut_ptr().cast(),
+                prefix.len() as u32,
+                &mut prefix_read,
+                &mut available,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(protocol::FramingError::Io(io::Error::last_os_error()));
+        }
+        if prefix_read == prefix.len() as u32 {
+            let claimed = u32::from_le_bytes(prefix) as usize;
+            if claimed > max_frame_size {
+                return Err(protocol::FramingError::Oversized {
+                    claimed,
+                    max: max_frame_size,
+                });
+            }
+            if available as usize >= prefix.len() + claimed {
+                return Ok(());
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(protocol::FramingError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "client handshake read deadline expired",
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// Performs the client→server handshake.
@@ -757,17 +800,8 @@ fn do_handshake(
         .map_err(|e| ClientError::ConnectionFailed(io::Error::other(e.to_string())))?;
 
     // Read Welcome.
-    set_handshake_recv_timeout(
-        stream,
-        Some(handshake_read_timeout()),
-        "client handshake read timeout unavailable",
-    )?;
-    let welcome: ServerMessage = protocol::read_message(stream, MAX_FRAME_SIZE)?;
-    set_handshake_recv_timeout(
-        stream,
-        None,
-        "failed to clear client handshake read timeout",
-    )?;
+    let welcome =
+        read_server_message_with_timeout(stream, MAX_FRAME_SIZE, handshake_read_timeout())?;
 
     match welcome {
         ServerMessage::Welcome {
@@ -793,25 +827,22 @@ fn await_reconnect_accepted(
 ) -> Result<Vec<ServerMessage>, String> {
     let mut pending = Vec::new();
     let deadline = std::time::Instant::now() + handshake_read_timeout();
-    stream
-        .set_recv_timeout(Some(Duration::from_millis(100)))
-        .map_err(|error| error.to_string())?;
-    let result = loop {
-        if std::time::Instant::now() >= deadline {
-            break Err("destination reconnect acknowledgement timed out".into());
-        }
-        match protocol::read_message(stream, max_frame_size) {
-            Ok(ServerMessage::ReconnectAccepted { error: None }) => break Ok(pending),
-            Ok(ServerMessage::ReconnectAccepted { error: Some(error) }) => break Err(error),
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return Err("destination reconnect acknowledgement timed out".into());
+        };
+        match read_server_message_with_timeout(stream, max_frame_size, remaining) {
+            Ok(ServerMessage::ReconnectAccepted { error: None }) => return Ok(pending),
+            Ok(ServerMessage::ReconnectAccepted { error: Some(error) }) => return Err(error),
             Ok(ServerMessage::ServerShutdown { reason }) => {
-                break Err(reason.unwrap_or_else(|| "destination server shut down".into()))
+                return Err(reason.unwrap_or_else(|| "destination server shut down".into()))
             }
             // The server can publish initial state before it processes
             // ReconnectArrived. Replay it through the normal event loop once
             // the destination transport is active.
             Ok(message) => {
                 if pending.len() >= 256 {
-                    break Err("destination reconnect prelude exceeded 256 messages".into());
+                    return Err("destination reconnect prelude exceeded 256 messages".into());
                 }
                 pending.push(message);
             }
@@ -821,15 +852,11 @@ fn await_reconnect_accepted(
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                if std::time::Instant::now() >= deadline {
-                    break Err("destination reconnect acknowledgement timed out".into());
-                }
+                return Err("destination reconnect acknowledgement timed out".into());
             }
-            Err(error) => break Err(error.to_string()),
+            Err(error) => return Err(error.to_string()),
         }
-    };
-    let _ = stream.set_recv_timeout(None);
-    result
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -845,9 +872,6 @@ struct ServerReader {
 impl ServerReader {
     fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Release);
-        // Reads time out every 100 ms and queue backpressure checks the stop
-        // flag, so joining is bounded without shutting down the shared socket
-        // before the server can consume the preceding Detach message.
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -886,6 +910,33 @@ fn spawn_server_reader(
     })
 }
 
+type ReconnectPreparation = Result<
+    (
+        crate::connection::ClientAttachment,
+        LocalStream,
+        Vec<ServerMessage>,
+    ),
+    String,
+>;
+
+fn spawn_reconnect_preparation(
+    event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
+    source_generation: u64,
+    connection: String,
+    session: String,
+    prepare: impl FnOnce() -> ReconnectPreparation + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let result = prepare();
+        let _ = event_tx.blocking_send(ClientLoopEvent::ReconnectPrepared {
+            source_generation,
+            connection,
+            session,
+            result,
+        });
+    });
+}
+
 enum ClientLoopEvent {
     /// Raw input bytes from stdin.
     #[cfg(unix)]
@@ -899,6 +950,13 @@ enum ClientLoopEvent {
     ServerMessage(u64, ServerMessage),
     /// Server reader thread exited (connection lost).
     ServerDisconnected(u64),
+    /// Background reconnect preparation completed.
+    ReconnectPrepared {
+        source_generation: u64,
+        connection: String,
+        session: String,
+        result: ReconnectPreparation,
+    },
     /// Timer tick.
     Timer,
 }
@@ -1437,11 +1495,9 @@ async fn run_client_loop(
     write_stream
         .set_nonblocking(false)
         .map_err(ClientError::ConnectionFailed)?;
-    let connection_service =
-        crate::connection::ConnectionService::from_config(&crate::config::Config::load().config)
-            .ok();
     let mut _attachment: Option<crate::connection::ClientAttachment> = None;
     let mut transport_generation = 0_u64;
+    let mut reconnect_in_progress = false;
     let mut pending_events = std::collections::VecDeque::new();
 
     // This (foreground) client owns the prefix ASCII input-source switch; a no-op on non-macOS.
@@ -1692,92 +1748,63 @@ async fn run_client_loop(
                         connection,
                         session,
                     } => {
-                        let reconnect = (|| -> Result<_, String> {
-                            let service = connection_service
-                                .as_ref()
-                                .ok_or_else(|| "local connection config is invalid".to_string())?;
-                            let next_attachment = service
-                                .begin_attachment(&connection, Some(&session))
-                                .map_err(|error| error.message)?;
-                            let socket = next_attachment
-                                .socket()
-                                .ok_or_else(|| "new attachment has no client socket".to_string())?;
-                            let mut next_stream = crate::ipc::connect_local_stream(socket)
-                                .map_err(|error| error.to_string())?;
-                            do_handshake(
-                                &mut next_stream,
-                                state.reported_size.0,
-                                state.reported_size.1,
-                                0,
-                                0,
-                                negotiated_encoding,
-                                false,
-                            )
-                            .map_err(|error| error.to_string())?;
+                        if reconnect_in_progress {
                             write_to_server(
-                                &mut next_stream,
-                                &ClientMessage::ReconnectArrived {
-                                    connection: connection.clone(),
-                                    session: session.clone(),
+                                &mut write_stream,
+                                &ClientMessage::ReconnectResult {
+                                    connection,
+                                    session,
+                                    error: Some("another reconnect is already in progress".into()),
                                 },
                             )
-                            .map_err(|error| error.to_string())?;
-                            let pending =
-                                await_reconnect_accepted(&mut next_stream, max_frame_size)?;
-                            let generation = transport_generation + 1;
-                            let reader = spawn_server_reader(
-                                &next_stream,
-                                event_tx.clone(),
-                                max_frame_size,
-                                generation,
-                            )
-                            .map_err(|error| error.to_string())?;
-                            Ok((next_attachment, next_stream, reader, generation, pending))
-                        })();
-                        match reconnect {
-                            Ok((
-                                next_attachment,
-                                next_stream,
-                                mut next_reader,
-                                next_generation,
-                                pending,
-                            )) => {
-                                let result = ClientMessage::ReconnectResult {
-                                    connection,
-                                    session,
-                                    error: None,
-                                };
-                                if let Err(error) = write_to_server(&mut write_stream, &result) {
-                                    next_reader.stop_and_join();
-                                    return Err(ClientError::ConnectionLost(error));
-                                }
-                                if let Err(error) =
-                                    write_to_server(&mut write_stream, &ClientMessage::Detach)
-                                {
-                                    next_reader.stop_and_join();
-                                    return Err(ClientError::ConnectionLost(error));
-                                }
-
-                                server_reader.stop_and_join();
-                                transport_generation = next_generation;
-                                server_reader = next_reader;
-                                write_stream = next_stream;
-                                _attachment = Some(next_attachment);
-                                state.blit_encoder = render_ansi::BlitEncoder::new();
-                                pending_events.extend(pending.into_iter().map(|message| {
-                                    ClientLoopEvent::ServerMessage(next_generation, message)
-                                }));
-                            }
-                            Err(error) => {
-                                let result = ClientMessage::ReconnectResult {
-                                    connection,
-                                    session,
-                                    error: Some(error.clone()),
-                                };
-                                write_to_server(&mut write_stream, &result)
-                                    .map_err(ClientError::ConnectionLost)?;
-                            }
+                            .map_err(ClientError::ConnectionLost)?;
+                            continue;
                         }
+                        reconnect_in_progress = true;
+                        let worker_connection = connection.clone();
+                        let worker_session = session.clone();
+                        let (worker_cols, worker_rows) = state.reported_size;
+                        spawn_reconnect_preparation(
+                            event_tx.clone(),
+                            transport_generation,
+                            connection,
+                            session,
+                            move || {
+                                let service = crate::connection::ConnectionService::from_config(
+                                    &crate::config::Config::load().config,
+                                )
+                                .map_err(|error| error.message)?;
+                                let next_attachment = service
+                                    .begin_attachment(&worker_connection, Some(&worker_session))
+                                    .map_err(|error| error.message)?;
+                                let socket = next_attachment.socket().ok_or_else(|| {
+                                    "new attachment has no client socket".to_string()
+                                })?;
+                                let mut next_stream = crate::ipc::connect_local_stream(socket)
+                                    .map_err(|error| error.to_string())?;
+                                do_handshake(
+                                    &mut next_stream,
+                                    worker_cols,
+                                    worker_rows,
+                                    0,
+                                    0,
+                                    negotiated_encoding,
+                                    false,
+                                )
+                                .map_err(|error| error.to_string())?;
+                                write_to_server(
+                                    &mut next_stream,
+                                    &ClientMessage::ReconnectArrived {
+                                        connection: worker_connection,
+                                        session: worker_session,
+                                    },
+                                )
+                                .map_err(|error| error.to_string())?;
+                                let pending =
+                                    await_reconnect_accepted(&mut next_stream, max_frame_size)?;
+                                Ok((next_attachment, next_stream, pending))
+                            },
+                        );
                     }
                     ServerMessage::Welcome { .. } | ServerMessage::ReconnectAccepted { .. } => {
                         debug!("received unexpected handshake message in main loop");
@@ -1785,6 +1812,78 @@ async fn run_client_loop(
                 }
             }
             ClientLoopEvent::ServerMessage(_, _) => {}
+            ClientLoopEvent::ReconnectPrepared {
+                source_generation,
+                connection,
+                session,
+                result,
+            } => {
+                reconnect_in_progress = false;
+                if source_generation != transport_generation {
+                    continue;
+                }
+                match result {
+                    Ok((next_attachment, next_stream, pending)) => {
+                        let next_generation = transport_generation + 1;
+                        let mut next_reader = match spawn_server_reader(
+                            &next_stream,
+                            event_tx.clone(),
+                            max_frame_size,
+                            next_generation,
+                        ) {
+                            Ok(reader) => reader,
+                            Err(error) => {
+                                write_to_server(
+                                    &mut write_stream,
+                                    &ClientMessage::ReconnectResult {
+                                        connection,
+                                        session,
+                                        error: Some(error.to_string()),
+                                    },
+                                )
+                                .map_err(ClientError::ConnectionLost)?;
+                                continue;
+                            }
+                        };
+                        let result = ClientMessage::ReconnectResult {
+                            connection,
+                            session,
+                            error: None,
+                        };
+                        if let Err(error) = write_to_server(&mut write_stream, &result) {
+                            next_reader.stop_and_join();
+                            return Err(ClientError::ConnectionLost(error));
+                        }
+                        if let Err(error) =
+                            write_to_server(&mut write_stream, &ClientMessage::Detach)
+                        {
+                            next_reader.stop_and_join();
+                            return Err(ClientError::ConnectionLost(error));
+                        }
+
+                        server_reader.stop_and_join();
+                        transport_generation = next_generation;
+                        server_reader = next_reader;
+                        write_stream = next_stream;
+                        _attachment = Some(next_attachment);
+                        state.blit_encoder = render_ansi::BlitEncoder::new();
+                        pending_events.extend(pending.into_iter().map(|message| {
+                            ClientLoopEvent::ServerMessage(next_generation, message)
+                        }));
+                    }
+                    Err(error) => {
+                        write_to_server(
+                            &mut write_stream,
+                            &ClientMessage::ReconnectResult {
+                                connection,
+                                session,
+                                error: Some(error),
+                            },
+                        )
+                        .map_err(ClientError::ConnectionLost)?;
+                    }
+                }
+            }
             ClientLoopEvent::ServerDisconnected(generation) => {
                 if generation == transport_generation {
                     return Err(ClientError::ConnectionLost(io::Error::new(
@@ -1838,9 +1937,6 @@ fn server_reader_thread(
     max_frame_size: usize,
     generation: u64,
 ) {
-    // Ensure the read stream is in blocking mode to avoid WouldBlock errors
-    // from read_exact inside read_message. The stream should already be
-    // blocking after handshake, but we enforce it here as a safety measure.
     if stream.set_nonblocking(false).is_err()
         || stream
             .set_recv_timeout(Some(Duration::from_millis(100)))
@@ -1854,22 +1950,59 @@ fn server_reader_thread(
         return;
     }
 
+    let mut buffered = Vec::new();
+    let mut chunk = [0_u8; 8192];
     loop {
         if should_quit.load(Ordering::Acquire) {
             break;
         }
 
-        match protocol::read_message(&mut stream, max_frame_size) {
-            Ok(msg) => {
-                if !send_reader_event(
+        while buffered.len() >= 4 {
+            let mut length = [0_u8; 4];
+            length.copy_from_slice(&buffered[..4]);
+            let claimed = u32::from_le_bytes(length) as usize;
+            if claimed > max_frame_size {
+                warn!(
+                    claimed,
+                    max_frame_size, "server frame exceeded configured limit"
+                );
+                let _ = send_reader_event(
                     &event_tx,
                     should_quit,
-                    ClientLoopEvent::ServerMessage(generation, msg),
-                ) {
-                    break;
+                    ClientLoopEvent::ServerDisconnected(generation),
+                );
+                return;
+            }
+            let frame_len = 4 + claimed;
+            if buffered.len() < frame_len {
+                break;
+            }
+            let mut frame = io::Cursor::new(&buffered[..frame_len]);
+            match protocol::read_message(&mut frame, max_frame_size) {
+                Ok(msg) => {
+                    buffered.drain(..frame_len);
+                    if !send_reader_event(
+                        &event_tx,
+                        should_quit,
+                        ClientLoopEvent::ServerMessage(generation, msg),
+                    ) {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    warn!(err = %err, "server read error");
+                    let _ = send_reader_event(
+                        &event_tx,
+                        should_quit,
+                        ClientLoopEvent::ServerDisconnected(generation),
+                    );
+                    return;
                 }
             }
-            Err(protocol::FramingError::UnexpectedEof) => {
+        }
+
+        match stream.read(&mut chunk) {
+            Ok(0) => {
                 let _ = send_reader_event(
                     &event_tx,
                     should_quit,
@@ -1877,16 +2010,14 @@ fn server_reader_thread(
                 );
                 break;
             }
-            Err(protocol::FramingError::Io(err))
+            Ok(read) => buffered.extend_from_slice(&chunk[..read]),
+            Err(error)
                 if matches!(
-                    err.kind(),
+                    error.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
-            Err(err) => {
-                warn!(err = %err, "server read error");
+                ) => {}
+            Err(error) => {
+                warn!(err = %error, "server read error");
                 let _ = send_reader_event(
                     &event_tx,
                     should_quit,
@@ -1902,9 +2033,67 @@ fn server_reader_thread(
 // Write helper
 // ---------------------------------------------------------------------------
 
-/// Writes a message to the server stream (blocking).
+/// Writes one message without allowing the client event loop to stall indefinitely.
 fn write_to_server(stream: &mut LocalStream, msg: &ClientMessage) -> io::Result<()> {
-    protocol::write_message(stream, msg).map_err(|e| io::Error::other(e.to_string()))
+    write_to_server_with_timeout(stream, msg, EVENT_LOOP_WRITE_TIMEOUT)
+}
+
+fn write_to_server_with_timeout(
+    stream: &mut LocalStream,
+    msg: &ClientMessage,
+    timeout: Duration,
+) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        stream.set_send_timeout(Some(timeout))?;
+        let result = protocol::write_message(stream, msg).map_err(|error| match error {
+            protocol::FramingError::Io(error) => error,
+            error => io::Error::other(error.to_string()),
+        });
+        stream.set_send_timeout(None)?;
+        result
+    }
+
+    #[cfg(windows)]
+    {
+        use io::Write as _;
+
+        let mut framed = Vec::new();
+        protocol::write_message(&mut framed, msg)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        stream.set_nonblocking(true)?;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut written = 0;
+        let result = loop {
+            match stream.write(&framed[written..]) {
+                Ok(0) => {
+                    break Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "client write closed",
+                    ))
+                }
+                Ok(count) => {
+                    written += count;
+                    if written == framed.len() {
+                        break stream.flush();
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        break Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "client write deadline expired",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        stream.set_nonblocking(false)?;
+        result
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2366,8 +2555,22 @@ fn init_logging() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use interprocess::local_socket::traits::Listener as _;
     use std::ffi::OsString;
     use std::sync::{Mutex, OnceLock};
+
+    fn local_stream_pair(name: &str) -> (LocalStream, LocalStream, std::path::PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("axis-client-{name}-{}-{nanos}", std::process::id()));
+        let listener = crate::ipc::bind_local_listener(&path).unwrap();
+        let client = crate::ipc::connect_local_stream(&path).unwrap();
+        let server = listener.accept().unwrap();
+        (client, server, path)
+    }
 
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -2399,6 +2602,81 @@ mod tests {
         fn drop(&mut self) {
             restore_env_var(self.key, self.previous.clone());
         }
+    }
+
+    #[test]
+    fn windows_and_unix_handshake_reads_have_deadline() {
+        let (mut client, server, path) = local_stream_pair("handshake-deadline");
+        let started = std::time::Instant::now();
+        let error = read_server_message_with_timeout(
+            &mut client,
+            MAX_FRAME_SIZE,
+            Duration::from_millis(25),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            protocol::FramingError::Io(ref error)
+                if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(server);
+        drop(client);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_loop_write_has_hard_deadline() {
+        let (mut client, _server, path) = local_stream_pair("write-deadline");
+        let message = ClientMessage::Input {
+            data: vec![b'x'; 4 * 1024 * 1024],
+        };
+        let started = std::time::Instant::now();
+        let error = write_to_server_with_timeout(&mut client, &message, Duration::from_millis(25))
+            .unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_reconnect_preparation_does_not_block_client_events() {
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        spawn_reconnect_preparation(
+            event_tx.clone(),
+            7,
+            "slow".into(),
+            "work".into(),
+            move || {
+                release_rx.recv().unwrap();
+                Err("slow attachment failed".into())
+            },
+        );
+
+        event_tx.send(ClientLoopEvent::Timer).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_millis(100), event_rx.recv())
+                .await
+                .unwrap(),
+            Some(ClientLoopEvent::Timer)
+        ));
+
+        release_tx.send(()).unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_millis(100), event_rx.recv())
+                .await
+                .unwrap(),
+            Some(ClientLoopEvent::ReconnectPrepared {
+                source_generation: 7,
+                result: Err(_),
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 pub(super) const BRIDGE_ACCEPT_POLL: Duration = Duration::from_millis(50);
+pub(super) const BRIDGE_TERMINATE_GRACE: Duration = Duration::from_millis(250);
 pub(super) const BRIDGE_SOCKET_PERMISSION_MODE: u32 = 0o600;
 pub(super) const REMOTE_SERVER_SHUTDOWN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const REMOTE_SERVER_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -366,6 +367,7 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         Arc,
     };
+    use std::time::Instant;
 
     #[test]
     fn bridge_socket_is_user_only() {
@@ -408,7 +410,10 @@ mod tests {
         let pid_file = dir.join("child.pid");
         fs::write(
             &fake,
-            format!("#!/bin/sh\necho $$ > '{}'\nexec cat\n", pid_file.display()),
+            format!(
+                "#!/bin/sh\ntrap '' TERM\necho $$ > '{}'\nwhile :; do :; done\n",
+                pid_file.display()
+            ),
         )
         .unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
@@ -438,6 +443,7 @@ mod tests {
             .unwrap();
         let started = std::time::Instant::now();
         drop(bridge);
+        assert!(started.elapsed() >= BRIDGE_TERMINATE_GRACE);
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(!socket.exists());
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
@@ -1064,6 +1070,84 @@ mod tests {
             .execute_helper(HelperCommand::HostControl { axis: "axis" }, b"", control)
             .unwrap_err();
         assert_eq!(error.kind, expected);
+    }
+
+    #[test]
+    fn helper_reader_join_is_bounded_when_descendant_keeps_pipe_open() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "axis-helper-reader-{}-{}.pid",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(format!(
+            "sleep 10 >&1 & echo $! > '{}'; exit 0",
+            pid_file.display()
+        ));
+        let started = Instant::now();
+        execute_helper_command(
+            command,
+            b"",
+            HelperControl {
+                timeout: Duration::from_secs(1),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let pid: libc::pid_t = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        let _ = fs::remove_file(pid_file);
+    }
+
+    #[test]
+    fn openssh_control_master_drop_is_bounded_and_reaps_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "axis-ssh-drop-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let fake = dir.join("ssh");
+        let pid_file = dir.join("ssh.pid");
+        fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ntrap '' TERM\necho $$ > '{}'\nwhile :; do :; done\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        let managed = write_managed_ssh_config().unwrap();
+        let transport = OpenSshTransport {
+            target: "peer".into(),
+            managed_config: Some(managed),
+            program: fake,
+        };
+
+        let started = Instant::now();
+        drop(transport);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let pid: libc::pid_t = fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

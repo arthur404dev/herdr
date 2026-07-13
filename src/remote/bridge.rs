@@ -4,13 +4,15 @@ use super::unix::*;
 use std::fs;
 use std::io::{self, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
-    atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 #[derive(Clone)]
 pub(super) enum BridgeTransport {
@@ -25,11 +27,17 @@ pub(super) enum BridgeTransport {
     },
 }
 
+#[derive(Default)]
+struct BridgeState {
+    stopping: bool,
+    active_socket: Option<UnixStream>,
+    active_pgid: Option<libc::pid_t>,
+}
+
 pub(super) struct StdioBridge {
     local_socket: PathBuf,
     should_stop: Arc<AtomicBool>,
-    active_socket: Arc<Mutex<Option<UnixStream>>>,
-    active_child: Arc<AtomicI32>,
+    state: Arc<Mutex<BridgeState>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -48,11 +56,9 @@ impl StdioBridge {
         listener.set_nonblocking(true)?;
 
         let should_stop = Arc::new(AtomicBool::new(false));
-        let active_socket = Arc::new(Mutex::new(None));
-        let active_child = Arc::new(AtomicI32::new(0));
+        let state = Arc::new(Mutex::new(BridgeState::default()));
         let thread_stop = Arc::clone(&should_stop);
-        let thread_socket = Arc::clone(&active_socket);
-        let thread_child = Arc::clone(&active_child);
+        let thread_state = Arc::clone(&state);
         let thread = thread::spawn(move || {
             while !thread_stop.load(Ordering::Acquire) {
                 match listener.accept() {
@@ -61,21 +67,28 @@ impl StdioBridge {
                             eprintln!("axis: remote bridge failed to prepare client socket: {err}");
                             continue;
                         }
-                        if let Ok(copy) = stream.try_clone() {
-                            *thread_socket.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy);
+                        let mut state = thread_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.stopping {
+                            break;
                         }
+                        state.active_socket = stream.try_clone().ok();
+                        drop(state);
+
                         if let Err(err) = bridge_connection(
                             stream,
                             &transport,
                             &remote_axis,
                             &session_name,
-                            &thread_child,
+                            &thread_state,
                         ) {
                             if !thread_stop.load(Ordering::Acquire) {
                                 eprintln!("axis: remote bridge failed: {err}");
                             }
                         }
-                        *thread_socket.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        thread_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .active_socket = None;
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(BRIDGE_ACCEPT_POLL);
@@ -91,8 +104,7 @@ impl StdioBridge {
         Ok(Self {
             local_socket,
             should_stop,
-            active_socket,
-            active_child,
+            state,
             thread: Some(thread),
         })
     }
@@ -102,21 +114,35 @@ impl Drop for StdioBridge {
     fn drop(&mut self) {
         self.should_stop.store(true, Ordering::Release);
         let _ = std::fs::remove_file(&self.local_socket);
-        if let Some(stream) = self
-            .active_socket
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+
+        let (socket, pgid) = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.stopping = true;
+            (state.active_socket.take(), state.active_pgid)
+        };
+        if let Some(stream) = socket {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
-        let pid = self.active_child.swap(0, Ordering::AcqRel);
-        if pid > 0 {
-            unsafe { libc::kill(pid, libc::SIGTERM) };
+        if let Some(pgid) = pgid {
+            signal_bridge_group(pgid, libc::SIGTERM);
+            thread::sleep(BRIDGE_TERMINATE_GRACE);
+            signal_bridge_group(pgid, libc::SIGKILL);
         }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let deadline = std::time::Instant::now() + BRIDGE_ACCEPT_POLL;
+            while !thread.is_finished() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
+    }
+}
+
+fn signal_bridge_group(pgid: libc::pid_t, signal: libc::c_int) {
+    unsafe {
+        libc::kill(-pgid, signal);
     }
 }
 
@@ -253,32 +279,41 @@ pub(super) fn bridge_command_process(
     command
 }
 
-pub(super) fn bridge_connection(
+fn bridge_connection(
     stream: UnixStream,
     transport: &BridgeTransport,
     remote_axis: &str,
     session_name: &str,
-    active_child: &AtomicI32,
+    bridge_state: &Mutex<BridgeState>,
 ) -> io::Result<()> {
     let mut command = bridge_command_process(transport, remote_axis, session_name);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::inherit())
+        .process_group(0);
 
-    let mut child = command
+    let child = command
         .spawn()
         .map_err(|err| io::Error::new(err.kind(), format!("failed to start ssh bridge: {err}")))?;
-    active_child.store(child.id() as i32, Ordering::Release);
-    let mut child_stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "ssh bridge stdin missing"))?;
-    let mut child_stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "ssh bridge stdout missing"))?;
-    let mut stream_to_child = stream.try_clone()?;
+    let Some(mut child) = publish_bridge_child(child, bridge_state) else {
+        return Ok(());
+    };
+    let pipes = (child.stdin.take(), child.stdout.take());
+    let (Some(mut child_stdin), Some(mut child_stdout)) = pipes else {
+        clear_bridge_child(bridge_state, child.id() as libc::pid_t);
+        terminate_child(child);
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "ssh bridge pipe missing",
+        ));
+    };
+    let stream_clones = (stream.try_clone(), stream.try_clone());
+    let (Ok(shutdown_stream), Ok(mut stream_to_child)) = stream_clones else {
+        clear_bridge_child(bridge_state, child.id() as libc::pid_t);
+        terminate_child(child);
+        return Err(io::Error::other("failed to clone ssh bridge socket"));
+    };
     let mut child_to_stream = stream;
 
     let upload = thread::spawn(move || {
@@ -289,10 +324,20 @@ pub(super) fn bridge_connection(
         let _ = child_to_stream.shutdown(std::net::Shutdown::Write);
     });
 
-    let status = child.wait()?;
-    active_child.store(0, Ordering::Release);
+    let status = child.wait();
+    let pgid = child.id() as libc::pid_t;
+    signal_bridge_group(pgid, libc::SIGKILL);
+    let _ = shutdown_stream.shutdown(std::net::Shutdown::Both);
     let _ = upload.join();
     let _ = download.join();
+    clear_bridge_child(bridge_state, pgid);
+    let status = match status {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
 
     if status.success() {
         Ok(())
@@ -301,6 +346,32 @@ pub(super) fn bridge_connection(
             io::ErrorKind::ConnectionAborted,
             format!("ssh bridge exited with {status}"),
         ))
+    }
+}
+
+fn publish_bridge_child(
+    child: std::process::Child,
+    bridge_state: &Mutex<BridgeState>,
+) -> Option<std::process::Child> {
+    let pgid = child.id() as libc::pid_t;
+    let mut state = bridge_state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if state.stopping {
+        drop(state);
+        terminate_child(child);
+        return None;
+    }
+    state.active_pgid = Some(pgid);
+    Some(child)
+}
+
+fn clear_bridge_child(bridge_state: &Mutex<BridgeState>, pgid: libc::pid_t) {
+    let mut state = bridge_state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if state.active_pgid == Some(pgid) {
+        state.active_pgid = None;
     }
 }
 
@@ -422,4 +493,96 @@ pub(super) fn sanitize_path_component(input: &str) -> String {
         .collect();
 
     sanitized.trim_matches('-').chars().take(32).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read as _;
+    use std::sync::mpsc;
+
+    fn stubborn_child() -> std::process::Child {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("trap '' TERM; while :; do :; done")
+            .process_group(0);
+        command.spawn().unwrap()
+    }
+
+    #[test]
+    fn child_spawned_during_stop_is_reaped_without_publication() {
+        let state = Mutex::new(BridgeState {
+            stopping: true,
+            ..BridgeState::default()
+        });
+        let child = stubborn_child();
+        let pid = child.id() as libc::pid_t;
+
+        assert!(publish_bridge_child(child, &state).is_none());
+        assert_eq!(state.lock().unwrap().active_pgid, None);
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    }
+
+    #[test]
+    fn drop_prevents_late_child_publication_and_closes_socket() {
+        let should_stop = Arc::new(AtomicBool::new(false));
+        let (bridge_socket, mut peer_socket) = UnixStream::pair().unwrap();
+        let state = Arc::new(Mutex::new(BridgeState {
+            active_socket: Some(bridge_socket),
+            ..BridgeState::default()
+        }));
+        let (publish_tx, publish_rx) = mpsc::sync_channel(1);
+        let thread_state = Arc::clone(&state);
+        let worker = thread::spawn(move || {
+            publish_rx.recv().unwrap();
+            assert!(publish_bridge_child(stubborn_child(), &thread_state).is_none());
+        });
+        let notifier_stop = Arc::clone(&should_stop);
+        let notifier = thread::spawn(move || {
+            while !notifier_stop.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            publish_tx.send(()).unwrap();
+        });
+        let bridge = StdioBridge {
+            local_socket: std::env::temp_dir().join("axis-late-bridge-test.sock"),
+            should_stop,
+            state: Arc::clone(&state),
+            thread: Some(worker),
+        };
+
+        drop(bridge);
+        notifier.join().unwrap();
+        peer_socket.set_nonblocking(true).unwrap();
+        let mut byte = [0];
+        assert!(matches!(peer_socket.read(&mut byte), Ok(0)));
+        let state = state.lock().unwrap();
+        assert!(state.stopping);
+        assert_eq!(state.active_pgid, None);
+        assert!(state.active_socket.is_none());
+    }
+
+    #[test]
+    fn drop_detaches_a_stalled_worker_after_the_fixed_deadline() {
+        let should_stop = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let worker_release = Arc::clone(&release);
+        let worker = thread::spawn(move || {
+            while !worker_release.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+        });
+        let bridge = StdioBridge {
+            local_socket: std::env::temp_dir().join("axis-stalled-bridge-test.sock"),
+            should_stop,
+            state: Arc::new(Mutex::new(BridgeState::default())),
+            thread: Some(worker),
+        };
+
+        let started = std::time::Instant::now();
+        drop(bridge);
+        assert!(started.elapsed() < Duration::from_millis(200));
+        release.store(true, Ordering::Release);
+    }
 }

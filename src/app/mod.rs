@@ -112,6 +112,8 @@ pub struct App {
     pub(crate) git_refresh_in_flight: bool,
     pub(crate) git_refresh_due_after_in_flight: bool,
     pub(crate) git_status_cache: HashMap<std::path::PathBuf, crate::workspace::GitStatusCacheEntry>,
+    pub(crate) workspace_collections_in_flight:
+        HashMap<String, std::sync::Arc<crate::workspace_lifecycle::CollectionPermit>>,
     pub(crate) pending_api_worktree_creates: HashMap<std::path::PathBuf, u64>,
     pub(crate) pending_api_worktree_removes: HashMap<String, u64>,
     pub(crate) pending_api_worktree_remove_paths: HashMap<std::path::PathBuf, u64>,
@@ -146,9 +148,8 @@ pub struct App {
     /// even when an App-internal drain consumes the event before the forwarding drain.
     pub(crate) local_input_source_switch: bool,
     pub(crate) config_reloaded_from_disk: bool,
-    pub(crate) control_plane_client: Option<crate::control_plane_read::ControlPlaneClient>,
-    pub(crate) control_plane_subscription:
-        Option<crate::control_plane_read::ControlPlaneSubscription>,
+    pub(crate) control_plane_service: Option<crate::connection::ConnectionService>,
+    pub(crate) control_plane_jobs: Option<control_plane_runtime::ControlPlaneJobs>,
     pub(crate) pending_client_reconnect: Option<crate::control_plane::SessionRef>,
     prefix_input_source: Box<dyn crate::platform::PrefixInputSource>,
 }
@@ -707,6 +708,10 @@ impl App {
                 .get(idx)
                 .and_then(|ws| ws.focused_pane_id().map(|pane_id| (idx, pane_id)))
         });
+        let control_plane_service = crate::connection::ConnectionService::from_config(config).ok();
+        let control_plane_jobs = control_plane_service
+            .clone()
+            .map(control_plane_runtime::ControlPlaneJobs::new);
 
         Self {
             config_diagnostic_deadline: None,
@@ -721,6 +726,7 @@ impl App {
             git_refresh_in_flight: false,
             git_refresh_due_after_in_flight: false,
             git_status_cache: HashMap::new(),
+            workspace_collections_in_flight: HashMap::new(),
             pending_api_worktree_creates: HashMap::new(),
             pending_api_worktree_removes: HashMap::new(),
             pending_api_worktree_remove_paths: HashMap::new(),
@@ -759,10 +765,8 @@ impl App {
             local_terminal_notifications: true,
             local_input_source_switch: true,
             config_reloaded_from_disk: false,
-            control_plane_client: crate::connection::ConnectionService::from_config(config)
-                .ok()
-                .map(crate::control_plane_read::ControlPlaneClient::new),
-            control_plane_subscription: None,
+            control_plane_service,
+            control_plane_jobs,
             pending_client_reconnect: None,
             prefix_input_source: Box::new(crate::platform::RealPrefixInputSource::default()),
         }
@@ -1090,7 +1094,7 @@ impl App {
 
             match event {
                 LoopEvent::Timer => {
-                    if self.poll_control_plane_subscription() {
+                    if self.poll_control_plane_jobs() {
                         needs_render = true;
                     }
                 }
@@ -1510,6 +1514,22 @@ impl App {
             crate::config::ConfigReloadStatus::Partial
         };
 
+        if !invalid_section("connections") {
+            self.control_plane_service =
+                crate::connection::ConnectionService::from_config(config).ok();
+            if let (Some(jobs), Some(service)) = (
+                self.control_plane_jobs.as_mut(),
+                self.control_plane_service.clone(),
+            ) {
+                jobs.reload_service(service);
+            } else {
+                self.control_plane_jobs = self
+                    .control_plane_service
+                    .clone()
+                    .map(control_plane_runtime::ControlPlaneJobs::new);
+            }
+        }
+
         if diagnostics.is_empty() {
             self.state.config_diagnostic = None;
             self.config_diagnostic_deadline = None;
@@ -1719,7 +1739,7 @@ impl App {
             }
             Mode::ControlPlane => {
                 if control_plane::handle_key(&mut self.state.control_plane, key_event) {
-                    self.state.mode = Mode::Terminal;
+                    self.close_control_plane();
                 } else {
                     self.run_control_plane_request();
                 }
