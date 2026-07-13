@@ -1,5 +1,6 @@
 use crate::api::schema::{
-    Method, WorkspaceCandidatesParams, WorkspaceExtendParams, WorkspaceTarget,
+    AgentTarget, Method, PaneTarget, WorkspaceCandidatesParams, WorkspaceCreateParams,
+    WorkspaceExtendParams, WorkspaceTarget,
 };
 use crate::app::control_plane::{ControlPlaneRequest, ControlPlaneScope, ControlPlaneTarget};
 use crate::app::{App, Mode};
@@ -19,6 +20,11 @@ impl App {
         let target = self.state.control_plane.current_session.clone();
         self.state.control_plane.open(scope);
         self.state.mode = Mode::ControlPlane;
+        if scope == ControlPlaneScope::Finder {
+            self.seed_local_finder();
+            self.state.control_plane.request = None;
+            return;
+        }
         self.run_control_plane_request();
         if let Some(target) = target {
             if let Err(error) =
@@ -26,6 +32,22 @@ impl App {
             {
                 self.state.control_plane.error = Some(error);
             }
+        }
+    }
+
+    fn seed_local_finder(&mut self) {
+        let Some(target) = self.state.control_plane.current_session.clone() else {
+            return;
+        };
+        if target.connection != "local" {
+            return;
+        }
+        let workspaces = self.workspace_list_info();
+        let agents = self.collect_agent_infos();
+        if let Some(client) = self.control_plane_client.as_mut() {
+            client.seed_runtime(&target, workspaces, agents);
+            self.state.control_plane.catalog = client.catalog().clone();
+            self.state.control_plane.clamp();
         }
     }
 
@@ -96,10 +118,107 @@ impl App {
         }
     }
 
+    fn run_local_finder_request(&mut self, request: ControlPlaneRequest) {
+        match request {
+            ControlPlaneRequest::Refresh => {}
+            ControlPlaneRequest::Focus(ControlPlaneTarget::Workspace(workspace)) => {
+                self.runtime_workspace_focus("tui.finder.workspace.focus", workspace.workspace_id);
+            }
+            ControlPlaneRequest::Focus(ControlPlaneTarget::Agent(agent)) => {
+                self.dispatch_runtime_mutation(
+                    "tui.finder.agent.focus",
+                    Method::AgentFocus(AgentTarget {
+                        target: agent.pane_id,
+                    }),
+                );
+            }
+            ControlPlaneRequest::Focus(ControlPlaneTarget::Candidate { candidate, .. }) => {
+                self.runtime_workspace_create(
+                    "tui.finder.workspace.create",
+                    WorkspaceCreateParams {
+                        cwd: Some(candidate.path),
+                        focus: true,
+                        label: Some(candidate.suggested_name),
+                        env: Default::default(),
+                    },
+                );
+            }
+            ControlPlaneRequest::CreateWorkspace { root } => {
+                self.runtime_workspace_create(
+                    "tui.finder.workspace.create",
+                    WorkspaceCreateParams {
+                        cwd: Some(root),
+                        focus: true,
+                        label: None,
+                        env: Default::default(),
+                    },
+                );
+            }
+            ControlPlaneRequest::Stop(ControlPlaneTarget::Workspace(workspace)) => {
+                self.dispatch_runtime_mutation(
+                    "tui.finder.workspace.stop",
+                    Method::WorkspaceStop(WorkspaceTarget {
+                        workspace_id: workspace.workspace_id,
+                    }),
+                );
+            }
+            ControlPlaneRequest::Stop(ControlPlaneTarget::Agent(agent)) => {
+                self.dispatch_runtime_mutation(
+                    "tui.finder.agent.stop",
+                    Method::PaneClose(PaneTarget {
+                        pane_id: agent.pane_id,
+                    }),
+                );
+            }
+            ControlPlaneRequest::DeleteWorkspace(workspace) => {
+                self.runtime_workspace_close("tui.finder.workspace.close", workspace.workspace_id);
+            }
+            ControlPlaneRequest::Pin(workspace, pinned) => {
+                self.dispatch_runtime_mutation(
+                    "tui.finder.workspace.pin",
+                    if pinned {
+                        Method::WorkspacePin(WorkspaceTarget {
+                            workspace_id: workspace.workspace_id,
+                        })
+                    } else {
+                        Method::WorkspaceUnpin(WorkspaceTarget {
+                            workspace_id: workspace.workspace_id,
+                        })
+                    },
+                );
+            }
+            ControlPlaneRequest::Extend(workspace) => {
+                self.dispatch_runtime_mutation(
+                    "tui.finder.workspace.extend",
+                    Method::WorkspaceExtend(WorkspaceExtendParams {
+                        workspace_id: workspace.workspace_id,
+                        seconds: 3600,
+                    }),
+                );
+            }
+            ControlPlaneRequest::Collect(workspace) => {
+                self.dispatch_runtime_mutation(
+                    "tui.finder.workspace.collect",
+                    Method::WorkspaceCollect(WorkspaceTarget {
+                        workspace_id: workspace.workspace_id,
+                    }),
+                );
+            }
+            _ => {
+                self.state.control_plane.error = Some("action is unavailable in Find".into());
+            }
+        }
+    }
+
     pub(crate) fn run_control_plane_request(&mut self) {
         let Some(request) = self.state.control_plane.request.take() else {
             return;
         };
+        if self.state.control_plane.scope == ControlPlaneScope::Finder {
+            self.run_local_finder_request(request);
+            self.seed_local_finder();
+            return;
+        }
         let result = match request {
             ControlPlaneRequest::Focus(ControlPlaneTarget::Connection(connection)) => self
                 .control_plane_client

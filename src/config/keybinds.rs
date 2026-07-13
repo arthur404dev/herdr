@@ -1599,6 +1599,20 @@ control_plane = "prefix+w"
     }
 
     #[test]
+    fn custom_prefix_preserves_default_finder_and_sessions_bindings() {
+        let config: Config = toml::from_str(
+            r#"
+[keys]
+prefix = "ctrl+a"
+"#,
+        )
+        .unwrap();
+        let (_, _, _, kb) = config.validated_keybinds();
+        assert!(!kb.finder.bindings.is_empty());
+        assert!(!kb.sessions.bindings.is_empty());
+    }
+
+    #[test]
     fn goto_defaults_to_prefix_g() {
         let kb = Config::default().keybinds();
         assert_eq!(

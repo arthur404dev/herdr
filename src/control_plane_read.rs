@@ -491,6 +491,29 @@ impl ControlPlaneClient {
         &self.catalog
     }
 
+    pub(crate) fn seed_runtime(
+        &mut self,
+        target: &SessionRef,
+        workspaces: Vec<WorkspaceInfo>,
+        agents: Vec<AgentInfo>,
+    ) {
+        self.catalog.replace_runtime(
+            &target.connection,
+            &target.session,
+            workspaces,
+            agents,
+            ControlPlaneCapabilities {
+                connection: Actions::NONE,
+                session: Actions::NONE,
+                runtime: Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: true,
+                },
+            },
+        );
+    }
+
     pub(crate) fn reconnect_target(
         &self,
         connection: &str,
