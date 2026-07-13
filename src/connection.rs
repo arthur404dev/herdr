@@ -391,7 +391,10 @@ impl ConnectionService {
         match config {
             ConnectionConfig::Local { .. } => Ok(RuntimeApiClient {
                 client: crate::api::client::ApiClient::for_target(
-                    crate::api::client::ConnectionTarget::LocalSession(Some(session.into())),
+                    crate::api::client::ConnectionTarget::LocalSession(
+                        (session != crate::session::DEFAULT_SESSION_NAME)
+                            .then(|| session.to_owned()),
+                    ),
                 ),
                 #[cfg(unix)]
                 _remote: None,
@@ -852,6 +855,21 @@ mod tests {
         assert_eq!(
             service.default_session("local").unwrap(),
             crate::session::DEFAULT_SESSION_NAME
+        );
+    }
+
+    #[test]
+    fn local_default_runtime_uses_the_root_session_socket() {
+        let service = ConnectionService::from_config(&crate::config::Config::default()).unwrap();
+        let default = service
+            .runtime_api("local", crate::session::DEFAULT_SESSION_NAME)
+            .unwrap();
+        assert_eq!(default.client.socket_path(), crate::api::socket_path());
+
+        let named = service.runtime_api("local", "work").unwrap();
+        assert_eq!(
+            named.client.socket_path(),
+            crate::session::api_socket_path_for(Some("work"))
         );
     }
 
