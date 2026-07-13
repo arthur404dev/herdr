@@ -39,9 +39,9 @@ use crate::protocol::render_ansi;
 #[cfg(unix)]
 use crate::protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD;
 use crate::protocol::{
-    self, AttachScrollDirection, AttachScrollSource, ClientKeybindings, ClientLaunchMode,
-    ClientMessage, NotifyKind, RenderEncoding, ServerMessage, MAX_FRAME_SIZE,
-    MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
+    self, AttachScrollDirection, AttachScrollSource, ClientControlPlaneOperation,
+    ClientKeybindings, ClientLaunchMode, ClientMessage, NotifyKind, RenderEncoding, ServerMessage,
+    MAX_FRAME_SIZE, MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
 };
 use crate::server::socket_paths::client_socket_path;
 
@@ -919,9 +919,143 @@ type ReconnectPreparation = Result<
     String,
 >;
 
+fn execute_control_plane_operation(
+    operation: ClientControlPlaneOperation,
+) -> (
+    Option<crate::control_plane_read::ControlPlaneCatalog>,
+    Option<crate::control_plane::SessionRef>,
+    Option<String>,
+) {
+    if let ClientControlPlaneOperation::AddConnection {
+        name,
+        transport,
+        target,
+    } = operation
+    {
+        if let Err(error) = crate::config::create_remote_connection(&name, transport, &target) {
+            return (None, None, Some(error));
+        }
+    } else if let ClientControlPlaneOperation::DefaultSession { connection } = operation {
+        let result = crate::connection::ConnectionService::from_config(
+            &crate::config::Config::load().config,
+        )
+        .map_err(|error| error.message)
+        .and_then(|service| {
+            service
+                .default_session(&connection)
+                .map_err(|error| error.message)
+        });
+        return match result {
+            Ok(session) => (
+                None,
+                Some(crate::control_plane::SessionRef {
+                    connection,
+                    session,
+                }),
+                None,
+            ),
+            Err(error) => (None, None, Some(error)),
+        };
+    } else {
+        let service = match crate::connection::ConnectionService::from_config(
+            &crate::config::Config::load().config,
+        ) {
+            Ok(service) => service,
+            Err(error) => return (None, None, Some(error.message)),
+        };
+        let mut client = crate::control_plane_read::ControlPlaneClient::new(service);
+        let result = match operation {
+            ClientControlPlaneOperation::Refresh => Ok(()),
+            ClientControlPlaneOperation::CreateSession {
+                connection,
+                session,
+            } => client
+                .execute_session_action(
+                    &crate::control_plane::SessionRef {
+                        connection,
+                        session: session.clone(),
+                    },
+                    crate::control_plane::HostRequest::SessionCreate { session },
+                )
+                .map(|_| ()),
+            ClientControlPlaneOperation::StopSession(session) => client
+                .execute_session_action(
+                    &session,
+                    crate::control_plane::HostRequest::SessionStop {
+                        session: session.session.clone(),
+                    },
+                )
+                .map(|_| ()),
+            ClientControlPlaneOperation::DeleteSession(session) => client
+                .execute_session_action(
+                    &session,
+                    crate::control_plane::HostRequest::SessionDelete {
+                        session: session.session.clone(),
+                    },
+                )
+                .map(|_| ()),
+            ClientControlPlaneOperation::AddConnection { .. }
+            | ClientControlPlaneOperation::DefaultSession { .. } => unreachable!(),
+        };
+        client.refresh_sessions_only();
+        return (Some(client.catalog().clone()), None, result.err());
+    }
+
+    let service = match crate::connection::ConnectionService::from_config(
+        &crate::config::Config::load().config,
+    ) {
+        Ok(service) => service,
+        Err(error) => return (None, None, Some(error.message)),
+    };
+    let mut client = crate::control_plane_read::ControlPlaneClient::new(service);
+    client.refresh_sessions_only();
+    (Some(client.catalog().clone()), None, None)
+}
+
+type ControlPlaneExecution = (
+    Option<crate::control_plane_read::ControlPlaneCatalog>,
+    Option<crate::control_plane::SessionRef>,
+    Option<String>,
+);
+
+fn spawn_control_plane_worker(
+    event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
+) -> std::sync::mpsc::SyncSender<(u64, u64, u64, u64, ClientControlPlaneOperation)> {
+    spawn_control_plane_worker_with(event_tx, execute_control_plane_operation)
+}
+
+fn spawn_control_plane_worker_with(
+    event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
+    execute: impl Fn(ClientControlPlaneOperation) -> ControlPlaneExecution + Send + 'static,
+) -> std::sync::mpsc::SyncSender<(u64, u64, u64, u64, ClientControlPlaneOperation)> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    std::thread::spawn(move || {
+        while let Ok((generation, client_id, epoch, request_id, operation)) = rx.recv() {
+            let (catalog, reconnect, error) = execute(operation);
+            if event_tx
+                .blocking_send(ClientLoopEvent::ControlPlaneCompleted {
+                    generation,
+                    client_id,
+                    epoch,
+                    request_id,
+                    catalog,
+                    reconnect,
+                    error,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    tx
+}
+
 fn spawn_reconnect_preparation(
     event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
     source_generation: u64,
+    client_id: u64,
+    epoch: u64,
     connection: String,
     session: String,
     prepare: impl FnOnce() -> ReconnectPreparation + Send + 'static,
@@ -930,6 +1064,8 @@ fn spawn_reconnect_preparation(
         let result = prepare();
         let _ = event_tx.blocking_send(ClientLoopEvent::ReconnectPrepared {
             source_generation,
+            client_id,
+            epoch,
             connection,
             session,
             result,
@@ -953,9 +1089,21 @@ enum ClientLoopEvent {
     /// Background reconnect preparation completed.
     ReconnectPrepared {
         source_generation: u64,
+        client_id: u64,
+        epoch: u64,
         connection: String,
         session: String,
         result: ReconnectPreparation,
+    },
+    /// A client-owned Sessions operation completed off the event loop.
+    ControlPlaneCompleted {
+        generation: u64,
+        client_id: u64,
+        epoch: u64,
+        request_id: u64,
+        catalog: Option<crate::control_plane_read::ControlPlaneCatalog>,
+        reconnect: Option<crate::control_plane::SessionRef>,
+        error: Option<String>,
     },
     /// Timer tick.
     Timer,
@@ -1451,6 +1599,7 @@ async fn run_client_loop(
 
     // Channel for events from the stdin, resize, and server reader threads.
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<ClientLoopEvent>(256);
+    let control_plane_worker = spawn_control_plane_worker(event_tx.clone());
 
     // Spawn the stdin reader thread.
     let will_query_host_terminal_theme =
@@ -1745,6 +1894,8 @@ async fn run_client_loop(
                         }
                     }
                     ServerMessage::Reconnect {
+                        client_id,
+                        epoch,
                         connection,
                         session,
                     } => {
@@ -1752,6 +1903,8 @@ async fn run_client_loop(
                             write_to_server(
                                 &mut write_stream,
                                 &ClientMessage::ReconnectResult {
+                                    client_id,
+                                    epoch,
                                     connection,
                                     session,
                                     error: Some("another reconnect is already in progress".into()),
@@ -1767,6 +1920,8 @@ async fn run_client_loop(
                         spawn_reconnect_preparation(
                             event_tx.clone(),
                             transport_generation,
+                            client_id,
+                            epoch,
                             connection,
                             session,
                             move || {
@@ -1806,6 +1961,36 @@ async fn run_client_loop(
                             },
                         );
                     }
+                    ServerMessage::ControlPlaneRequest {
+                        client_id,
+                        epoch,
+                        request_id,
+                        operation,
+                    } => {
+                        if control_plane_worker
+                            .try_send((
+                                transport_generation,
+                                client_id,
+                                epoch,
+                                request_id,
+                                operation,
+                            ))
+                            .is_err()
+                        {
+                            write_to_server(
+                                &mut write_stream,
+                                &ClientMessage::ControlPlaneResult {
+                                    client_id,
+                                    epoch,
+                                    request_id,
+                                    catalog: None,
+                                    reconnect: None,
+                                    error: Some("control-plane worker queue is full".into()),
+                                },
+                            )
+                            .map_err(ClientError::ConnectionLost)?;
+                        }
+                    }
                     ServerMessage::Welcome { .. } | ServerMessage::ReconnectAccepted { .. } => {
                         debug!("received unexpected handshake message in main loop");
                     }
@@ -1814,6 +1999,8 @@ async fn run_client_loop(
             ClientLoopEvent::ServerMessage(_, _) => {}
             ClientLoopEvent::ReconnectPrepared {
                 source_generation,
+                client_id,
+                epoch,
                 connection,
                 session,
                 result,
@@ -1836,6 +2023,8 @@ async fn run_client_loop(
                                 write_to_server(
                                     &mut write_stream,
                                     &ClientMessage::ReconnectResult {
+                                        client_id,
+                                        epoch,
                                         connection,
                                         session,
                                         error: Some(error.to_string()),
@@ -1846,6 +2035,8 @@ async fn run_client_loop(
                             }
                         };
                         let result = ClientMessage::ReconnectResult {
+                            client_id,
+                            epoch,
                             connection,
                             session,
                             error: None,
@@ -1875,6 +2066,8 @@ async fn run_client_loop(
                         write_to_server(
                             &mut write_stream,
                             &ClientMessage::ReconnectResult {
+                                client_id,
+                                epoch,
                                 connection,
                                 session,
                                 error: Some(error),
@@ -1883,6 +2076,31 @@ async fn run_client_loop(
                         .map_err(ClientError::ConnectionLost)?;
                     }
                 }
+            }
+            ClientLoopEvent::ControlPlaneCompleted {
+                generation,
+                client_id,
+                epoch,
+                request_id,
+                catalog,
+                reconnect,
+                error,
+            } => {
+                if generation != transport_generation {
+                    continue;
+                }
+                write_to_server(
+                    &mut write_stream,
+                    &ClientMessage::ControlPlaneResult {
+                        client_id,
+                        epoch,
+                        request_id,
+                        catalog,
+                        reconnect,
+                        error,
+                    },
+                )
+                .map_err(ClientError::ConnectionLost)?;
             }
             ClientLoopEvent::ServerDisconnected(generation) => {
                 if generation == transport_generation {
@@ -2650,6 +2868,8 @@ mod tests {
         spawn_reconnect_preparation(
             event_tx.clone(),
             7,
+            1,
+            2,
             "slow".into(),
             "work".into(),
             move || {
@@ -2677,6 +2897,73 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_control_plane_work_does_not_block_client_events() {
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        let worker = spawn_control_plane_worker_with(event_tx.clone(), move |_| {
+            release_rx.recv().unwrap();
+            (None, None, None)
+        });
+        worker
+            .try_send((9, 1, 2, 3, ClientControlPlaneOperation::Refresh))
+            .unwrap();
+
+        event_tx.send(ClientLoopEvent::Timer).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_millis(100), event_rx.recv())
+                .await
+                .unwrap(),
+            Some(ClientLoopEvent::Timer)
+        ));
+
+        release_tx.send(()).unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_millis(100), event_rx.recv())
+                .await
+                .unwrap(),
+            Some(ClientLoopEvent::ControlPlaneCompleted {
+                generation: 9,
+                client_id: 1,
+                epoch: 2,
+                request_id: 3,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn client_control_plane_connection_add_writes_client_config() {
+        let _lock = env_lock().lock().unwrap();
+        let config_path = std::env::temp_dir().join(format!(
+            "axis-client-control-plane-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _config = EnvVarGuard::set(
+            crate::config::CONFIG_PATH_ENV_VAR,
+            config_path.to_str().unwrap(),
+        );
+
+        let (_, _, error) =
+            execute_control_plane_operation(ClientControlPlaneOperation::AddConnection {
+                name: "build".into(),
+                transport: crate::control_plane::RemoteTransport::Openssh,
+                target: "dev@example.test".into(),
+            });
+
+        assert!(error.is_none(), "{error:?}");
+        assert!(matches!(
+            crate::config::Config::load().config.connections.get("build"),
+            Some(crate::control_plane::ConnectionConfig::Remote { target, .. })
+                if target == "dev@example.test"
+        ));
+        let _ = std::fs::remove_file(config_path);
     }
 
     #[test]

@@ -1,3 +1,10 @@
+pub(crate) fn replace_file(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> std::io::Result<()> {
+    std::fs::rename(source, destination)
+}
+
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::fd::RawFd;

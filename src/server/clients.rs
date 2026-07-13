@@ -34,6 +34,7 @@ pub(crate) struct ClientSurfaceState {
     pub(crate) selected_workspace_id: Option<String>,
     pub(crate) workspace_claimed: bool,
     pub(crate) mode: Mode,
+    pub(crate) control_plane: crate::app::control_plane::ControlPlaneState,
     pub(crate) detach_requested: bool,
     pub(crate) request_complete_onboarding: bool,
     pub(crate) request_new_workspace: bool,
@@ -95,6 +96,7 @@ impl ClientSurfaceState {
             selected_workspace_id: state.workspaces.get(state.selected).map(|ws| ws.id.clone()),
             workspace_claimed: false,
             mode: state.mode,
+            control_plane: state.control_plane.clone(),
             detach_requested: state.detach_requested,
             request_complete_onboarding: state.request_complete_onboarding,
             request_new_workspace: state.request_new_workspace,
@@ -153,6 +155,7 @@ impl ClientSurfaceState {
             selected_workspace_id: None,
             workspace_claimed: false,
             mode: Mode::Navigate,
+            control_plane: crate::app::control_plane::ControlPlaneState::default(),
             detach_requested: false,
             request_complete_onboarding: false,
             request_new_workspace: false,
@@ -235,6 +238,7 @@ impl ClientSurfaceState {
         self.selected_workspace_id = app_selected_workspace_id;
 
         std::mem::swap(&mut self.mode, &mut state.mode);
+        std::mem::swap(&mut self.control_plane, &mut state.control_plane);
         std::mem::swap(&mut self.detach_requested, &mut state.detach_requested);
         std::mem::swap(
             &mut self.request_complete_onboarding,

@@ -28,6 +28,7 @@ pub(super) fn run_connection_command(args: &[String]) -> std::io::Result<i32> {
         Some("show") => show(&service, &args[1..]),
         Some("check") => check(&service, &args[1..]),
         Some("attach") => attach(&service, &args[1..]),
+        Some("add" | "create") => add(&args[1..]),
         Some("help" | "--help" | "-h") => {
             print_help();
             Ok(0)
@@ -137,6 +138,96 @@ fn attach(service: &ConnectionService, args: &[String]) -> std::io::Result<i32> 
     }
 }
 
+fn add(args: &[String]) -> std::io::Result<i32> {
+    let usage =
+        "usage: axis connection add <name> --transport <openssh|netbird> --target <host> [--json]";
+    let json = args.iter().any(|argument| argument == "--json");
+    let Some(name) = args.first().filter(|name| !name.starts_with('-')) else {
+        print_add_usage(json, usage);
+        return Ok(2);
+    };
+    let mut transport = None;
+    let mut target = None;
+    let mut json_seen = false;
+    let mut index = 1;
+    while index < args.len() {
+        if args[index] == "--json" && !json_seen {
+            json_seen = true;
+            index += 1;
+            continue;
+        }
+        match (args[index].as_str(), args.get(index + 1)) {
+            ("--transport", Some(value)) if transport.is_none() => {
+                transport = match value.as_str() {
+                    "openssh" => Some(crate::control_plane::RemoteTransport::Openssh),
+                    "netbird" => Some(crate::control_plane::RemoteTransport::Netbird),
+                    _ => None,
+                };
+                if transport.is_none() {
+                    print_add_usage(json, usage);
+                    return Ok(2);
+                }
+            }
+            ("--target", Some(value)) if target.is_none() => target = Some(value.clone()),
+            _ => {
+                print_add_usage(json, usage);
+                return Ok(2);
+            }
+        }
+        index += 2;
+    }
+    let (Some(transport), Some(target)) = (transport, target) else {
+        print_add_usage(json, usage);
+        return Ok(2);
+    };
+    match crate::config::create_remote_connection(name, transport, &target) {
+        Ok(()) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "connection_added",
+                        "connection": {
+                            "name": name,
+                            "kind": "remote",
+                            "transport": match transport {
+                                crate::control_plane::RemoteTransport::Openssh => "openssh",
+                                crate::control_plane::RemoteTransport::Netbird => "netbird",
+                            },
+                            "target": target,
+                        }
+                    })
+                );
+            }
+            Ok(0)
+        }
+        Err(error) => {
+            if json {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "error": { "code": "invalid_config", "message": error }
+                    })
+                );
+            } else {
+                eprintln!("{error}");
+            }
+            Ok(1)
+        }
+    }
+}
+
+fn print_add_usage(json: bool, usage: &str) {
+    if json {
+        eprintln!(
+            "{}",
+            serde_json::json!({ "error": { "code": "invalid_arguments", "message": usage } })
+        );
+    } else {
+        eprintln!("{usage}");
+    }
+}
+
 fn parse_check(args: &[String]) -> std::io::Result<(String, bool, Option<Duration>)> {
     let Some(name) = args.first() else {
         return Err(std::io::Error::new(
@@ -218,6 +309,9 @@ fn print_help() {
     eprintln!("  axis connection show <name> [--json]");
     eprintln!("  axis connection check <name> [--timeout MS] [--json]");
     eprintln!("  axis connection attach <name> [--session <name>]");
+    eprintln!(
+        "  axis connection add <name> --transport <openssh|netbird> --target <host> [--json]"
+    );
 }
 
 #[cfg(test)]

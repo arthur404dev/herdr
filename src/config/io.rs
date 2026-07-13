@@ -171,6 +171,142 @@ pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
 
+struct ConfigWriteLock(PathBuf);
+
+impl Drop for ConfigWriteLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn acquire_config_write_lock(path: &Path) -> Result<ConfigWriteLock, String> {
+    let lock_path = path.with_extension("toml.lock");
+    for attempt in 0..2 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(_) => return Ok(ConfigWriteLock(lock_path)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                let stale = std::fs::metadata(&lock_path)
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age >= std::time::Duration::from_secs(30));
+                if stale {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                return Err("config is being updated by another process; retry shortly".into());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err("config is being updated by another process; retry shortly".into());
+            }
+            Err(error) => return Err(format!("failed to lock {}: {error}", path.display())),
+        }
+    }
+    Err("failed to acquire config write lock".into())
+}
+
+pub fn create_remote_connection(
+    name: &str,
+    transport: crate::control_plane::RemoteTransport,
+    target: &str,
+) -> Result<(), String> {
+    let path = config_path();
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("config path {} has no parent", path.display()))?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let _lock = acquire_config_write_lock(&path)?;
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("failed to read {}: {error}", path.display())),
+    };
+    let loaded = load_live_config_from_str(&content).map_err(|errors| errors.join("; "))?;
+    if loaded
+        .invalid_sections
+        .iter()
+        .any(|section| section == "connections")
+    {
+        return Err(loaded.diagnostics.join("; "));
+    }
+    let mut connections = loaded.config.connections;
+    if name == "local" || connections.contains_key(name) {
+        return Err(format!("connection {name:?} already exists"));
+    }
+    connections.insert(
+        name.into(),
+        crate::control_plane::ConnectionConfig::Remote {
+            transport,
+            target: target.into(),
+            default_session: None,
+            keybindings: Default::default(),
+        },
+    );
+    crate::control_plane::validate_connections_detailed(&connections)?;
+
+    let original_content = content.clone();
+    let section = format!("connections.{}", toml::Value::String(name.into()));
+    let content = upsert_section_value(&content, &section, "type", "\"remote\"");
+    let transport = match transport {
+        crate::control_plane::RemoteTransport::Openssh => "openssh",
+        crate::control_plane::RemoteTransport::Netbird => "netbird",
+    };
+    let content = upsert_section_value(
+        &content,
+        &section,
+        "transport",
+        &toml::Value::String(transport.into()).to_string(),
+    );
+    let content = upsert_section_value(
+        &content,
+        &section,
+        "target",
+        &toml::Value::String(target.into()).to_string(),
+    );
+    let temporary = parent.join(format!(
+        ".config.toml.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let result = (|| {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|error| error.to_string())?;
+        if let Ok(metadata) = std::fs::metadata(&path) {
+            file.set_permissions(metadata.permissions())
+                .map_err(|error| error.to_string())?;
+        }
+        file.write_all(content.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|error| error.to_string())?;
+        let current = match std::fs::read_to_string(&path) {
+            Ok(current) => current,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error.to_string()),
+        };
+        if current != original_content {
+            return Err(
+                "config changed while adding the connection; retry with the latest file".into(),
+            );
+        }
+        crate::platform::replace_file(&temporary, &path).map_err(|error| error.to_string())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
+}
+
 pub fn config_diagnostic_summary(diagnostics: &[String]) -> Option<String> {
     const MAX_VISIBLE_DIAGNOSTICS: usize = 4;
 

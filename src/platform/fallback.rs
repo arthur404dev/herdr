@@ -1,3 +1,10 @@
+pub(crate) fn replace_file(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> std::io::Result<()> {
+    std::fs::rename(source, destination)
+}
+
 use std::path::PathBuf;
 use std::process::Command;
 

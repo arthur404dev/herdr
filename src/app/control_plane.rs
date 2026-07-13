@@ -1,8 +1,8 @@
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 
 use crate::api::schema::WorkspaceCandidate;
-use crate::control_plane::{AgentRef, SessionRef, WorkspaceRef};
+use crate::control_plane::{AgentRef, RemoteTransport, SessionRef, WorkspaceRef};
 use crate::control_plane_read::{ControlPlaneCatalog, Freshness};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -82,14 +82,50 @@ pub(crate) enum ControlPlaneRequest {
     Refresh,
     Retry,
     Focus(ControlPlaneTarget),
-    CreateSession { connection: String, session: String },
-    CreateWorkspace { root: String },
+    CreateConnection {
+        name: String,
+        transport: RemoteTransport,
+        target: String,
+    },
+    CreateSession {
+        connection: String,
+        session: String,
+    },
+    CreateWorkspace {
+        root: String,
+    },
     Stop(ControlPlaneTarget),
     DeleteSession(SessionRef),
     DeleteWorkspace(WorkspaceRef),
     Pin(WorkspaceRef, bool),
     Extend(WorkspaceRef),
     Collect(WorkspaceRef),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ConnectionInputField {
+    #[default]
+    Name,
+    Target,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConnectionInput {
+    pub name: String,
+    pub target: String,
+    pub transport: RemoteTransport,
+    pub field: ConnectionInputField,
+}
+
+impl Default for ConnectionInput {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            target: String::new(),
+            transport: RemoteTransport::Netbird,
+            field: ConnectionInputField::Name,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -107,6 +143,17 @@ pub(crate) struct ControlPlaneState {
     pub reconnect_retry_target: Option<SessionRef>,
     pub pending_confirmation: Option<ControlPlaneRequest>,
     pub create_input: Option<String>,
+    pub connection_input: Option<ConnectionInput>,
+    pub pending_connection_input: Option<ConnectionInput>,
+    pub show_help: bool,
+    pub loading: bool,
+    pub client_epoch: u64,
+    pub next_client_request_id: u64,
+    pub pending_client_request_id: Option<u64>,
+    pub queued_client_operation: Option<crate::protocol::ClientControlPlaneOperation>,
+    pub next_client_poll: Option<std::time::Instant>,
+    pub reconnect_epoch: u64,
+    pub pending_reconnect: Option<SessionRef>,
     pub error: Option<String>,
     pub request: Option<ControlPlaneRequest>,
     pub popup: Rect,
@@ -115,9 +162,14 @@ pub(crate) struct ControlPlaneState {
     pub body: Rect,
     pub footer: Rect,
     pub create_button: Rect,
+    pub session_button: Rect,
     pub stop_button: Rect,
     pub delete_button: Rect,
     pub retry_button: Rect,
+    pub help_button: Rect,
+    pub connection_name_input: Rect,
+    pub connection_target_input: Rect,
+    pub connection_transport_button: Rect,
     pub governance: Rect,
     pub pin_button: Rect,
     pub unpin_button: Rect,
@@ -137,7 +189,17 @@ impl ControlPlaneState {
         self.search_focused = true;
         self.pending_confirmation = None;
         self.create_input = None;
-        self.error = None;
+        self.connection_input = None;
+        self.pending_connection_input = None;
+        self.show_help = false;
+        self.loading = scope == ControlPlaneScope::Sessions;
+        self.client_epoch = self.client_epoch.wrapping_add(1);
+        self.pending_client_request_id = None;
+        self.queued_client_operation = None;
+        self.next_client_poll = None;
+        if self.reconnect_retry_target.is_none() {
+            self.error = None;
+        }
         self.request = Some(ControlPlaneRequest::Refresh);
     }
 
@@ -367,26 +429,58 @@ impl ControlPlaneState {
                 self.footer.height,
             )
         };
-        self.create_button = button(0, 10);
+        self.create_button = button(
+            0,
+            if self.section == ControlPlaneSection::Connections {
+                5
+            } else {
+                8
+            },
+        );
+        self.session_button = button(7, 10);
         self.stop_button = button(
             if self.section == ControlPlaneSection::Agents {
                 0
             } else {
-                11
+                10
             },
-            8,
+            6,
         );
-        self.delete_button = button(20, 10);
+        self.delete_button = button(17, 8);
         self.retry_button = button(
             match self.section {
-                ControlPlaneSection::Connections => 0,
-                ControlPlaneSection::Agents => 9,
-                _ => 31,
+                ControlPlaneSection::Connections => 19,
+                ControlPlaneSection::Agents => 7,
+                _ => 26,
             },
-            11,
+            9,
         );
-        self.confirm_button = button(0, 11);
-        self.cancel_button = button(12, 10);
+        self.help_button = button(
+            match (self.scope, self.section) {
+                (ControlPlaneScope::Sessions, ControlPlaneSection::Connections) => 48,
+                (ControlPlaneScope::Sessions, _) => 55,
+                (ControlPlaneScope::Finder, ControlPlaneSection::Workspaces) => 47,
+                (ControlPlaneScope::Finder, ControlPlaneSection::Agents) => 28,
+                _ => inner.width,
+            },
+            9,
+        );
+        self.confirm_button = button(
+            0,
+            if self.connection_input.is_some() {
+                8
+            } else {
+                11
+            },
+        );
+        self.cancel_button = button(
+            if self.connection_input.is_some() {
+                9
+            } else {
+                12
+            },
+            10,
+        );
         self.governance = Rect::new(
             inner.x,
             self.footer.y.saturating_sub(1).max(inner.y),
@@ -412,6 +506,24 @@ impl ControlPlaneState {
             inner.width,
             inner.height.saturating_sub(6),
         );
+        self.connection_name_input = Rect::new(
+            self.body.x,
+            self.body.y,
+            self.body.width,
+            self.body.height.min(1),
+        );
+        self.connection_target_input = Rect::new(
+            self.body.x,
+            self.body.y.saturating_add(1),
+            self.body.width,
+            self.body.height.saturating_sub(1).min(1),
+        );
+        self.connection_transport_button = Rect::new(
+            self.body.x,
+            self.body.y.saturating_add(3),
+            20.min(self.body.width),
+            self.body.height.saturating_sub(3).min(1),
+        );
     }
     pub(crate) fn row_at(&self, col: u16, row: u16) -> Option<usize> {
         contains(self.body, col, row)
@@ -431,12 +543,72 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
         }
         return false;
     }
+    if let Some(input) = &mut state.connection_input {
+        state.error = None;
+        match key.code {
+            KeyCode::Esc => state.connection_input = None,
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                input.field = match input.field {
+                    ConnectionInputField::Name => ConnectionInputField::Target,
+                    ConnectionInputField::Target => ConnectionInputField::Name,
+                };
+            }
+            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                input.transport = match input.transport {
+                    RemoteTransport::Openssh => RemoteTransport::Netbird,
+                    RemoteTransport::Netbird => RemoteTransport::Openssh,
+                };
+            }
+            KeyCode::Enter if input.field == ConnectionInputField::Name => {
+                input.field = ConnectionInputField::Target;
+            }
+            KeyCode::Enter => {
+                if input.name.trim().is_empty() || input.target.trim().is_empty() {
+                    state.error = Some("connection name and target are required".into());
+                } else {
+                    state.request = Some(ControlPlaneRequest::CreateConnection {
+                        name: input.name.trim().into(),
+                        transport: input.transport,
+                        target: input.target.trim().into(),
+                    });
+                    state.connection_input = None;
+                }
+            }
+            KeyCode::Backspace => match input.field {
+                ConnectionInputField::Name => {
+                    input.name.pop();
+                }
+                ConnectionInputField::Target => {
+                    input.target.pop();
+                }
+            },
+            KeyCode::Char(c) => match input.field {
+                ConnectionInputField::Name => input.name.push(c),
+                ConnectionInputField::Target => input.target.push(c),
+            },
+            _ => {}
+        }
+        return false;
+    }
+    let session_connection = state
+        .selected_row()
+        .and_then(|row| match row.target {
+            ControlPlaneTarget::Connection(connection) => Some(connection),
+            ControlPlaneTarget::Session(session) => Some(session.connection),
+            _ => None,
+        })
+        .or_else(|| state.current_connection.clone())
+        .or_else(|| {
+            state
+                .catalog
+                .connections
+                .first()
+                .map(|item| item.id.clone())
+        });
     if let Some(input) = &mut state.create_input {
         match key.code {
             KeyCode::Enter => {
-                if let (Some(connection), false) =
-                    (state.current_connection.clone(), input.trim().is_empty())
-                {
+                if let (Some(connection), false) = (session_connection, input.trim().is_empty()) {
                     state.request = Some(if state.section == ControlPlaneSection::Workspaces {
                         ControlPlaneRequest::CreateWorkspace {
                             root: input.trim().into(),
@@ -447,6 +619,11 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
                             session: input.trim().into(),
                         }
                     });
+                    state.create_input = None;
+                } else if input.trim().is_empty() {
+                    state.error = Some("session name cannot be empty".into());
+                } else {
+                    state.error = Some("no connection is available for this session".into());
                     state.create_input = None;
                 }
             }
@@ -459,18 +636,46 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
         }
         return false;
     }
-    if state.error.is_some() {
-        return match key.code {
-            KeyCode::Esc => true,
-            KeyCode::Char('r') => {
-                state.request = Some(ControlPlaneRequest::Retry);
-                false
-            }
-            _ => false,
-        };
+    if state.show_help {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
+            state.show_help = false;
+        }
+        return false;
     }
+    if state.error.is_some() {
+        match key.code {
+            KeyCode::Esc => state.error = None,
+            KeyCode::Char('r') if state.reconnect_retry_target.is_some() => {
+                state.request = Some(ControlPlaneRequest::Retry)
+            }
+            _ => {}
+        }
+        return false;
+    }
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Esc => return true,
+        KeyCode::Char('?') => state.show_help = true,
+        KeyCode::Char('+') if state.section == ControlPlaneSection::Connections => {
+            state.connection_input = Some(ConnectionInput::default())
+        }
+        KeyCode::Char('a') if control && state.section == ControlPlaneSection::Connections => {
+            state.connection_input = Some(ConnectionInput::default())
+        }
+        KeyCode::Char('n')
+            if control
+                && matches!(
+                    state.section,
+                    ControlPlaneSection::Connections
+                        | ControlPlaneSection::Sessions
+                        | ControlPlaneSection::Workspaces
+                ) =>
+        {
+            state.create_input = Some(String::new())
+        }
+        KeyCode::Char('x') if control => state.stop(),
+        KeyCode::Char('d') if control => state.delete(),
+        KeyCode::Char('r') if control => state.request = Some(ControlPlaneRequest::Refresh),
         KeyCode::Tab | KeyCode::Right | KeyCode::BackTab | KeyCode::Left => {
             let sections = state.scope.sections();
             state.select_section(if state.section == sections[0] {
@@ -499,7 +704,9 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
             if !state.search_focused
                 && matches!(
                     state.section,
-                    ControlPlaneSection::Sessions | ControlPlaneSection::Workspaces
+                    ControlPlaneSection::Connections
+                        | ControlPlaneSection::Sessions
+                        | ControlPlaneSection::Workspaces
                 ) =>
         {
             state.create_input = Some(String::new())
@@ -721,6 +928,19 @@ mod tests {
     }
 
     #[test]
+    fn connection_form_save_and_cancel_hitboxes_match_footer_labels() {
+        let mut state = ControlPlaneState {
+            connection_input: Some(ConnectionInput::default()),
+            ..ControlPlaneState::default()
+        };
+        state.compute_geometry(Rect::new(0, 0, 80, 24));
+        assert_eq!(state.confirm_button.x, state.footer.x);
+        assert_eq!(state.confirm_button.width, 8);
+        assert_eq!(state.cancel_button.x, state.footer.x + 9);
+        assert_eq!(state.cancel_button.width, 10);
+    }
+
+    #[test]
     fn workspace_governance_controls_are_context_valid() {
         let mut s = ControlPlaneState {
             section: ControlPlaneSection::Workspaces,
@@ -778,6 +998,80 @@ mod tests {
         s.pending_confirmation = Some(ControlPlaneRequest::Refresh);
         handle_key(&mut s, key(KeyCode::Esc));
         assert!(s.pending_confirmation.is_none());
+    }
+
+    #[test]
+    fn session_create_uses_first_visible_connection_without_prior_focus() {
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Sessions,
+            create_input: Some("review".into()),
+            ..ControlPlaneState::default()
+        };
+        state.catalog.connections.push(ConnectionView {
+            id: "local".into(),
+            health: Freshness::Fresh,
+            actions: Actions {
+                inspect: true,
+                focus: false,
+                stop: false,
+            },
+        });
+
+        handle_key(&mut state, key(KeyCode::Enter));
+
+        assert_eq!(
+            state.request,
+            Some(ControlPlaneRequest::CreateSession {
+                connection: "local".into(),
+                session: "review".into(),
+            })
+        );
+        assert!(state.create_input.is_none());
+    }
+
+    #[test]
+    fn connection_form_is_one_key_away_and_emits_validated_request() {
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Connections,
+            search_focused: true,
+            ..ControlPlaneState::default()
+        };
+        handle_key(&mut state, key(KeyCode::Char('+')));
+        assert!(state.connection_input.is_some());
+        for character in "build".chars() {
+            handle_key(&mut state, key(KeyCode::Char(character)));
+        }
+        handle_key(&mut state, key(KeyCode::Enter));
+        for character in "dev@example.mesh".chars() {
+            handle_key(&mut state, key(KeyCode::Char(character)));
+        }
+        handle_key(&mut state, key(KeyCode::Enter));
+
+        assert_eq!(
+            state.request,
+            Some(ControlPlaneRequest::CreateConnection {
+                name: "build".into(),
+                transport: RemoteTransport::Netbird,
+                target: "dev@example.mesh".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn action_shortcuts_work_without_leaving_search() {
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Sessions,
+            search_focused: true,
+            ..ControlPlaneState::default()
+        };
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(state.create_input.as_deref(), Some(""));
+        state.create_input = None;
+        handle_key(&mut state, key(KeyCode::Char('?')));
+        assert!(state.show_help);
     }
 
     #[test]

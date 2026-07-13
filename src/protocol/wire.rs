@@ -8,6 +8,9 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+use crate::control_plane::{RemoteTransport, SessionRef};
+use crate::control_plane_read::ControlPlaneCatalog;
+
 // ---------------------------------------------------------------------------
 // Protocol constants
 // ---------------------------------------------------------------------------
@@ -401,9 +404,40 @@ pub enum ClientMessage {
 
     /// Report the result of a server-requested transport switch to its origin.
     ReconnectResult {
+        client_id: u64,
+        epoch: u64,
         connection: String,
         session: String,
         error: Option<String>,
+    },
+
+    /// Return a client-owned Sessions control-plane operation.
+    ControlPlaneResult {
+        client_id: u64,
+        epoch: u64,
+        request_id: u64,
+        catalog: Option<ControlPlaneCatalog>,
+        reconnect: Option<SessionRef>,
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientControlPlaneOperation {
+    Refresh,
+    DefaultSession {
+        connection: String,
+    },
+    CreateSession {
+        connection: String,
+        session: String,
+    },
+    StopSession(SessionRef),
+    DeleteSession(SessionRef),
+    AddConnection {
+        name: String,
+        transport: RemoteTransport,
+        target: String,
     },
 }
 
@@ -676,7 +710,20 @@ pub enum ServerMessage {
     },
 
     /// Ask this host client to replace its current server transport.
-    Reconnect { connection: String, session: String },
+    Reconnect {
+        client_id: u64,
+        epoch: u64,
+        connection: String,
+        session: String,
+    },
+
+    /// Ask the thin client to execute one local-config Sessions operation.
+    ControlPlaneRequest {
+        client_id: u64,
+        epoch: u64,
+        request_id: u64,
+        operation: ClientControlPlaneOperation,
+    },
 
     /// Confirm whether a reconnect destination applied the arriving context.
     ReconnectAccepted { error: Option<String> },
@@ -1068,6 +1115,8 @@ mod tests {
         );
         assert_eq!(
             tag(&ClientMessage::ReconnectResult {
+                client_id: 7,
+                epoch: 3,
                 connection: "dev".to_owned(),
                 session: "default".to_owned(),
                 error: None,
@@ -1228,6 +1277,8 @@ mod tests {
     fn client_reconnect_result_roundtrip() {
         for error in [None, Some("connection refused".to_owned())] {
             let msg = ClientMessage::ReconnectResult {
+                client_id: 7,
+                epoch: 3,
                 connection: "dev".to_owned(),
                 session: "default".to_owned(),
                 error,
@@ -1237,6 +1288,36 @@ mod tests {
                 bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
             assert_eq!(msg, decoded);
         }
+    }
+
+    #[test]
+    fn client_control_plane_wire_roundtrip() {
+        let request = ServerMessage::ControlPlaneRequest {
+            client_id: 9,
+            epoch: 4,
+            request_id: 12,
+            operation: ClientControlPlaneOperation::CreateSession {
+                connection: "dev".into(),
+                session: "review".into(),
+            },
+        };
+        let encoded = bincode::serde::encode_to_vec(&request, bincode::config::standard()).unwrap();
+        let (decoded, _): (ServerMessage, _) =
+            bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
+        assert_eq!(request, decoded);
+
+        let result = ClientMessage::ControlPlaneResult {
+            client_id: 9,
+            epoch: 4,
+            request_id: 12,
+            catalog: Some(ControlPlaneCatalog::default()),
+            reconnect: None,
+            error: None,
+        };
+        let encoded = bincode::serde::encode_to_vec(&result, bincode::config::standard()).unwrap();
+        let (decoded, _): (ClientMessage, _) =
+            bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
+        assert_eq!(result, decoded);
     }
 
     #[test]

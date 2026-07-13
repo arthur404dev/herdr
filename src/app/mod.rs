@@ -150,6 +150,8 @@ pub struct App {
     pub(crate) config_reloaded_from_disk: bool,
     pub(crate) control_plane_service: Option<crate::connection::ConnectionService>,
     pub(crate) control_plane_jobs: Option<control_plane_runtime::ControlPlaneJobs>,
+    pub(crate) client_owned_control_plane: bool,
+    pub(crate) pending_client_control_plane: Option<crate::protocol::ClientControlPlaneOperation>,
     pub(crate) pending_client_reconnect: Option<crate::control_plane::SessionRef>,
     prefix_input_source: Box<dyn crate::platform::PrefixInputSource>,
 }
@@ -767,6 +769,8 @@ impl App {
             config_reloaded_from_disk: false,
             control_plane_service,
             control_plane_jobs,
+            client_owned_control_plane: false,
+            pending_client_control_plane: None,
             pending_client_reconnect: None,
             prefix_input_source: Box::new(crate::platform::RealPrefixInputSource::default()),
         }

@@ -347,8 +347,20 @@ pub(crate) enum ServerEvent {
     /// A client completed or failed a server-requested transport switch.
     ClientReconnectResult {
         client_id: u64,
+        claimed_client_id: u64,
+        epoch: u64,
         connection: String,
         session: String,
+        error: Option<String>,
+    },
+    /// A thin client completed one client-owned Sessions operation.
+    ClientControlPlaneResult {
+        client_id: u64,
+        claimed_client_id: u64,
+        epoch: u64,
+        request_id: u64,
+        catalog: Option<crate::control_plane_read::ControlPlaneCatalog>,
+        reconnect: Option<crate::control_plane::SessionRef>,
         error: Option<String>,
     },
     /// A client detached gracefully.
@@ -742,13 +754,33 @@ fn client_read_loop(
                 session,
             },
             ClientMessage::ReconnectResult {
+                client_id: claimed_client_id,
+                epoch,
                 connection,
                 session,
                 error,
             } => ServerEvent::ClientReconnectResult {
                 client_id,
+                claimed_client_id,
+                epoch,
                 connection,
                 session,
+                error,
+            },
+            ClientMessage::ControlPlaneResult {
+                client_id: claimed_client_id,
+                epoch,
+                request_id,
+                catalog,
+                reconnect,
+                error,
+            } => ServerEvent::ClientControlPlaneResult {
+                client_id,
+                claimed_client_id,
+                epoch,
+                request_id,
+                catalog,
+                reconnect,
                 error,
             },
             ClientMessage::AttachTerminal {

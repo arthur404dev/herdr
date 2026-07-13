@@ -6,15 +6,15 @@ use std::collections::BTreeMap;
 
 pub const HOST_CONTROL_PROTOCOL_VERSION: u32 = 1;
 /// Latest released Axis client wire protocol (v0.7.3) is 16; workspace candidate discovery
-/// adds a served API method, so current source advances once to 17.
+/// and client-owned Sessions control-plane messages share the current source advance to 17.
 ///
-/// Migration/rejection map: v16 omits both capability entries (though `workspace.create` exists)
-/// and rejects `workspace.candidates` as unknown; v17 advertises both. Invalid roots are rejected;
-/// missing/failing zoxide is an empty optional source. Clients should gate discovery on
-/// `capabilities.methods` and fall back to an explicitly supplied path, never guess support.
+/// Migration/rejection map: v16 omits both capability entries (though `workspace.create` exists),
+/// rejects `workspace.candidates`, and has no client-owned Sessions messages; v17 adds them.
+/// Invalid roots are rejected; missing/failing zoxide is an empty optional source. Clients should
+/// gate discovery on `capabilities.methods` and fall back to an explicitly supplied path.
 #[allow(dead_code)] // Executable control-plane contract consumed by tests and downstream clients.
 pub const WIRE_PROTOCOL_ASSESSMENT: &str =
-    "v0.7.3=16; source=17; workspace.candidates added; bumped";
+    "v0.7.3=16; source=17; workspace.candidates and client-owned Sessions added; bumped";
 pub const MAX_CONNECTIONS: usize = 128;
 pub const MAX_NAME_LEN: usize = 64;
 pub const MAX_TARGET_LEN: usize = 512;

@@ -368,11 +368,12 @@ impl HeadlessServer {
     /// 2. Binds the client socket listener
     /// 3. Returns the server ready to run
     pub fn new(
-        app: app::App,
+        mut app: app::App,
         config_diagnostics: &[String],
         api_tx: Option<api::ApiRequestSender>,
         api_server: Option<api::ServerHandle>,
     ) -> io::Result<Self> {
+        app.client_owned_control_plane = true;
         let client_path = client_socket_path();
         prepare_socket_path(&client_path)?;
 
@@ -587,6 +588,7 @@ impl HeadlessServer {
                         needs_render = true;
                         needs_full_render = true;
                     }
+                    self.poll_client_control_planes();
                 }
                 LoopEvent::Internal(ev) => {
                     if self.handle_internal_event_with_forwarding(ev) {
@@ -2881,10 +2883,24 @@ impl HeadlessServer {
             }
             deferred_changed |= this.handle_deferred_requests_headless();
         });
+        self.send_pending_client_control_plane(client_id);
         if let Some(target) = self.app.pending_client_reconnect.take() {
+            let epoch = self
+                .clients
+                .get_mut(&client_id)
+                .and_then(|client| client.surface.as_mut())
+                .map(|surface| {
+                    surface.control_plane.reconnect_epoch =
+                        surface.control_plane.reconnect_epoch.wrapping_add(1);
+                    surface.control_plane.pending_reconnect = Some(target.clone());
+                    surface.control_plane.reconnect_epoch
+                })
+                .unwrap_or(0);
             self.send_to_client(
                 client_id,
                 ServerMessage::Reconnect {
+                    client_id,
+                    epoch,
                     connection: target.connection,
                     session: target.session,
                 },
@@ -2931,6 +2947,168 @@ impl HeadlessServer {
             self.sync_foreground_client_state();
         }
         foreground_changed || theme_changed || interaction || deferred_changed
+    }
+
+    fn poll_client_control_planes(&mut self) {
+        let now = Instant::now();
+        let client_ids = self
+            .clients
+            .iter()
+            .filter_map(|(client_id, client)| {
+                client.surface.as_ref().and_then(|surface| {
+                    let state = &surface.control_plane;
+                    (surface.mode == crate::app::Mode::ControlPlane
+                        && state.scope == crate::app::control_plane::ControlPlaneScope::Sessions
+                        && state.pending_client_request_id.is_none()
+                        && state
+                            .next_client_poll
+                            .is_some_and(|deadline| deadline <= now))
+                    .then_some(*client_id)
+                })
+            })
+            .collect::<Vec<_>>();
+        for client_id in client_ids {
+            let _ = self.with_app_client_surface(client_id, |this| {
+                this.app.state.control_plane.next_client_poll = None;
+                this.app.pending_client_control_plane =
+                    Some(crate::protocol::ClientControlPlaneOperation::Refresh);
+            });
+            self.send_pending_client_control_plane(client_id);
+        }
+    }
+
+    fn send_pending_client_control_plane(&mut self, client_id: u64) {
+        let Some(operation) = self.app.pending_client_control_plane.take() else {
+            return;
+        };
+        if let Some(surface) = self
+            .clients
+            .get_mut(&client_id)
+            .and_then(|client| client.surface.as_mut())
+        {
+            if surface.control_plane.pending_client_request_id.is_some() {
+                if surface.control_plane.queued_client_operation.is_none() {
+                    surface.control_plane.queued_client_operation = Some(operation);
+                } else {
+                    surface.control_plane.error =
+                        Some("one Sessions action is already queued".into());
+                }
+                return;
+            }
+        }
+        let Some((epoch, request_id)) = self
+            .clients
+            .get_mut(&client_id)
+            .and_then(|client| client.surface.as_mut())
+            .map(|surface| {
+                let state = &mut surface.control_plane;
+                state.next_client_request_id = state.next_client_request_id.wrapping_add(1);
+                state.pending_client_request_id = Some(state.next_client_request_id);
+                (state.client_epoch, state.next_client_request_id)
+            })
+        else {
+            return;
+        };
+        if !self.send_to_client(
+            client_id,
+            ServerMessage::ControlPlaneRequest {
+                client_id,
+                epoch,
+                request_id,
+                operation,
+            },
+        ) {
+            if let Some(surface) = self
+                .clients
+                .get_mut(&client_id)
+                .and_then(|client| client.surface.as_mut())
+            {
+                surface.control_plane.pending_client_request_id = None;
+                surface.control_plane.loading = false;
+                surface.control_plane.error = Some("control-plane client is unavailable".into());
+            }
+        }
+    }
+
+    fn apply_client_control_plane_result(
+        &mut self,
+        client_id: u64,
+        claimed_client_id: u64,
+        epoch: u64,
+        request_id: u64,
+        catalog: Option<crate::control_plane_read::ControlPlaneCatalog>,
+        reconnect: Option<crate::control_plane::SessionRef>,
+        error: Option<String>,
+    ) -> bool {
+        let accepted = claimed_client_id == client_id
+            && self.clients.get(&client_id).is_some_and(|client| {
+                client.surface.as_ref().is_some_and(|surface| {
+                    surface.control_plane.client_epoch == epoch
+                        && surface.control_plane.pending_client_request_id == Some(request_id)
+                })
+            });
+        if !accepted {
+            warn!(
+                client_id,
+                claimed_client_id,
+                epoch,
+                request_id,
+                "ignored stale or misrouted control-plane result"
+            );
+            return false;
+        }
+        let _ = self.with_app_client_surface(client_id, |this| {
+            let state = &mut this.app.state.control_plane;
+            state.pending_client_request_id = None;
+            state.next_client_poll = Some(Instant::now() + Duration::from_secs(1));
+            state.loading = false;
+            if let Some(catalog) = catalog {
+                state.catalog = catalog;
+                state.clamp();
+            }
+            state.error = error;
+            if state.error.is_some() {
+                state.connection_input = state.pending_connection_input.take();
+            } else {
+                state.pending_connection_input = None;
+            }
+            if let Some(target) = reconnect {
+                this.app.pending_client_reconnect = Some(target);
+                this.app.close_control_plane();
+            }
+        });
+        if let Some(operation) = self
+            .clients
+            .get_mut(&client_id)
+            .and_then(|client| client.surface.as_mut())
+            .and_then(|surface| surface.control_plane.queued_client_operation.take())
+        {
+            self.app.pending_client_control_plane = Some(operation);
+            self.send_pending_client_control_plane(client_id);
+        }
+        if let Some(target) = self.app.pending_client_reconnect.take() {
+            let reconnect_epoch = self
+                .clients
+                .get_mut(&client_id)
+                .and_then(|client| client.surface.as_mut())
+                .map(|surface| {
+                    surface.control_plane.reconnect_epoch =
+                        surface.control_plane.reconnect_epoch.wrapping_add(1);
+                    surface.control_plane.pending_reconnect = Some(target.clone());
+                    surface.control_plane.reconnect_epoch
+                })
+                .unwrap_or(0);
+            self.send_to_client(
+                client_id,
+                ServerMessage::Reconnect {
+                    client_id,
+                    epoch: reconnect_epoch,
+                    connection: target.connection,
+                    session: target.session,
+                },
+            );
+        }
+        true
     }
 
     fn handle_server_event(&mut self, ev: ServerEvent) -> bool {
@@ -3204,10 +3382,13 @@ impl HeadlessServer {
                     connection,
                     session,
                 };
-                self.app.state.control_plane.current_connection = Some(target.connection.clone());
-                self.app.state.control_plane.current_session = Some(target.clone());
-                self.app.state.control_plane.reconnect_retry_target = None;
-                self.app.state.control_plane.error = None;
+                let _ = self.with_app_client_surface(client_id, |this| {
+                    this.app.state.control_plane.current_connection =
+                        Some(target.connection.clone());
+                    this.app.state.control_plane.current_session = Some(target.clone());
+                    this.app.state.control_plane.reconnect_retry_target = None;
+                    this.app.state.control_plane.error = None;
+                });
                 self.promote_client_to_foreground(client_id);
                 info!(
                     client_id,
@@ -3220,6 +3401,8 @@ impl HeadlessServer {
             }
             ServerEvent::ClientReconnectResult {
                 client_id,
+                claimed_client_id,
+                epoch,
                 connection,
                 session,
                 error,
@@ -3228,6 +3411,20 @@ impl HeadlessServer {
                     connection,
                     session,
                 };
+                let accepted = claimed_client_id == client_id
+                    && self.clients.get(&client_id).is_some_and(|client| {
+                        client.surface.as_ref().is_some_and(|surface| {
+                            surface.control_plane.reconnect_epoch == epoch
+                                && surface.control_plane.pending_reconnect.as_ref() == Some(&target)
+                        })
+                    });
+                if !accepted {
+                    warn!(
+                        client_id,
+                        claimed_client_id, epoch, "ignored stale or misrouted reconnect result"
+                    );
+                    return false;
+                }
                 info!(
                     client_id,
                     connection = target.connection,
@@ -3235,18 +3432,45 @@ impl HeadlessServer {
                     ?error,
                     "client reconnect result received"
                 );
-                if let Some(error) = error {
-                    self.app.state.control_plane.reconnect_retry_target = Some(target);
-                    self.app.state.control_plane.error = Some(error);
-                } else {
-                    self.app.state.control_plane.current_connection =
-                        Some(target.connection.clone());
-                    self.app.state.control_plane.current_session = Some(target);
-                    self.app.state.control_plane.reconnect_retry_target = None;
-                    self.app.state.control_plane.error = None;
-                }
+                let _ = self.with_app_client_surface(client_id, |this| {
+                    this.app.state.control_plane.pending_reconnect = None;
+                    if let Some(error) = error {
+                        this.app.state.control_plane.reconnect_retry_target = Some(target);
+                        this.app.state.control_plane.error = Some(error.clone());
+                        this.app.state.toast = Some(crate::app::state::ToastNotification {
+                            kind: crate::app::state::ToastKind::NeedsAttention,
+                            title: "Session switch failed".into(),
+                            context: error,
+                            position: None,
+                            target: None,
+                        });
+                    } else {
+                        this.app.state.control_plane.current_connection =
+                            Some(target.connection.clone());
+                        this.app.state.control_plane.current_session = Some(target);
+                        this.app.state.control_plane.reconnect_retry_target = None;
+                        this.app.state.control_plane.error = None;
+                    }
+                });
                 true
             }
+            ServerEvent::ClientControlPlaneResult {
+                client_id,
+                claimed_client_id,
+                epoch,
+                request_id,
+                catalog,
+                reconnect,
+                error,
+            } => self.apply_client_control_plane_result(
+                client_id,
+                claimed_client_id,
+                epoch,
+                request_id,
+                catalog,
+                reconnect,
+                error,
+            ),
             ServerEvent::ClientDetach { client_id } => {
                 info!(client_id, "client detached");
                 self.send_terminal_stream_detach_shutdown(client_id);
@@ -3283,6 +3507,7 @@ impl HeadlessServer {
             ServerEvent::ClientConnected { .. }
                 | ServerEvent::ClientReconnectArrived { .. }
                 | ServerEvent::ClientReconnectResult { .. }
+                | ServerEvent::ClientControlPlaneResult { .. }
                 | ServerEvent::ClientDisconnected { .. }
                 | ServerEvent::ClientWriterDrained { .. }
                 | ServerEvent::QuitSignal
@@ -3379,11 +3604,28 @@ impl HeadlessServer {
                         .unwrap_or_else(|_| "{}".into())
                     } else if let Some(client_id) = self.foreground_client_id {
                         info!(client_id, connection, session, "test reconnect requested");
+                        let target = crate::control_plane::SessionRef {
+                            connection: connection.to_owned(),
+                            session: session.to_owned(),
+                        };
+                        let epoch = self
+                            .clients
+                            .get_mut(&client_id)
+                            .and_then(|client| client.surface.as_mut())
+                            .map(|surface| {
+                                surface.control_plane.reconnect_epoch =
+                                    surface.control_plane.reconnect_epoch.wrapping_add(1);
+                                surface.control_plane.pending_reconnect = Some(target.clone());
+                                surface.control_plane.reconnect_epoch
+                            })
+                            .unwrap_or(0);
                         self.send_to_client(
                             client_id,
                             ServerMessage::Reconnect {
-                                connection: connection.to_owned(),
-                                session: session.to_owned(),
+                                client_id,
+                                epoch,
+                                connection: target.connection,
+                                session: target.session,
                             },
                         );
                         serde_json::to_string(&api::schema::SuccessResponse {
@@ -5106,6 +5348,8 @@ mod tests {
         assert_eq!(
             message,
             ServerMessage::Reconnect {
+                client_id: 1,
+                epoch: 1,
                 connection: "remote".into(),
                 session: "work".into(),
             }
@@ -5115,62 +5359,215 @@ mod tests {
     }
 
     #[test]
+    fn control_plane_result_updates_only_its_client_surface() {
+        let mut server = test_headless_server();
+        connect_test_app_client(&mut server, 1, 80, 24);
+        connect_test_app_client(&mut server, 2, 80, 24);
+        let surface = server
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap();
+        surface.control_plane.client_epoch = 5;
+        surface.control_plane.pending_client_request_id = Some(8);
+
+        assert!(
+            server.handle_server_event(ServerEvent::ClientControlPlaneResult {
+                client_id: 1,
+                claimed_client_id: 1,
+                epoch: 5,
+                request_id: 8,
+                catalog: Some(crate::control_plane_read::ControlPlaneCatalog::default()),
+                reconnect: None,
+                error: Some("host unavailable".into()),
+            })
+        );
+
+        assert_eq!(
+            server.clients[&1]
+                .surface
+                .as_ref()
+                .unwrap()
+                .control_plane
+                .error
+                .as_deref(),
+            Some("host unavailable")
+        );
+        assert!(server.clients[&2]
+            .surface
+            .as_ref()
+            .unwrap()
+            .control_plane
+            .error
+            .is_none());
+        shutdown_test_runtimes(&mut server);
+    }
+
+    #[test]
+    fn control_plane_requests_queue_without_losing_the_first_result() {
+        let mut server = test_headless_server();
+        let (control, _) = connect_test_app_client(&mut server, 1, 80, 24);
+        let surface = server
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap();
+        surface.control_plane.client_epoch = 5;
+        surface.control_plane.pending_client_request_id = Some(8);
+        server.app.pending_client_control_plane =
+            Some(crate::protocol::ClientControlPlaneOperation::Refresh);
+
+        server.send_pending_client_control_plane(1);
+        assert!(control.try_recv().is_err());
+        assert!(server.clients[&1]
+            .surface
+            .as_ref()
+            .unwrap()
+            .control_plane
+            .queued_client_operation
+            .is_some());
+
+        assert!(
+            server.handle_server_event(ServerEvent::ClientControlPlaneResult {
+                client_id: 1,
+                claimed_client_id: 1,
+                epoch: 5,
+                request_id: 8,
+                catalog: Some(crate::control_plane_read::ControlPlaneCatalog::default()),
+                reconnect: None,
+                error: None,
+            })
+        );
+        assert!(matches!(
+            read_server_message(control.recv().expect("queued request")),
+            ServerMessage::ControlPlaneRequest {
+                request_id: 1,
+                operation: crate::protocol::ClientControlPlaneOperation::Refresh,
+                ..
+            }
+        ));
+        shutdown_test_runtimes(&mut server);
+    }
+
+    #[test]
+    fn control_plane_result_rejects_wrong_client_and_stale_epoch() {
+        let mut server = test_headless_server();
+        connect_test_app_client(&mut server, 1, 80, 24);
+        let surface = server
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap();
+        surface.control_plane.client_epoch = 5;
+        surface.control_plane.pending_client_request_id = Some(8);
+
+        for (claimed_client_id, epoch) in [(2, 5), (1, 4)] {
+            assert!(
+                !server.handle_server_event(ServerEvent::ClientControlPlaneResult {
+                    client_id: 1,
+                    claimed_client_id,
+                    epoch,
+                    request_id: 8,
+                    catalog: None,
+                    reconnect: None,
+                    error: Some("wrong result".into()),
+                })
+            );
+        }
+
+        let state = &server.clients[&1].surface.as_ref().unwrap().control_plane;
+        assert_eq!(state.pending_client_request_id, Some(8));
+        assert!(state.error.is_none());
+        shutdown_test_runtimes(&mut server);
+    }
+
+    #[test]
     fn reconnect_failure_is_visible_and_retryable() {
         let mut server = test_headless_server();
+        connect_test_app_client(&mut server, 1, 80, 24);
         let target = crate::control_plane::SessionRef {
             connection: "remote".into(),
             session: "work".into(),
         };
+        let surface = server
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap();
+        surface.control_plane.reconnect_epoch = 4;
+        surface.control_plane.pending_reconnect = Some(target.clone());
 
         assert!(
             server.handle_server_event(ServerEvent::ClientReconnectResult {
                 client_id: 1,
+                claimed_client_id: 1,
+                epoch: 4,
                 connection: target.connection.clone(),
                 session: target.session.clone(),
                 error: Some("connection refused".into()),
             })
         );
 
-        assert_eq!(
-            server.app.state.control_plane.error.as_deref(),
-            Some("connection refused")
-        );
-        assert_eq!(
-            server.app.state.control_plane.reconnect_retry_target,
-            Some(target)
-        );
+        let state = &server.clients[&1].surface.as_ref().unwrap().control_plane;
+        assert_eq!(state.error.as_deref(), Some("connection refused"));
+        assert_eq!(state.reconnect_retry_target, Some(target));
         shutdown_test_runtimes(&mut server);
     }
 
     #[test]
-    fn reconnect_success_updates_control_plane_target() {
+    fn reconnect_success_updates_only_requesting_client() {
         let mut server = test_headless_server();
-        server.app.state.control_plane.error = Some("old error".into());
+        connect_test_app_client(&mut server, 1, 80, 24);
+        connect_test_app_client(&mut server, 2, 80, 24);
+        let target = crate::control_plane::SessionRef {
+            connection: "remote".into(),
+            session: "work".into(),
+        };
+        let surface = server
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap();
+        surface.control_plane.reconnect_epoch = 2;
+        surface.control_plane.pending_reconnect = Some(target.clone());
 
         assert!(
             server.handle_server_event(ServerEvent::ClientReconnectResult {
                 client_id: 1,
-                connection: "remote".into(),
-                session: "work".into(),
+                claimed_client_id: 1,
+                epoch: 2,
+                connection: target.connection.clone(),
+                session: target.session.clone(),
                 error: None,
             })
         );
 
         assert_eq!(
-            server.app.state.control_plane.current_connection.as_deref(),
-            Some("remote")
-        );
-        assert_eq!(
-            server
-                .app
-                .state
-                .control_plane
-                .current_session
+            server.clients[&1]
+                .surface
                 .as_ref()
-                .map(|target| target.session.as_str()),
-            Some("work")
+                .unwrap()
+                .control_plane
+                .current_session,
+            Some(target)
         );
-        assert!(server.app.state.control_plane.error.is_none());
+        assert!(server.clients[&2]
+            .surface
+            .as_ref()
+            .unwrap()
+            .control_plane
+            .current_session
+            .is_none());
         shutdown_test_runtimes(&mut server);
     }
 

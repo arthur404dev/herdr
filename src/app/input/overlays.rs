@@ -131,6 +131,83 @@ impl App {
                     }
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
+                    if self.state.control_plane.show_help {
+                        if rect_contains(
+                            self.state.control_plane.help_button,
+                            mouse.column,
+                            mouse.row,
+                        ) {
+                            self.state.control_plane.show_help = false;
+                        }
+                        return true;
+                    }
+                    if self.state.control_plane.connection_input.is_some() {
+                        if rect_contains(
+                            self.state.control_plane.confirm_button,
+                            mouse.column,
+                            mouse.row,
+                        ) {
+                            if let Some(input) = self.state.control_plane.connection_input.take() {
+                                if input.name.trim().is_empty() || input.target.trim().is_empty() {
+                                    self.state.control_plane.error =
+                                        Some("connection name and target are required".into());
+                                    self.state.control_plane.connection_input = Some(input);
+                                } else {
+                                    self.state.control_plane.request = Some(
+                                        crate::app::control_plane::ControlPlaneRequest::CreateConnection {
+                                            name: input.name.trim().into(),
+                                            transport: input.transport,
+                                            target: input.target.trim().into(),
+                                        },
+                                    );
+                                    self.run_control_plane_request();
+                                }
+                            }
+                            return true;
+                        }
+                        if rect_contains(
+                            self.state.control_plane.cancel_button,
+                            mouse.column,
+                            mouse.row,
+                        ) {
+                            self.state.control_plane.connection_input = None;
+                            self.state.control_plane.error = None;
+                            return true;
+                        }
+                        let Some(input) = self.state.control_plane.connection_input.as_mut() else {
+                            return true;
+                        };
+                        if rect_contains(
+                            self.state.control_plane.connection_name_input,
+                            mouse.column,
+                            mouse.row,
+                        ) {
+                            input.field = crate::app::control_plane::ConnectionInputField::Name;
+                            self.state.control_plane.error = None;
+                        } else if rect_contains(
+                            self.state.control_plane.connection_target_input,
+                            mouse.column,
+                            mouse.row,
+                        ) {
+                            input.field = crate::app::control_plane::ConnectionInputField::Target;
+                            self.state.control_plane.error = None;
+                        } else if rect_contains(
+                            self.state.control_plane.connection_transport_button,
+                            mouse.column,
+                            mouse.row,
+                        ) {
+                            input.transport = match input.transport {
+                                crate::control_plane::RemoteTransport::Openssh => {
+                                    crate::control_plane::RemoteTransport::Netbird
+                                }
+                                crate::control_plane::RemoteTransport::Netbird => {
+                                    crate::control_plane::RemoteTransport::Openssh
+                                }
+                            };
+                            self.state.control_plane.error = None;
+                        }
+                        return true;
+                    }
                     if self.state.control_plane.pending_confirmation.is_some() {
                         if rect_contains(
                             self.state.control_plane.confirm_button,
@@ -154,7 +231,8 @@ impl App {
                             self.state.control_plane.retry_button,
                             mouse.column,
                             mouse.row,
-                        ) {
+                        ) && self.state.control_plane.reconnect_retry_target.is_some()
+                        {
                             self.state.control_plane.request =
                                 Some(crate::app::control_plane::ControlPlaneRequest::Retry);
                             self.run_control_plane_request();
@@ -162,6 +240,21 @@ impl App {
                         return true;
                     }
                     if rect_contains(
+                        self.state.control_plane.help_button,
+                        mouse.column,
+                        mouse.row,
+                    ) {
+                        self.state.control_plane.show_help = true;
+                    } else if rect_contains(
+                        self.state.control_plane.create_button,
+                        mouse.column,
+                        mouse.row,
+                    ) && self.state.control_plane.section
+                        == crate::app::control_plane::ControlPlaneSection::Connections
+                    {
+                        self.state.control_plane.connection_input =
+                            Some(crate::app::control_plane::ConnectionInput::default());
+                    } else if (rect_contains(
                         self.state.control_plane.create_button,
                         mouse.column,
                         mouse.row,
@@ -169,7 +262,13 @@ impl App {
                         self.state.control_plane.section,
                         crate::app::control_plane::ControlPlaneSection::Sessions
                             | crate::app::control_plane::ControlPlaneSection::Workspaces
-                    ) {
+                    )) || (rect_contains(
+                        self.state.control_plane.session_button,
+                        mouse.column,
+                        mouse.row,
+                    ) && self.state.control_plane.section
+                        == crate::app::control_plane::ControlPlaneSection::Connections)
+                    {
                         self.state.control_plane.create_input = Some(String::new());
                     } else if rect_contains(
                         self.state.control_plane.stop_button,

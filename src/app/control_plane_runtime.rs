@@ -13,6 +13,7 @@ use crate::app::control_plane::{ControlPlaneRequest, ControlPlaneScope, ControlP
 use crate::app::{App, Mode};
 use crate::control_plane::{HostRequest, SessionRef};
 use crate::control_plane_read::{ControlPlaneCatalog, ControlPlaneClient};
+use crate::protocol::ClientControlPlaneOperation;
 
 const CONTROL_PLANE_QUEUE_CAPACITY: usize = 8;
 const CONTROL_PLANE_WORKER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -171,6 +172,7 @@ pub(crate) struct ControlPlaneJobs {
     circuit_worker: Option<JoinHandle<()>>,
     circuit_error: Option<String>,
     generation: u64,
+    open: bool,
     busy: bool,
     pending: VecDeque<ControlPlaneJob>,
     ready: VecDeque<ControlPlaneJobResult>,
@@ -216,6 +218,7 @@ impl ControlPlaneJobs {
             circuit_worker: None,
             circuit_error: None,
             generation: 0,
+            open: false,
             busy: false,
             pending: VecDeque::new(),
             ready: VecDeque::new(),
@@ -223,6 +226,11 @@ impl ControlPlaneJobs {
     }
 
     fn submit(&mut self, operation: ControlPlaneOperation) -> Result<(), String> {
+        match operation {
+            ControlPlaneOperation::Open => self.open = true,
+            ControlPlaneOperation::Close => self.open = false,
+            _ => {}
+        }
         if let Some(error) = &self.circuit_error {
             return Err(error.clone());
         }
@@ -536,7 +544,9 @@ impl App {
             return;
         }
         self.state.control_plane.request = None;
-        if let Some(jobs) = self.control_plane_jobs.as_mut() {
+        if self.client_owned_control_plane {
+            self.pending_client_control_plane = Some(ClientControlPlaneOperation::Refresh);
+        } else if let Some(jobs) = self.control_plane_jobs.as_mut() {
             if let Err(error) = jobs.submit(ControlPlaneOperation::Open) {
                 self.state.control_plane.error = Some(error);
             }
@@ -579,24 +589,31 @@ impl App {
     }
 
     pub(crate) fn close_control_plane(&mut self) {
-        if let Some(jobs) = self.control_plane_jobs.as_mut() {
-            if let Err(error) = jobs.submit(ControlPlaneOperation::Close) {
-                self.state.control_plane.error = Some(error);
+        if !self.client_owned_control_plane {
+            if let Some(jobs) = self.control_plane_jobs.as_mut() {
+                if let Err(error) = jobs.submit(ControlPlaneOperation::Close) {
+                    self.state.control_plane.error = Some(error);
+                }
             }
         }
+        self.state.control_plane.pending_client_request_id = None;
+        self.state.control_plane.queued_client_operation = None;
         self.state.mode = Mode::Terminal;
     }
 
     pub(crate) fn poll_control_plane_jobs(&mut self) -> bool {
+        if self.client_owned_control_plane {
+            return false;
+        }
         let Some(jobs) = self.control_plane_jobs.as_mut() else {
             return false;
         };
-        let sessions_open = self.state.mode == Mode::ControlPlane
-            && self.state.control_plane.scope == ControlPlaneScope::Sessions;
+        let sessions_open = jobs.open;
         let results = jobs.drain(sessions_open);
         let mut changed = false;
         if sessions_open {
             for result in results {
+                self.state.control_plane.loading = false;
                 changed |= result.changed;
                 if let Some(catalog) = result.catalog {
                     self.state.control_plane.catalog = catalog;
@@ -616,6 +633,7 @@ impl App {
             ControlPlaneRequest::Refresh => {}
             ControlPlaneRequest::Focus(ControlPlaneTarget::Workspace(workspace)) => {
                 self.runtime_workspace_focus("tui.finder.workspace.focus", workspace.workspace_id);
+                self.close_control_plane();
             }
             ControlPlaneRequest::Focus(ControlPlaneTarget::Agent(agent)) => {
                 self.dispatch_runtime_mutation(
@@ -624,6 +642,7 @@ impl App {
                         target: agent.pane_id,
                     }),
                 );
+                self.close_control_plane();
             }
             ControlPlaneRequest::Focus(ControlPlaneTarget::Candidate { candidate, .. }) => {
                 self.runtime_workspace_create(
@@ -635,6 +654,7 @@ impl App {
                         env: Default::default(),
                     },
                 );
+                self.close_control_plane();
             }
             ControlPlaneRequest::CreateWorkspace { root } => {
                 self.runtime_workspace_create(
@@ -716,6 +736,10 @@ impl App {
             self.seed_local_finder();
             return;
         }
+        if self.client_owned_control_plane {
+            self.run_client_owned_control_plane_request(request);
+            return;
+        }
         match request {
             ControlPlaneRequest::Focus(ControlPlaneTarget::Connection(connection)) => {
                 let result = self
@@ -735,6 +759,7 @@ impl App {
                     Ok(target) => {
                         self.pending_client_reconnect = Some(target);
                         self.state.control_plane.error = None;
+                        self.close_control_plane();
                     }
                     Err(error) => self.state.control_plane.error = Some(error),
                 }
@@ -742,16 +767,109 @@ impl App {
             ControlPlaneRequest::Focus(ControlPlaneTarget::Session(session)) => {
                 self.pending_client_reconnect = Some(session);
                 self.state.control_plane.error = None;
+                self.close_control_plane();
             }
+            ControlPlaneRequest::CreateConnection {
+                name,
+                transport,
+                target,
+            } => self.create_connection(name, transport, target),
             ControlPlaneRequest::Retry => {
                 if let Some(target) = self.state.control_plane.reconnect_retry_target.clone() {
                     self.pending_client_reconnect = Some(target);
                     self.state.control_plane.error = None;
+                    self.close_control_plane();
                 } else {
                     self.submit_control_plane_request(ControlPlaneRequest::Retry);
                 }
             }
             request => self.submit_control_plane_request(request),
+        }
+    }
+
+    fn run_client_owned_control_plane_request(&mut self, request: ControlPlaneRequest) {
+        let operation = match request {
+            ControlPlaneRequest::Focus(ControlPlaneTarget::Connection(connection)) => {
+                ClientControlPlaneOperation::DefaultSession { connection }
+            }
+            ControlPlaneRequest::Focus(ControlPlaneTarget::Session(session)) => {
+                self.pending_client_reconnect = Some(session);
+                self.close_control_plane();
+                return;
+            }
+            ControlPlaneRequest::CreateConnection {
+                name,
+                transport,
+                target,
+            } => {
+                self.state.control_plane.pending_connection_input =
+                    Some(crate::app::control_plane::ConnectionInput {
+                        name: name.clone(),
+                        transport,
+                        target: target.clone(),
+                        field: crate::app::control_plane::ConnectionInputField::Target,
+                    });
+                ClientControlPlaneOperation::AddConnection {
+                    name,
+                    transport,
+                    target,
+                }
+            }
+            ControlPlaneRequest::CreateSession {
+                connection,
+                session,
+            } => ClientControlPlaneOperation::CreateSession {
+                connection,
+                session,
+            },
+            ControlPlaneRequest::Stop(ControlPlaneTarget::Session(session)) => {
+                ClientControlPlaneOperation::StopSession(session)
+            }
+            ControlPlaneRequest::DeleteSession(session) => {
+                ClientControlPlaneOperation::DeleteSession(session)
+            }
+            ControlPlaneRequest::Refresh => ClientControlPlaneOperation::Refresh,
+            ControlPlaneRequest::Retry => {
+                if let Some(target) = self.state.control_plane.reconnect_retry_target.clone() {
+                    self.pending_client_reconnect = Some(target);
+                    self.close_control_plane();
+                    return;
+                }
+                ClientControlPlaneOperation::Refresh
+            }
+            _ => {
+                self.state.control_plane.error = Some("action is unavailable in Sessions".into());
+                return;
+            }
+        };
+        self.state.control_plane.loading = true;
+        self.pending_client_control_plane = Some(operation);
+    }
+
+    fn create_connection(
+        &mut self,
+        name: String,
+        transport: crate::control_plane::RemoteTransport,
+        target: String,
+    ) {
+        match crate::config::create_remote_connection(&name, transport, &target) {
+            Ok(()) => {
+                self.apply_config_from_disk(false);
+                self.state.control_plane.current_connection = Some(name);
+                self.state.control_plane.error = None;
+                self.state.control_plane.loading = true;
+                self.submit_control_plane_request(ControlPlaneRequest::Refresh);
+            }
+            Err(error) => {
+                self.state.control_plane.connection_input =
+                    Some(crate::app::control_plane::ConnectionInput {
+                        name,
+                        target,
+                        transport,
+                        field: crate::app::control_plane::ConnectionInputField::Target,
+                    });
+                self.state.control_plane.error = Some(error);
+            }
         }
     }
 
@@ -1224,7 +1342,7 @@ mod tests {
     }
 
     #[test]
-    fn job_result_and_error_are_applied_on_timer() {
+    fn job_result_is_applied_when_headless_client_owns_the_open_surface() {
         let mut catalog = ControlPlaneCatalog::default();
         catalog.disconnect("slow-host");
         let output = ControlPlaneJobResult {
@@ -1244,6 +1362,9 @@ mod tests {
         }));
 
         app.open_control_plane(ControlPlaneScope::Sessions);
+        // Headless client surfaces swap their modal mode back out before the
+        // server timer advances background work.
+        app.state.mode = Mode::Terminal;
         started_rx.recv().expect("job started");
         release(&gate);
         while !app.poll_control_plane_jobs() {
@@ -1395,6 +1516,27 @@ mod tests {
                         .all(|connection| connection.id != "stale-host")
                 })
         }));
+    }
+
+    #[test]
+    fn finder_focus_returns_immediately_to_terminal() {
+        let mut app = test_app();
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.scope = ControlPlaneScope::Finder;
+        app.state.control_plane.request = Some(ControlPlaneRequest::Focus(
+            ControlPlaneTarget::Agent(crate::control_plane::AgentRef {
+                connection: "local".into(),
+                session: "default".into(),
+                workspace_id: "missing".into(),
+                tab_id: "missing".into(),
+                pane_id: "missing".into(),
+                agent_id: "missing".into(),
+            }),
+        ));
+
+        app.run_control_plane_request();
+
+        assert_eq!(app.state.mode, Mode::Terminal);
     }
 
     #[test]
