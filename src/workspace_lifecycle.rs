@@ -2,8 +2,12 @@
 use std::sync::{Mutex, OnceLock};
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
-    process::Command,
+    fs::{self, File, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicU64, AtomicU8, Ordering},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +16,7 @@ pub const MAX_TRACKED_WORKSPACES: usize = 1024;
 pub const DEFAULT_IDLE_SECONDS: u64 = 24 * 60 * 60;
 pub const DEFAULT_WARNING_SECONDS: u64 = 60 * 60;
 pub const RETRY_SECONDS: u64 = 5 * 60;
+const GIT_INSPECTION_TIMEOUT: Duration = Duration::from_secs(2);
 pub const POPULATED_ORPHAN_PRESERVATION_REASON: &str =
     "populated orphan process group preserved; explicit validated stop required";
 
@@ -297,13 +302,84 @@ pub fn next_deadline() -> Option<u64> {
             .min()
     })
 }
+
+const COLLECTION_PENDING: u8 = 0;
+const COLLECTION_CANCELLED: u8 = 1;
+const COLLECTION_CLAIMED: u8 = 2;
+
+pub(crate) struct CollectionPermit(AtomicU8);
+
+impl CollectionPermit {
+    pub(crate) fn pending() -> Self {
+        Self(AtomicU8::new(COLLECTION_PENDING))
+    }
+
+    pub(crate) fn cancel(&self) -> bool {
+        match self.0.compare_exchange(
+            COLLECTION_PENDING,
+            COLLECTION_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) | Err(COLLECTION_CANCELLED) => true,
+            Err(COLLECTION_CLAIMED) => false,
+            Err(_) => false,
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == COLLECTION_CANCELLED
+    }
+
+    fn claim(&self) -> bool {
+        self.0
+            .compare_exchange(
+                COLLECTION_PENDING,
+                COLLECTION_CLAIMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+pub(crate) fn claim_collection(
+    workspace_id: &str,
+    permit: &CollectionPermit,
+    expected: &WorkspaceLifecycle,
+    now: u64,
+) -> bool {
+    let current = state(workspace_id, now);
+    claim_collection_if_current(permit, expected, &current, now)
+}
+
+fn claim_collection_if_current(
+    permit: &CollectionPermit,
+    expected: &WorkspaceLifecycle,
+    current: &WorkspaceLifecycle,
+    now: u64,
+) -> bool {
+    current == expected
+        && current.phase == LifecyclePhase::Collecting
+        && !current.pinned
+        && current
+            .deadline_unix
+            .is_some_and(|deadline| deadline <= now)
+        && current.last_activity_unix <= now
+        && permit.claim()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitPreservation {
     Clean,
     Preserve(String),
 }
 pub fn inspect_git_fresh(path: &Path) -> GitPreservation {
-    let run = |args: &[&str]| Command::new("git").arg("-C").arg(path).args(args).output();
+    let run = |args: &[&str]| {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(path).args(args);
+        command_output_with_timeout(command, GIT_INSPECTION_TIMEOUT)
+    };
     let status = match run(&["status", "--porcelain=v1", "--untracked-files=normal"]) {
         Ok(v) if v.status.success() => v,
         Ok(v) if String::from_utf8_lossy(&v.stderr).contains("not a git repository") => {
@@ -343,9 +419,112 @@ pub fn inspect_git_fresh(path: &Path) -> GitPreservation {
     }
 }
 
+struct CommandOutputFiles {
+    stdout: PathBuf,
+    stderr: PathBuf,
+}
+
+impl CommandOutputFiles {
+    fn create() -> io::Result<(Self, File, File)> {
+        let (stdout, stdout_file) = private_temp_file("stdout")?;
+        match private_temp_file("stderr") {
+            Ok((stderr, stderr_file)) => Ok((Self { stdout, stderr }, stdout_file, stderr_file)),
+            Err(error) => {
+                let _ = fs::remove_file(stdout);
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for CommandOutputFiles {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.stdout);
+        let _ = fs::remove_file(&self.stderr);
+    }
+}
+
+fn private_temp_file(label: &str) -> io::Result<(PathBuf, File)> {
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..100 {
+        let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "axis-git-inspection-{}-{id}-{label}",
+            std::process::id()
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create private git inspection output file",
+    ))
+}
+
+fn command_output_with_timeout(mut command: Command, timeout: Duration) -> io::Result<Output> {
+    let (files, stdout, stderr) = CommandOutputFiles::create()?;
+    command
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                kill_command(&mut child);
+                return Err(error);
+            }
+        }
+        if Instant::now() >= deadline {
+            kill_command(&mut child);
+            return Err(command_timed_out(timeout));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    Ok(Output {
+        status,
+        stdout: fs::read(&files.stdout)?,
+        stderr: fs::read(&files.stderr)?,
+    })
+}
+
+fn kill_command(child: &mut Child) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn command_timed_out(timeout: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("command timed out after {} ms", timeout.as_millis()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     #[test]
     fn absolute_time_transition_and_renewal() {
         let p = LifecyclePolicy {
@@ -458,6 +637,138 @@ mod tests {
             .min()
             .is_some());
     }
+    #[test]
+    fn collection_claim_revalidates_state_and_cancellation() {
+        let expected = WorkspaceLifecycle {
+            phase: LifecyclePhase::Collecting,
+            last_activity_unix: 10,
+            deadline_unix: Some(20),
+            pinned: false,
+            explicit_pin: None,
+            preservation_reason: None,
+            retry_count: 0,
+        };
+        let cancelled = CollectionPermit::pending();
+        assert!(cancelled.cancel());
+        assert!(!claim_collection_if_current(
+            &cancelled, &expected, &expected, 20
+        ));
+
+        let pending = CollectionPermit::pending();
+        assert!(!claim_collection_if_current(
+            &pending, &expected, &expected, 19
+        ));
+        let mut renewed = expected.clone();
+        renewed.last_activity_unix = 21;
+        assert!(!claim_collection_if_current(
+            &pending, &expected, &renewed, 20
+        ));
+        let mut pinned = expected.clone();
+        pinned.pinned = true;
+        assert!(!claim_collection_if_current(
+            &pending, &expected, &pinned, 20
+        ));
+        assert!(claim_collection_if_current(
+            &pending, &expected, &expected, 20
+        ));
+        assert!(!pending.cancel(), "claimed collection must refuse mutation");
+        assert!(!claim_collection_if_current(
+            &pending, &expected, &expected, 20
+        ));
+    }
+
+    #[test]
+    fn collection_claim_and_cancellation_have_one_atomic_winner() {
+        let expected = Arc::new(WorkspaceLifecycle {
+            phase: LifecyclePhase::Collecting,
+            last_activity_unix: 10,
+            deadline_unix: Some(20),
+            pinned: false,
+            explicit_pin: None,
+            preservation_reason: None,
+            retry_count: 0,
+        });
+        let permit = Arc::new(CollectionPermit::pending());
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let claim = {
+            let permit = Arc::clone(&permit);
+            let expected = Arc::clone(&expected);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                claim_collection_if_current(&permit, &expected, &expected, 20)
+            })
+        };
+        let cancel = {
+            let permit = Arc::clone(&permit);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                permit.cancel()
+            })
+        };
+        barrier.wait();
+        assert_ne!(claim.join().unwrap(), cancel.join().unwrap());
+    }
+
+    #[test]
+    fn command_timeout_kills_child_and_success_preserves_output() {
+        let mut success = Command::new("sh");
+        success.arg("-c").arg("printf out; printf err >&2; exit 7");
+        let output = command_output_with_timeout(success, Duration::from_secs(1)).unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stdout, b"out");
+        assert_eq!(output.stderr, b"err");
+
+        let mut stalled = Command::new("sh");
+        stalled.arg("-c").arg("trap '' TERM; while :; do :; done");
+        let started = Instant::now();
+        let error = command_output_with_timeout(stalled, Duration::from_millis(50)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let mut inherited_output = Command::new("sh");
+        inherited_output.arg("-c").arg("sleep 5 &");
+        let started = Instant::now();
+        let output =
+            command_output_with_timeout(inherited_output, Duration::from_millis(200)).unwrap();
+        assert!(output.status.success());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_timeout_kills_the_child_process_group() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "axis-command-child-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_file(&pid_file);
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(format!(
+            "sleep 30 & echo $! > '{}'; wait",
+            pid_file.display()
+        ));
+        assert_eq!(
+            command_output_with_timeout(command, Duration::from_millis(100))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        let pid: libc::pid_t = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        let _ = fs::remove_file(pid_file);
+    }
+
     #[test]
     fn fresh_git_check_preserves_dirty_untracked_ahead_and_unknown() {
         let repo = std::env::temp_dir().join(format!("axis-lifecycle-git-{}", std::process::id()));

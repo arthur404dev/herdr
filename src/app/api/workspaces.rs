@@ -91,9 +91,15 @@ impl App {
         if self.state.workspaces.get(index).is_none() {
             return workspace_not_found(id, &target.workspace_id);
         }
-        self.state.switch_workspace(index);
         let workspace_id = self.state.workspaces[index].id.clone();
-        self.renew_workspace_lifecycle(&workspace_id, unix_now(), "workspace_focus");
+        if !self.renew_workspace_lifecycle(&workspace_id, unix_now(), "workspace_focus") {
+            return encode_error(
+                id,
+                "workspace_collection_claimed",
+                "workspace collection has already started",
+            );
+        }
+        self.state.switch_workspace(index);
 
         encode_success(
             id,
@@ -220,6 +226,13 @@ impl App {
             return workspace_not_found(id, &target.workspace_id);
         };
         let workspace_id = workspace.id.clone();
+        if !self.cancel_workspace_collection(&workspace_id) {
+            return encode_error(
+                id,
+                "workspace_collection_claimed",
+                "workspace collection has already started",
+            );
+        }
         crate::platform::set_workspace_pinned(&workspace_id, pinned);
         let now = unix_now();
         let _ = crate::workspace_lifecycle::state(&workspace_id, now);
@@ -268,6 +281,13 @@ impl App {
             return workspace_not_found(id, &target.workspace_id);
         };
         let workspace_id = self.state.workspaces[index].id.clone();
+        if !self.cancel_workspace_collection(&workspace_id) {
+            return encode_error(
+                id,
+                "workspace_collection_claimed",
+                "workspace collection has already started",
+            );
+        }
         let now = unix_now();
         let _ = crate::workspace_lifecycle::state(&workspace_id, now);
         let before = crate::workspace_lifecycle::state(&workspace_id, now);
@@ -380,6 +400,7 @@ impl App {
         else {
             return workspace_not_found(id, &target.workspace_id);
         };
+        let _ = self.cancel_workspace_collection(&workspace_id);
         match crate::platform::stop_workspace(&workspace_id) {
             Ok(()) => {
                 let before = crate::workspace_lifecycle::state(&workspace_id, unix_now());
@@ -622,6 +643,65 @@ mod tests {
     }
 
     #[test]
+    fn claimed_collection_refuses_pin_extend_and_focus_mutations() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![Workspace::test_new("claimed")];
+        let workspace_id = app.state.workspaces[0].id.clone();
+        let now = unix_now();
+        let expected = crate::workspace_lifecycle::WorkspaceLifecycle {
+            phase: crate::workspace_lifecycle::LifecyclePhase::Collecting,
+            last_activity_unix: now,
+            deadline_unix: Some(now),
+            pinned: false,
+            explicit_pin: None,
+            preservation_reason: None,
+            retry_count: 0,
+        };
+        crate::workspace_lifecycle::restore(&workspace_id, expected.clone());
+        let permit = std::sync::Arc::new(crate::workspace_lifecycle::CollectionPermit::pending());
+        assert!(crate::workspace_lifecycle::claim_collection(
+            &workspace_id,
+            &permit,
+            &expected,
+            now,
+        ));
+        app.workspace_collections_in_flight
+            .insert(workspace_id.clone(), permit);
+        let target = WorkspaceTarget {
+            workspace_id: workspace_id.clone(),
+        };
+
+        for response in [
+            app.handle_workspace_pin("pin".into(), target.clone(), true),
+            app.handle_workspace_extend(
+                "extend".into(),
+                crate::api::schema::WorkspaceExtendParams {
+                    workspace_id: workspace_id.clone(),
+                    seconds: 60,
+                },
+            ),
+            app.handle_workspace_focus("focus".into(), target),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&response).unwrap()["error"]["code"],
+                "workspace_collection_claimed"
+            );
+        }
+        assert_eq!(
+            crate::workspace_lifecycle::state(&workspace_id, now),
+            expected
+        );
+        crate::workspace_lifecycle::remove(&workspace_id);
+    }
+
+    #[test]
     fn api_workspace_close_closes_linked_worktree_workspace_only() {
         let mut app = app_with_linked_worktree();
 
@@ -852,6 +932,18 @@ mod tests {
         assert!(
             app.tick_workspace_lifecycle(crate::workspace_lifecycle::DEFAULT_WARNING_SECONDS + 10)
         );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let result = loop {
+            if let Ok(result) = app.event_rx.try_recv() {
+                break result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background collection result"
+            );
+            std::thread::yield_now();
+        };
+        app.handle_internal_event(result);
         let transitions = event_hub
             .events_after(0)
             .into_iter()
@@ -879,9 +971,106 @@ mod tests {
                 ),
                 (
                     crate::workspace_lifecycle::LifecyclePhase::Eligible,
+                    crate::workspace_lifecycle::LifecyclePhase::Collecting,
+                ),
+                (
+                    crate::workspace_lifecycle::LifecyclePhase::Collecting,
                     crate::workspace_lifecycle::LifecyclePhase::Warning,
                 ),
             ]
+        );
+        crate::workspace_lifecycle::remove(&workspace_id);
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn async_collect_does_not_overwrite_a_concurrent_pin() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![Workspace::test_new("async-collect")];
+        let workspace_id = app.state.workspaces[0].id.clone();
+        let repo = std::env::temp_dir().join(format!(
+            "axis-async-collect-{}-{workspace_id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join("sentinel"), "survives").unwrap();
+        app.state.workspaces[0].identity_cwd = repo.clone();
+        let now = unix_now();
+        crate::workspace_lifecycle::restore(
+            &workspace_id,
+            crate::workspace_lifecycle::WorkspaceLifecycle {
+                phase: crate::workspace_lifecycle::LifecyclePhase::Eligible,
+                last_activity_unix: now,
+                deadline_unix: Some(now),
+                pinned: false,
+                explicit_pin: None,
+                preservation_reason: None,
+                retry_count: 0,
+            },
+        );
+        let (respond_to, response_rx) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        assert!(
+            app.handle_api_request_message(crate::api::ApiRequestMessage {
+                request: crate::api::schema::Request {
+                    id: "collect".into(),
+                    method: crate::api::schema::Method::WorkspaceCollect(WorkspaceTarget {
+                        workspace_id: workspace_id.clone(),
+                    }),
+                },
+                respond_to,
+            })
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        assert!(response_rx.try_recv().is_err());
+        let _ = app.handle_workspace_pin(
+            "pin".into(),
+            WorkspaceTarget {
+                workspace_id: workspace_id.clone(),
+            },
+            true,
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(event) = app.event_rx.try_recv() {
+                app.handle_internal_event(event);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "collection result");
+            std::thread::yield_now();
+        }
+        let response = response_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&response).unwrap()["error"]["code"],
+            "workspace_collection_refused"
+        );
+        let lifecycle = crate::workspace_lifecycle::state(&workspace_id, unix_now());
+        assert!(lifecycle.pinned);
+        assert_eq!(
+            lifecycle.phase,
+            crate::workspace_lifecycle::LifecyclePhase::Active
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("sentinel")).unwrap(),
+            "survives"
         );
         crate::workspace_lifecycle::remove(&workspace_id);
         std::fs::remove_dir_all(repo).unwrap();

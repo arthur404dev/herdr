@@ -80,6 +80,16 @@ impl App {
             crate::api::schema::Method::ServerStop(_)
                 | crate::api::schema::Method::ServerLiveHandoff(_)
         );
+        if let crate::api::schema::Method::WorkspaceCollect(target) = msg.request.method.clone() {
+            let _ = self.start_workspace_collection(
+                Some(msg.request.id),
+                Some(msg.respond_to),
+                target,
+                "manual_collect",
+            );
+            self.sync_prefix_input_source(previous_mode);
+            return true;
+        }
         if matches!(
             &msg.request.method,
             crate::api::schema::Method::WorktreeCreate(_)

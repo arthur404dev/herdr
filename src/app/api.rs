@@ -140,6 +140,13 @@ impl App {
             return;
         }
 
+        if let AppEvent::WorkspaceCollectionFinished(result) = ev {
+            self.finish_workspace_collection(*result);
+            self.render_dirty.store(true, Ordering::Release);
+            self.render_notify.notify_one();
+            return;
+        }
+
         if let AppEvent::WorktreeAddFinished(result) = ev {
             self.handle_worktree_add_finished(*result);
             return;
@@ -801,7 +808,7 @@ impl App {
         };
         if let Some((workspace_id, reason)) = activity {
             let workspace_id = workspace_id.to_owned();
-            self.renew_workspace_lifecycle(
+            let _ = self.renew_workspace_lifecycle(
                 &workspace_id,
                 crate::workspace_lifecycle::unix_now(),
                 reason,

@@ -41,6 +41,24 @@ pub struct ApiWorktreeRemoveRequest {
 }
 
 #[derive(Debug)]
+pub enum WorkspaceCollectionOutcome {
+    Stopped,
+    Preserved(String),
+    Failed(String),
+}
+
+#[derive(Debug)]
+pub struct WorkspaceCollectionResult {
+    pub workspace_id: String,
+    pub expected_lifecycle: crate::workspace_lifecycle::WorkspaceLifecycle,
+    pub now: u64,
+    pub trigger: &'static str,
+    pub request_id: Option<String>,
+    pub respond_to: Option<std::sync::mpsc::Sender<String>>,
+    pub outcome: WorkspaceCollectionOutcome,
+}
+
+#[derive(Debug)]
 pub struct WorktreeRemoveResult {
     pub workspace_id: String,
     pub path: std::path::PathBuf,
@@ -155,6 +173,8 @@ pub enum AppEvent {
         stderr: String,
         error: Option<String>,
     },
+    /// Background workspace preservation inspection and process-group stop completed.
+    WorkspaceCollectionFinished(Box<WorkspaceCollectionResult>),
     /// Background `git worktree add` completed.
     WorktreeAddFinished(Box<WorktreeAddResult>),
     /// Background `git worktree remove` completed.

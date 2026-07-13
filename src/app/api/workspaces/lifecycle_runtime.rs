@@ -1,6 +1,222 @@
 use super::*;
 
+fn collection_rejected(
+    request_id: Option<&String>,
+    respond_to: Option<&std::sync::mpsc::Sender<String>>,
+    message: String,
+) -> Result<bool, String> {
+    if let (Some(id), Some(respond_to)) = (request_id, respond_to) {
+        let _ = respond_to.send(encode_error(
+            id.clone(),
+            "workspace_collection_refused",
+            message.clone(),
+        ));
+    }
+    Err(message)
+}
+
 impl App {
+    pub(crate) fn start_workspace_collection(
+        &mut self,
+        request_id: Option<String>,
+        respond_to: Option<std::sync::mpsc::Sender<String>>,
+        target: crate::api::schema::WorkspaceTarget,
+        trigger: &'static str,
+    ) -> Result<bool, String> {
+        let Some(index) = self.parse_workspace_id(&target.workspace_id) else {
+            return collection_rejected(
+                request_id.as_ref(),
+                respond_to.as_ref(),
+                format!("workspace not found: {}", target.workspace_id),
+            );
+        };
+        let workspace_id = self.state.workspaces[index].id.clone();
+        let cwd = self.state.workspaces[index].identity_cwd.clone();
+        let now = crate::workspace_lifecycle::unix_now();
+        let lifecycle = crate::workspace_lifecycle::state(&workspace_id, now);
+        if lifecycle.pinned {
+            return collection_rejected(
+                request_id.as_ref(),
+                respond_to.as_ref(),
+                "pinned workspace cannot be collected".into(),
+            );
+        }
+        if lifecycle.phase != crate::workspace_lifecycle::LifecyclePhase::Eligible {
+            return collection_rejected(
+                request_id.as_ref(),
+                respond_to.as_ref(),
+                "workspace is not eligible for collection".into(),
+            );
+        }
+        if self
+            .workspace_collections_in_flight
+            .contains_key(&workspace_id)
+        {
+            return collection_rejected(
+                request_id.as_ref(),
+                respond_to.as_ref(),
+                "workspace collection is already in progress".into(),
+            );
+        }
+        let Some(expected_lifecycle) =
+            crate::workspace_lifecycle::update(&workspace_id, |state, _| {
+                state.phase = crate::workspace_lifecycle::LifecyclePhase::Collecting
+            })
+        else {
+            return collection_rejected(
+                request_id.as_ref(),
+                respond_to.as_ref(),
+                "workspace lifecycle state is unavailable".into(),
+            );
+        };
+        self.emit_lifecycle_event(
+            &workspace_id,
+            lifecycle.phase,
+            expected_lifecycle.clone(),
+            trigger,
+        );
+        let permit = std::sync::Arc::new(crate::workspace_lifecycle::CollectionPermit::pending());
+        self.workspace_collections_in_flight
+            .insert(workspace_id.clone(), permit.clone());
+        let event_tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let outcome = match crate::workspace_lifecycle::inspect_git_fresh(&cwd) {
+                crate::workspace_lifecycle::GitPreservation::Preserve(reason) => {
+                    crate::events::WorkspaceCollectionOutcome::Preserved(reason)
+                }
+                crate::workspace_lifecycle::GitPreservation::Clean => {
+                    if !crate::workspace_lifecycle::claim_collection(
+                        &workspace_id,
+                        &permit,
+                        &expected_lifecycle,
+                        crate::workspace_lifecycle::unix_now(),
+                    ) {
+                        crate::events::WorkspaceCollectionOutcome::Preserved(
+                            "workspace changed while collection was pending".into(),
+                        )
+                    } else {
+                        match crate::platform::stop_workspace(&workspace_id) {
+                            Ok(()) => crate::events::WorkspaceCollectionOutcome::Stopped,
+                            Err(error) => crate::events::WorkspaceCollectionOutcome::Failed(error),
+                        }
+                    }
+                }
+            };
+            let _ = event_tx.blocking_send(crate::events::AppEvent::WorkspaceCollectionFinished(
+                Box::new(crate::events::WorkspaceCollectionResult {
+                    workspace_id,
+                    expected_lifecycle,
+                    now,
+                    trigger,
+                    request_id,
+                    respond_to,
+                    outcome,
+                }),
+            ));
+        });
+        self.state.mark_session_dirty();
+        Ok(true)
+    }
+
+    pub(crate) fn finish_workspace_collection(
+        &mut self,
+        result: crate::events::WorkspaceCollectionResult,
+    ) {
+        use crate::events::WorkspaceCollectionOutcome;
+
+        let permit = self
+            .workspace_collections_in_flight
+            .remove(&result.workspace_id);
+        let current = crate::workspace_lifecycle::update(&result.workspace_id, |_, _| {});
+        if permit.as_ref().is_none_or(|permit| permit.is_cancelled())
+            || current.as_ref() != Some(&result.expected_lifecycle)
+        {
+            if let (Some(respond_to), Some(id)) = (result.respond_to, result.request_id) {
+                let _ = respond_to.send(encode_error(
+                    id,
+                    "workspace_collection_refused",
+                    "workspace changed while collection was pending",
+                ));
+            }
+            return;
+        }
+        let response = match result.outcome {
+            WorkspaceCollectionOutcome::Stopped => {
+                if let Some(state) =
+                    crate::workspace_lifecycle::update(&result.workspace_id, |state, _| {
+                        state.phase = crate::workspace_lifecycle::LifecyclePhase::Stopped;
+                        state.deadline_unix = None;
+                    })
+                {
+                    self.emit_lifecycle_event(
+                        &result.workspace_id,
+                        crate::workspace_lifecycle::LifecyclePhase::Collecting,
+                        state,
+                        "collected",
+                    );
+                }
+                self.clear_lifecycle_attention(&result.workspace_id);
+                result
+                    .request_id
+                    .as_ref()
+                    .map(|id| encode_success(id.clone(), crate::api::schema::ResponseResult::Ok {}))
+            }
+            WorkspaceCollectionOutcome::Preserved(reason) => {
+                if let Some(state) =
+                    crate::workspace_lifecycle::update(&result.workspace_id, |state, _| {
+                        state.preserve(result.now, reason.clone())
+                    })
+                {
+                    self.emit_lifecycle_event(
+                        &result.workspace_id,
+                        crate::workspace_lifecycle::LifecyclePhase::Collecting,
+                        state,
+                        result.trigger,
+                    );
+                }
+                self.raise_lifecycle_attention(
+                    &result.workspace_id,
+                    result.now,
+                    "Workspace preserved",
+                    &reason,
+                );
+                result
+                    .request_id
+                    .as_ref()
+                    .map(|id| encode_error(id.clone(), "workspace_preserved", reason))
+            }
+            WorkspaceCollectionOutcome::Failed(error) => {
+                let reason = format!("collection failed: {error}");
+                if let Some(state) =
+                    crate::workspace_lifecycle::update(&result.workspace_id, |state, _| {
+                        state.preserve(result.now, reason.clone())
+                    })
+                {
+                    self.emit_lifecycle_event(
+                        &result.workspace_id,
+                        crate::workspace_lifecycle::LifecyclePhase::Collecting,
+                        state,
+                        "collection_failed",
+                    );
+                }
+                self.raise_lifecycle_attention(
+                    &result.workspace_id,
+                    result.now,
+                    "Workspace collection failed",
+                    &reason,
+                );
+                result
+                    .request_id
+                    .as_ref()
+                    .map(|id| encode_error(id.clone(), "workspace_collection_failed", reason))
+            }
+        };
+        if let (Some(respond_to), Some(response)) = (result.respond_to, response) {
+            let _ = respond_to.send(response);
+        }
+        self.state.mark_session_dirty();
+    }
+
     pub(crate) fn tick_workspace_lifecycle(&mut self, now: u64) -> bool {
         crate::workspace_lifecycle::synchronize_live(
             self.state
@@ -52,6 +268,9 @@ impl App {
                 continue;
             }
             let mut transitions = Vec::new();
+            if active_agent && !self.cancel_workspace_collection(&workspace_id) {
+                continue;
+            }
             let after_state = crate::workspace_lifecycle::update(&workspace_id, |state, policy| {
                 transitions = state.reconcile(now, policy, active_agent);
             })
@@ -88,88 +307,30 @@ impl App {
                 );
             }
             if after == crate::workspace_lifecycle::LifecyclePhase::Eligible {
-                match crate::workspace_lifecycle::inspect_git_fresh(&cwd) {
-                    crate::workspace_lifecycle::GitPreservation::Preserve(reason) => {
-                        if let Some(state) =
-                            crate::workspace_lifecycle::update(&workspace_id, |state, _| {
-                                state.preserve(now, reason.clone())
-                            })
-                        {
-                            self.emit_lifecycle_event(
-                                &workspace_id,
-                                crate::workspace_lifecycle::LifecyclePhase::Eligible,
-                                state,
-                                "automatic_collect_preserved",
-                            );
-                        }
-                        self.raise_lifecycle_attention(
-                            &workspace_id,
-                            now,
-                            "Workspace preserved",
-                            &reason,
-                        );
-                    }
-                    crate::workspace_lifecycle::GitPreservation::Clean => {
-                        if let Some(state) =
-                            crate::workspace_lifecycle::update(&workspace_id, |state, _| {
-                                state.phase = crate::workspace_lifecycle::LifecyclePhase::Collecting
-                            })
-                        {
-                            self.emit_lifecycle_event(
-                                &workspace_id,
-                                crate::workspace_lifecycle::LifecyclePhase::Eligible,
-                                state,
-                                "automatic_collect",
-                            );
-                        }
-                        match crate::platform::stop_workspace(&workspace_id) {
-                            Ok(()) => {
-                                if let Some(state) =
-                                    crate::workspace_lifecycle::update(&workspace_id, |state, _| {
-                                        state.phase =
-                                            crate::workspace_lifecycle::LifecyclePhase::Stopped;
-                                        state.deadline_unix = None;
-                                    })
-                                {
-                                    self.emit_lifecycle_event(
-                                        &workspace_id,
-                                        crate::workspace_lifecycle::LifecyclePhase::Collecting,
-                                        state,
-                                        "collected",
-                                    );
-                                }
-                                self.clear_lifecycle_attention(&workspace_id);
-                            }
-                            Err(error) => {
-                                let reason = format!("collection failed: {error}");
-                                if let Some(state) =
-                                    crate::workspace_lifecycle::update(&workspace_id, |state, _| {
-                                        state.preserve(now, reason.clone())
-                                    })
-                                {
-                                    self.emit_lifecycle_event(
-                                        &workspace_id,
-                                        crate::workspace_lifecycle::LifecyclePhase::Collecting,
-                                        state,
-                                        "collection_failed",
-                                    );
-                                }
-                                self.raise_lifecycle_attention(
-                                    &workspace_id,
-                                    now,
-                                    "Workspace collection failed",
-                                    &reason,
-                                );
-                            }
-                        }
-                    }
-                }
-                changed = true;
+                let _ = cwd;
+                changed |= self
+                    .start_workspace_collection(
+                        None,
+                        None,
+                        crate::api::schema::WorkspaceTarget {
+                            workspace_id: workspace_id.clone(),
+                        },
+                        "automatic_collect",
+                    )
+                    .unwrap_or(false);
             }
         }
         changed
     }
-    pub(crate) fn renew_workspace_lifecycle(&mut self, workspace_id: &str, now: u64, reason: &str) {
+    pub(crate) fn renew_workspace_lifecycle(
+        &mut self,
+        workspace_id: &str,
+        now: u64,
+        reason: &str,
+    ) -> bool {
+        if !self.cancel_workspace_collection(workspace_id) {
+            return false;
+        }
         let before = crate::workspace_lifecycle::state(workspace_id, now);
         let after = crate::workspace_lifecycle::update(workspace_id, |state, policy| {
             state.renew(now, policy)
@@ -185,7 +346,14 @@ impl App {
             }
             self.state.mark_session_dirty();
         }
+        true
     }
+    pub(super) fn cancel_workspace_collection(&self, workspace_id: &str) -> bool {
+        self.workspace_collections_in_flight
+            .get(workspace_id)
+            .is_none_or(|permit| permit.cancel())
+    }
+
     pub(super) fn emit_lifecycle_event(
         &mut self,
         workspace_id: &str,
