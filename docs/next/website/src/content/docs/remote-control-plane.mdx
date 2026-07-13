@@ -11,11 +11,9 @@ The server API is authoritative. The TUI and public CLI are clients of the same 
 
 Connections are named, typed records in `~/.config/axis/config.toml`. Axis rejects unknown fields and command templates. Examples intentionally contain no passwords, tokens, private keys, or inline credentials; OpenSSH and NetBird handle authentication outside Axis.
 
-```toml
-[connections.local]
-type = "local"
-default_session = "default"
+Axis always provides a built-in `local` connection using the default local session. It needs no configuration and appears first in the control plane. Add named remote connections alongside it:
 
+```toml
 [connections.dev]
 type = "remote"
 transport = "openssh"
@@ -39,7 +37,7 @@ axis connection attach dev
 axis connection attach mesh --session review
 ```
 
-A local connection needs no transport or target. Remote records require both. Configuration reloads live; invalid connection configuration is rejected as a section instead of partly applied.
+The built-in local connection needs no transport or target and cannot be removed. Remote records require both. Configuration reloads live; invalid connection configuration is rejected as a section instead of partly applied.
 
 ## Manage sessions
 

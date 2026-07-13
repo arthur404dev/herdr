@@ -1224,15 +1224,9 @@ mod tests {
     }
 
     fn client() -> ControlPlaneClient {
-        let mut config = crate::config::Config::default();
-        config.connections.insert(
-            "local".into(),
-            crate::control_plane::ConnectionConfig::Local {
-                default_session: None,
-                keybindings: Default::default(),
-            },
-        );
-        ControlPlaneClient::new(ConnectionService::from_config(&config).unwrap())
+        ControlPlaneClient::new(
+            ConnectionService::from_config(&crate::config::Config::default()).unwrap(),
+        )
     }
 
     #[test]

@@ -337,8 +337,15 @@ impl ConnectionService {
                 message,
             },
         )?;
+        let mut configs = config.connections.clone();
+        configs
+            .entry("local".into())
+            .or_insert_with(|| ConnectionConfig::Local {
+                default_session: None,
+                keybindings: Default::default(),
+            });
         Ok(Self {
-            configs: config.connections.clone(),
+            configs,
             #[cfg(unix)]
             manage_ssh_config: config.remote.manage_ssh_config,
         })
@@ -421,9 +428,18 @@ impl ConnectionService {
     }
 
     pub fn list(&self) -> Vec<ConnectionRecord> {
-        self.configs
-            .iter()
-            .map(|(name, config)| record(name, config))
+        let local = self
+            .configs
+            .get("local")
+            .map(|config| record("local", config));
+        local
+            .into_iter()
+            .chain(
+                self.configs
+                    .iter()
+                    .filter(|(name, _)| name.as_str() != "local")
+                    .map(|(name, config)| record(name, config)),
+            )
             .collect()
     }
 
@@ -818,6 +834,25 @@ mod tests {
             #[cfg(unix)]
             manage_ssh_config: false,
         }
+    }
+
+    #[test]
+    fn empty_config_always_exposes_local_first() {
+        let service = ConnectionService::from_config(&crate::config::Config::default()).unwrap();
+        assert_eq!(
+            service.list(),
+            vec![ConnectionRecord {
+                name: "local".into(),
+                kind: "local",
+                transport: None,
+                target: None,
+                default_session: None,
+            }]
+        );
+        assert_eq!(
+            service.default_session("local").unwrap(),
+            crate::session::DEFAULT_SESSION_NAME
+        );
     }
 
     #[test]

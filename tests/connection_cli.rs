@@ -77,13 +77,26 @@ target = "mesh.example"
 "#;
 
 #[test]
+fn empty_config_includes_builtin_local_connection() {
+    let dir = TestDir::new();
+    let list = run(&dir, "", &["list", "--json"]);
+    assert!(list.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&list.stdout).unwrap()["connections"],
+        serde_json::json!([{"name": "local", "kind": "local"}])
+    );
+}
+
+#[test]
 fn connection_list_show_and_errors_have_stable_streams_and_status() {
     let dir = TestDir::new();
     let list = run(&dir, CONFIG, &["list", "--json"]);
     assert!(list.status.success());
     assert!(list.stderr.is_empty());
     let value: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
-    assert_eq!(value["connections"].as_array().unwrap().len(), 3);
+    let connections = value["connections"].as_array().unwrap();
+    assert_eq!(connections.len(), 4);
+    assert_eq!(connections[0]["name"], "local");
 
     let show = run(&dir, CONFIG, &["show", "here", "--json"]);
     assert!(show.status.success());
