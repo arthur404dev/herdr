@@ -741,7 +741,72 @@ impl App {
         }
     }
 
+    pub(crate) fn sync_terminal_output_activity(&mut self) {
+        let mut changed = Vec::new();
+        for (ws_idx, workspace) in self.state.workspaces.iter().enumerate() {
+            for tab in &workspace.tabs {
+                for (pane_id, pane) in &tab.panes {
+                    let Some(revision) = self
+                        .terminal_runtimes
+                        .get(&pane.attached_terminal_id)
+                        .map(|runtime| runtime.output_revision())
+                    else {
+                        continue;
+                    };
+                    let previous = self
+                        .state
+                        .terminals
+                        .get(&pane.attached_terminal_id)
+                        .map_or(0, |terminal| terminal.revision);
+                    if revision != previous {
+                        changed.push((
+                            ws_idx,
+                            *pane_id,
+                            pane.attached_terminal_id.clone(),
+                            revision,
+                        ));
+                    }
+                }
+            }
+        }
+
+        for (ws_idx, pane_id, terminal_id, revision) in changed {
+            if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+                terminal.revision = revision;
+            }
+            let Some(pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+                continue;
+            };
+            let workspace_id = self.public_workspace_id(ws_idx);
+            self.emit_event(crate::api::schema::EventEnvelope {
+                event: crate::api::schema::EventKind::PaneOutputChanged,
+                data: crate::api::schema::EventData::PaneOutputChanged {
+                    pane_id,
+                    workspace_id,
+                    revision,
+                },
+            });
+        }
+    }
+
     pub(super) fn emit_event(&mut self, event: crate::api::schema::EventEnvelope) {
+        let activity = match &event.data {
+            crate::api::schema::EventData::PaneCreated { pane } => {
+                Some((pane.workspace_id.as_str(), "pane_created"))
+            }
+            crate::api::schema::EventData::PaneOutputChanged { workspace_id, .. } => {
+                Some((workspace_id.as_str(), "pane_output"))
+            }
+            _ => None,
+        };
+        if let Some((workspace_id, reason)) = activity {
+            let workspace_id = workspace_id.to_owned();
+            self.renew_workspace_lifecycle(
+                &workspace_id,
+                crate::workspace_lifecycle::unix_now(),
+                reason,
+            );
+        }
         self.run_plugin_event_hooks(&event);
         self.event_hub.push(event);
     }
@@ -903,6 +968,9 @@ impl App {
             }
             Method::SessionSnapshot(_) => return self.handle_session_snapshot(request.id),
             Method::WorkspaceList(_) => return self.handle_workspace_list(request.id),
+            Method::WorkspaceCandidates(params) => {
+                return self.handle_workspace_candidates(request.id, params)
+            }
             Method::WorkspaceGet(target) => return self.handle_workspace_get(request.id, target),
             Method::WorkspaceCreate(params) => {
                 return self.handle_workspace_create(request.id, params);
@@ -918,6 +986,22 @@ impl App {
             }
             Method::WorkspaceClose(target) => {
                 return self.handle_workspace_close(request.id, target)
+            }
+            Method::WorkspaceResources(target) => {
+                return self.handle_workspace_resources(request.id, target)
+            }
+            Method::WorkspaceStop(target) => return self.handle_workspace_stop(request.id, target),
+            Method::WorkspacePin(target) => {
+                return self.handle_workspace_pin(request.id, target, true)
+            }
+            Method::WorkspaceUnpin(target) => {
+                return self.handle_workspace_pin(request.id, target, false)
+            }
+            Method::WorkspaceExtend(params) => {
+                return self.handle_workspace_extend(request.id, params)
+            }
+            Method::WorkspaceCollect(target) => {
+                return self.handle_workspace_collect(request.id, target)
             }
             Method::WorktreeList(params) => return self.handle_worktree_list(request.id, params),
             Method::WorktreeCreate(params) => {

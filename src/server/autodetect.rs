@@ -288,7 +288,7 @@ pub fn wait_for_server_socket(socket_path: &Path, timeout: Duration) -> io::Resu
 /// 1. Check if a server is listening on the client socket
 /// 2. If no server → spawn server daemon → wait for socket readiness
 /// 3. Run the thin client (which connects to the server)
-pub fn auto_detect_launch() -> io::Result<()> {
+pub fn ensure_server_ready() -> io::Result<()> {
     let socket_path = client_socket_path();
     info!(path = %socket_path.display(), "auto-detect launch starting");
 
@@ -301,8 +301,11 @@ pub fn auto_detect_launch() -> io::Result<()> {
         wait_for_server_socket(&socket_path, SERVER_READY_TIMEOUT)?;
         info!("server ready, attaching as client");
     }
+    Ok(())
+}
 
-    // Now attach as a thin client.
+pub fn auto_detect_launch() -> io::Result<()> {
+    ensure_server_ready()?;
     crate::client::run_client()
 }
 

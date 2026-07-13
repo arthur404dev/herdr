@@ -284,6 +284,70 @@ pub fn validated_sidebar_bounds(min: u16, max: u16) -> Option<(u16, u16)> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResourcePolicyConfig {
+    pub enabled: bool,
+    pub memory_high: Option<u64>,
+    pub memory_max: Option<u64>,
+    pub cpu_quota: Option<u32>,
+    pub tasks_max: Option<u64>,
+    #[serde(default = "default_idle_timeout")]
+    pub idle_timeout: u64,
+    #[serde(default = "default_lifecycle_grace")]
+    pub grace: u64,
+    pub pinning: bool,
+}
+
+const fn default_idle_timeout() -> u64 {
+    crate::workspace_lifecycle::DEFAULT_IDLE_SECONDS
+}
+
+const fn default_lifecycle_grace() -> u64 {
+    crate::workspace_lifecycle::DEFAULT_WARNING_SECONDS
+}
+
+impl Default for ResourcePolicyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            memory_high: None,
+            memory_max: None,
+            cpu_quota: None,
+            tasks_max: None,
+            idle_timeout: default_idle_timeout(),
+            grace: default_lifecycle_grace(),
+            pinning: false,
+        }
+    }
+}
+
+impl ResourcePolicyConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.memory_high.is_some_and(|value| value == 0)
+            || self.memory_max.is_some_and(|value| value == 0)
+            || self.tasks_max.is_some_and(|value| value == 0)
+        {
+            return Err("resource limits must be greater than zero".into());
+        }
+        if self.idle_timeout == 0 || self.grace == 0 {
+            return Err(
+                "resources.idle_timeout and resources.grace must be greater than zero".into(),
+            );
+        }
+        if self
+            .cpu_quota
+            .is_some_and(|value| value == 0 || value > 10_000)
+        {
+            return Err("resources.cpu_quota must be between 1 and 10000 percent".into());
+        }
+        if matches!((self.memory_high, self.memory_max), (Some(high), Some(max)) if high > max) {
+            return Err("resources.memory_high must not exceed resources.memory_max".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -298,6 +362,10 @@ pub struct Config {
     pub advanced: AdvancedConfig,
     pub experimental: ExperimentalConfig,
     pub remote: RemoteConfig,
+    /// Optional aggregate cgroup-v2 limits applied to each workspace parent.
+    pub resources: ResourcePolicyConfig,
+    /// Named local and remote hosts. Values are typed; command templates and secrets are rejected.
+    pub connections: crate::control_plane::ConnectionConfigs,
 }
 
 #[derive(Debug)]
@@ -331,6 +399,8 @@ pub struct KeysConfig {
     pub workspace_picker: BindingConfig,
     /// Open the session navigator. Default: "prefix+g"
     pub goto: BindingConfig,
+    /// Open the connections/sessions/workspaces/agents control plane. Default: "prefix+f"
+    pub control_plane: BindingConfig,
     /// Move workspace selection up in navigate mode. Default: "up".
     pub navigate_workspace_up: BindingConfig,
     /// Move workspace selection down in navigate mode. Default: "down".
@@ -451,6 +521,8 @@ pub(crate) struct KeysConfigOverlay {
     #[serde(skip_serializing_if = "Option::is_none")]
     goto: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    control_plane: Option<BindingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     navigate_workspace_up: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     navigate_workspace_down: Option<BindingConfig>,
@@ -568,6 +640,7 @@ impl<'de> Deserialize<'de> for KeysConfig {
         apply_field!(close_workspace);
         apply_field!(workspace_picker);
         apply_field!(goto);
+        apply_field!(control_plane);
         apply_field!(navigate_workspace_up);
         apply_field!(navigate_workspace_down);
         apply_field!(navigate_pane_left);
@@ -666,6 +739,7 @@ impl KeysConfig {
         copy_effective_action_field!(close_workspace, keybinds.close_workspace);
         copy_effective_action_field!(workspace_picker, keybinds.workspace_picker);
         copy_effective_action_field!(goto, keybinds.goto);
+        copy_effective_action_field!(control_plane, keybinds.control_plane);
         copy_effective_action_field!(navigate_workspace_up, keybinds.navigate.workspace_up);
         copy_effective_action_field!(navigate_workspace_down, keybinds.navigate.workspace_down);
         copy_effective_action_field!(navigate_pane_left, keybinds.navigate.pane_left);
@@ -1138,6 +1212,7 @@ impl Default for KeysConfig {
             close_workspace: BindingConfig::one("prefix+shift+d"),
             workspace_picker: BindingConfig::one("prefix+w"),
             goto: BindingConfig::one("prefix+g"),
+            control_plane: BindingConfig::one("prefix+f"),
             navigate_workspace_up: BindingConfig::one("up"),
             navigate_workspace_down: BindingConfig::one("down"),
             navigate_pane_left: BindingConfig::one("h"),
@@ -1327,6 +1402,40 @@ impl Default for AdvancedConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_policy_parses_and_validates() {
+        let config: Config = toml::from_str(
+            r#"
+[resources]
+enabled = true
+memory_high = 1048576
+memory_max = 2097152
+cpu_quota = 150
+tasks_max = 32
+idle_timeout = 120
+grace = 30
+pinning = true
+"#,
+        )
+        .unwrap();
+        assert!(config.resources.enabled);
+        assert_eq!(config.resources.cpu_quota, Some(150));
+        assert_eq!(config.resources.idle_timeout, 120);
+        assert_eq!(config.resources.grace, 30);
+        assert!(config.resources.pinning);
+        assert!(config.resources.validate().is_ok());
+        assert!(ResourcePolicyConfig {
+            enabled: true,
+            memory_high: Some(2),
+            memory_max: Some(1),
+            cpu_quota: None,
+            tasks_max: None,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+    }
 
     #[test]
     fn update_config_defaults_and_parses() {

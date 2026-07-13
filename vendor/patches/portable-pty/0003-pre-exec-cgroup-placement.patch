@@ -1,0 +1,102 @@
+diff --git a/vendor/portable-pty/src/cmdbuilder.rs b/vendor/portable-pty/src/cmdbuilder.rs
+index 385fe81..e227ade 100644
+--- a/vendor/portable-pty/src/cmdbuilder.rs
++++ b/vendor/portable-pty/src/cmdbuilder.rs
+@@ -208,6 +208,8 @@ pub struct CommandBuilder {
+     cwd: Option<OsString>,
+     #[cfg(unix)]
+     pub(crate) umask: Option<libc::mode_t>,
++    #[cfg(unix)]
++    pub(crate) cgroup_procs: Option<OsString>,
+     controlling_tty: bool,
+ }
+ 
+@@ -223,6 +225,8 @@ impl CommandBuilder {
+             cwd: None,
+             #[cfg(unix)]
+             umask: None,
++            #[cfg(unix)]
++            cgroup_procs: None,
+             controlling_tty: true,
+         }
+     }
+@@ -237,10 +241,18 @@ impl CommandBuilder {
+             cwd: None,
+             #[cfg(unix)]
+             umask: None,
++            #[cfg(unix)]
++            cgroup_procs: None,
+             controlling_tty: true,
+         }
+     }
+ 
++    /// Place the child in this cgroup before exec.
++    #[cfg(unix)]
++    pub fn set_cgroup_procs_path(&mut self, path: impl AsRef<OsStr>) {
++        self.cgroup_procs = Some(path.as_ref().to_owned());
++    }
++
+     /// Set whether we should set the pty as the controlling terminal.
+     /// The default is true, which is usually what you want, but you
+     /// may need to set this to false if you are crossing container
+@@ -266,6 +278,8 @@ impl CommandBuilder {
+             cwd: None,
+             #[cfg(unix)]
+             umask: None,
++            #[cfg(unix)]
++            cgroup_procs: None,
+             controlling_tty: true,
+         }
+     }
+diff --git a/vendor/portable-pty/src/unix.rs b/vendor/portable-pty/src/unix.rs
+index cc458ce..32f4307 100644
+--- a/vendor/portable-pty/src/unix.rs
++++ b/vendor/portable-pty/src/unix.rs
+@@ -6,6 +6,7 @@ use filedescriptor::FileDescriptor;
+ use libc::{self, winsize};
+ use std::cell::RefCell;
+ use std::ffi::OsStr;
++use std::fs::OpenOptions;
+ use std::io::{Read, Write};
+ use std::os::fd::AsFd;
+ use std::os::unix::ffi::OsStrExt;
+@@ -227,6 +228,12 @@ impl PtyFd {
+ 
+     fn spawn_command(&self, builder: CommandBuilder) -> anyhow::Result<std::process::Child> {
+         let configured_umask = builder.umask;
++        let cgroup_file = builder
++            .cgroup_procs
++            .as_ref()
++            .map(|path| OpenOptions::new().write(true).open(path))
++            .transpose()?;
++        let cgroup_fd = cgroup_file.as_ref().map(AsRawFd::as_raw_fd);
+ 
+         let mut cmd = builder.as_command()?;
+         let controlling_tty = builder.get_controlling_tty();
+@@ -236,6 +243,15 @@ impl PtyFd {
+                 .stdout(self.as_stdio()?)
+                 .stderr(self.as_stdio()?)
+                 .pre_exec(move || {
++                    if let Some(fd) = cgroup_fd {
++                        let written = libc::write(fd, b"0".as_ptr().cast(), 1);
++                        let error = (written != 1).then(io::Error::last_os_error);
++                        libc::close(fd);
++                        if let Some(error) = error {
++                            return Err(error);
++                        }
++                    }
++
+                     // Clean up a few things before we exec the program
+                     // Clear out any potentially problematic signal
+                     // dispositions that we might have inherited
+@@ -283,7 +299,9 @@ impl PtyFd {
+                 })
+         };
+ 
+-        let mut child = cmd.spawn()?;
++        let child = cmd.spawn();
++        drop(cgroup_file);
++        let mut child = child?;
+ 
+         // Ensure that we close out the slave fds that Child retains;
+         // they are not what we need (we need the master side to reference

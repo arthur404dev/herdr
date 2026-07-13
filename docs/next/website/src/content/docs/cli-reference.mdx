@@ -121,21 +121,27 @@ axis attention clear build --source ci
 
 The list is server-owned and limited to 256 explicit items. Items last until cleared or the server stops; Axis does not persist them or provide TTL, expiry, or history.
 
-## Sessions
+## Connections and sessions
 
 ```bash
-axis session list [--json]
-axis session attach <name>
-axis session stop <name> [--json]
-axis session delete <name> [--json]
+axis connection list [--json]
+axis connection show <name> [--json]
+axis connection check <name> [--timeout MS] [--json]
+axis connection attach <name> [--session <name>]
+axis catalog --json
+
+axis session list [--connection <name>] [--json]
+axis session create|inspect|attach|stop <name|connection/name> [--connection <name>] [--json]
+axis session delete <name|connection/name> [--connection <name>] [--force] [--json]
 ```
 
-Use `default` as the session name when you need to stop the default session explicitly.
+Use canonical `connection/session` names for remote operations. Plain local session forms remain compatible, including `default` as the explicit default session name. See [Remote control plane](/docs/remote-control-plane/) for local, OpenSSH, and NetBird configuration and `--remote` compatibility.
 
 ## Workspaces
 
 ```bash
 axis workspace list
+axis workspace candidates [--root PATH] [--max-depth N] [--limit N] [--zoxide] [--json]
 axis workspace create [--cwd PATH] [--label TEXT] [--env KEY=VALUE] [--focus] [--no-focus]
 axis workspace get <workspace_id>
 axis workspace focus <workspace_id>
@@ -442,6 +448,19 @@ new tab, or a zoomed pane. Native non-terminal plugin panes are a later surface.
 | `recent` | Recent scrollback with terminal wrapping. |
 | `recent-unwrapped` | Recent scrollback without soft wrapping. Best for logs. |
 | `detection` | Bottom-buffer snapshot used by agent screen detection. |
+
+## Workspace process lifecycle
+
+```bash
+axis workspace resources <workspace_id>
+axis workspace pin <workspace_id>
+axis workspace unpin <workspace_id>
+axis workspace extend <workspace_id> --for <seconds>
+axis workspace collect <workspace_id>
+axis workspace stop <workspace_id>
+```
+
+Axis warns before automatically collecting an expired, unpinned workspace. Activity and an authoritative working agent renew the absolute deadline. Collection uses only the Axis-owned cgroup and never scans process names or deletes source files, worktrees, images, or volumes. A fresh Git check fails closed: dirty, untracked, ahead, or unknown state is preserved and surfaced as Attention. `pin` and `extend` are escape hatches. Explicit `stop` remains distinct: it intentionally overrides pin and stops only the owned process group.
 
 ## Environment variables
 

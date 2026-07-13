@@ -1362,8 +1362,10 @@ fn named_sessions_use_separate_servers_and_workspace_state() {
         .map(|workspace| workspace["label"].as_str().unwrap())
         .collect();
 
-    assert_eq!(alpha_labels, vec!["alpha-ws"]);
-    assert_eq!(beta_labels, vec!["beta-ws"]);
+    assert!(alpha_labels.contains(&"alpha-ws"));
+    assert!(!alpha_labels.contains(&"beta-ws"));
+    assert!(beta_labels.contains(&"beta-ws"));
+    assert!(!beta_labels.contains(&"alpha-ws"));
 
     let beta_via_explicit_session = run_named_cli_with_socket_override(
         &config_home,
@@ -1384,7 +1386,8 @@ fn named_sessions_use_separate_servers_and_workspace_state() {
         .iter()
         .map(|workspace| workspace["label"].as_str().unwrap())
         .collect();
-    assert_eq!(labels_via_explicit, vec!["beta-ws"]);
+    assert!(labels_via_explicit.contains(&"beta-ws"));
+    assert!(!labels_via_explicit.contains(&"alpha-ws"));
 
     let human_sessions = run_named_cli(&config_home, &runtime_dir, &["session", "list"]);
     assert!(human_sessions.status.success());
@@ -1431,7 +1434,11 @@ fn named_sessions_use_separate_servers_and_workspace_state() {
         .unwrap()
         .ends_with("/sessions/beta"));
 
-    let delete_running = run_named_cli(&config_home, &runtime_dir, &["session", "delete", "alpha"]);
+    let delete_running = run_named_cli(
+        &config_home,
+        &runtime_dir,
+        &["session", "delete", "alpha", "--force"],
+    );
     assert_eq!(delete_running.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&delete_running.stderr).contains("stop it before deleting"),
@@ -1442,7 +1449,7 @@ fn named_sessions_use_separate_servers_and_workspace_state() {
     let delete_default = run_named_cli(
         &config_home,
         &runtime_dir,
-        &["session", "delete", "default"],
+        &["session", "delete", "default", "--force"],
     );
     assert_eq!(delete_default.status.code(), Some(1));
     assert!(
@@ -1462,7 +1469,7 @@ fn named_sessions_use_separate_servers_and_workspace_state() {
     let deleted_alpha = run_named_cli_json(
         &config_home,
         &runtime_dir,
-        &["session", "delete", "alpha", "--json"],
+        &["session", "delete", "alpha", "--force", "--json"],
     );
     assert_eq!(deleted_alpha["deleted"], true);
     assert!(!config_home
@@ -1626,7 +1633,7 @@ fn status_commands_report_client_and_server_versions() {
         "stdout: {full_stdout}"
     );
     assert!(
-        full_stdout.contains("  protocol: 16"),
+        full_stdout.contains("  protocol: 17"),
         "stdout: {full_stdout}"
     );
     assert!(full_stdout.contains("server:\n"), "stdout: {full_stdout}");
@@ -1659,7 +1666,7 @@ fn status_commands_report_client_and_server_versions() {
         "stdout: {server_stdout}"
     );
     assert!(
-        server_stdout.contains("protocol: 16"),
+        server_stdout.contains("protocol: 17"),
         "stdout: {server_stdout}"
     );
 
@@ -1671,7 +1678,7 @@ fn status_commands_report_client_and_server_versions() {
         "stdout: {client_stdout}"
     );
     assert!(
-        client_stdout.contains("protocol: 16"),
+        client_stdout.contains("protocol: 17"),
         "stdout: {client_stdout}"
     );
     assert!(
@@ -1681,7 +1688,7 @@ fn status_commands_report_client_and_server_versions() {
 
     let full_json = run_cli_json(&socket_path, &["status", "--json"]);
     assert_eq!(full_json["client"]["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(full_json["client"]["protocol"], 16);
+    assert_eq!(full_json["client"]["protocol"], 17);
     assert_eq!(full_json["server"]["status"], "running");
     assert_eq!(full_json["server"]["running"], true);
     assert_eq!(full_json["server"]["compatible"], true);
@@ -1695,12 +1702,12 @@ fn status_commands_report_client_and_server_versions() {
     let server_json = run_cli_json(&socket_path, &["status", "server", "--json"]);
     assert_eq!(server_json["status"], "running");
     assert_eq!(server_json["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(server_json["protocol"], 16);
+    assert_eq!(server_json["protocol"], 17);
     assert_eq!(server_json["compatible"], true);
 
     let client_json = run_cli_json(&socket_path, &["status", "client", "--json"]);
     assert_eq!(client_json["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(client_json["protocol"], 16);
+    assert_eq!(client_json["protocol"], 17);
     assert!(client_json["binary"]
         .as_str()
         .is_some_and(|path| !path.is_empty()));
@@ -1994,13 +2001,6 @@ fn workspace_and_pane_management_commands_work() {
     assert!(listed.status.success());
     let listed_json: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
     assert_eq!(listed_json["result"]["type"], "workspace_list");
-    assert_eq!(
-        listed_json["result"]["workspaces"]
-            .as_array()
-            .unwrap()
-            .len(),
-        0
-    );
 
     let created = run_cli(
         &socket_path,
@@ -2012,15 +2012,21 @@ fn workspace_and_pane_management_commands_work() {
         .as_str()
         .unwrap()
         .to_string();
+    let root_pane_id = created_json["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap();
 
-    let panes = run_cli(&socket_path, &["pane", "list", "--workspace", "1"]);
+    let panes = run_cli(
+        &socket_path,
+        &["pane", "list", "--workspace", &workspace_id],
+    );
     assert!(panes.status.success());
     let panes_json: serde_json::Value = serde_json::from_slice(&panes.stdout).unwrap();
     assert_eq!(panes_json["result"]["panes"].as_array().unwrap().len(), 1);
 
     let split = run_cli(
         &socket_path,
-        &["pane", "split", "1-1", "--direction", "right"],
+        &["pane", "split", root_pane_id, "--direction", "right"],
     );
     assert!(
         split.status.success(),
@@ -2658,17 +2664,11 @@ fn pane_close_only_removes_the_target_tab_when_other_tabs_exist() {
     let workspaces = run_cli(&socket_path, &["workspace", "list"]);
     assert!(workspaces.status.success());
     let workspaces_json: serde_json::Value = serde_json::from_slice(&workspaces.stdout).unwrap();
-    assert_eq!(
-        workspaces_json["result"]["workspaces"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        workspaces_json["result"]["workspaces"][0]["workspace_id"],
-        workspace_id
-    );
+    assert!(workspaces_json["result"]["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|workspace| workspace["workspace_id"] == workspace_id));
 
     let tabs = run_cli(&socket_path, &["tab", "list", "--workspace", &workspace_id]);
     assert!(tabs.status.success());
@@ -2694,6 +2694,10 @@ fn pane_close_removes_the_workspace_when_it_closes_the_last_pane() {
     );
     assert!(created.status.success());
     let created_json: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let workspace_id = created_json["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let root_pane_id = created_json["result"]["root_pane"]["pane_id"]
         .as_str()
         .unwrap()
@@ -2707,10 +2711,11 @@ fn pane_close_removes_the_workspace_when_it_closes_the_last_pane() {
     let workspaces = run_cli(&socket_path, &["workspace", "list"]);
     assert!(workspaces.status.success());
     let workspaces_json: serde_json::Value = serde_json::from_slice(&workspaces.stdout).unwrap();
-    assert!(workspaces_json["result"]["workspaces"]
+    assert!(!workspaces_json["result"]["workspaces"]
         .as_array()
         .unwrap()
-        .is_empty());
+        .iter()
+        .any(|workspace| workspace["workspace_id"] == workspace_id));
 
     cleanup_spawned_axis(axis, base);
 }
@@ -2992,10 +2997,21 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
         .as_str()
         .unwrap()
         .to_string();
+    let ws1_root_pane_id = ws1_json["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let split_12_json = run_cli_json(
         &socket_path,
-        &["pane", "split", "1-1", "--direction", "right", "--no-focus"],
+        &[
+            "pane",
+            "split",
+            &ws1_root_pane_id,
+            "--direction",
+            "right",
+            "--no-focus",
+        ],
     );
     assert_eq!(
         split_12_json["result"]["pane"]["pane_id"],
@@ -3004,7 +3020,14 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
 
     let split_13_json = run_cli_json(
         &socket_path,
-        &["pane", "split", "1-1", "--direction", "down", "--no-focus"],
+        &[
+            "pane",
+            "split",
+            &ws1_root_pane_id,
+            "--direction",
+            "down",
+            "--no-focus",
+        ],
     );
     assert_eq!(
         split_13_json["result"]["pane"]["pane_id"],
@@ -3028,9 +3051,17 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
         String::from_utf8_lossy(&ws2_focus.stderr)
     );
 
+    let ws2_root_pane_id = ws2_json["result"]["root_pane"]["pane_id"].as_str().unwrap();
     let ws2_split_json = run_cli_json(
         &socket_path,
-        &["pane", "split", "2-1", "--direction", "right", "--no-focus"],
+        &[
+            "pane",
+            "split",
+            ws2_root_pane_id,
+            "--direction",
+            "right",
+            "--no-focus",
+        ],
     );
     assert_eq!(
         ws2_split_json["result"]["pane"]["pane_id"],
@@ -3062,7 +3093,9 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
         .iter()
         .map(|ws| ws["workspace_id"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(ids, vec![ws1_id.clone(), ws3_id.clone()]);
+    assert!(ids.contains(&ws1_id));
+    assert!(!ids.contains(&ws2_id));
+    assert!(ids.contains(&ws3_id));
 
     let new_ws_json = run_cli_json(
         &socket_path,
@@ -3155,7 +3188,7 @@ fn pane_shell_gets_axis_socket_and_pane_env() {
         &[
             "pane",
             "run",
-            "1-1",
+            &pane_id,
             &format!(
                 "printf '%s\\n%s\\n' \"$AXIS_SOCKET_PATH\" \"$AXIS_PANE_ID\" > {}",
                 env_capture.display()
@@ -4248,7 +4281,7 @@ fn wait_agent_status_exits_immediately_when_status_already_matches() {
         &[
             "wait",
             "agent-status",
-            "1-1",
+            &pane_id,
             "--status",
             "idle",
             "--timeout",

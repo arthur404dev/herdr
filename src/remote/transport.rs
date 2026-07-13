@@ -1,0 +1,112 @@
+use std::fmt;
+use std::path::PathBuf;
+use std::process::Output;
+use std::sync::{atomic::AtomicBool, Arc};
+use std::time::Duration;
+
+/// Transport-neutral operations required by Axis host control and attach.
+pub(crate) trait RemoteTransport {
+    fn capabilities(&self) -> TransportCapabilities;
+    fn execute_helper(
+        &self,
+        helper: HelperCommand<'_>,
+        stdin: &[u8],
+        control: HelperControl,
+    ) -> Result<Output, TransportError>;
+    fn open_bridge(&self, request: BridgeRequest) -> Result<Box<dyn Bridge>, TransportError>;
+}
+
+pub(crate) trait Bridge: Send {}
+
+#[derive(Clone)]
+pub(crate) struct HelperControl {
+    pub(crate) timeout: Duration,
+    pub(crate) cancelled: Arc<AtomicBool>,
+}
+
+impl Default for HelperControl {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(10),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BridgeRequest {
+    pub(crate) axis: String,
+    pub(crate) session: String,
+    pub(crate) local_socket: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TransportCapabilities {
+    pub(crate) long_lived_bridge: bool,
+    pub(crate) managed_keepalive: bool,
+    pub(crate) bootstrap: bool,
+    pub(crate) live_handoff: bool,
+}
+
+/// Fixed remote Axis helpers. Transports choose how these are invoked; callers
+/// cannot smuggle transport-specific flags or arbitrary commands through here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HelperCommand<'a> {
+    HostControl { axis: &'a str },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransportErrorKind {
+    Unavailable,
+    Authentication,
+    Connection,
+    Protocol,
+    Bounds,
+    HelperFailure,
+    Unsupported,
+    Cancelled,
+    Timeout,
+}
+
+#[derive(Debug)]
+pub(crate) struct TransportError {
+    pub(crate) kind: TransportErrorKind,
+    message: String,
+}
+
+impl TransportError {
+    pub(crate) fn new(kind: TransportErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for TransportError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TransportError {}
+
+impl From<TransportError> for std::io::Error {
+    fn from(error: TransportError) -> Self {
+        let kind = match error.kind {
+            TransportErrorKind::Unavailable => std::io::ErrorKind::NotFound,
+            TransportErrorKind::Authentication => std::io::ErrorKind::PermissionDenied,
+            TransportErrorKind::Connection => std::io::ErrorKind::ConnectionAborted,
+            TransportErrorKind::Protocol | TransportErrorKind::Bounds => {
+                std::io::ErrorKind::InvalidData
+            }
+            TransportErrorKind::HelperFailure => std::io::ErrorKind::Other,
+            TransportErrorKind::Unsupported => std::io::ErrorKind::Unsupported,
+            TransportErrorKind::Cancelled => std::io::ErrorKind::Interrupted,
+            TransportErrorKind::Timeout => std::io::ErrorKind::TimedOut,
+        };
+        std::io::Error::new(kind, error)
+    }
+}
+
+pub(super) const MAX_HELPER_MESSAGE_BYTES: usize = 64 * 1024;

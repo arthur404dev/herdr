@@ -1,5 +1,6 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ pub const DEFAULT_SESSION_NAME: &str = "default";
 
 const MAX_SESSION_NAME_LEN: usize = 64;
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const START_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_WAIT_POLL: Duration = Duration::from_millis(25);
 const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
 
@@ -44,8 +46,9 @@ pub fn configure_from_args(args: &[String]) -> Result<Vec<String>, String> {
         let Some(name) = args.get(3) else {
             return Err("usage: axis session attach <name>".to_string());
         };
-        if args.len() != 4 {
-            return Err("usage: axis session attach <name>".to_string());
+        // Preserve the legacy local shorthand; connection-aware forms are handled by the CLI.
+        if args.len() != 4 || name.contains('/') {
+            return Ok(args.to_vec());
         }
         apply_explicit_name(name)?;
         return Ok(cleaned);
@@ -211,6 +214,86 @@ pub fn list_sessions() -> std::io::Result<Vec<SessionInfo>> {
     Ok(sessions)
 }
 
+pub fn session_exists(name: Option<&str>) -> bool {
+    name.is_none() || data_dir_for(name).is_dir()
+}
+
+#[derive(Debug)]
+pub enum CreateSessionError {
+    AlreadyExists(String),
+    Timeout(String),
+    Unavailable(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for CreateSessionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyExists(message)
+            | Self::Timeout(message)
+            | Self::Unavailable(message)
+            | Self::Internal(message) => formatter.write_str(message),
+        }
+    }
+}
+
+pub fn create_session(name: Option<&str>) -> Result<SessionInfo, CreateSessionError> {
+    let dir = data_dir_for(name);
+    let parent = dir.parent().ok_or_else(|| {
+        CreateSessionError::Internal("session directory has no parent".to_string())
+    })?;
+    std::fs::create_dir_all(parent).map_err(|err| CreateSessionError::Internal(err.to_string()))?;
+    std::fs::create_dir(&dir).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            CreateSessionError::AlreadyExists(format!(
+                "session {} already exists",
+                name.unwrap_or(DEFAULT_SESSION_NAME)
+            ))
+        } else {
+            CreateSessionError::Internal(err.to_string())
+        }
+    })?;
+
+    let result = (|| {
+        let exe =
+            std::env::current_exe().map_err(|err| CreateSessionError::Internal(err.to_string()))?;
+        let mut command = Command::new(exe);
+        command
+            .arg("server")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env_remove(crate::api::SOCKET_PATH_ENV_VAR)
+            .env_remove("AXIS_CLIENT_SOCKET_PATH");
+        match name {
+            Some(name) => command.env(SESSION_ENV_VAR, name),
+            None => command.env_remove(SESSION_ENV_VAR),
+        };
+        crate::platform::detach_server_daemon_command(&mut command);
+        command
+            .spawn()
+            .map_err(|err| CreateSessionError::Unavailable(err.to_string()))?;
+
+        let socket = api_socket_path_for(name);
+        let deadline = Instant::now() + START_WAIT_TIMEOUT;
+        while Instant::now() < deadline {
+            if is_running_at(&socket) {
+                return Ok(session_info(name));
+            }
+            std::thread::sleep(STOP_WAIT_POLL.min(time_until(deadline)));
+        }
+        Err(CreateSessionError::Timeout(format!(
+            "session {} did not start within {}ms",
+            name.unwrap_or(DEFAULT_SESSION_NAME),
+            START_WAIT_TIMEOUT.as_millis()
+        )))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir(&dir);
+    }
+    result
+}
+
 pub fn session_info(name: Option<&str>) -> SessionInfo {
     let default = name.is_none();
     let display_name = name.unwrap_or(DEFAULT_SESSION_NAME).to_string();
@@ -229,11 +312,28 @@ pub fn parse_target_name(name: &str) -> Result<Option<String>, String> {
     normalize_name(name)
 }
 
-pub fn stop_session(name: Option<&str>) -> Result<SessionInfo, String> {
+#[derive(Debug)]
+pub enum StopSessionError {
+    Timeout(String),
+    Unavailable(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for StopSessionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout(message) | Self::Unavailable(message) | Self::Internal(message) => {
+                formatter.write_str(message)
+            }
+        }
+    }
+}
+
+pub fn stop_session(name: Option<&str>) -> Result<SessionInfo, StopSessionError> {
     stop_session_with_timeout(name, STOP_WAIT_TIMEOUT)
 }
 
-pub(crate) fn stop_active_server() -> Result<(), String> {
+pub(crate) fn stop_active_server() -> Result<(), StopSessionError> {
     let socket_path = active_api_socket_path();
     let client_socket_path = crate::server::socket_paths::client_socket_path();
     stop_socket_with_timeout(
@@ -244,7 +344,10 @@ pub(crate) fn stop_active_server() -> Result<(), String> {
     )
 }
 
-fn stop_session_with_timeout(name: Option<&str>, timeout: Duration) -> Result<SessionInfo, String> {
+fn stop_session_with_timeout(
+    name: Option<&str>,
+    timeout: Duration,
+) -> Result<SessionInfo, StopSessionError> {
     let socket_path = api_socket_path_for(name);
     let client_socket_path = client_socket_path_for(name);
     let label = format!("session {}", name.unwrap_or(DEFAULT_SESSION_NAME));
@@ -262,7 +365,7 @@ fn stop_socket_with_timeout(
     stopped_socket_paths: Vec<PathBuf>,
     timeout: Duration,
     label: &str,
-) -> Result<(), String> {
+) -> Result<(), StopSessionError> {
     let deadline = Instant::now() + timeout;
     let request = serde_json::json!({
         "id": "cli:session:stop",
@@ -270,20 +373,20 @@ fn stop_socket_with_timeout(
         "params": {}
     });
     let stream = crate::ipc::connect_local_stream(&socket_path).map_err(|err| {
-        format!(
+        StopSessionError::Unavailable(format!(
             "{label} is not running or cannot be reached at {}: {err}",
             socket_path.display()
-        )
+        ))
     })?;
     let stop_response = send_stop_request(stream, &request, deadline)?;
     if let Some(response) = stop_response {
         if let Some(error) = response.get("error") {
-            return Err(error.to_string());
+            return Err(StopSessionError::Internal(error.to_string()));
         }
     }
     if !wait_until_stopped_until(&stopped_socket_paths, deadline) {
         let reachable = reachable_socket_paths(&stopped_socket_paths);
-        return Err(format!(
+        return Err(StopSessionError::Timeout(format!(
             "{label} did not stop within {}ms; sockets are still reachable at {}",
             timeout.as_millis(),
             reachable
@@ -291,7 +394,7 @@ fn stop_socket_with_timeout(
                 .map(|path| path.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
-        ));
+        )));
     }
     Ok(())
 }
@@ -320,13 +423,13 @@ fn send_stop_request(
     mut stream: LocalStream,
     request: &serde_json::Value,
     deadline: Instant,
-) -> Result<Option<serde_json::Value>, String> {
+) -> Result<Option<serde_json::Value>, StopSessionError> {
     let Some(write_timeout) = socket_timeout_until(deadline) else {
         return Ok(None);
     };
     if let Err(err) = stream.set_send_timeout(Some(write_timeout)) {
         if !stop_timeout_error_allows_wait(&err) {
-            return Err(err.to_string());
+            return Err(StopSessionError::Internal(err.to_string()));
         }
     }
 
@@ -334,10 +437,10 @@ fn send_stop_request(
     match response {
         Ok(Some(line)) => serde_json::from_str(&line)
             .map(Some)
-            .map_err(|err| err.to_string()),
+            .map_err(|err| StopSessionError::Internal(err.to_string())),
         Ok(None) => Ok(None),
         Err(err) if stop_request_error_allows_wait(&err) => Ok(None),
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(StopSessionError::Unavailable(err.to_string())),
     }
 }
 
@@ -605,7 +708,7 @@ mod tests {
         let err = stop_session_with_timeout(Some(session_name), Duration::from_millis(75))
             .expect_err("silent session should fail after timeout");
 
-        assert!(err.contains("did not stop"), "{err}");
+        assert!(matches!(err, StopSessionError::Timeout(_)), "{err}");
         keep_running.store(false, Ordering::Relaxed);
         handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&config_home);
@@ -827,6 +930,30 @@ mod tests {
     }
 
     #[test]
+    fn named_session_paths_share_one_isolated_directory() {
+        let _guard = env_lock().lock().unwrap();
+        let config_home =
+            std::env::temp_dir().join(format!("axis-session-paths-{}", std::process::id()));
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+
+        let session_dir = config_home
+            .join(crate::config::app_dir_name())
+            .join("sessions")
+            .join("work");
+        assert_eq!(data_dir_for(Some("work")), session_dir);
+        assert_eq!(
+            api_socket_path_for(Some("work")),
+            session_dir.join("axis.sock")
+        );
+        assert_eq!(
+            client_socket_path_for(Some("work")),
+            session_dir.join("axis-client.sock")
+        );
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+    }
+
+    #[test]
     fn local_attach_command_uses_default_launch_for_default_session() {
         let _guard = env_lock().lock().unwrap();
         std::env::remove_var(SESSION_ENV_VAR);
@@ -998,9 +1125,10 @@ mod tests {
         let err = stop_session_with_timeout(Some(session_name), Duration::from_millis(75))
             .expect_err("still-running session should fail");
 
-        assert!(err.contains("did not stop"), "{err}");
+        assert!(matches!(err, StopSessionError::Timeout(_)), "{err}");
         assert!(
-            err.contains(socket_path.to_string_lossy().as_ref()),
+            err.to_string()
+                .contains(socket_path.to_string_lossy().as_ref()),
             "{err}"
         );
         keep_running.store(false, Ordering::Relaxed);

@@ -140,6 +140,22 @@ impl ActiveSubscription {
                 event_kind: crate::api::schema::EventKind::WorkspaceFocused,
                 last_sequence: 0,
             })),
+            Subscription::WorkspaceResourcesChanged {} => {
+                Ok(Self::Event(ActiveEventSubscription {
+                    event_kind: crate::api::schema::EventKind::WorkspaceResourcesChanged,
+                    last_sequence: 0,
+                }))
+            }
+            Subscription::WorkspacePinChanged {} => Ok(Self::Event(ActiveEventSubscription {
+                event_kind: crate::api::schema::EventKind::WorkspacePinChanged,
+                last_sequence: 0,
+            })),
+            Subscription::WorkspaceLifecycleChanged {} => {
+                Ok(Self::Event(ActiveEventSubscription {
+                    event_kind: crate::api::schema::EventKind::WorkspaceLifecycleChanged,
+                    last_sequence: 0,
+                }))
+            }
             Subscription::WorktreeCreated {} => Ok(Self::Event(ActiveEventSubscription {
                 event_kind: crate::api::schema::EventKind::WorktreeCreated,
                 last_sequence: 0,

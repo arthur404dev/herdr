@@ -20,9 +20,9 @@ pub use self::{
     model::{
         validated_sidebar_bounds, AgentPanelSortConfig, AttentionComponentConfig, Config,
         ConfigReloadReport, ConfigReloadStatus, HostCursorModeConfig, NewTerminalCwdConfig,
-        ShellModeConfig, SidebarCollapsedModeConfig, ToastAxisPosition, ToastClipboardPosition,
-        ToastConfig, ToastDelivery, UpdateChannelConfig, WorkspacesComponentConfig,
-        MAX_TOAST_DELAY_SECONDS,
+        ResourcePolicyConfig, ShellModeConfig, SidebarCollapsedModeConfig, ToastAxisPosition,
+        ToastClipboardPosition, ToastConfig, ToastDelivery, UpdateChannelConfig,
+        WorkspacesComponentConfig, MAX_TOAST_DELAY_SECONDS,
     },
     sound::SoundConfig,
     theme::{parse_color, CustomThemeColors, ThemeConfig},

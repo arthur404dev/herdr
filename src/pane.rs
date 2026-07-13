@@ -108,6 +108,7 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
         );
         cmd.env(crate::integration::AXIS_TAB_ID_ENV_VAR, &identity.tab_id);
         cmd.env(crate::integration::AXIS_PANE_ID_ENV_VAR, &identity.pane_id);
+        crate::platform::prepare_pane(cmd, &identity.workspace_id, &identity.pane_id);
     }
 }
 
@@ -1407,6 +1408,10 @@ fn publish_reported_cwd(
 }
 
 impl PaneRuntime {
+    pub(crate) fn output_revision(&self) -> u64 {
+        self.detection_content_seq.load(Ordering::Relaxed)
+    }
+
     pub fn shutdown(mut self) {
         self.detect_handle.abort();
         self.io.shutdown();

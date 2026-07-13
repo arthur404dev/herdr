@@ -1,0 +1,143 @@
+---
+title: Remote control plane
+description: Configure hosts, manage sessions and workspaces, and operate workspace process governance.
+---
+
+Axis uses **workspace**, never “space”, for a project container. A session contains workspaces; a workspace contains tabs, panes, and agents.
+
+The server API is authoritative. The TUI and public CLI are clients of the same runtime contracts, so automation can use JSON output and API methods without reproducing TUI state.
+
+## Configure connections
+
+Connections are named, typed records in `~/.config/axis/config.toml`. Axis rejects unknown fields and command templates. Examples intentionally contain no passwords, tokens, private keys, or inline credentials; OpenSSH and NetBird handle authentication outside Axis.
+
+```toml
+[connections.local]
+type = "local"
+default_session = "default"
+
+[connections.dev]
+type = "remote"
+transport = "openssh"
+target = "dev-host"
+default_session = "main"
+
+[connections.mesh]
+type = "remote"
+transport = "netbird"
+target = "mesh-host"
+default_session = "main"
+```
+
+`openssh` resolves `target` through your OpenSSH configuration. `netbird` expects a reachable NetBird peer name and uses NetBird's native SSH transport. Both transports probe the remote platform, install or update the current signed Axis release when needed, validate host-control protocol compatibility, and open the client bridge. NetBird commands are fixed Axis operations rather than configurable command templates. Compatible running servers are handed off during an update; if a transport cannot safely hand off, Axis reports the capability as unsupported instead of stopping processes implicitly. Check records before attaching:
+
+```bash
+axis connection list
+axis connection show dev --json
+axis connection check dev --timeout 5000 --json
+axis connection attach dev
+axis connection attach mesh --session review
+```
+
+A local connection needs no transport or target. Remote records require both. Configuration reloads live; invalid connection configuration is rejected as a section instead of partly applied.
+
+## Manage sessions
+
+Use canonical `connection/session` names when operating across hosts. `--connection` is equivalent when a command accepts it.
+
+```bash
+axis session list --connection dev --json
+axis session create dev/review
+axis session inspect dev/review --json
+axis session attach dev/review
+axis session stop dev/review
+axis session delete dev/review --force
+```
+
+Create reports a conflict if the session exists. Stop and delete are idempotent. Interactive delete asks for confirmation; unattended automation must opt in with `--force`. Plain local forms such as `axis session list` and `axis session stop default` use the same typed host-control path while preserving their established human and JSON output shapes for compatibility.
+
+The legacy ephemeral attach remains supported:
+
+```bash
+axis --remote dev-host
+axis --remote ssh://dev-host:2222 --session review
+```
+
+Use `--remote` for a one-off OpenSSH target. Use a named connection for validation, NetBird, repeatable session operations, and the control plane. Existing remote keybinding, handoff, and `--no-session` behavior is unchanged.
+
+## Discover and open workspaces
+
+Press `prefix+f` (default prefix: `ctrl+b`) to open the connections → sessions → workspaces → agents control plane. It reads public snapshots, can refresh stale branches independently, and does not make the TUI an authority.
+
+Workspace discovery is bounded and explicit:
+
+```bash
+axis workspace candidates --root ~/Projects --max-depth 3 --limit 50 --zoxide --json
+axis workspace create --cwd ~/Projects/example --label example
+```
+
+Directory roots are required by the API. The CLI defaults to its current directory when no `--root` is supplied. `--zoxide` adds results on Unix when zoxide is available; absence or failure produces no zoxide results rather than guessed paths. It is disabled on Windows until descendant process containment is available, while directory discovery still works. Clients should check `capabilities.methods` and `capabilities.workspace_candidates_zoxide` before enabling the optional source.
+
+`axis catalog --json` returns the combined connection/session catalog used by machine clients. Workspace, tab, pane, agent, resource, and lifecycle operations retain CLI/API parity through the existing socket API.
+
+## Workspace process ownership
+
+On supported Linux hosts with delegated systemd user cgroup v2, Axis places ordinary pane processes and their normal descendants into one aggregate workspace group with child pane scopes. This permits bounded usage reporting and isolated stop:
+
+```bash
+axis workspace resources <workspace_id>
+axis workspace stop <workspace_id>
+```
+
+Optional per-workspace limits are disabled by default:
+
+```toml
+[resources]
+enabled = true
+memory_high = 1073741824
+memory_max = 2147483648
+cpu_quota = 200
+tasks_max = 512
+idle_timeout = 86400 # seconds before warning
+grace = 3600         # warning seconds before collection
+pinning = false      # pin all workspaces against automatic collection
+```
+
+Values are bytes, CPU percent (1–10000), task count, and seconds. Limits and lifecycle durations must be greater than zero; `memory_high` must not exceed `memory_max`. Reload applies changed limits (removed limits become `max`) and lifecycle timing immediately. `pinning` sets the default only for new workspaces and records without an explicit pin choice. `workspace pin` and `workspace unpin` persist a per-workspace choice that config reloads or removal of the setting never overwrite. `enabled` controls limits and automatic lifecycle collection only. On supported systemd/cgroup-v2 hosts, Axis always places normal pane processes into workspace groups so attribution, measurement, and isolated explicit stop remain available when `enabled = false`.
+
+Capability fields report whether measurement, enforcement, and stop are actually supported. Unsupported hosts preserve normal PTY behavior and report a reason rather than claiming enforcement. Processes that deliberately escape Axis ownership—such as privileged `sudo` descendants, Docker containers, or system services—are outside aggregate accounting and stop. Axis never scans or kills by process name and never prunes Docker images or volumes.
+
+## Idle collection and escape hatches
+
+An unpinned workspace progresses through:
+
+```text
+active → idle → warning → eligible → collecting → stopped
+```
+
+Activity and an authoritative active agent renew eligibility. Warning provides grace before collection. The registry and timer are bounded and restart recovery is deterministic; overdue recovery emits each intermediate transition in order. Automatic collection targets only the Axis-owned workspace process group and runs only when `[resources].enabled = true`.
+
+Maintainers can run the isolated live integration with `just live-governance-test`. It uses the repository test binary, a unique transient user unit, hermetic XDG/socket paths, and Zig 0.15.2; it never invokes an installed Axis.
+
+After restore, Axis reconciles the complete workspace set once. Empty owned orphan groups are removed. A populated group without restored ownership metadata is never killed blindly: when its current delegated root and exact live workspace identity validate ownership, Axis adopts it as a preserved orphan warning/Attention and permits operator-requested explicit stop; otherwise it remains untouched.
+
+```bash
+axis workspace pin <workspace_id>
+axis workspace unpin <workspace_id>
+axis workspace extend <workspace_id> --for 3600
+axis workspace collect <workspace_id>
+```
+
+Pin prevents automatic collection; unpin restores eligibility; extend moves the deadline; collect requests collection only when eligible and safe. Explicit `workspace stop` is separate and intentionally overrides pin.
+
+Before automatic collection, Axis performs a fresh fail-closed Git check. Dirty, untracked, unpushed/ahead, or unknown state is preserved and raised as Attention. Collection stops processes only: it never deletes source files, repositories, worktrees, branches, images, or volumes.
+
+## Troubleshooting and offline safety
+
+- `axis connection check <name> --json` distinguishes configuration, transport, protocol, and remote-host failures.
+- `axis workspace resources <id>` reports truthful support and placement errors.
+- Pin or extend a workspace before maintenance or long inactivity.
+- If Git preservation blocks collection, inspect and commit, stash, or push manually; Axis does not alter the checkout.
+- Upgrade both ends when a remote host rejects a method. Clients should use advertised methods and tolerate unknown response fields.
+
+A **daily offline safety snapshot is separate from Axis**. Use your own backup tool or scheduled filesystem snapshot for source and repository recovery. Axis session snapshots restore runtime shape and metadata; they are not backups of project files and do not replace an offline copy.

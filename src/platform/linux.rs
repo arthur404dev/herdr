@@ -13,6 +13,17 @@ use super::{
     LimitedRead, Signal,
 };
 
+#[path = "linux_resources.rs"]
+mod resources;
+pub(crate) use resources::prepare_pane;
+#[cfg(test)]
+pub(crate) use resources::ResourcePolicyTestGuard;
+pub use resources::{
+    configure_workspace_resources, reconcile_workspace_resources, restore_workspace_resource_state,
+    set_workspace_pinned, stop_workspace, workspace_lifecycle_enabled, workspace_resource_state,
+    workspace_resources, ResourceOwnership,
+};
+
 const FOREGROUND_MEMBERS_CACHE_TTL: Duration = Duration::from_millis(250);
 const WSL_MARKER_ENV_VARS: &[&str] = &["WSL_DISTRO_NAME", "WSL_INTEROP"];
 

@@ -1,5 +1,17 @@
 use std::time::{Duration, Instant};
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |value| value.as_secs())
+}
+
+fn lifecycle_deadline(now: Instant) -> Option<Instant> {
+    let wall_now = unix_now();
+    crate::workspace_lifecycle::next_deadline()
+        .map(|deadline| now + Duration::from_secs(deadline.saturating_sub(wall_now)))
+}
+
 use crossterm::terminal;
 
 use super::{
@@ -266,6 +278,11 @@ impl App {
         changed |= self.clear_due_selection_highlight(now);
 
         self.start_git_status_refresh_if_due(now);
+        if crate::workspace_lifecycle::next_deadline()
+            .is_some_and(|deadline| unix_now() >= deadline)
+        {
+            changed |= self.tick_workspace_lifecycle(unix_now());
+        }
 
         if self
             .next_auto_update_check
@@ -566,6 +583,7 @@ impl App {
             self.session_save_deadline,
             self.selection_autoscroll_deadline,
             self.selection_highlight_clear_deadline,
+            lifecycle_deadline(now),
             render_deadline,
         ]
         .into_iter()

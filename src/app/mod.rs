@@ -10,6 +10,8 @@ mod agents;
 mod api;
 mod api_helpers;
 mod config_io;
+pub(crate) mod control_plane;
+mod control_plane_runtime;
 mod creation;
 mod ids;
 mod input;
@@ -144,6 +146,10 @@ pub struct App {
     /// even when an App-internal drain consumes the event before the forwarding drain.
     pub(crate) local_input_source_switch: bool,
     pub(crate) config_reloaded_from_disk: bool,
+    pub(crate) control_plane_client: Option<crate::control_plane_read::ControlPlaneClient>,
+    pub(crate) control_plane_subscription:
+        Option<crate::control_plane_read::ControlPlaneSubscription>,
+    pub(crate) pending_client_reconnect: Option<crate::control_plane::SessionRef>,
     prefix_input_source: Box<dyn crate::platform::PrefixInputSource>,
 }
 
@@ -550,6 +556,7 @@ impl App {
             }),
             keybind_help: state::KeybindHelpState { scroll: 0 },
             navigator: state::NavigatorState::default(),
+            control_plane: control_plane::ControlPlaneState::default(),
             copy_mode: None,
             workspace_scroll: 0,
             agent_panel_scroll: 0,
@@ -752,6 +759,11 @@ impl App {
             local_terminal_notifications: true,
             local_input_source_switch: true,
             config_reloaded_from_disk: false,
+            control_plane_client: crate::connection::ConnectionService::from_config(config)
+                .ok()
+                .map(crate::control_plane_read::ControlPlaneClient::new),
+            control_plane_subscription: None,
+            pending_client_reconnect: None,
             prefix_input_source: Box::new(crate::platform::RealPrefixInputSource::default()),
         }
     }
@@ -1077,7 +1089,11 @@ impl App {
             };
 
             match event {
-                LoopEvent::Timer => {}
+                LoopEvent::Timer => {
+                    if self.poll_control_plane_subscription() {
+                        needs_render = true;
+                    }
+                }
                 LoopEvent::Internal(ev) => {
                     self.handle_internal_event_with_prefix_sync(ev);
                     needs_render = true;
@@ -1097,6 +1113,7 @@ impl App {
                 }
                 LoopEvent::RenderRequested => {
                     if self.render_dirty.load(Ordering::Acquire) {
+                        self.sync_terminal_output_activity();
                         needs_render = true;
                     }
                 }
@@ -1699,6 +1716,13 @@ impl App {
             }
             Mode::Navigator => {
                 input::handle_navigator_key(&mut self.state, &self.terminal_runtimes, key_event);
+            }
+            Mode::ControlPlane => {
+                if control_plane::handle_key(&mut self.state.control_plane, key_event) {
+                    self.state.mode = Mode::Terminal;
+                } else {
+                    self.run_control_plane_request();
+                }
             }
             Mode::Terminal => {
                 // Should not be called in terminal mode.

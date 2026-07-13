@@ -1,15 +1,21 @@
 # axis task runner
+set shell := ["scripts/hermetic-test-runner.sh", "sh", "-cu"]
 
 # Run tests
 test:
-    cargo nextest run --locked --status-level fail --final-status-level fail --failure-output final --success-output never
-    python3 -m unittest scripts.test_agent_detection_manifest_check scripts.test_changelog scripts.test_docs_translation_parity scripts.test_preview scripts.test_vendor_libghostty_vt scripts.test_vendor_portable_pty
+    scripts/hermetic-test-runner.sh cargo nextest run --locked --status-level fail --final-status-level fail --failure-output final --success-output never
+    scripts/hermetic-test-runner.sh python3 -m unittest scripts.test_agent_detection_manifest_check scripts.test_changelog scripts.test_docs_translation_parity scripts.test_preview scripts.test_vendor_libghostty_vt scripts.test_vendor_portable_pty
+    scripts/test_hermetic_test_runner.sh
     just integration-assets-test
     just plugin-marketplace-test
 
 # Run one nextest filter, e.g. `just test-one codex_stale_working`
 test-one filter:
-    cargo nextest run --locked "{{filter}}" --status-level fail --final-status-level fail --failure-output final --success-output never
+    scripts/hermetic-test-runner.sh cargo nextest run --locked "{{filter}}" --status-level fail --final-status-level fail --failure-output final --success-output never
+
+# Opt-in live systemd/cgroup integration using only the repository test binary
+live-governance-test:
+    AXIS_LIVE_SYSTEMD_TEST=1 scripts/test_live_systemd_governance.sh
 
 # Run fast local lint checks
 lint:
@@ -18,7 +24,8 @@ lint:
 
 # Run PR CI checks
 ci filter='all()': lint
-    cargo nextest run --locked -E "{{filter}}" --status-level fail --final-status-level slow --failure-output final --success-output never
+    scripts/hermetic-test-runner.sh cargo nextest run --locked -E "{{filter}}" --status-level fail --final-status-level slow --failure-output final --success-output never
+    scripts/test_hermetic_test_runner.sh
     just integration-assets-test
     just plugin-marketplace-test
 
@@ -29,7 +36,7 @@ windows-lint:
 
 # Check formatting + run unit tests + Windows target lint + maintenance script tests
 check: ci windows-lint
-    python3 -m unittest scripts.test_agent_detection_manifest_check scripts.test_changelog scripts.test_docs_translation_parity scripts.test_preview scripts.test_vendor_libghostty_vt scripts.test_vendor_portable_pty
+    scripts/hermetic-test-runner.sh python3 -m unittest scripts.test_agent_detection_manifest_check scripts.test_changelog scripts.test_docs_translation_parity scripts.test_preview scripts.test_vendor_libghostty_vt scripts.test_vendor_portable_pty
     @echo "docs reminder: if this changes user-facing behavior, make sure the relevant release docs are updated or called out before release."
 
 # Install repo-local git hooks
@@ -49,11 +56,11 @@ website-build:
 
 # Test bundled agent integration assets
 integration-assets-test:
-    bun test src/integration/assets/axis-agent-state.test.ts
+    scripts/hermetic-test-runner.sh bun test src/integration/assets/axis-agent-state.test.ts
 
 # Run plugin marketplace Worker tests
 plugin-marketplace-test:
-    cd workers/plugin-marketplace && bun test
+    scripts/hermetic-test-runner.sh sh -c 'cd workers/plugin-marketplace && exec bun test'
 
 # Build the vendored libghostty-vt source dist
 build-libghostty-vt:
@@ -185,4 +192,4 @@ release version:
 
 # Print default config
 default-config:
-    cargo run --release --locked -- --default-config
+    scripts/hermetic-test-runner.sh cargo run --release --locked -- --default-config

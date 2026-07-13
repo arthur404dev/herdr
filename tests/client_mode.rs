@@ -2,6 +2,7 @@
 
 mod support;
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -15,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use support::{
     cleanup_test_base, client_handshake, encode_varint_u32, frame_message, read_server_message,
-    register_runtime_dir, register_spawned_axis_pid, unregister_spawned_axis_pid,
+    register_runtime_dir, register_spawned_axis_pid, send_input, unregister_spawned_axis_pid,
     wait_for_message_variant, wait_for_socket, wait_until, CURRENT_PROTOCOL,
 };
 
@@ -111,6 +112,43 @@ fn spawn_client_process(
     }
 }
 
+fn spawn_session_axis(
+    config_home: &PathBuf,
+    runtime_dir: &PathBuf,
+    session: &str,
+    command: &str,
+) -> SpawnedAxis {
+    register_runtime_dir(runtime_dir);
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_axis"));
+    cmd.args(["--session", session, command]);
+    cmd.env("AXIS_DISABLE_SOUND", "1");
+    cmd.env("AXIS_TEST_RECONNECT_API", "1");
+    cmd.env("XDG_CONFIG_HOME", config_home);
+    cmd.env("XDG_RUNTIME_DIR", runtime_dir);
+    cmd.env_remove("AXIS_SOCKET_PATH");
+    cmd.env_remove("AXIS_CLIENT_SOCKET_PATH");
+    cmd.env("SHELL", "/bin/sh");
+    cmd.env_remove("AXIS_ENV");
+
+    let child = pair.slave.spawn_command(cmd).unwrap();
+    register_spawned_axis_pid(child.process_id());
+    drop(pair.slave);
+
+    SpawnedAxis {
+        _master: Some(pair.master),
+        child,
+    }
+}
+
 fn spawn_server(
     config_home: &PathBuf,
     runtime_dir: &PathBuf,
@@ -172,6 +210,30 @@ fn send_json_request(socket_path: &PathBuf, request: &str) -> Value {
     serde_json::from_str(&response).expect("response should be valid JSON")
 }
 
+fn first_workspace_and_pane(socket_path: &PathBuf) -> (String, String) {
+    let workspaces = send_json_request(
+        socket_path,
+        r#"{"id":"workspace_list","method":"workspace.list","params":{}}"#,
+    );
+    let workspace_id = workspaces["result"]["workspaces"]
+        .as_array()
+        .and_then(|workspaces| workspaces.first())
+        .and_then(|workspace| workspace["workspace_id"].as_str())
+        .expect("server should have a workspace")
+        .to_owned();
+    let pane_id = first_pane_id_in_workspace(socket_path, &workspace_id);
+    (workspace_id, pane_id)
+}
+
+fn trigger_test_reconnect(socket_path: &PathBuf, connection: &str, session: &str) -> Value {
+    send_json_request(
+        socket_path,
+        &format!(
+            r#"{{"id":"reconnect","method":"pane.send_input","params":{{"pane_id":"__axis_test_reconnect__","text":"{connection}:{session}"}}}}"#
+        ),
+    )
+}
+
 fn first_pane_id_in_workspace(socket_path: &PathBuf, workspace_id: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -189,6 +251,52 @@ fn first_pane_id_in_workspace(socket_path: &PathBuf, workspace_id: &str) -> Stri
         thread::sleep(Duration::from_millis(25));
     }
     panic!("pane.list did not return a pane for workspace {workspace_id} before timeout");
+}
+
+fn log_occurrences(log_path: &PathBuf, needle: &str) -> usize {
+    fs::read_to_string(log_path)
+        .map(|log| log.matches(needle).count())
+        .unwrap_or(0)
+}
+
+fn server_client_connections(log_path: &PathBuf) -> usize {
+    log_occurrences(log_path, "client connected")
+}
+
+fn active_server_clients(log_path: &PathBuf) -> usize {
+    let log = fs::read_to_string(log_path).unwrap_or_default();
+    let client_ids = |needle: &str| {
+        log.lines()
+            .filter(|line| line.contains(needle))
+            .filter_map(|line| {
+                line.split("client_id=")
+                    .nth(1)
+                    .and_then(|rest| rest.split_whitespace().next())
+            })
+            .collect::<HashSet<_>>()
+    };
+    let connected = client_ids("client connected");
+    let mut left = client_ids("client detached");
+    left.extend(client_ids("client disconnected"));
+    connected.difference(&left).count()
+}
+
+fn pane_contains(socket_path: &PathBuf, pane_id: &str, marker: &str) -> bool {
+    let response = send_json_request(
+        socket_path,
+        &format!(
+            r#"{{"id":"read","method":"pane.read","params":{{"pane_id":"{pane_id}","source":"recent","lines":200}}}}"#
+        ),
+    );
+    response["result"]["read"]["text"]
+        .as_str()
+        .is_some_and(|text| text.contains(marker))
+}
+
+fn wait_for_pane_marker(socket_path: &PathBuf, pane_id: &str, marker: &str) -> bool {
+    wait_until(Duration::from_secs(20), Duration::from_millis(50), || {
+        pane_contains(socket_path, pane_id, marker)
+    })
 }
 
 fn app_dir_name() -> &'static str {
@@ -287,6 +395,222 @@ fn frame_contains_text(frame: &FrameWire, needle: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn real_client_reconnect_switches_safely_between_servers() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let app_dir = config_home.join(app_dir_name());
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::create_dir_all(&runtime_dir).unwrap();
+    let config = "onboarding = false\n[connections.local]\ntype = \"local\"\n";
+    fs::write(app_dir.join("config.toml"), config).unwrap();
+    for session in ["a", "b"] {
+        let session_dir = app_dir.join("sessions").join(session);
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(session_dir.join("config.toml"), config).unwrap();
+    }
+
+    let api_a = app_dir.join("sessions/a/axis.sock");
+    let client_a_socket = app_dir.join("sessions/a/axis-client.sock");
+    let api_b = app_dir.join("sessions/b/axis.sock");
+    let client_b_socket = app_dir.join("sessions/b/axis-client.sock");
+    let server_a = spawn_session_axis(&config_home, &runtime_dir, "a", "server");
+    let server_b = spawn_session_axis(&config_home, &runtime_dir, "b", "server");
+    wait_for_socket(&api_a, Duration::from_secs(10));
+    wait_for_socket(&client_a_socket, Duration::from_secs(10));
+    wait_for_socket(&api_b, Duration::from_secs(10));
+    wait_for_socket(&client_b_socket, Duration::from_secs(10));
+
+    // Keep independent clients on both servers. The real thin client connects
+    // last, so it is the specific foreground client selected by the test API.
+    let mut other_a = UnixStream::connect(&client_a_socket).unwrap();
+    client_handshake(&mut other_a, CURRENT_PROTOCOL, 80, 24).unwrap();
+    let mut observer_b = UnixStream::connect(&client_b_socket).unwrap();
+    client_handshake(&mut observer_b, CURRENT_PROTOCOL, 80, 24).unwrap();
+    let (_, pane_a) = first_workspace_and_pane(&api_a);
+    let (_, pane_b) = first_workspace_and_pane(&api_b);
+    let mut client = spawn_session_axis(&config_home, &runtime_dir, "a", "client");
+    let mut client_input = client
+        ._master
+        .as_mut()
+        .expect("thin client PTY")
+        .take_writer()
+        .expect("thin client input writer");
+    let mut client_output = client
+        ._master
+        .as_ref()
+        .expect("thin client PTY")
+        .try_clone_reader()
+        .expect("thin client output reader");
+    let _output_drain = thread::spawn(move || {
+        let mut buffer = [0_u8; 4096];
+        while client_output.read(&mut buffer).is_ok() {}
+    });
+
+    assert!(wait_until(
+        Duration::from_secs(8),
+        Duration::from_millis(50),
+        || fs::read_to_string(app_dir.join("sessions/a/axis-server.log"))
+            .is_ok_and(|log| log.matches("client connected").count() >= 2)
+    ));
+
+    let client_log = app_dir.join("sessions/a/axis-client.log");
+    assert!(wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(25),
+        || log_occurrences(&client_log, "client server reader started") == 1
+    ));
+
+    let b_connections = server_client_connections(&app_dir.join("sessions/b/axis-server.log"));
+    assert!(trigger_test_reconnect(&api_a, "local", "b")["error"].is_null());
+    if !wait_until(Duration::from_secs(8), Duration::from_millis(50), || {
+        server_client_connections(&app_dir.join("sessions/b/axis-server.log")) > b_connections
+    }) {
+        panic!(
+            "reconnect did not reach B; A log:\n{}\nclient log:\n{}\nB log:\n{}",
+            fs::read_to_string(app_dir.join("sessions/a/axis-server.log")).unwrap_or_default(),
+            fs::read_to_string(app_dir.join("sessions/a/axis-client.log")).unwrap_or_default(),
+            fs::read_to_string(app_dir.join("sessions/b/axis-server.log")).unwrap_or_default()
+        );
+    }
+
+    // The destination received ReconnectArrived and made it the current target.
+    let b_log_path = app_dir.join("sessions/b/axis-server.log");
+    assert!(
+        wait_until(Duration::from_secs(15), Duration::from_millis(25), || {
+            fs::read_to_string(&b_log_path).is_ok_and(|log| {
+                log.lines().any(|line| {
+                    line.contains("client reconnect arrived")
+                        && line.contains("connection=\"local\"")
+                        && line.contains("session=\"b\"")
+                })
+            })
+        }),
+        "B log:\n{}\nclient log:\n{}",
+        fs::read_to_string(&b_log_path).unwrap_or_default(),
+        fs::read_to_string(&client_log).unwrap_or_default()
+    );
+    client_input
+        .write_all(b"echo THIN_CLIENT_REACHED_B\n")
+        .unwrap();
+    client_input.flush().unwrap();
+    assert!(wait_for_pane_marker(
+        &api_b,
+        &pane_b,
+        "THIN_CLIENT_REACHED_B"
+    ));
+
+    // A's old connection and reader are gone, while its second client remains usable.
+    send_input(&mut other_a, b"echo OTHER_A_SURVIVES\n").unwrap();
+    assert!(wait_for_pane_marker(&api_a, &pane_a, "OTHER_A_SURVIVES"));
+    assert!(wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(50),
+        || fs::read_to_string(app_dir.join("sessions/a/axis-server.log")).is_ok_and(|log| {
+            log.contains("client detached") || log.contains("client disconnected")
+        })
+    ));
+    assert!(wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(25),
+        || log_occurrences(&client_log, "client server reader exited") == 1
+    ));
+
+    // A failed destination reports a retryable target and leaves B's stream intact.
+    let a_before_failure = server_client_connections(&app_dir.join("sessions/a/axis-server.log"));
+    let b_before_failure = server_client_connections(&app_dir.join("sessions/b/axis-server.log"));
+    assert!(trigger_test_reconnect(&api_b, "missing", "a")["error"].is_null());
+    assert!(wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(25),
+        || fs::read_to_string(&b_log_path).is_ok_and(|log| {
+            log.lines().any(|line| {
+                line.contains("client reconnect result received")
+                    && line.contains("connection=\"missing\"")
+                    && line.contains("session=\"a\"")
+                    && !line.contains("error=None")
+            })
+        })
+    ));
+    client_input
+        .write_all(b"echo FAILED_RECONNECT_STAYED_ON_B\n")
+        .unwrap();
+    client_input.flush().unwrap();
+    assert!(wait_for_pane_marker(
+        &api_b,
+        &pane_b,
+        "FAILED_RECONNECT_STAYED_ON_B"
+    ));
+    assert_eq!(
+        server_client_connections(&app_dir.join("sessions/a/axis-server.log")),
+        a_before_failure
+    );
+    assert_eq!(
+        server_client_connections(&app_dir.join("sessions/b/axis-server.log")),
+        b_before_failure
+    );
+
+    // Repeated successful switches retain one client transport, rather than
+    // accumulating readers/connections on either server.
+    for _ in 0..3 {
+        let a_log = app_dir.join("sessions/a/axis-server.log");
+        let a_connections = server_client_connections(&a_log);
+        let a_arrivals = log_occurrences(&a_log, "client reconnect arrived");
+        assert!(trigger_test_reconnect(&api_b, "local", "a")["error"].is_null());
+        assert!(wait_until(
+            Duration::from_secs(20),
+            Duration::from_millis(50),
+            || server_client_connections(&a_log) > a_connections
+        ));
+        assert!(wait_until(
+            Duration::from_secs(20),
+            Duration::from_millis(50),
+            || log_occurrences(&a_log, "client reconnect arrived") > a_arrivals
+        ));
+
+        let b_log = app_dir.join("sessions/b/axis-server.log");
+        let b_connections = server_client_connections(&b_log);
+        let b_arrivals = log_occurrences(&b_log, "client reconnect arrived");
+        assert!(trigger_test_reconnect(&api_a, "local", "b")["error"].is_null());
+        assert!(wait_until(
+            Duration::from_secs(20),
+            Duration::from_millis(50),
+            || server_client_connections(&b_log) > b_connections
+        ));
+        assert!(wait_until(
+            Duration::from_secs(20),
+            Duration::from_millis(50),
+            || log_occurrences(&b_log, "client reconnect arrived") > b_arrivals
+        ));
+    }
+
+    assert!(
+        wait_until(Duration::from_secs(5), Duration::from_millis(25), || {
+            active_server_clients(&app_dir.join("sessions/a/axis-server.log")) == 1
+                && active_server_clients(&app_dir.join("sessions/b/axis-server.log")) == 2
+        }),
+        "only the independent A client and the observer plus switched B client remain; A={}, B={}",
+        active_server_clients(&app_dir.join("sessions/a/axis-server.log")),
+        active_server_clients(&app_dir.join("sessions/b/axis-server.log"))
+    );
+    assert!(wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(25),
+        || {
+            let started = log_occurrences(&client_log, "client server reader started");
+            let exited = log_occurrences(&client_log, "client server reader exited");
+            started == exited + 1
+        }
+    ));
+
+    drop(client);
+    drop(server_a);
+    drop(server_b);
+    cleanup_test_base(&base);
+}
 
 #[test]
 fn client_connects_and_receives_frame() {

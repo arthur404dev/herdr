@@ -266,6 +266,16 @@ fn create_workspace_and_root_pane(socket_path: &Path, label: &str) -> (String, S
         .expect("workspace.create should return root pane id")
         .to_string();
 
+    let response = send_json_request(
+        socket_path,
+        &format!(
+            "{{\"id\":\"ws_focus\",\"method\":\"workspace.focus\",\"params\":{{\"workspace_id\":\"{workspace_id}\"}}}}"
+        ),
+    );
+    if response.get("error").is_some() {
+        panic!("workspace.focus failed: {response}");
+    }
+
     (workspace_id, pane_id)
 }
 

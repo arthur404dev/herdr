@@ -68,6 +68,37 @@ pub fn current_process_is_detached_server_daemon() -> bool {
 }
 
 #[cfg(unix)]
+pub(crate) fn isolate_command_process_group(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn isolate_command_process_group(_command: &mut std::process::Command) {}
+
+#[cfg(unix)]
+pub(crate) fn kill_command_process_group(child: &mut std::process::Child) {
+    let pid = child.id() as libc::pid_t;
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    let _ = child.kill();
+}
+
+#[cfg(windows)]
+pub(crate) fn kill_command_process_group(child: &mut std::process::Child) {
+    let _ = child.kill();
+}
+
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardCommand {
     pub program: &'static str,
@@ -151,6 +182,95 @@ pub use fallback::*;
 #[cfg(not(target_os = "linux"))]
 pub fn process_agent_hint(_pid: u32) -> Option<crate::detect::Agent> {
     None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn prepare_pane(
+    _cmd: &mut portable_pty::CommandBuilder,
+    _workspace_id: &str,
+    _pane_id: &str,
+) {
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceResourceUsage {
+    pub supported: bool,
+    pub measurement: bool,
+    pub enforcement: bool,
+    pub stop: bool,
+    pub reason: Option<String>,
+    pub placement_error: Option<String>,
+    pub cgroup: Option<String>,
+    pub cpu_usec: Option<u64>,
+    pub memory_bytes: Option<u64>,
+    pub process_count: Option<u64>,
+    pub pane_count: usize,
+    pub sample_truncated: bool,
+    pub pinned: bool,
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn workspace_resources(_workspace_id: &str) -> WorkspaceResourceUsage {
+    WorkspaceResourceUsage {
+        supported: false,
+        measurement: false,
+        enforcement: false,
+        stop: false,
+        reason: Some(
+            "workspace resource governance is only available on Linux cgroup v2 hosts".into(),
+        ),
+        placement_error: None,
+        cgroup: None,
+        cpu_usec: None,
+        memory_bytes: None,
+        process_count: None,
+        pane_count: 0,
+        sample_truncated: false,
+        pinned: false,
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub fn stop_workspace(_workspace_id: &str) -> Result<(), String> {
+    Err("workspace resource governance is unsupported".into())
+}
+#[cfg(not(target_os = "linux"))]
+pub fn set_workspace_pinned(_workspace_id: &str, _value: bool) {}
+#[cfg(not(target_os = "linux"))]
+pub fn configure_workspace_resources(_policy: crate::config::ResourcePolicyConfig) {}
+#[cfg(all(test, not(target_os = "linux")))]
+pub(crate) struct ResourcePolicyTestGuard;
+#[cfg(all(test, not(target_os = "linux")))]
+impl ResourcePolicyTestGuard {
+    pub(crate) fn set(_policy: crate::config::ResourcePolicyConfig) -> Self {
+        Self
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub fn workspace_lifecycle_enabled() -> bool {
+    false
+}
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResourceOwnership {
+    pub owned: bool,
+    pub unit: Option<String>,
+    pub root: Option<std::path::PathBuf>,
+}
+#[cfg(not(target_os = "linux"))]
+pub fn restore_workspace_resource_state(
+    _workspace_id: &str,
+    _pinned: bool,
+    _ownership: ResourceOwnership,
+) {
+}
+#[cfg(not(target_os = "linux"))]
+pub fn workspace_resource_state(_workspace_id: &str) -> (bool, ResourceOwnership) {
+    (false, ResourceOwnership::default())
+}
+#[cfg(not(target_os = "linux"))]
+pub fn reconcile_workspace_resources(_live_workspace_ids: &[String]) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]

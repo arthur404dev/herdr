@@ -108,6 +108,12 @@ Grouped worktrees still behave like normal Axis workspaces: they can be focused,
 
 Deleting a worktree checkout is explicit. Use `Delete worktree checkout...` on a grouped child workspace to run `git worktree remove`. Axis first asks Git to remove safely. If Git refuses because the checkout has modified or untracked files, Axis asks again before running the forced remove. Branches are not deleted.
 
+## Connections and workspace resources
+
+Named local, OpenSSH, and NetBird hosts, session operations, workspace discovery, and process governance are documented in [Remote control plane](/docs/remote-control-plane/). Connection records contain names and targets only; keep credentials in OpenSSH, NetBird, or their normal credential stores.
+
+The default configuration has no named connections and disables resource limits. `axis --default-config` includes matching commented examples for `[connections.*]` and `[resources]`.
+
 ## Remote attach
 
 Remote attach manages its SSH connection with a temporary keepalive and connection-reuse fallback by default.
@@ -131,6 +137,7 @@ A small keybinding override looks like this:
 [keys]
 prefix = "ctrl+b"
 goto = "prefix+g"
+control_plane = "prefix+f"
 new_tab = "prefix+c"
 next_tab = "prefix+n"
 previous_tab = "prefix+p"

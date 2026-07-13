@@ -75,6 +75,8 @@ pub enum Method {
     WorkspaceCreate(WorkspaceCreateParams),
     #[serde(rename = "workspace.list")]
     WorkspaceList(EmptyParams),
+    #[serde(rename = "workspace.candidates")]
+    WorkspaceCandidates(WorkspaceCandidatesParams),
     #[serde(rename = "workspace.get")]
     WorkspaceGet(WorkspaceTarget),
     #[serde(rename = "workspace.focus")]
@@ -85,6 +87,18 @@ pub enum Method {
     WorkspaceMove(WorkspaceMoveParams),
     #[serde(rename = "workspace.close")]
     WorkspaceClose(WorkspaceTarget),
+    #[serde(rename = "workspace.resources")]
+    WorkspaceResources(WorkspaceTarget),
+    #[serde(rename = "workspace.stop")]
+    WorkspaceStop(WorkspaceTarget),
+    #[serde(rename = "workspace.pin")]
+    WorkspacePin(WorkspaceTarget),
+    #[serde(rename = "workspace.unpin")]
+    WorkspaceUnpin(WorkspaceTarget),
+    #[serde(rename = "workspace.extend")]
+    WorkspaceExtend(WorkspaceExtendParams),
+    #[serde(rename = "workspace.collect")]
+    WorkspaceCollect(WorkspaceTarget),
     #[serde(rename = "worktree.list")]
     WorktreeList(WorktreeListParams),
     #[serde(rename = "worktree.create")]

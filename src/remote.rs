@@ -1,6 +1,23 @@
 #[cfg(unix)]
+mod bridge;
+#[cfg(unix)]
+mod host;
+#[cfg(unix)]
+mod transport;
+#[cfg(unix)]
 mod unix;
 
+#[cfg(unix)]
+pub(crate) use bridge::run_client_at;
+#[cfg(unix)]
+pub(crate) use host::select_transport;
+#[cfg(unix)]
+// This crate-facing seam is consumed by the follow-up host-control service.
+#[allow(unused_imports)]
+pub(crate) use transport::{
+    BridgeRequest, HelperCommand, HelperControl, RemoteTransport, TransportCapabilities,
+    TransportError, TransportErrorKind,
+};
 #[cfg(unix)]
 pub(crate) use unix::*;
 

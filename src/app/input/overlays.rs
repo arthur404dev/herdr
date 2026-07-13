@@ -123,6 +123,139 @@ impl App {
             return true;
         }
 
+        if self.state.mode == Mode::ControlPlane {
+            match mouse.kind {
+                MouseEventKind::Moved => {
+                    if let Some(idx) = self.state.control_plane.row_at(mouse.column, mouse.row) {
+                        self.state.control_plane.selected = idx;
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if self.state.control_plane.pending_confirmation.is_some() {
+                        if rect_contains(
+                            self.state.control_plane.confirm_button,
+                            mouse.column,
+                            mouse.row,
+                        ) {
+                            self.state.control_plane.request =
+                                self.state.control_plane.pending_confirmation.take();
+                            self.run_control_plane_request();
+                        } else if rect_contains(
+                            self.state.control_plane.cancel_button,
+                            mouse.column,
+                            mouse.row,
+                        ) {
+                            self.state.control_plane.pending_confirmation = None;
+                        }
+                        return true;
+                    }
+                    if self.state.control_plane.error.is_some() {
+                        if rect_contains(
+                            self.state.control_plane.retry_button,
+                            mouse.column,
+                            mouse.row,
+                        ) {
+                            self.state.control_plane.request =
+                                Some(crate::app::control_plane::ControlPlaneRequest::Retry);
+                            self.run_control_plane_request();
+                        }
+                        return true;
+                    }
+                    if rect_contains(
+                        self.state.control_plane.create_button,
+                        mouse.column,
+                        mouse.row,
+                    ) && matches!(
+                        self.state.control_plane.section,
+                        crate::app::control_plane::ControlPlaneSection::Sessions
+                            | crate::app::control_plane::ControlPlaneSection::Workspaces
+                    ) {
+                        self.state.control_plane.create_input = Some(String::new());
+                    } else if rect_contains(
+                        self.state.control_plane.stop_button,
+                        mouse.column,
+                        mouse.row,
+                    ) {
+                        self.state.control_plane.stop();
+                    } else if rect_contains(
+                        self.state.control_plane.delete_button,
+                        mouse.column,
+                        mouse.row,
+                    ) {
+                        self.state.control_plane.delete();
+                    } else if rect_contains(
+                        self.state.control_plane.pin_button,
+                        mouse.column,
+                        mouse.row,
+                    ) {
+                        self.state.control_plane.pin(true);
+                        self.run_control_plane_request();
+                    } else if rect_contains(
+                        self.state.control_plane.unpin_button,
+                        mouse.column,
+                        mouse.row,
+                    ) {
+                        self.state.control_plane.pin(false);
+                        self.run_control_plane_request();
+                    } else if rect_contains(
+                        self.state.control_plane.extend_button,
+                        mouse.column,
+                        mouse.row,
+                    ) {
+                        self.state.control_plane.extend();
+                        self.run_control_plane_request();
+                    } else if rect_contains(
+                        self.state.control_plane.collect_button,
+                        mouse.column,
+                        mouse.row,
+                    ) {
+                        self.state.control_plane.collect();
+                    } else if rect_contains(
+                        self.state.control_plane.retry_button,
+                        mouse.column,
+                        mouse.row,
+                    ) {
+                        self.state.control_plane.request =
+                            Some(crate::app::control_plane::ControlPlaneRequest::Retry);
+                        self.run_control_plane_request();
+                    } else if let Some((idx, _)) = self
+                        .state
+                        .control_plane
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .find(|(_, rect)| rect_contains(**rect, mouse.column, mouse.row))
+                    {
+                        self.state.control_plane.select_section(
+                            crate::app::control_plane::ControlPlaneSection::ALL[idx],
+                        );
+                    } else if rect_contains(
+                        self.state.control_plane.search,
+                        mouse.column,
+                        mouse.row,
+                    ) {
+                        self.state.control_plane.search_focused = true;
+                    } else if let Some(idx) =
+                        self.state.control_plane.row_at(mouse.column, mouse.row)
+                    {
+                        self.state.control_plane.selected = idx;
+                        self.state.control_plane.activate();
+                        self.run_control_plane_request();
+                    } else if !rect_contains(
+                        self.state.control_plane.popup,
+                        mouse.column,
+                        mouse.row,
+                    ) {
+                        self.close_control_plane();
+                    }
+                }
+                MouseEventKind::ScrollUp => self.state.control_plane.move_selection(-3),
+                MouseEventKind::ScrollDown => self.state.control_plane.move_selection(3),
+                _ => {}
+            }
+            return true;
+        }
+
         if self.state.mode == Mode::Navigator {
             match mouse.kind {
                 MouseEventKind::Moved => {
@@ -710,6 +843,139 @@ mod tests {
 
     use super::super::{app_for_mouse_test, mouse};
     use super::*;
+
+    #[test]
+    fn control_plane_mouse_create_stop_delete_retry_confirm_and_cancel() {
+        let mut app = app_for_mouse_test();
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.section = crate::app::control_plane::ControlPlaneSection::Sessions;
+        app.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+
+        let create = app.state.control_plane.create_button;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            create.x,
+            create.y,
+        ));
+        assert_eq!(app.state.control_plane.create_input.as_deref(), Some(""));
+
+        app.state.control_plane.create_input = None;
+        app.state.control_plane.section =
+            crate::app::control_plane::ControlPlaneSection::Workspaces;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            create.x,
+            create.y,
+        ));
+        assert_eq!(app.state.control_plane.create_input.as_deref(), Some(""));
+
+        app.state.control_plane.create_input = None;
+        app.state.control_plane.section = crate::app::control_plane::ControlPlaneSection::Sessions;
+        app.state
+            .control_plane
+            .catalog
+            .sessions
+            .push(crate::control_plane_read::SessionView {
+                id: crate::control_plane::SessionRef {
+                    connection: "local".into(),
+                    session: "main".into(),
+                },
+                running: true,
+                freshness: crate::control_plane_read::Freshness::Fresh,
+                actions: crate::control_plane_read::Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: true,
+                },
+            });
+        let stop = app.state.control_plane.stop_button;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            stop.x,
+            stop.y,
+        ));
+        assert!(matches!(
+            app.state.control_plane.pending_confirmation,
+            Some(crate::app::control_plane::ControlPlaneRequest::Stop(_))
+        ));
+        let cancel = app.state.control_plane.cancel_button;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            cancel.x,
+            cancel.y,
+        ));
+        assert!(app.state.control_plane.pending_confirmation.is_none());
+
+        let delete = app.state.control_plane.delete_button;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            delete.x,
+            delete.y,
+        ));
+        assert!(matches!(
+            app.state.control_plane.pending_confirmation,
+            Some(crate::app::control_plane::ControlPlaneRequest::DeleteSession(_))
+        ));
+        let confirm = app.state.control_plane.confirm_button;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            confirm.x,
+            confirm.y,
+        ));
+        assert!(app.state.control_plane.pending_confirmation.is_none());
+
+        app.state.control_plane.error = Some("disconnected".into());
+        let retry = app.state.control_plane.retry_button;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            retry.x,
+            retry.y,
+        ));
+        assert!(app.state.control_plane.error.is_some());
+    }
+
+    #[test]
+    fn control_plane_mouse_collect_requires_confirmation() {
+        let mut app = app_for_mouse_test();
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.section =
+            crate::app::control_plane::ControlPlaneSection::Workspaces;
+        app.state
+            .control_plane
+            .catalog
+            .workspaces
+            .push(crate::control_plane_read::WorkspaceView {
+                id: crate::control_plane::WorkspaceRef {
+                    connection: "local".into(),
+                    session: "main".into(),
+                    workspace_id: "w1".into(),
+                },
+                label: "project".into(),
+                agent_status: crate::api::schema::AgentStatus::Idle,
+                freshness: crate::control_plane_read::Freshness::Fresh,
+                actions: crate::control_plane_read::Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: true,
+                },
+            });
+        app.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let collect = app.state.control_plane.collect_button;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            collect.x,
+            collect.y,
+        ));
+        assert!(matches!(
+            app.state.control_plane.pending_confirmation,
+            Some(crate::app::control_plane::ControlPlaneRequest::Collect(_))
+        ));
+        assert!(app.state.control_plane.request.is_none());
+    }
 
     #[test]
     fn clicking_keybind_help_close_button_closes_overlay() {

@@ -470,6 +470,7 @@ impl HeadlessServer {
 
             // 1. Check render_dirty flag from PTY reader tasks.
             if self.app.render_dirty.load(Ordering::Acquire) {
+                self.app.sync_terminal_output_activity();
                 needs_render = true;
                 crate::render_prof::event("render.request.pty_dirty");
             }
@@ -2875,6 +2876,15 @@ impl HeadlessServer {
             }
             deferred_changed |= this.handle_deferred_requests_headless();
         });
+        if let Some(target) = self.app.pending_client_reconnect.take() {
+            self.send_to_client(
+                client_id,
+                ServerMessage::Reconnect {
+                    connection: target.connection,
+                    session: target.session,
+                },
+            );
+        }
         if interaction {
             if let Some(surface) = self
                 .clients
@@ -2979,6 +2989,19 @@ impl HeadlessServer {
                 }
                 self.clients.insert(client_id, connection);
                 if !direct_attach_requested {
+                    if let Some(workspace_id) = self
+                        .app
+                        .state
+                        .active
+                        .and_then(|index| self.app.state.workspaces.get(index))
+                        .map(|workspace| workspace.id.clone())
+                    {
+                        self.app.renew_workspace_lifecycle(
+                            &workspace_id,
+                            crate::workspace_lifecycle::unix_now(),
+                            "client_attach",
+                        );
+                    }
                     self.foreground_client_id = Some(client_id);
                 }
                 if first_app_client {
@@ -3167,6 +3190,58 @@ impl HeadlessServer {
                 self.resize_app_client_workspace_to_client(client_id, true);
                 true
             }
+            ServerEvent::ClientReconnectArrived {
+                client_id,
+                connection,
+                session,
+            } => {
+                let target = crate::control_plane::SessionRef {
+                    connection,
+                    session,
+                };
+                self.app.state.control_plane.current_connection = Some(target.connection.clone());
+                self.app.state.control_plane.current_session = Some(target.clone());
+                self.app.state.control_plane.reconnect_retry_target = None;
+                self.app.state.control_plane.error = None;
+                self.promote_client_to_foreground(client_id);
+                info!(
+                    client_id,
+                    connection = target.connection,
+                    session = target.session,
+                    "client reconnect arrived"
+                );
+                self.send_to_client(client_id, ServerMessage::ReconnectAccepted { error: None });
+                true
+            }
+            ServerEvent::ClientReconnectResult {
+                client_id,
+                connection,
+                session,
+                error,
+            } => {
+                let target = crate::control_plane::SessionRef {
+                    connection,
+                    session,
+                };
+                info!(
+                    client_id,
+                    connection = target.connection,
+                    session = target.session,
+                    ?error,
+                    "client reconnect result received"
+                );
+                if let Some(error) = error {
+                    self.app.state.control_plane.reconnect_retry_target = Some(target);
+                    self.app.state.control_plane.error = Some(error);
+                } else {
+                    self.app.state.control_plane.current_connection =
+                        Some(target.connection.clone());
+                    self.app.state.control_plane.current_session = Some(target);
+                    self.app.state.control_plane.reconnect_retry_target = None;
+                    self.app.state.control_plane.error = None;
+                }
+                true
+            }
             ServerEvent::ClientDetach { client_id } => {
                 info!(client_id, "client detached");
                 self.send_terminal_stream_detach_shutdown(client_id);
@@ -3201,6 +3276,8 @@ impl HeadlessServer {
         !matches!(
             ev,
             ServerEvent::ClientConnected { .. }
+                | ServerEvent::ClientReconnectArrived { .. }
+                | ServerEvent::ClientReconnectResult { .. }
                 | ServerEvent::ClientDisconnected { .. }
                 | ServerEvent::ClientWriterDrained { .. }
                 | ServerEvent::QuitSignal
@@ -3274,6 +3351,55 @@ impl HeadlessServer {
                 self.handle_notification_show_api(msg.request.id.clone(), params.clone());
             let _ = msg.respond_to.send(response);
             return true;
+        }
+
+        // Integration tests need to drive the real client reconnect loop without
+        // automating the control-plane overlay. Release builds do not compile
+        // this test-only request path.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("AXIS_TEST_RECONNECT_API").is_some() {
+            if let api::schema::Method::PaneSendInput(params) = &msg.request.method {
+                if params.pane_id == "__axis_test_reconnect__" {
+                    let mut target = params.text.splitn(2, ':');
+                    let connection = target.next().unwrap_or_default();
+                    let session = target.next().unwrap_or_default();
+                    let response = if connection.is_empty() || session.is_empty() {
+                        serde_json::to_string(&api::schema::ErrorResponse {
+                            id: msg.request.id.clone(),
+                            error: api::schema::ErrorBody {
+                                code: "invalid_params".into(),
+                                message: "test reconnect target must be connection:session".into(),
+                            },
+                        })
+                        .unwrap_or_else(|_| "{}".into())
+                    } else if let Some(client_id) = self.foreground_client_id {
+                        info!(client_id, connection, session, "test reconnect requested");
+                        self.send_to_client(
+                            client_id,
+                            ServerMessage::Reconnect {
+                                connection: connection.to_owned(),
+                                session: session.to_owned(),
+                            },
+                        );
+                        serde_json::to_string(&api::schema::SuccessResponse {
+                            id: msg.request.id.clone(),
+                            result: api::schema::ResponseResult::Ok {},
+                        })
+                        .unwrap_or_else(|_| "{}".into())
+                    } else {
+                        serde_json::to_string(&api::schema::ErrorResponse {
+                            id: msg.request.id.clone(),
+                            error: api::schema::ErrorBody {
+                                code: "client_not_found".into(),
+                                message: "no foreground client is connected".into(),
+                            },
+                        })
+                        .unwrap_or_else(|_| "{}".into())
+                    };
+                    let _ = msg.respond_to.send(response);
+                    return true;
+                }
+            }
         }
 
         match &msg.request.method {
@@ -4250,6 +4376,14 @@ impl HeadlessServer {
         if self.has_app_client() {
             self.app.start_git_status_refresh_if_due(now);
         }
+        let lifecycle_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |value| value.as_secs());
+        if crate::workspace_lifecycle::next_deadline()
+            .is_some_and(|deadline| lifecycle_now >= deadline)
+        {
+            changed |= self.app.tick_workspace_lifecycle(lifecycle_now);
+        }
 
         if self
             .app
@@ -4940,6 +5074,90 @@ mod tests {
             control_rx,
             render_rx,
         )
+    }
+
+    #[test]
+    fn reconnect_is_sent_only_to_the_requesting_ui_client() {
+        let mut server = test_headless_server();
+        let (first_control, _) = connect_test_app_client(&mut server, 1, 80, 24);
+        let (second_control, _) = connect_test_app_client(&mut server, 2, 80, 24);
+        server.app.pending_client_reconnect = Some(crate::control_plane::SessionRef {
+            connection: "remote".into(),
+            session: "work".into(),
+        });
+
+        server.handle_client_input_events(1, Vec::new());
+
+        let message = read_server_message(first_control.recv().expect("reconnect message"));
+        assert_eq!(
+            message,
+            ServerMessage::Reconnect {
+                connection: "remote".into(),
+                session: "work".into(),
+            }
+        );
+        assert!(second_control.try_recv().is_err());
+        shutdown_test_runtimes(&mut server);
+    }
+
+    #[test]
+    fn reconnect_failure_is_visible_and_retryable() {
+        let mut server = test_headless_server();
+        let target = crate::control_plane::SessionRef {
+            connection: "remote".into(),
+            session: "work".into(),
+        };
+
+        assert!(
+            server.handle_server_event(ServerEvent::ClientReconnectResult {
+                client_id: 1,
+                connection: target.connection.clone(),
+                session: target.session.clone(),
+                error: Some("connection refused".into()),
+            })
+        );
+
+        assert_eq!(
+            server.app.state.control_plane.error.as_deref(),
+            Some("connection refused")
+        );
+        assert_eq!(
+            server.app.state.control_plane.reconnect_retry_target,
+            Some(target)
+        );
+        shutdown_test_runtimes(&mut server);
+    }
+
+    #[test]
+    fn reconnect_success_updates_control_plane_target() {
+        let mut server = test_headless_server();
+        server.app.state.control_plane.error = Some("old error".into());
+
+        assert!(
+            server.handle_server_event(ServerEvent::ClientReconnectResult {
+                client_id: 1,
+                connection: "remote".into(),
+                session: "work".into(),
+                error: None,
+            })
+        );
+
+        assert_eq!(
+            server.app.state.control_plane.current_connection.as_deref(),
+            Some("remote")
+        );
+        assert_eq!(
+            server
+                .app
+                .state
+                .control_plane
+                .current_session
+                .as_ref()
+                .map(|target| target.session.as_str()),
+            Some("work")
+        );
+        assert!(server.app.state.control_plane.error.is_none());
+        shutdown_test_runtimes(&mut server);
     }
 
     fn connect_test_app_client(
@@ -8876,6 +9094,90 @@ next_tab = ""
             .app
             .handle_internal_event(AppEvent::PrefixInputSource { active: true });
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn workspace_notification_falls_back_to_foreground_client() {
+        let mut server = test_headless_server();
+        let (client_tx, client_control_rx, _client_rx) = test_client_writer();
+        server.clients.insert(
+            1,
+            ClientConnection::new(
+                (80, 24),
+                crate::kitty_graphics::HostCellSize::default(),
+                crate::terminal_theme::TerminalTheme::default(),
+                None,
+                1,
+                RenderEncoding::SemanticFrame,
+                Some(client_tx),
+            ),
+        );
+        server.foreground_client_id = Some(1);
+
+        assert!(server.send_notify_to_workspace_client_or_foreground(
+            "missing-workspace",
+            protocol::NotifyKind::Toast,
+            "done",
+            None,
+        ));
+        assert!(matches!(
+            read_server_message(
+                client_control_rx
+                    .recv_timeout(Duration::from_millis(100))
+                    .expect("foreground fallback notification"),
+            ),
+            ServerMessage::Notify { message, .. } if message == "done"
+        ));
+    }
+
+    #[test]
+    fn mouse_capture_delivery_is_tracked_per_client() {
+        let mut server = test_headless_server();
+        let (first_tx, first_control_rx, _first_rx) = test_client_writer();
+        let (second_tx, second_control_rx, _second_rx) = test_client_writer();
+        server.clients.insert(
+            1,
+            ClientConnection::new(
+                (80, 24),
+                crate::kitty_graphics::HostCellSize::default(),
+                crate::terminal_theme::TerminalTheme::default(),
+                None,
+                1,
+                RenderEncoding::SemanticFrame,
+                Some(first_tx),
+            ),
+        );
+        server.clients.insert(
+            2,
+            ClientConnection::new(
+                (80, 24),
+                crate::kitty_graphics::HostCellSize::default(),
+                crate::terminal_theme::TerminalTheme::default(),
+                None,
+                2,
+                RenderEncoding::SemanticFrame,
+                Some(second_tx),
+            ),
+        );
+        server
+            .clients
+            .get_mut(&1)
+            .expect("first client")
+            .host_mouse_capture_active = Some(server.app.state.mouse_capture);
+
+        server.stream_host_mouse_capture_mode();
+
+        assert!(first_control_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_err());
+        assert!(matches!(
+            read_server_message(
+                second_control_rx
+                    .recv_timeout(Duration::from_millis(100))
+                    .expect("second client mouse capture"),
+            ),
+            ServerMessage::MouseCapture { enabled } if enabled == server.app.state.mouse_capture
+        ));
     }
 
     #[test]

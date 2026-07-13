@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 // ---------------------------------------------------------------------------
 
 /// Current protocol version. Bumped when wire format changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// Maximum allowed frame payload size (2 MB). Frames larger than this are
 /// rejected to prevent denial-of-service via oversized length prefixes.
@@ -395,6 +395,16 @@ pub enum ClientMessage {
         /// Replace an existing writable controller for this terminal.
         takeover: bool,
     },
+
+    /// Tell a reconnect destination which control-plane context arrived.
+    ReconnectArrived { connection: String, session: String },
+
+    /// Report the result of a server-requested transport switch to its origin.
+    ReconnectResult {
+        connection: String,
+        session: String,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -664,6 +674,12 @@ pub enum ServerMessage {
         /// Whether the ASCII input source should be active.
         active: bool,
     },
+
+    /// Ask this host client to replace its current server transport.
+    Reconnect { connection: String, session: String },
+
+    /// Confirm whether a reconnect destination applied the arriving context.
+    ReconnectAccepted { error: Option<String> },
 }
 
 // ---------------------------------------------------------------------------
@@ -1043,6 +1059,21 @@ mod tests {
             }),
             9
         );
+        assert_eq!(
+            tag(&ClientMessage::ReconnectArrived {
+                connection: "dev".to_owned(),
+                session: "default".to_owned(),
+            }),
+            10
+        );
+        assert_eq!(
+            tag(&ClientMessage::ReconnectResult {
+                connection: "dev".to_owned(),
+                session: "default".to_owned(),
+                error: None,
+            }),
+            11
+        );
     }
 
     #[test]
@@ -1191,6 +1222,21 @@ mod tests {
         let (decoded, _): (ClientMessage, _) =
             bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn client_reconnect_result_roundtrip() {
+        for error in [None, Some("connection refused".to_owned())] {
+            let msg = ClientMessage::ReconnectResult {
+                connection: "dev".to_owned(),
+                session: "default".to_owned(),
+                error,
+            };
+            let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
+            let (decoded, _): (ClientMessage, _) =
+                bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
+            assert_eq!(msg, decoded);
+        }
     }
 
     #[test]

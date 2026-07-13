@@ -73,3 +73,39 @@ python3 -m unittest scripts.test_vendor_portable_pty
 ```
 
 On Windows, also run `cargo test raw_arg_appends_unescaped_windows_command_tail`.
+
+## 0003 pre-exec cgroup placement
+
+status: active
+
+patch: `vendor/patches/portable-pty/0003-pre-exec-cgroup-placement.patch`
+
+axis issue: none (no GitHub issue exists)
+
+Mentis task: `task0120`
+
+upstream status: not submitted; no upstream discussion or pull request exists
+
+vendored base: `portable-pty 0.9.0`
+
+local files:
+
+- `vendor/portable-pty/src/cmdbuilder.rs`
+- `vendor/portable-pty/src/unix.rs`
+
+reason: Axis must place pane children in their owned cgroup before exec so a
+short-lived child cannot fork descendants outside workspace ownership. The
+parent pre-opens `cgroup.procs`; the post-fork child uses only async-signal-safe
+`libc::write` and `libc::close` before exec.
+
+remove when: upstream exposes a safe Unix pre-exec hook or native cgroup
+placement option, or Axis replaces this PTY launch path.
+
+verification:
+
+```sh
+python3 -m unittest scripts.test_vendor_portable_pty
+```
+
+On Linux, also verify a spawned pane PID and its descendant appear in the
+encoded pane cgroup before the pane command runs.

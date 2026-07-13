@@ -3,7 +3,7 @@ title: Socket API
 description: Control a running Axis server from scripts, tools, and coding agents.
 ---
 
-Axis exposes a local socket API for scripts and agents that need to inspect or control a running session.
+Axis exposes a local socket API for scripts and agents that need to inspect or control a running session. The server API is authoritative; the TUI and CLI are clients with parity rather than separate runtime authorities.
 
 Most automation should start with the CLI wrappers. Use the raw socket API only when you need direct request/response control or long-lived event subscriptions.
 
@@ -37,7 +37,7 @@ events, and subscription events.
 
 The socket API can:
 
-- create, list, focus, rename, and close workspaces
+- discover, create, list, focus, rename, close, govern, and safely collect workspaces
 - create, list, focus, rename, and close tabs
 - list, inspect, split, swap, focus, resize, rename, read, close, and send input to panes
 - list, inspect, read, send to, rename, focus, start, and attach agents through CLI helpers
@@ -102,7 +102,7 @@ Raw socket method names use dot notation:
 | Attention | `attention.raise`, `attention.clear`, `attention.list` |
 | Client | `client.window_title.set`, `client.window_title.clear` |
 | Session | `session.snapshot` |
-| Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.close` |
+| Workspace | `workspace.create`, `workspace.list`, `workspace.candidates`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.close`, `workspace.resources`, `workspace.stop`, `workspace.pin`, `workspace.unpin`, `workspace.extend`, `workspace.collect` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
 | Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
@@ -113,6 +113,18 @@ Raw socket method names use dot notation:
 | Plugins | `plugin.link`, `plugin.list`, `plugin.unlink`, `plugin.enable`, `plugin.disable`, `plugin.action.list`, `plugin.action.invoke`, `plugin.log.list`, `plugin.pane.open`, `plugin.pane.focus`, `plugin.pane.close` |
 
 Some CLI commands are conveniences around these methods. For example, `axis agent wait` resolves an agent target and then subscribes to pane agent state events.
+
+Workspace discovery and governance examples:
+
+```json
+{"id":"req_candidates","method":"workspace.candidates","params":{"roots":["/home/dev/Projects"],"max_depth":3,"limit":50,"zoxide":true}}
+{"id":"req_resources","method":"workspace.resources","params":{"workspace_id":"w1"}}
+{"id":"req_pin","method":"workspace.pin","params":{"workspace_id":"w1"}}
+{"id":"req_extend","method":"workspace.extend","params":{"workspace_id":"w1","seconds":3600}}
+{"id":"req_collect","method":"workspace.collect","params":{"workspace_id":"w1"}}
+```
+
+Use **workspace**, not “space”, in client UI and records. `workspace.resources` truthfully reports measurement, enforcement, stop, placement errors, and lifecycle state. Lifecycle events are `workspace.resources_changed`, `workspace.pin_changed`, and `workspace.lifecycle_changed`; subscribe with resource names `workspace.resources_changed`, `workspace.pin_changed`, and `workspace.lifecycle_changed`. Unsupported hosts report capabilities instead of pretending enforcement. `capabilities.workspace_candidates_zoxide` is false on Windows until Axis can contain the optional command's descendants; rooted directory discovery remains available. Stop and collection target only the Axis-owned process group; privileged `sudo` descendants, Docker containers, and system services that escape it are out of scope. Collection never deletes files or worktrees. See [Remote control plane](/docs/remote-control-plane/) for guarantees and escape hatches.
 
 `session.snapshot` returns a one-time bootstrap snapshot for clients that keep
 their own local runtime cache. The response includes version/protocol metadata,

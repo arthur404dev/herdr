@@ -29,6 +29,12 @@ pub enum Subscription {
     WorkspaceClosed {},
     #[serde(rename = "workspace.focused")]
     WorkspaceFocused {},
+    #[serde(rename = "workspace.resources_changed")]
+    WorkspaceResourcesChanged {},
+    #[serde(rename = "workspace.pin_changed")]
+    WorkspacePinChanged {},
+    #[serde(rename = "workspace.lifecycle_changed")]
+    WorkspaceLifecycleChanged {},
     #[serde(rename = "worktree.created")]
     WorktreeCreated {},
     #[serde(rename = "worktree.opened")]
@@ -199,6 +205,9 @@ pub enum EventKind {
     WorkspaceRenamed,
     WorkspaceMoved,
     WorkspaceFocused,
+    WorkspaceResourcesChanged,
+    WorkspacePinChanged,
+    WorkspaceLifecycleChanged,
     WorktreeCreated,
     WorktreeOpened,
     WorktreeRemoved,
@@ -230,6 +239,9 @@ impl EventKind {
             EventKind::WorkspaceRenamed => "workspace.renamed",
             EventKind::WorkspaceMoved => "workspace.moved",
             EventKind::WorkspaceFocused => "workspace.focused",
+            EventKind::WorkspaceResourcesChanged => "workspace.resources_changed",
+            EventKind::WorkspacePinChanged => "workspace.pin_changed",
+            EventKind::WorkspaceLifecycleChanged => "workspace.lifecycle_changed",
             EventKind::WorktreeCreated => "worktree.created",
             EventKind::WorktreeOpened => "worktree.opened",
             EventKind::WorktreeRemoved => "worktree.removed",
@@ -262,6 +274,9 @@ pub const KNOWN_EVENT_KINDS: &[EventKind] = &[
     EventKind::WorkspaceRenamed,
     EventKind::WorkspaceMoved,
     EventKind::WorkspaceFocused,
+    EventKind::WorkspaceResourcesChanged,
+    EventKind::WorkspacePinChanged,
+    EventKind::WorkspaceLifecycleChanged,
     EventKind::WorktreeCreated,
     EventKind::WorktreeOpened,
     EventKind::WorktreeRemoved,
@@ -291,6 +306,9 @@ pub const PLUGIN_HOOK_EVENT_KINDS: &[EventKind] = &[
     EventKind::WorkspaceRenamed,
     EventKind::WorkspaceMoved,
     EventKind::WorkspaceFocused,
+    EventKind::WorkspaceResourcesChanged,
+    EventKind::WorkspacePinChanged,
+    EventKind::WorkspaceLifecycleChanged,
     EventKind::WorktreeCreated,
     EventKind::WorktreeOpened,
     EventKind::WorktreeRemoved,
@@ -448,6 +466,20 @@ pub enum EventData {
     },
     WorkspaceFocused {
         workspace_id: String,
+    },
+    WorkspaceResourcesChanged {
+        resources: super::workspaces::WorkspaceResources,
+        action: String,
+    },
+    WorkspacePinChanged {
+        workspace_id: String,
+        pinned: bool,
+    },
+    WorkspaceLifecycleChanged {
+        workspace_id: String,
+        from: crate::workspace_lifecycle::LifecyclePhase,
+        lifecycle: crate::workspace_lifecycle::WorkspaceLifecycle,
+        reason: String,
     },
     WorktreeCreated {
         workspace: WorkspaceInfo,

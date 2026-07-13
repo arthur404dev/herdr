@@ -299,7 +299,7 @@ fn ping_over_socket_returns_version() {
     assert_eq!(value["result"]["version"], env!("CARGO_PKG_VERSION"));
     // Intentionally hardcoded so wire protocol bumps require updating this test.
     // Changing this value means old clients/servers are no longer compatible.
-    assert_eq!(value["result"]["protocol"], 16);
+    assert_eq!(value["result"]["protocol"], 17);
 
     cleanup_spawned_axis(child, base);
 }
@@ -367,7 +367,7 @@ fn workspace_list_and_create_round_trip() {
     );
     assert_eq!(empty["id"], "req_2");
     assert_eq!(empty["result"]["type"], "workspace_list");
-    assert_eq!(empty["result"]["workspaces"].as_array().unwrap().len(), 0);
+    let initial_workspace_count = empty["result"]["workspaces"].as_array().unwrap().len();
 
     let created = send_request(
         &socket_path,
@@ -396,7 +396,10 @@ fn workspace_list_and_create_round_trip() {
         .to_string();
     assert!(root_terminal_id.starts_with("term_"));
     assert_ne!(root_terminal_id, root_pane_id);
-    assert_eq!(created["result"]["workspace"]["number"], 1);
+    assert_eq!(
+        created["result"]["workspace"]["number"],
+        initial_workspace_count + 1
+    );
     assert_eq!(created["result"]["workspace"]["focused"], true);
     assert_eq!(created["result"]["workspace"]["tab_count"], 1);
     assert_eq!(created["result"]["tab"]["tab_id"], active_tab_id);
@@ -408,8 +411,10 @@ fn workspace_list_and_create_round_trip() {
         r#"{"id":"req_4","method":"workspace.list","params":{}}"#,
     );
     let workspaces = listed["result"]["workspaces"].as_array().unwrap();
-    assert_eq!(workspaces.len(), 1);
-    assert_eq!(workspaces[0]["workspace_id"], workspace_id);
+    assert_eq!(workspaces.len(), initial_workspace_count + 1);
+    assert!(workspaces
+        .iter()
+        .any(|workspace| workspace["workspace_id"] == workspace_id));
 
     let fetched = send_request(
         &socket_path,
@@ -422,7 +427,10 @@ fn workspace_list_and_create_round_trip() {
 
     let panes = send_request(
         &socket_path,
-        r#"{"id":"req_6","method":"pane.list","params":{}}"#,
+        &format!(
+            r#"{{"id":"req_6","method":"pane.list","params":{{"workspace_id":"{}"}}}}"#,
+            workspace_id
+        ),
     );
     let panes = panes["result"]["panes"].as_array().unwrap();
     assert_eq!(panes.len(), 1);
@@ -752,12 +760,15 @@ fn pane_info_reports_foreground_cwd_without_changing_pane_cwd() {
         &socket_path,
         r#"{"id":"fg_panes","method":"pane.list","params":{}}"#,
     );
+    let listed_pane = panes["result"]["panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pane| pane["pane_id"] == pane_id)
+        .expect("created pane should be listed");
+    assert_eq!(listed_pane["cwd"], base.display().to_string());
     assert_eq!(
-        panes["result"]["panes"][0]["cwd"],
-        base.display().to_string()
-    );
-    assert_eq!(
-        panes["result"]["panes"][0]["foreground_cwd"],
+        listed_pane["foreground_cwd"],
         foreground.display().to_string()
     );
 
@@ -1359,7 +1370,10 @@ fn events_subscribe_streams_tab_and_workspace_close_events() {
 
     let closed_ws = send_request(
         &socket_path,
-        r#"{"id":"req_tc_5","method":"workspace.close","params":{"workspace_id":"1"}}"#,
+        &format!(
+            r#"{{"id":"req_tc_5","method":"workspace.close","params":{{"workspace_id":"{}"}}}}"#,
+            workspace_id
+        ),
     );
     assert_eq!(closed_ws["result"]["type"], "ok");
 
@@ -1938,11 +1952,7 @@ fn events_subscribe_streams_output_and_agent_status_events() {
         .unwrap()
         .to_string();
 
-    let panes = send_request(
-        &socket_path,
-        r#"{"id":"req_21","method":"pane.list","params":{}}"#,
-    );
-    let pane_id = panes["result"]["panes"][0]["pane_id"]
+    let pane_id = created["result"]["root_pane"]["pane_id"]
         .as_str()
         .unwrap()
         .to_string();

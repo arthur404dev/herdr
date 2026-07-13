@@ -64,10 +64,14 @@ mod checksum;
 mod cli;
 mod client;
 mod config;
+mod connection;
+mod control_plane;
+pub mod control_plane_read;
 mod detect;
 mod events;
 mod ghostty;
 mod handoff_runtime;
+mod host_control;
 mod input;
 mod integration;
 mod ipc;
@@ -85,6 +89,33 @@ mod pty;
 mod raw_input;
 mod release_notes;
 mod remote;
+#[cfg(all(test, unix))]
+mod remote_boundary_tests {
+    use crate::remote::{BridgeRequest, TransportCapabilities, TransportError, TransportErrorKind};
+
+    #[test]
+    fn transport_types_are_usable_from_a_sibling_module() {
+        let request = BridgeRequest {
+            axis: "axis".into(),
+            session: "default".into(),
+            local_socket: "axis.sock".into(),
+        };
+        let capabilities = TransportCapabilities {
+            long_lived_bridge: true,
+            managed_keepalive: false,
+            bootstrap: true,
+            live_handoff: true,
+        };
+        let error = TransportError::new(TransportErrorKind::Unavailable, "unavailable");
+
+        assert_eq!(request.axis, "axis");
+        assert_eq!(request.session, "default");
+        assert_eq!(request.local_socket, std::path::PathBuf::from("axis.sock"));
+        assert!(capabilities.long_lived_bridge);
+        assert!(!capabilities.managed_keepalive);
+        assert_eq!(error.kind, TransportErrorKind::Unavailable);
+    }
+}
 mod render_prof;
 mod selection;
 mod server;
@@ -97,6 +128,8 @@ mod terminal_theme;
 mod ui;
 mod update;
 mod workspace;
+mod workspace_discovery;
+mod workspace_lifecycle;
 mod worktree;
 
 fn init_logging() {
@@ -174,6 +207,7 @@ const DEFAULT_CONFIG: &str = r##"# axis configuration
 # open_notification_target = "prefix+o"
 # workspace_picker = "prefix+w"
 # goto = "prefix+g"
+# control_plane = "prefix+f"
 # new_workspace = "prefix+shift+n"
 # new_worktree = "prefix+shift+g"
 # open_worktree = ""    # optional, unset by default
@@ -381,6 +415,29 @@ sort = "priority"
 # force keepalive or multiplexing off, it only stops axis from adding its own.
 # manage_ssh_config = true
 
+# Named connection catalog. No hosts are configured by default.
+# [connections.local]
+# type = "local"
+# default_session = "default"
+#
+# [connections.dev]
+# type = "remote"
+# transport = "openssh" # or "netbird"
+# target = "user@example-host"
+# default_session = "default"
+
+# Optional aggregate limits for each Axis-owned workspace process group.
+# Supported on Linux with delegated systemd user cgroup v2; disabled elsewhere.
+[resources]
+# enabled = false
+# memory_high = 1073741824 # bytes
+# memory_max = 2147483648  # bytes; must be >= memory_high
+# cpu_quota = 200          # percent, 1..10000
+# tasks_max = 512
+# idle_timeout = 86400 # seconds before warning
+# grace = 3600         # warning seconds before collection
+# pinning = false      # pin all workspaces against automatic collection
+
 [experimental]
 # Allow launching axis from inside a axis-managed pane.
 # allow_nested = false
@@ -477,6 +534,10 @@ fn main() -> io::Result<()> {
         std::process::exit(2);
     }
 
+    if args.get(1).map(String::as_str) == Some("host-control") && args.len() == 2 {
+        return host_control::serve_stdio(std::io::stdin().lock(), std::io::stdout().lock());
+    }
+
     if let cli::CommandOutcome::Handled(code) = cli::maybe_run(&args)? {
         std::process::exit(code);
     }
@@ -538,6 +599,7 @@ fn main() -> io::Result<()> {
         println!("       axis api <subcommand> ...");
         println!("       axis completion <shell>");
         println!("       axis config <subcommand> ...");
+        println!("       axis connection <subcommand> ...");
         println!("       axis channel <subcommand> ...");
         println!("       axis workspace <subcommand> ...");
         println!("       axis worktree <subcommand> ...");
@@ -574,6 +636,10 @@ fn main() -> io::Result<()> {
             (
                 "axis config reset-keys",
                 "Back up config.toml and remove custom keybindings",
+            ),
+            (
+                "axis connection <subcommand>",
+                "List, check, and attach to configured hosts",
             ),
             (
                 "axis channel <subcommand>",
@@ -682,6 +748,7 @@ fn main() -> io::Result<()> {
                 "update",
                 "status",
                 "config",
+                "connection",
                 "channel",
                 "workspace",
                 "worktree",

@@ -272,7 +272,39 @@ fn restore_with_imports_and_failures(
     let mut terminal_runtimes = HashMap::new();
     let mut resumed_agent_sessions = HashSet::new();
     let mut failed_imports = 0;
-    for (idx, ws_snap) in snapshot.workspaces.iter().enumerate() {
+    let workspace_ids = snapshot
+        .workspaces
+        .iter()
+        .map(|workspace| {
+            workspace
+                .id
+                .clone()
+                .unwrap_or_else(crate::workspace::generate_workspace_id)
+        })
+        .collect::<Vec<_>>();
+
+    // Restore and validate the complete resource namespace before any pane
+    // spawn can claim a cgroup left behind by an earlier server.
+    for (workspace, workspace_id) in snapshot.workspaces.iter().zip(&workspace_ids) {
+        crate::platform::restore_workspace_resource_state(
+            workspace_id,
+            workspace.resource_pinned,
+            crate::platform::ResourceOwnership {
+                owned: workspace.resource_owned,
+                unit: workspace.resource_unit.clone(),
+                root: workspace.resource_root.clone(),
+            },
+        );
+        if let Some(lifecycle) = workspace.lifecycle.clone() {
+            crate::workspace_lifecycle::restore(workspace_id, lifecycle);
+        }
+    }
+    if let Err(error) = crate::platform::reconcile_workspace_resources(&workspace_ids) {
+        tracing::warn!(%error, "failed to reconcile owned workspace resource groups");
+    }
+
+    for (idx, (ws_snap, workspace_id)) in snapshot.workspaces.iter().zip(&workspace_ids).enumerate()
+    {
         let runtime_context = RestoreRuntimeContext {
             scrollback_limit_bytes,
             shell_config,
@@ -283,6 +315,7 @@ fn restore_with_imports_and_failures(
         };
         let (restored, workspace_failed_imports) = restore_workspace(
             ws_snap,
+            workspace_id,
             history.and_then(|history| history.workspaces.get(idx)),
             rows,
             cols,
@@ -305,6 +338,7 @@ fn restore_with_imports_and_failures(
 
 fn restore_workspace(
     snap: &WorkspaceSnapshot,
+    workspace_id: &str,
     history: Option<&WorkspaceHistorySnapshot>,
     rows: u16,
     cols: u16,
@@ -315,10 +349,6 @@ fn restore_workspace(
     let mut tabs = Vec::new();
     let mut terminals = Vec::new();
     let mut terminal_runtimes = HashMap::new();
-    let workspace_id = snap
-        .id
-        .clone()
-        .unwrap_or_else(crate::workspace::generate_workspace_id);
     let mut next_public_pane_number = snap
         .public_pane_numbers
         .values()
@@ -359,7 +389,7 @@ fn restore_workspace(
             tab_snap,
             history.and_then(|history| history.tabs.get(idx)),
             tab_number,
-            &workspace_id,
+            workspace_id,
             rows,
             cols,
             runtime_context,
@@ -406,7 +436,7 @@ fn restore_workspace(
 
     (
         Some(Workspace {
-            id: workspace_id,
+            id: workspace_id.to_owned(),
             custom_name: snap.custom_name.clone(),
             identity_cwd: snap.identity_cwd.clone(),
             cached_git_branch: crate::workspace::git_branch(&snap.identity_cwd),
@@ -1158,6 +1188,11 @@ mod tests {
                 custom_name: None,
                 identity_cwd: cwd.clone(),
                 worktree_space: None,
+                resource_pinned: false,
+                resource_owned: false,
+                resource_unit: None,
+                resource_root: None,
+                lifecycle: None,
                 public_pane_numbers: HashMap::new(),
                 next_public_pane_number: 0,
                 public_tab_numbers: Vec::new(),
@@ -1235,6 +1270,11 @@ mod tests {
                 custom_name: None,
                 identity_cwd: cwd.clone(),
                 worktree_space: None,
+                resource_pinned: false,
+                resource_owned: false,
+                resource_unit: None,
+                resource_root: None,
+                lifecycle: None,
                 public_pane_numbers: HashMap::from([(10, 1), (20, 3)]),
                 next_public_pane_number: 4,
                 public_tab_numbers: vec![5],
@@ -1340,6 +1380,11 @@ mod tests {
                 custom_name: None,
                 identity_cwd: cwd.clone(),
                 worktree_space: None,
+                resource_pinned: false,
+                resource_owned: false,
+                resource_unit: None,
+                resource_root: None,
+                lifecycle: None,
                 public_pane_numbers: HashMap::from([(10, 1), (11, 2), (12, 3), (13, 4)]),
                 next_public_pane_number: 5,
                 public_tab_numbers: vec![1, 3, 4, 5],
@@ -1424,6 +1469,11 @@ mod tests {
             custom_name: None,
             identity_cwd: cwd,
             worktree_space: None,
+            resource_pinned: false,
+            resource_owned: false,
+            resource_unit: None,
+            resource_root: None,
+            lifecycle: None,
             public_pane_numbers: HashMap::new(),
             next_public_pane_number: 0,
             public_tab_numbers: Vec::new(),
@@ -1463,6 +1513,11 @@ mod tests {
                 custom_name: None,
                 identity_cwd: cwd.clone(),
                 worktree_space: None,
+                resource_pinned: false,
+                resource_owned: false,
+                resource_unit: None,
+                resource_root: None,
+                lifecycle: None,
                 public_pane_numbers: HashMap::new(),
                 next_public_pane_number: 0,
                 public_tab_numbers: Vec::new(),
@@ -1667,6 +1722,11 @@ mod tests {
                 custom_name: None,
                 identity_cwd: cwd,
                 worktree_space: None,
+                resource_pinned: false,
+                resource_owned: false,
+                resource_unit: None,
+                resource_root: None,
+                lifecycle: None,
                 public_pane_numbers: HashMap::new(),
                 next_public_pane_number: 0,
                 public_tab_numbers: Vec::new(),

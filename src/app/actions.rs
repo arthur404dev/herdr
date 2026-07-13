@@ -1515,6 +1515,7 @@ impl AppState {
             pane_ids.extend(self.pane_ids_for_workspace(*idx));
             if let Some(workspace_id) = self.workspaces.get(*idx).map(|ws| ws.id.clone()) {
                 crate::logging::workspace_closed(&workspace_id);
+                crate::workspace_lifecycle::remove(&workspace_id);
             }
         }
         self.remove_plugin_pane_records(pane_ids);

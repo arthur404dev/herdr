@@ -6,10 +6,12 @@ use super::{model::LoadedConfig, Config, CONFIG_PATH_ENV_VAR};
 
 const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "advanced",
+    "connections",
     "experimental",
     "keys",
     "onboarding",
     "remote",
+    "resources",
     "session",
     "terminal",
     "theme",
@@ -98,14 +100,28 @@ impl Config {
         if path.exists() {
             match std::fs::read_to_string(&path) {
                 Ok(content) => match toml::from_str::<Config>(&content) {
-                    Ok(config) => {
+                    Ok(mut config) => {
                         let mut diagnostics =
                             unknown_top_level_section_diagnostics_from_str(&content);
+                        let mut invalid_sections = Vec::new();
+                        if let Err(error) =
+                            crate::control_plane::validate_connections_detailed(&config.connections)
+                        {
+                            config.connections.clear();
+                            diagnostics.push(format!("invalid connection config: {error}"));
+                            invalid_sections.push("connections".to_string());
+                        }
+                        if let Err(error) = config.resources.validate() {
+                            config.resources = Default::default();
+                            diagnostics.push(format!("invalid resource policy: {error}"));
+                            invalid_sections.push("resources".to_string());
+                        }
+                        crate::platform::configure_workspace_resources(config.resources);
                         diagnostics.extend(config.collect_diagnostics());
                         return LoadedConfig {
                             config,
                             diagnostics,
-                            invalid_sections: Vec::new(),
+                            invalid_sections,
                         };
                     }
                     Err(err) => {
@@ -127,8 +143,10 @@ impl Config {
                 }
             }
         }
+        let config = Self::default();
+        crate::platform::configure_workspace_resources(config.resources);
         LoadedConfig {
-            config: Self::default(),
+            config,
             diagnostics: Vec::new(),
             invalid_sections: Vec::new(),
         }
@@ -175,8 +193,10 @@ pub fn config_diagnostic_summary(diagnostics: &[String]) -> Option<String> {
 pub fn load_live_config() -> Result<LoadedConfig, Vec<String>> {
     let path = config_path();
     if !path.exists() {
+        let config = Config::default();
+        crate::platform::configure_workspace_resources(config.resources);
         return Ok(LoadedConfig {
-            config: Config::default(),
+            config,
             diagnostics: Vec::new(),
             invalid_sections: Vec::new(),
         });
@@ -291,7 +311,36 @@ fn load_live_config_from_str(content: &str) -> Result<LoadedConfig, Vec<String>>
         &mut invalid_sections,
         |section| config.remote = section,
     );
+    load_live_section(
+        table,
+        "resources",
+        "resource policy",
+        &mut diagnostics,
+        &mut invalid_sections,
+        |section| config.resources = section,
+    );
+    if let Err(error) = config.resources.validate() {
+        config.resources = Default::default();
+        diagnostics.push(format!(
+            "invalid resource policy: {error}; resource policy disabled"
+        ));
+        invalid_sections.push("resources".to_string());
+    }
+    load_live_section(
+        table,
+        "connections",
+        "connection config",
+        &mut diagnostics,
+        &mut invalid_sections,
+        |section| config.connections = section,
+    );
+    if let Err(error) = crate::control_plane::validate_connections_detailed(&config.connections) {
+        config.connections.clear();
+        diagnostics.push(format!("invalid connection config: {error}"));
+        invalid_sections.push("connections".to_string());
+    }
 
+    crate::platform::configure_workspace_resources(config.resources);
     Ok(LoadedConfig {
         config,
         diagnostics,
@@ -607,6 +656,77 @@ resume_agents_on_restore = true
     }
 
     #[test]
+    fn connection_diagnostics_name_connection_and_field() {
+        let loaded = load_live_config_from_str(
+            "[connections.prod]\ntype = \"remote\"\ntransport = \"openssh\"\ntarget = \"\"\n",
+        )
+        .unwrap();
+        assert!(loaded.diagnostics.iter().any(|message| {
+            message.contains("connection \"prod\"") && message.contains("field target")
+        }));
+
+        let unknown = load_live_config_from_str(
+            "[connections.prod]\ntype = \"local\"\ncommand = \"unsafe\"\n",
+        )
+        .unwrap();
+        assert!(unknown
+            .diagnostics
+            .iter()
+            .any(|message| { message.contains("unknown field") && message.contains("command") }));
+
+        let duplicate =
+            load_live_config_from_str("[connections.prod]\ntype = \"local\"\ntype = \"remote\"\n")
+                .unwrap_err();
+        assert!(duplicate[0].contains("duplicate key"));
+        assert!(duplicate[0].contains("type"));
+    }
+
+    #[test]
+    fn startup_and_live_connection_config_are_consistent() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "axis-connection-config-resolution-{}.toml",
+            std::process::id()
+        ));
+        for (content, expected_len, invalid) in [
+            (
+                r#"
+[connections.local]
+type = "local"
+default_session = "main"
+[connections.remote]
+type = "remote"
+transport = "openssh"
+target = "dev@example"
+"#,
+                2,
+                false,
+            ),
+            (
+                "[connections.bad]\ntype = \"remote\"\ntransport = \"netbird\"\ntarget = \"\"\n",
+                0,
+                true,
+            ),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            std::env::set_var(CONFIG_PATH_ENV_VAR, &path);
+            let startup = Config::load();
+            let live = load_live_config().unwrap();
+            assert_eq!(startup.config.connections, live.config.connections);
+            assert_eq!(startup.config.connections.len(), expected_len);
+            assert_eq!(
+                startup
+                    .invalid_sections
+                    .contains(&"connections".to_string()),
+                invalid
+            );
+            assert_eq!(startup.invalid_sections, live.invalid_sections);
+        }
+        std::env::remove_var(CONFIG_PATH_ENV_VAR);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn startup_and_live_config_resolve_workbench_identically() {
         let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let path = std::env::temp_dir().join(format!(
@@ -676,6 +796,23 @@ sort = "spaces"
 
         std::env::remove_var(CONFIG_PATH_ENV_VAR);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn load_live_config_recognizes_resources_section() {
+        let loaded = load_live_config_from_str(
+            r#"
+[resources]
+enabled = true
+memory_max = 1024
+"#,
+        )
+        .unwrap();
+
+        assert!(loaded.diagnostics.is_empty());
+        assert!(loaded.invalid_sections.is_empty());
+        assert!(loaded.config.resources.enabled);
+        assert_eq!(loaded.config.resources.memory_max, Some(1024));
     }
 
     #[test]

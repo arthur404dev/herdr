@@ -103,6 +103,16 @@ class VendorPortablePtyTests(unittest.TestCase):
                 f"stderr:\n{result.stderr}",
             )
 
+    def test_cgroup_pre_exec_uses_preopened_async_signal_safe_fd(self) -> None:
+        project_root = Path(__file__).resolve().parent.parent
+        source = (project_root / "vendor" / "portable-pty" / "src" / "unix.rs").read_text()
+
+        pre_exec = source.split(".pre_exec(move || {", 1)[1].split("// Clean up", 1)[0]
+        self.assertIn("libc::write(fd", pre_exec)
+        self.assertIn("libc::close(fd)", pre_exec)
+        self.assertNotIn("std::fs::write", pre_exec)
+        self.assertIn("OpenOptions::new().write(true).open(path)", source)
+
     def test_windows_conpty_loader_does_not_probe_path_conpty_dll(self) -> None:
         project_root = Path(__file__).resolve().parent.parent
         source = project_root / "vendor" / "portable-pty" / "src" / "win" / "psuedocon.rs"

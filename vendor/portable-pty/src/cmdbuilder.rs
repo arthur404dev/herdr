@@ -208,6 +208,8 @@ pub struct CommandBuilder {
     cwd: Option<OsString>,
     #[cfg(unix)]
     pub(crate) umask: Option<libc::mode_t>,
+    #[cfg(unix)]
+    pub(crate) cgroup_procs: Option<OsString>,
     controlling_tty: bool,
 }
 
@@ -223,6 +225,8 @@ impl CommandBuilder {
             cwd: None,
             #[cfg(unix)]
             umask: None,
+            #[cfg(unix)]
+            cgroup_procs: None,
             controlling_tty: true,
         }
     }
@@ -237,8 +241,16 @@ impl CommandBuilder {
             cwd: None,
             #[cfg(unix)]
             umask: None,
+            #[cfg(unix)]
+            cgroup_procs: None,
             controlling_tty: true,
         }
+    }
+
+    /// Place the child in this cgroup before exec.
+    #[cfg(unix)]
+    pub fn set_cgroup_procs_path(&mut self, path: impl AsRef<OsStr>) {
+        self.cgroup_procs = Some(path.as_ref().to_owned());
     }
 
     /// Set whether we should set the pty as the controlling terminal.
@@ -266,6 +278,8 @@ impl CommandBuilder {
             cwd: None,
             #[cfg(unix)]
             umask: None,
+            #[cfg(unix)]
+            cgroup_procs: None,
             controlling_tty: true,
         }
     }

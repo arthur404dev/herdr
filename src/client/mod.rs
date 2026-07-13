@@ -787,11 +787,105 @@ fn do_handshake(
     }
 }
 
+fn await_reconnect_accepted(
+    stream: &mut LocalStream,
+    max_frame_size: usize,
+) -> Result<Vec<ServerMessage>, String> {
+    let mut pending = Vec::new();
+    let deadline = std::time::Instant::now() + handshake_read_timeout();
+    stream
+        .set_recv_timeout(Some(Duration::from_millis(100)))
+        .map_err(|error| error.to_string())?;
+    let result = loop {
+        if std::time::Instant::now() >= deadline {
+            break Err("destination reconnect acknowledgement timed out".into());
+        }
+        match protocol::read_message(stream, max_frame_size) {
+            Ok(ServerMessage::ReconnectAccepted { error: None }) => break Ok(pending),
+            Ok(ServerMessage::ReconnectAccepted { error: Some(error) }) => break Err(error),
+            Ok(ServerMessage::ServerShutdown { reason }) => {
+                break Err(reason.unwrap_or_else(|| "destination server shut down".into()))
+            }
+            // The server can publish initial state before it processes
+            // ReconnectArrived. Replay it through the normal event loop once
+            // the destination transport is active.
+            Ok(message) => {
+                if pending.len() >= 256 {
+                    break Err("destination reconnect prelude exceeded 256 messages".into());
+                }
+                pending.push(message);
+            }
+            Err(protocol::FramingError::Io(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    break Err("destination reconnect acknowledgement timed out".into());
+                }
+            }
+            Err(error) => break Err(error.to_string()),
+        }
+    };
+    let _ = stream.set_recv_timeout(None);
+    result
+}
+
 // ---------------------------------------------------------------------------
 // Client event loop
 // ---------------------------------------------------------------------------
 
 /// Internal events for the client event loop.
+struct ServerReader {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ServerReader {
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Reads time out every 100 ms and queue backpressure checks the stop
+        // flag, so joining is bounded without shutting down the shared socket
+        // before the server can consume the preceding Detach message.
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ServerReader {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn spawn_server_reader(
+    stream: &LocalStream,
+    event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
+    max_frame_size: usize,
+    generation: u64,
+) -> io::Result<ServerReader> {
+    let read_stream = stream.try_clone()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
+    let thread = std::thread::spawn(move || {
+        info!(generation, "client server reader started");
+        server_reader_thread(
+            read_stream,
+            event_tx,
+            &thread_stop,
+            max_frame_size,
+            generation,
+        );
+        info!(generation, "client server reader exited");
+    });
+    Ok(ServerReader {
+        stop,
+        thread: Some(thread),
+    })
+}
+
 enum ClientLoopEvent {
     /// Raw input bytes from stdin.
     #[cfg(unix)]
@@ -802,9 +896,9 @@ enum ClientLoopEvent {
     /// Terminal resize detected.
     Resize(u16, u16, u32, u32),
     /// Server message received.
-    ServerMessage(ServerMessage),
+    ServerMessage(u64, ServerMessage),
     /// Server reader thread exited (connection lost).
-    ServerDisconnected,
+    ServerDisconnected(u64),
     /// Timer tick.
     Timer,
 }
@@ -1329,22 +1423,13 @@ async fn run_client_loop(
 
     // Spawn the server reader thread (blocking reads from the socket).
     // Clone the stream's file descriptor so we can read from a blocking stream.
-    let server_read_quit = should_quit.clone();
-    let server_read_tx = event_tx.clone();
-    let read_stream = stream.try_clone().map_err(ClientError::ConnectionFailed)?;
-    std::thread::spawn(move || {
-        let max_frame_size = if kitty_graphics_enabled {
-            MAX_GRAPHICS_FRAME_SIZE
-        } else {
-            MAX_FRAME_SIZE
-        };
-        server_reader_thread(
-            read_stream,
-            server_read_tx,
-            &server_read_quit,
-            max_frame_size,
-        );
-    });
+    let max_frame_size = if kitty_graphics_enabled {
+        MAX_GRAPHICS_FRAME_SIZE
+    } else {
+        MAX_FRAME_SIZE
+    };
+    let mut server_reader = spawn_server_reader(&stream, event_tx.clone(), max_frame_size, 0)
+        .map_err(ClientError::ConnectionFailed)?;
 
     // Use the original stream for writing (blocking is fine since we write
     // from the async loop).
@@ -1352,6 +1437,12 @@ async fn run_client_loop(
     write_stream
         .set_nonblocking(false)
         .map_err(ClientError::ConnectionFailed)?;
+    let connection_service =
+        crate::connection::ConnectionService::from_config(&crate::config::Config::load().config)
+            .ok();
+    let mut _attachment: Option<crate::connection::ClientAttachment> = None;
+    let mut transport_generation = 0_u64;
+    let mut pending_events = std::collections::VecDeque::new();
 
     // This (foreground) client owns the prefix ASCII input-source switch; a no-op on non-macOS.
     use crate::platform::PrefixInputSource;
@@ -1359,9 +1450,13 @@ async fn run_client_loop(
 
     // Main event loop.
     while !should_quit.load(Ordering::Acquire) {
-        let event = tokio::select! {
-            ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
-            _ = tokio::time::sleep(Duration::from_millis(100)) => ClientLoopEvent::Timer,
+        let event = if let Some(event) = pending_events.pop_front() {
+            event
+        } else {
+            tokio::select! {
+                ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => ClientLoopEvent::Timer,
+            }
         };
 
         match event {
@@ -1498,102 +1593,205 @@ async fn run_client_loop(
                     return Err(ClientError::ConnectionLost(e));
                 }
             }
-            ClientLoopEvent::ServerMessage(msg) => match msg {
-                ServerMessage::Frame(frame_data) => {
-                    let frame_data = if state.draw_host_cursor {
-                        render_ansi::frame_with_drawn_cursor(frame_data)
-                    } else {
-                        frame_data
-                    };
-                    let encoded = if state.draw_host_cursor {
-                        state
-                            .blit_encoder
-                            .encode_with_suppressed_visible_cursor(&frame_data, false)
-                    } else {
-                        state.blit_encoder.encode(&frame_data, false)
-                    };
-                    let mut stdout = io::stdout();
-                    let graphics = if state.kitty_graphics_enabled {
-                        frame_data.graphics.as_slice()
-                    } else {
-                        &[]
-                    };
-                    let _ =
-                        write_encoded_frame_with_graphics(&mut stdout, &encoded.bytes, graphics);
-                    let _ = stdout.flush();
-                    state.blit_encoder.commit(frame_data, encoded);
-                }
-                ServerMessage::Terminal(frame) => {
-                    if state.kitty_graphics_enabled && contains_kitty_graphics_bytes(&frame.bytes) {
-                        record_received_kitty_graphics(&frame.bytes);
-                    }
-                    let mut stdout = io::stdout();
-                    let _ = stdout.write_all(&frame.bytes);
-                    let _ = stdout.flush();
-                }
-                ServerMessage::Graphics { bytes } => {
-                    if state.kitty_graphics_enabled {
-                        record_received_kitty_graphics(&bytes);
+            ClientLoopEvent::ServerMessage(generation, msg)
+                if generation == transport_generation =>
+            {
+                match msg {
+                    ServerMessage::Frame(frame_data) => {
+                        let frame_data = if state.draw_host_cursor {
+                            render_ansi::frame_with_drawn_cursor(frame_data)
+                        } else {
+                            frame_data
+                        };
+                        let encoded = if state.draw_host_cursor {
+                            state
+                                .blit_encoder
+                                .encode_with_suppressed_visible_cursor(&frame_data, false)
+                        } else {
+                            state.blit_encoder.encode(&frame_data, false)
+                        };
                         let mut stdout = io::stdout();
-                        let _ = stdout.write_all(&bytes);
+                        let graphics = if state.kitty_graphics_enabled {
+                            frame_data.graphics.as_slice()
+                        } else {
+                            &[]
+                        };
+                        let _ = write_encoded_frame_with_graphics(
+                            &mut stdout,
+                            &encoded.bytes,
+                            graphics,
+                        );
+                        let _ = stdout.flush();
+                        state.blit_encoder.commit(frame_data, encoded);
+                    }
+                    ServerMessage::Terminal(frame) => {
+                        if state.kitty_graphics_enabled
+                            && contains_kitty_graphics_bytes(&frame.bytes)
+                        {
+                            record_received_kitty_graphics(&frame.bytes);
+                        }
+                        let mut stdout = io::stdout();
+                        let _ = stdout.write_all(&frame.bytes);
                         let _ = stdout.flush();
                     }
-                }
-                ServerMessage::ServerShutdown { reason } => {
-                    return Err(ClientError::ServerShutdown { reason });
-                }
-                ServerMessage::Notify {
-                    kind,
-                    message,
-                    body,
-                } => {
-                    handle_notify(kind, &message, body.as_deref(), &state.sound_config);
-                }
-                ServerMessage::Clipboard { data } => {
-                    forward_clipboard(&data);
-                    let _ = io::stdout().flush();
-                }
-                ServerMessage::WindowTitle { title } => {
-                    write_window_title(title.as_deref());
-                    let _ = io::stdout().flush();
-                }
-                ServerMessage::ReloadSoundConfig => {
-                    reload_local_client_config(
-                        &mut state.sound_config,
-                        &mut state.redraw_on_focus_gained,
-                        &mut state.draw_host_cursor,
-                        #[cfg(unix)]
-                        &mut state.remote_image_paste_key,
-                    );
-                }
-                ServerMessage::MouseCapture { enabled } => {
-                    let desired = enabled;
-                    if desired != state.mouse_capture_active {
-                        set_mouse_capture(desired).map_err(ClientError::ConnectionFailed)?;
-                        #[cfg(windows)]
-                        if windows_vti_input_backend_enabled() {
-                            let _ = enable_windows_virtual_terminal_input();
+                    ServerMessage::Graphics { bytes } => {
+                        if state.kitty_graphics_enabled {
+                            record_received_kitty_graphics(&bytes);
+                            let mut stdout = io::stdout();
+                            let _ = stdout.write_all(&bytes);
+                            let _ = stdout.flush();
                         }
-                        state.mouse_capture_active = desired;
-                        host_mouse_capture_active.store(desired, Ordering::Release);
+                    }
+                    ServerMessage::ServerShutdown { reason } => {
+                        return Err(ClientError::ServerShutdown { reason });
+                    }
+                    ServerMessage::Notify {
+                        kind,
+                        message,
+                        body,
+                    } => {
+                        handle_notify(kind, &message, body.as_deref(), &state.sound_config);
+                    }
+                    ServerMessage::Clipboard { data } => {
+                        forward_clipboard(&data);
+                        let _ = io::stdout().flush();
+                    }
+                    ServerMessage::WindowTitle { title } => {
+                        write_window_title(title.as_deref());
+                        let _ = io::stdout().flush();
+                    }
+                    ServerMessage::ReloadSoundConfig => {
+                        reload_local_client_config(
+                            &mut state.sound_config,
+                            &mut state.redraw_on_focus_gained,
+                            &mut state.draw_host_cursor,
+                            #[cfg(unix)]
+                            &mut state.remote_image_paste_key,
+                        );
+                    }
+                    ServerMessage::MouseCapture { enabled } => {
+                        let desired = enabled;
+                        if desired != state.mouse_capture_active {
+                            set_mouse_capture(desired).map_err(ClientError::ConnectionFailed)?;
+                            #[cfg(windows)]
+                            if windows_vti_input_backend_enabled() {
+                                let _ = enable_windows_virtual_terminal_input();
+                            }
+                            state.mouse_capture_active = desired;
+                            host_mouse_capture_active.store(desired, Ordering::Release);
+                        }
+                    }
+                    ServerMessage::PrefixInputSource { active } => {
+                        if active {
+                            prefix_input_source.switch_to_ascii();
+                        } else {
+                            prefix_input_source.restore();
+                        }
+                    }
+                    ServerMessage::Reconnect {
+                        connection,
+                        session,
+                    } => {
+                        let reconnect = (|| -> Result<_, String> {
+                            let service = connection_service
+                                .as_ref()
+                                .ok_or_else(|| "local connection config is invalid".to_string())?;
+                            let next_attachment = service
+                                .begin_attachment(&connection, Some(&session))
+                                .map_err(|error| error.message)?;
+                            let socket = next_attachment
+                                .socket()
+                                .ok_or_else(|| "new attachment has no client socket".to_string())?;
+                            let mut next_stream = crate::ipc::connect_local_stream(socket)
+                                .map_err(|error| error.to_string())?;
+                            do_handshake(
+                                &mut next_stream,
+                                state.reported_size.0,
+                                state.reported_size.1,
+                                0,
+                                0,
+                                negotiated_encoding,
+                                false,
+                            )
+                            .map_err(|error| error.to_string())?;
+                            write_to_server(
+                                &mut next_stream,
+                                &ClientMessage::ReconnectArrived {
+                                    connection: connection.clone(),
+                                    session: session.clone(),
+                                },
+                            )
+                            .map_err(|error| error.to_string())?;
+                            let pending =
+                                await_reconnect_accepted(&mut next_stream, max_frame_size)?;
+                            let generation = transport_generation + 1;
+                            let reader = spawn_server_reader(
+                                &next_stream,
+                                event_tx.clone(),
+                                max_frame_size,
+                                generation,
+                            )
+                            .map_err(|error| error.to_string())?;
+                            Ok((next_attachment, next_stream, reader, generation, pending))
+                        })();
+                        match reconnect {
+                            Ok((
+                                next_attachment,
+                                next_stream,
+                                mut next_reader,
+                                next_generation,
+                                pending,
+                            )) => {
+                                let result = ClientMessage::ReconnectResult {
+                                    connection,
+                                    session,
+                                    error: None,
+                                };
+                                if let Err(error) = write_to_server(&mut write_stream, &result) {
+                                    next_reader.stop_and_join();
+                                    return Err(ClientError::ConnectionLost(error));
+                                }
+                                if let Err(error) =
+                                    write_to_server(&mut write_stream, &ClientMessage::Detach)
+                                {
+                                    next_reader.stop_and_join();
+                                    return Err(ClientError::ConnectionLost(error));
+                                }
+
+                                server_reader.stop_and_join();
+                                transport_generation = next_generation;
+                                server_reader = next_reader;
+                                write_stream = next_stream;
+                                _attachment = Some(next_attachment);
+                                state.blit_encoder = render_ansi::BlitEncoder::new();
+                                pending_events.extend(pending.into_iter().map(|message| {
+                                    ClientLoopEvent::ServerMessage(next_generation, message)
+                                }));
+                            }
+                            Err(error) => {
+                                let result = ClientMessage::ReconnectResult {
+                                    connection,
+                                    session,
+                                    error: Some(error.clone()),
+                                };
+                                write_to_server(&mut write_stream, &result)
+                                    .map_err(ClientError::ConnectionLost)?;
+                            }
+                        }
+                    }
+                    ServerMessage::Welcome { .. } | ServerMessage::ReconnectAccepted { .. } => {
+                        debug!("received unexpected handshake message in main loop");
                     }
                 }
-                ServerMessage::PrefixInputSource { active } => {
-                    if active {
-                        prefix_input_source.switch_to_ascii();
-                    } else {
-                        prefix_input_source.restore();
-                    }
+            }
+            ClientLoopEvent::ServerMessage(_, _) => {}
+            ClientLoopEvent::ServerDisconnected(generation) => {
+                if generation == transport_generation {
+                    return Err(ClientError::ConnectionLost(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "server closed connection",
+                    )));
                 }
-                ServerMessage::Welcome { .. } => {
-                    debug!("received unexpected Welcome in main loop");
-                }
-            },
-            ClientLoopEvent::ServerDisconnected => {
-                return Err(ClientError::ConnectionLost(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "server closed connection",
-                )));
             }
             ClientLoopEvent::Timer => {}
         }
@@ -1613,18 +1811,46 @@ async fn run_client_loop(
 
 /// Blocking thread that reads ServerMessages from the server and sends them
 /// to the main event loop.
+fn send_reader_event(
+    event_tx: &tokio::sync::mpsc::Sender<ClientLoopEvent>,
+    should_quit: &AtomicBool,
+    mut event: ClientLoopEvent,
+) -> bool {
+    loop {
+        match event_tx.try_send(event) {
+            Ok(()) => return true,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                if should_quit.load(Ordering::Acquire) {
+                    return false;
+                }
+                event = returned;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+    }
+}
+
 fn server_reader_thread(
     mut stream: LocalStream,
     event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
     should_quit: &Arc<AtomicBool>,
     max_frame_size: usize,
+    generation: u64,
 ) {
     // Ensure the read stream is in blocking mode to avoid WouldBlock errors
     // from read_exact inside read_message. The stream should already be
     // blocking after handshake, but we enforce it here as a safety measure.
-    if stream.set_nonblocking(false).is_err() {
-        // If we can't set blocking mode, the stream is likely broken.
-        let _ = event_tx.blocking_send(ClientLoopEvent::ServerDisconnected);
+    if stream.set_nonblocking(false).is_err()
+        || stream
+            .set_recv_timeout(Some(Duration::from_millis(100)))
+            .is_err()
+    {
+        let _ = send_reader_event(
+            &event_tx,
+            should_quit,
+            ClientLoopEvent::ServerDisconnected(generation),
+        );
         return;
     }
 
@@ -1635,27 +1861,37 @@ fn server_reader_thread(
 
         match protocol::read_message(&mut stream, max_frame_size) {
             Ok(msg) => {
-                if event_tx
-                    .blocking_send(ClientLoopEvent::ServerMessage(msg))
-                    .is_err()
-                {
-                    break; // Main loop gone.
+                if !send_reader_event(
+                    &event_tx,
+                    should_quit,
+                    ClientLoopEvent::ServerMessage(generation, msg),
+                ) {
+                    break;
                 }
             }
             Err(protocol::FramingError::UnexpectedEof) => {
-                // Server closed connection.
-                let _ = event_tx.blocking_send(ClientLoopEvent::ServerDisconnected);
+                let _ = send_reader_event(
+                    &event_tx,
+                    should_quit,
+                    ClientLoopEvent::ServerDisconnected(generation),
+                );
                 break;
             }
-            Err(protocol::FramingError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {
-                // Should not happen with blocking mode, but handle gracefully
-                // in case the stream was set nonblocking by another clone.
-                std::thread::sleep(Duration::from_millis(1));
+            Err(protocol::FramingError::Io(err))
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
                 continue;
             }
             Err(err) => {
                 warn!(err = %err, "server read error");
-                let _ = event_tx.blocking_send(ClientLoopEvent::ServerDisconnected);
+                let _ = send_reader_event(
+                    &event_tx,
+                    should_quit,
+                    ClientLoopEvent::ServerDisconnected(generation),
+                );
                 break;
             }
         }

@@ -338,6 +338,19 @@ pub(crate) enum ServerEvent {
         cell_width_px: u32,
         cell_height_px: u32,
     },
+    /// A reconnected client supplied the destination control-plane context.
+    ClientReconnectArrived {
+        client_id: u64,
+        connection: String,
+        session: String,
+    },
+    /// A client completed or failed a server-requested transport switch.
+    ClientReconnectResult {
+        client_id: u64,
+        connection: String,
+        session: String,
+        error: Option<String>,
+    },
     /// A client detached gracefully.
     ClientDetach { client_id: u64 },
     /// A client connection was lost.
@@ -720,6 +733,24 @@ fn client_read_loop(
                 }
             }
             ClientMessage::Detach => ServerEvent::ClientDetach { client_id },
+            ClientMessage::ReconnectArrived {
+                connection,
+                session,
+            } => ServerEvent::ClientReconnectArrived {
+                client_id,
+                connection,
+                session,
+            },
+            ClientMessage::ReconnectResult {
+                connection,
+                session,
+                error,
+            } => ServerEvent::ClientReconnectResult {
+                client_id,
+                connection,
+                session,
+                error,
+            },
             ClientMessage::AttachTerminal {
                 terminal_id,
                 takeover,

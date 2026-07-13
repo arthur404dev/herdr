@@ -27,6 +27,8 @@ pub(super) fn command() -> Command {
         .subcommand(update_command())
         .subcommand(status_command())
         .subcommand(config_command())
+        .subcommand(connection_command())
+        .subcommand(catalog_command())
         .subcommand(channel_command())
         .subcommand(server_command())
         .subcommand(api_command())
@@ -92,6 +94,41 @@ fn config_command() -> Command {
         .subcommand(Command::new("reset-keys").about("Reset custom keybindings"))
 }
 
+fn connection_command() -> Command {
+    Command::new("connection")
+        .about("Manage named local and remote connections")
+        .subcommand(
+            Command::new("list")
+                .about("List configured connections")
+                .arg(json_flag()),
+        )
+        .subcommand(
+            Command::new("show")
+                .about("Show a connection")
+                .arg(required("name", "NAME"))
+                .arg(json_flag()),
+        )
+        .subcommand(
+            Command::new("check")
+                .about("Check connection readiness")
+                .arg(required("name", "NAME"))
+                .arg(option("timeout", "MS"))
+                .arg(json_flag()),
+        )
+        .subcommand(
+            Command::new("attach")
+                .about("Attach to a connection")
+                .arg(required("name", "NAME"))
+                .arg(option("session", "NAME")),
+        )
+}
+
+fn catalog_command() -> Command {
+    Command::new("catalog")
+        .about("Print the control-plane catalog")
+        .arg(json_flag())
+}
+
 fn channel_command() -> Command {
     Command::new("channel")
         .about("Manage stable and preview update channels")
@@ -144,6 +181,15 @@ fn workspace_command() -> Command {
         .about("Manage workspaces over the socket API")
         .subcommand(Command::new("list").about("List workspaces"))
         .subcommand(
+            Command::new("candidates")
+                .about("Discover workspace candidates")
+                .arg(path_option("root", "PATH").action(ArgAction::Append))
+                .arg(option("max-depth", "N"))
+                .arg(option("limit", "N"))
+                .arg(flag("zoxide"))
+                .arg(json_flag()),
+        )
+        .subcommand(
             Command::new("create")
                 .about("Create a workspace")
                 .arg(path_option("cwd", "PATH"))
@@ -161,6 +207,84 @@ fn workspace_command() -> Command {
                 .arg(required("label", "LABEL").num_args(1..)),
         )
         .subcommand(id_command("close", "workspace_id", "Close a workspace"))
+        .subcommand(id_command(
+            "resources",
+            "workspace_id",
+            "Show aggregate workspace resources",
+        ))
+        .subcommand(id_command(
+            "stop",
+            "workspace_id",
+            "Explicitly stop the owned workspace process group",
+        ))
+        .subcommand(id_command(
+            "pin",
+            "workspace_id",
+            "Prevent automatic collection",
+        ))
+        .subcommand(id_command(
+            "unpin",
+            "workspace_id",
+            "Restore automatic collection eligibility",
+        ))
+        .subcommand(id_command(
+            "collect",
+            "workspace_id",
+            "Collect an eligible clean workspace process group",
+        ))
+        .subcommand(
+            Command::new("extend")
+                .about("Extend collection grace")
+                .arg(required("workspace_id", "WORKSPACE_ID"))
+                .arg(option("for", "SECONDS").required(true)),
+        )
+}
+
+fn session_command() -> Command {
+    let target = || required("name", "NAME").help("Session name or connection/session");
+    Command::new("session")
+        .about("Manage local and remote sessions")
+        .subcommand(
+            Command::new("list")
+                .about("List sessions")
+                .arg(option("connection", "NAME"))
+                .arg(json_flag()),
+        )
+        .subcommand(
+            Command::new("create")
+                .about("Create a session")
+                .arg(target())
+                .arg(option("connection", "NAME"))
+                .arg(json_flag()),
+        )
+        .subcommand(
+            Command::new("inspect")
+                .about("Inspect a session")
+                .arg(target())
+                .arg(option("connection", "NAME"))
+                .arg(json_flag()),
+        )
+        .subcommand(
+            Command::new("attach")
+                .about("Attach to a session")
+                .arg(target())
+                .arg(option("connection", "NAME")),
+        )
+        .subcommand(
+            Command::new("stop")
+                .about("Stop a session")
+                .arg(target())
+                .arg(option("connection", "NAME"))
+                .arg(json_flag()),
+        )
+        .subcommand(
+            Command::new("delete")
+                .about("Delete a session")
+                .arg(target())
+                .arg(option("connection", "NAME"))
+                .arg(flag("force"))
+                .arg(json_flag()),
+        )
 }
 
 fn worktree_command() -> Command {
@@ -592,29 +716,6 @@ fn terminal_command() -> Command {
         )
 }
 
-fn session_command() -> Command {
-    Command::new("session")
-        .about("Manage named persistent sessions")
-        .subcommand(Command::new("list").about("List sessions").arg(json_flag()))
-        .subcommand(
-            Command::new("attach")
-                .about("Attach to a session")
-                .arg(required("name", "NAME")),
-        )
-        .subcommand(
-            Command::new("stop")
-                .about("Stop a session")
-                .arg(required("name", "NAME"))
-                .arg(json_flag()),
-        )
-        .subcommand(
-            Command::new("delete")
-                .about("Delete a stopped session")
-                .arg(required("name", "NAME"))
-                .arg(json_flag()),
-        )
-}
-
 fn integration_command() -> Command {
     Command::new("integration")
         .about("Manage built-in agent integrations")
@@ -953,6 +1054,17 @@ mod tests {
             option_values(raise, "severity"),
             ["info", "warning", "critical"]
         );
+    }
+
+    #[test]
+    fn workspace_extend_requires_duration() {
+        let cmd = super::command();
+        let extend = command_path(&cmd, &["workspace", "extend"]);
+        let duration = extend
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("for"))
+            .unwrap();
+        assert!(duration.is_required_set());
     }
 
     #[test]

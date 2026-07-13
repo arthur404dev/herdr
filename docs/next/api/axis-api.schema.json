@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "protocol": 16,
+  "protocol": 17,
   "schema_version": 1,
   "schemas": {
     "error_response": {
@@ -268,6 +268,74 @@
               "required": [
                 "type",
                 "workspace_id"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "action": {
+                  "type": "string"
+                },
+                "resources": {
+                  "$ref": "#/schemas/event/$defs/WorkspaceResources"
+                },
+                "type": {
+                  "const": "workspace_resources_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "resources",
+                "action"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "pinned": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "workspace_pin_changed",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "workspace_id",
+                "pinned"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "from": {
+                  "$ref": "#/schemas/event/$defs/LifecyclePhase"
+                },
+                "lifecycle": {
+                  "$ref": "#/schemas/event/$defs/WorkspaceLifecycle"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "workspace_lifecycle_changed",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "workspace_id",
+                "from",
+                "lifecycle",
+                "reason"
               ],
               "type": "object"
             },
@@ -778,6 +846,9 @@
             "workspace_renamed",
             "workspace_moved",
             "workspace_focused",
+            "workspace_resources_changed",
+            "workspace_pin_changed",
+            "workspace_lifecycle_changed",
             "worktree_created",
             "worktree_opened",
             "worktree_removed",
@@ -798,6 +869,18 @@
             "attention_raised",
             "attention_updated",
             "attention_cleared"
+          ],
+          "type": "string"
+        },
+        "LifecyclePhase": {
+          "enum": [
+            "active",
+            "idle",
+            "warning",
+            "eligible",
+            "collecting",
+            "stopped",
+            "preserved_orphan"
           ],
           "type": "string"
         },
@@ -1148,6 +1231,140 @@
             "tab_count",
             "active_tab_id",
             "agent_status"
+          ],
+          "type": "object"
+        },
+        "WorkspaceLifecycle": {
+          "properties": {
+            "deadline_unix": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "explicit_pin": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "last_activity_unix": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "phase": {
+              "$ref": "#/schemas/event/$defs/LifecyclePhase"
+            },
+            "pinned": {
+              "type": "boolean"
+            },
+            "preservation_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "retry_count": {
+              "default": 0,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "phase",
+            "last_activity_unix",
+            "pinned"
+          ],
+          "type": "object"
+        },
+        "WorkspaceResources": {
+          "properties": {
+            "cgroup": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cpu_usec": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "enforcement": {
+              "type": "boolean"
+            },
+            "lifecycle": {
+              "$ref": "#/schemas/event/$defs/WorkspaceLifecycle"
+            },
+            "measurement": {
+              "type": "boolean"
+            },
+            "memory_bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "pane_count": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pinned": {
+              "type": "boolean"
+            },
+            "placement_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "process_count": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sample_truncated": {
+              "type": "boolean"
+            },
+            "stop": {
+              "type": "boolean"
+            },
+            "supported": {
+              "type": "boolean"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "workspace_id",
+            "supported",
+            "measurement",
+            "enforcement",
+            "stop",
+            "pane_count",
+            "sample_truncated",
+            "pinned",
+            "lifecycle"
           ],
           "type": "object"
         },
@@ -3350,6 +3567,42 @@
             {
               "properties": {
                 "type": {
+                  "const": "workspace.resources_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "workspace.pin_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "workspace.lifecycle_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "type": {
                   "const": "worktree.created",
                   "type": "string"
                 }
@@ -3739,6 +3992,38 @@
           ],
           "type": "string"
         },
+        "WorkspaceCandidatesParams": {
+          "properties": {
+            "limit": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "max_depth": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "roots": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "zoxide": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
         "WorkspaceCreateParams": {
           "properties": {
             "cwd": {
@@ -3764,6 +4049,23 @@
               ]
             }
           },
+          "type": "object"
+        },
+        "WorkspaceExtendParams": {
+          "properties": {
+            "seconds": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "workspace_id",
+            "seconds"
+          ],
           "type": "object"
         },
         "WorkspaceMoveParams": {
@@ -4198,6 +4500,22 @@
         {
           "properties": {
             "method": {
+              "const": "workspace.candidates",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/WorkspaceCandidatesParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "workspace.get",
               "type": "string"
             },
@@ -4263,6 +4581,102 @@
           "properties": {
             "method": {
               "const": "workspace.close",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/WorkspaceTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "workspace.resources",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/WorkspaceTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "workspace.stop",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/WorkspaceTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "workspace.pin",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/WorkspaceTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "workspace.unpin",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/WorkspaceTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "workspace.extend",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/WorkspaceExtendParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "workspace.collect",
               "type": "string"
             },
             "params": {
@@ -5925,6 +6339,74 @@
             },
             {
               "properties": {
+                "action": {
+                  "type": "string"
+                },
+                "resources": {
+                  "$ref": "#/schemas/success_response/$defs/WorkspaceResources"
+                },
+                "type": {
+                  "const": "workspace_resources_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "resources",
+                "action"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "pinned": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "workspace_pin_changed",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "workspace_id",
+                "pinned"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "from": {
+                  "$ref": "#/schemas/success_response/$defs/LifecyclePhase"
+                },
+                "lifecycle": {
+                  "$ref": "#/schemas/success_response/$defs/WorkspaceLifecycle"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "workspace_lifecycle_changed",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "workspace_id",
+                "from",
+                "lifecycle",
+                "reason"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "type": {
                   "const": "worktree_created",
                   "type": "string"
@@ -6445,6 +6927,9 @@
             "workspace_renamed",
             "workspace_moved",
             "workspace_focused",
+            "workspace_resources_changed",
+            "workspace_pin_changed",
+            "workspace_lifecycle_changed",
             "worktree_created",
             "worktree_opened",
             "worktree_removed",
@@ -6712,6 +7197,18 @@
               "type": "object"
             }
           ]
+        },
+        "LifecyclePhase": {
+          "enum": [
+            "active",
+            "idle",
+            "warning",
+            "eligible",
+            "collecting",
+            "stopped",
+            "preserved_orphan"
+          ],
+          "type": "string"
         },
         "NotificationShowReason": {
           "enum": [
@@ -8071,6 +8568,41 @@
             },
             {
               "properties": {
+                "candidates": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/WorkspaceCandidate"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "workspace_candidates",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "candidates"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "resources": {
+                  "$ref": "#/schemas/success_response/$defs/WorkspaceResources"
+                },
+                "type": {
+                  "const": "workspace_resources",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "resources"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "source": {
                   "$ref": "#/schemas/success_response/$defs/WorktreeSourceInfo"
                 },
@@ -9061,6 +9593,17 @@
             },
             "live_handoff": {
               "type": "boolean"
+            },
+            "methods": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "workspace_candidates_zoxide": {
+              "default": false,
+              "type": "boolean"
             }
           },
           "required": [
@@ -9184,6 +9727,39 @@
           ],
           "type": "object"
         },
+        "WorkspaceCandidate": {
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "rank": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "source": {
+              "$ref": "#/schemas/success_response/$defs/WorkspaceCandidateSource"
+            },
+            "suggested_name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "suggested_name",
+            "source"
+          ],
+          "type": "object"
+        },
+        "WorkspaceCandidateSource": {
+          "enum": [
+            "directory",
+            "zoxide"
+          ],
+          "type": "string"
+        },
         "WorkspaceInfo": {
           "properties": {
             "active_tab_id": {
@@ -9236,6 +9812,140 @@
             "tab_count",
             "active_tab_id",
             "agent_status"
+          ],
+          "type": "object"
+        },
+        "WorkspaceLifecycle": {
+          "properties": {
+            "deadline_unix": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "explicit_pin": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "last_activity_unix": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "phase": {
+              "$ref": "#/schemas/success_response/$defs/LifecyclePhase"
+            },
+            "pinned": {
+              "type": "boolean"
+            },
+            "preservation_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "retry_count": {
+              "default": 0,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "phase",
+            "last_activity_unix",
+            "pinned"
+          ],
+          "type": "object"
+        },
+        "WorkspaceResources": {
+          "properties": {
+            "cgroup": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cpu_usec": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "enforcement": {
+              "type": "boolean"
+            },
+            "lifecycle": {
+              "$ref": "#/schemas/success_response/$defs/WorkspaceLifecycle"
+            },
+            "measurement": {
+              "type": "boolean"
+            },
+            "memory_bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "pane_count": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pinned": {
+              "type": "boolean"
+            },
+            "placement_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "process_count": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sample_truncated": {
+              "type": "boolean"
+            },
+            "stop": {
+              "type": "boolean"
+            },
+            "supported": {
+              "type": "boolean"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "workspace_id",
+            "supported",
+            "measurement",
+            "enforcement",
+            "stop",
+            "pane_count",
+            "sample_truncated",
+            "pinned",
+            "lifecycle"
           ],
           "type": "object"
         },

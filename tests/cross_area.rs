@@ -196,6 +196,19 @@ fn workspace_create(socket_path: &Path, label: &str) -> Value {
     )
 }
 
+fn workspace_focus(socket_path: &Path, workspace_id: &str) {
+    let response = send_json_request(
+        socket_path,
+        "workspace_focus",
+        "workspace.focus",
+        json!({ "workspace_id": workspace_id }),
+    );
+    assert!(
+        response.get("error").is_none(),
+        "workspace.focus should succeed: {response}"
+    );
+}
+
 fn workspace_list(socket_path: &Path) -> Value {
     send_json_request(socket_path, "workspace_list", "workspace.list", json!({}))
 }
@@ -780,10 +793,14 @@ fn cross_area_agent_process_survives_detach_and_reattach() {
     assert!(wait_for_frame(&mut client_a, Duration::from_secs(2)));
 
     let created = workspace_create(&api_socket, "agent-persist");
+    let workspace_id = created["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .expect("workspace id");
     let pane_id = created["result"]["root_pane"]["pane_id"]
         .as_str()
         .expect("root pane id")
         .to_string();
+    workspace_focus(&api_socket, workspace_id);
 
     // Ensure detected agent surface is populated by running fake `pi`.
     pane_send_text(&api_socket, &pane_id, "pi");
@@ -947,10 +964,14 @@ fn cross_area_two_clients_shared_view_and_single_detach_stability() {
     drain_server_messages(&mut client_b, Duration::from_millis(250));
 
     let created = workspace_create(&api_socket, "shared-view");
+    let workspace_id = created["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .expect("workspace id");
     let pane_id = created["result"]["root_pane"]["pane_id"]
         .as_str()
         .expect("root pane id")
         .to_string();
+    workspace_focus(&api_socket, workspace_id);
 
     // Input from client A should update shared state visible to client B.
     send_client_input(&mut client_a, b"echo SHARED_VIEW\n");

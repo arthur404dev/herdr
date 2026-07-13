@@ -6,6 +6,7 @@ use filedescriptor::FileDescriptor;
 use libc::{self, winsize};
 use std::cell::RefCell;
 use std::ffi::OsStr;
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
@@ -227,6 +228,12 @@ impl PtyFd {
 
     fn spawn_command(&self, builder: CommandBuilder) -> anyhow::Result<std::process::Child> {
         let configured_umask = builder.umask;
+        let cgroup_file = builder
+            .cgroup_procs
+            .as_ref()
+            .map(|path| OpenOptions::new().write(true).open(path))
+            .transpose()?;
+        let cgroup_fd = cgroup_file.as_ref().map(AsRawFd::as_raw_fd);
 
         let mut cmd = builder.as_command()?;
         let controlling_tty = builder.get_controlling_tty();
@@ -236,6 +243,15 @@ impl PtyFd {
                 .stdout(self.as_stdio()?)
                 .stderr(self.as_stdio()?)
                 .pre_exec(move || {
+                    if let Some(fd) = cgroup_fd {
+                        let written = libc::write(fd, b"0".as_ptr().cast(), 1);
+                        let error = (written != 1).then(io::Error::last_os_error);
+                        libc::close(fd);
+                        if let Some(error) = error {
+                            return Err(error);
+                        }
+                    }
+
                     // Clean up a few things before we exec the program
                     // Clear out any potentially problematic signal
                     // dispositions that we might have inherited
@@ -283,7 +299,9 @@ impl PtyFd {
                 })
         };
 
-        let mut child = cmd.spawn()?;
+        let child = cmd.spawn();
+        drop(cgroup_file);
+        let mut child = child?;
 
         // Ensure that we close out the slave fds that Child retains;
         // they are not what we need (we need the master side to reference

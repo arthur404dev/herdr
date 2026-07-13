@@ -56,6 +56,16 @@ pub struct WorkspaceSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_space: Option<crate::workspace::WorktreeSpaceMembership>,
     #[serde(default)]
+    pub resource_pinned: bool,
+    #[serde(default)]
+    pub resource_owned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<crate::workspace_lifecycle::WorkspaceLifecycle>,
+    #[serde(default)]
     pub public_pane_numbers: HashMap<u32, usize>,
     #[serde(default)]
     pub next_public_pane_number: usize,
@@ -156,6 +166,11 @@ impl From<LegacyWorkspaceSnapshot> for WorkspaceSnapshot {
             custom_name: snap.custom_name,
             identity_cwd,
             worktree_space: None,
+            resource_pinned: false,
+            resource_owned: false,
+            resource_unit: None,
+            resource_root: None,
+            lifecycle: None,
             public_pane_numbers: HashMap::new(),
             next_public_pane_number: 0,
             public_tab_numbers: Vec::new(),
@@ -282,6 +297,7 @@ fn capture_workspace(
     >,
     terminal_runtimes: &TerminalRuntimeRegistry,
 ) -> WorkspaceSnapshot {
+    let (resource_pinned, resource_ownership) = crate::platform::workspace_resource_state(&ws.id);
     WorkspaceSnapshot {
         id: Some(ws.id.clone()),
         custom_name: ws.custom_name.clone(),
@@ -289,6 +305,16 @@ fn capture_workspace(
             .resolved_identity_cwd_from(terminals, terminal_runtimes)
             .unwrap_or_else(|| ws.identity_cwd.clone()),
         worktree_space: ws.worktree_space.clone(),
+        resource_pinned,
+        resource_owned: resource_ownership.owned,
+        resource_unit: resource_ownership.unit,
+        resource_root: resource_ownership.root,
+        lifecycle: Some(crate::workspace_lifecycle::state(
+            &ws.id,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |value| value.as_secs()),
+        )),
         public_pane_numbers: ws
             .public_pane_numbers
             .iter()
@@ -627,6 +653,11 @@ mod tests {
                 custom_name: Some("pi-mono".to_string()),
                 identity_cwd: PathBuf::from("/home/can/Projects/axis"),
                 worktree_space: None,
+                resource_pinned: false,
+                resource_owned: false,
+                resource_unit: None,
+                resource_root: None,
+                lifecycle: None,
                 public_pane_numbers: HashMap::from([(0, 1), (1, 2)]),
                 next_public_pane_number: 3,
                 public_tab_numbers: vec![1],
@@ -1191,6 +1222,11 @@ mod tests {
                 custom_name: Some("fallback test".to_string()),
                 identity_cwd: PathBuf::from("/tmp"),
                 worktree_space: None,
+                resource_pinned: false,
+                resource_owned: false,
+                resource_unit: None,
+                resource_root: None,
+                lifecycle: None,
                 public_pane_numbers: HashMap::new(),
                 next_public_pane_number: 0,
                 public_tab_numbers: Vec::new(),

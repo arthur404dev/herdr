@@ -6,6 +6,7 @@ use ratatui::{
 };
 
 pub(crate) mod components;
+mod control_plane;
 mod dialogs;
 mod keybind_help;
 mod menus;
@@ -260,6 +261,7 @@ fn compute_view_internal(
     resize_panes: bool,
     cell_size: crate::kitty_graphics::HostCellSize,
 ) {
+    app.control_plane.compute_geometry(area);
     if is_mobile_width(area, app.mobile_width_threshold) {
         compute_mobile_view(app, terminal_runtimes, area, resize_panes, cell_size);
         return;
@@ -529,6 +531,7 @@ pub fn render_with_runtime_registry(
         Mode::GlobalMenu => render_global_launcher_menu(app, frame),
         Mode::KeybindHelp => render_keybind_help_overlay(app, frame),
         Mode::Navigator => render_navigator_overlay(app, terminal_runtimes, frame),
+        Mode::ControlPlane => control_plane::render_control_plane_overlay(app, frame),
         Mode::Terminal => {}
     }
 }

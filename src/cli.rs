@@ -13,13 +13,16 @@ use crate::api::schema::{
 mod agent;
 mod api;
 mod attention;
+mod catalog;
 mod completion;
+mod connection;
 mod integration;
 mod notification;
 mod pane;
 mod plugin;
 mod runtime;
 mod server;
+mod session;
 mod spec;
 mod status;
 mod tab;
@@ -65,6 +68,8 @@ pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
         "status" => status::run_status_command(&args[2..])?,
         "completion" | "completions" => completion::run_completion_command(&args[2..])?,
         "config" => run_config_command(&args[2..])?,
+        "connection" => connection::run_connection_command(&args[2..])?,
+        "catalog" => catalog::run_catalog_command(&args[2..])?,
         "channel" => run_channel_command(&args[2..])?,
         "workspace" => workspace::run_workspace_command(&args[2..])?,
         "worktree" => worktree::run_worktree_command(&args[2..])?,
@@ -77,7 +82,7 @@ pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
         "plugin" => plugin::run_plugin_command(&args[2..])?,
         "wait" => run_wait_command(&args[2..])?,
         "integration" => integration::run_integration_command(&args[2..])?,
-        "session" => run_session_command(&args[2..])?,
+        "session" => session::run_session_command(&args[2..])?,
         _ => return Ok(CommandOutcome::NotCli),
     };
 
@@ -364,116 +369,6 @@ fn run_wait_command(args: &[String]) -> std::io::Result<i32> {
         _ => {
             print_wait_help();
             Ok(2)
-        }
-    }
-}
-
-fn run_session_command(args: &[String]) -> std::io::Result<i32> {
-    let Some(subcommand) = args.first().map(|arg| arg.as_str()) else {
-        print_session_help();
-        return Ok(2);
-    };
-
-    match subcommand {
-        "list" => session_list(&args[1..]),
-        "attach" => session_attach_help(&args[1..]),
-        "stop" => session_stop(&args[1..]),
-        "delete" => session_delete(&args[1..]),
-        "help" | "--help" | "-h" => {
-            print_session_help();
-            Ok(0)
-        }
-        _ => {
-            print_session_help();
-            Ok(2)
-        }
-    }
-}
-
-fn session_attach_help(args: &[String]) -> std::io::Result<i32> {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
-        eprintln!("usage: axis session attach <name>");
-        return Ok(0);
-    }
-    eprintln!("usage: axis session attach <name>");
-    Ok(2)
-}
-
-fn session_list(args: &[String]) -> std::io::Result<i32> {
-    let json = match parse_session_json_only(args, "usage: axis session list [--json]") {
-        Ok(json) => json,
-        Err(code) => return Ok(code),
-    };
-
-    let sessions = crate::session::list_sessions()?;
-    if json {
-        _print_json(&serde_json::json!({
-            "sessions": sessions,
-        }));
-    } else {
-        print_session_table(&sessions);
-    }
-    Ok(0)
-}
-
-fn session_stop(args: &[String]) -> std::io::Result<i32> {
-    let (name, json) =
-        match parse_session_name_and_json(args, "usage: axis session stop <name> [--json]") {
-            Ok(parsed) => parsed,
-            Err(code) => return Ok(code),
-        };
-
-    let target = match crate::session::parse_target_name(&name) {
-        Ok(target) => target,
-        Err(message) => {
-            print_session_error("invalid_session_name", &message);
-            return Ok(1);
-        }
-    };
-    match crate::session::stop_session(target.as_deref()) {
-        Ok(session) => {
-            if json {
-                _print_json(&serde_json::json!({
-                    "stopped": true,
-                    "session": session,
-                }));
-            } else {
-                println!("stopped session {}", session.name);
-            }
-            Ok(0)
-        }
-        Err(message) => {
-            print_session_error("session_stop_failed", &message);
-            Ok(1)
-        }
-    }
-}
-
-fn session_delete(args: &[String]) -> std::io::Result<i32> {
-    let (name, json) =
-        match parse_session_name_and_json(args, "usage: axis session delete <name> [--json]") {
-            Ok(parsed) => parsed,
-            Err(code) => return Ok(code),
-        };
-
-    match crate::session::delete_session(&name) {
-        Ok(session) => {
-            if json {
-                _print_json(&serde_json::json!({
-                    "deleted": true,
-                    "session": session,
-                }));
-            } else {
-                println!("deleted session {}", session.name);
-            }
-            Ok(0)
-        }
-        Err(message) => {
-            print_session_error("session_delete_failed", &message);
-            Ok(1)
         }
     }
 }
@@ -1057,68 +952,6 @@ pub(super) fn parse_u64_flag(flag: &str, value: &str) -> std::io::Result<u64> {
         .map_err(|_| std::io::Error::other(format!("invalid value for {flag}: {value}")))
 }
 
-fn parse_session_json_only(args: &[String], usage: &str) -> Result<bool, i32> {
-    match args {
-        [] => Ok(false),
-        [flag] if flag == "--json" => Ok(true),
-        _ => {
-            eprintln!("{usage}");
-            Err(2)
-        }
-    }
-}
-
-fn parse_session_name_and_json(args: &[String], usage: &str) -> Result<(String, bool), i32> {
-    let mut name = None;
-    let mut json = false;
-    for arg in args {
-        if arg == "--json" {
-            json = true;
-        } else if name.is_none() {
-            name = Some(arg.clone());
-        } else {
-            eprintln!("{usage}");
-            return Err(2);
-        }
-    }
-
-    let Some(name) = name else {
-        eprintln!("{usage}");
-        return Err(2);
-    };
-    Ok((name, json))
-}
-
-fn print_session_table(sessions: &[crate::session::SessionInfo]) {
-    println!("{:<20} {:<8} {:<48} socket", "name", "status", "directory");
-    for session in sessions {
-        println!(
-            "{:<20} {:<8} {:<48} {}",
-            session.name,
-            if session.running {
-                "running"
-            } else {
-                "stopped"
-            },
-            session.session_dir,
-            session.socket_path
-        );
-    }
-}
-
-fn print_session_error(code: &str, message: &str) {
-    eprintln!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "error": {
-                "code": code,
-                "message": message,
-            }
-        }))
-        .unwrap()
-    );
-}
-
 fn print_config_help() {
     eprintln!("axis config commands:");
     eprintln!("  axis config reset-keys  back up config.toml and remove custom keybindings");
@@ -1140,15 +973,6 @@ fn print_wait_help() {
     eprintln!(
         "  axis wait agent-status <pane_id> --status <idle|working|blocked|done|unknown> [--timeout MS]"
     );
-}
-
-fn print_session_help() {
-    eprintln!("axis session commands:");
-    eprintln!("  axis session list [--json]");
-    eprintln!("  axis session attach <name>");
-    eprintln!("  axis session stop <name> [--json]");
-    eprintln!("  axis session delete <name> [--json]");
-    eprintln!("  use 'default' as <name> to target the default session for stop");
 }
 
 fn _print_json<T: Serialize>(value: &T) {

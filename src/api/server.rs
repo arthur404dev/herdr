@@ -63,6 +63,23 @@ pub fn start_server(
         Some(ServerCapabilities {
             live_handoff: crate::platform::capabilities().live_handoff,
             detached_server_daemon: crate::platform::current_process_is_detached_server_daemon(),
+            workspace_candidates_zoxide: crate::workspace_discovery::ZOXIDE_SUPPORTED,
+            methods: vec![
+                "workspace.create".into(),
+                "workspace.candidates".into(),
+                "workspace.get".into(),
+                "workspace.focus".into(),
+                "workspace.close".into(),
+                "workspace.resources".into(),
+                "workspace.stop".into(),
+                "workspace.pin".into(),
+                "workspace.unpin".into(),
+                "workspace.extend".into(),
+                "workspace.collect".into(),
+                "agent.get".into(),
+                "agent.focus".into(),
+                "pane.close".into(),
+            ],
         }),
     )
 }
@@ -320,11 +337,18 @@ fn api_method_name(method: &Method) -> &'static str {
         Method::SessionSnapshot(_) => "session.snapshot",
         Method::WorkspaceCreate(_) => "workspace.create",
         Method::WorkspaceList(_) => "workspace.list",
+        Method::WorkspaceCandidates(_) => "workspace.candidates",
         Method::WorkspaceGet(_) => "workspace.get",
         Method::WorkspaceFocus(_) => "workspace.focus",
         Method::WorkspaceRename(_) => "workspace.rename",
         Method::WorkspaceMove(_) => "workspace.move",
         Method::WorkspaceClose(_) => "workspace.close",
+        Method::WorkspaceResources(_) => "workspace.resources",
+        Method::WorkspaceStop(_) => "workspace.stop",
+        Method::WorkspacePin(_) => "workspace.pin",
+        Method::WorkspaceUnpin(_) => "workspace.unpin",
+        Method::WorkspaceExtend(_) => "workspace.extend",
+        Method::WorkspaceCollect(_) => "workspace.collect",
         Method::WorktreeList(_) => "worktree.list",
         Method::WorktreeCreate(_) => "worktree.create",
         Method::WorktreeOpen(_) => "worktree.open",
@@ -809,6 +833,8 @@ mod tests {
             Some(ServerCapabilities {
                 live_handoff: true,
                 detached_server_daemon: true,
+                methods: vec!["workspace.get".into()],
+                workspace_candidates_zoxide: true,
             }),
         );
 

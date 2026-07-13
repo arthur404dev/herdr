@@ -22,6 +22,18 @@ impl App {
         let Some(input) = self.prepare_terminal_key_forward(key) else {
             return;
         };
+        if let Some(workspace_id) = self
+            .state
+            .workspaces
+            .get(input.ws_idx)
+            .map(|ws| ws.id.clone())
+        {
+            self.renew_workspace_lifecycle(
+                &workspace_id,
+                crate::workspace_lifecycle::unix_now(),
+                "pane_input",
+            );
+        }
         if let Some(runtime) = self.lookup_runtime_sender(input.ws_idx, input.pane_id) {
             let _ = runtime.try_send_bytes(input.bytes);
         }
@@ -196,6 +208,18 @@ impl App {
         let Some(input) = self.prepare_terminal_key_forward(key) else {
             return;
         };
+        if let Some(workspace_id) = self
+            .state
+            .workspaces
+            .get(input.ws_idx)
+            .map(|ws| ws.id.clone())
+        {
+            self.renew_workspace_lifecycle(
+                &workspace_id,
+                crate::workspace_lifecycle::unix_now(),
+                "pane_input",
+            );
+        }
         if let Some(runtime) = self.lookup_runtime_sender(input.ws_idx, input.pane_id) {
             let _ = runtime.send_bytes(input.bytes).await;
         }

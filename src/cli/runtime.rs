@@ -1,9 +1,9 @@
 use crate::api::schema::{
     EmptyParams, Method, PaneFocusDirectionParams, PaneMoveParams, PaneRenameParams,
     PaneResizeParams, PaneSplitParams, PaneSwapParams, PaneTarget, PaneZoomParams, Request,
-    TabCreateParams, TabListParams, TabRenameParams, TabTarget, WorkspaceCreateParams,
-    WorkspaceRenameParams, WorkspaceTarget, WorktreeCreateParams, WorktreeListParams,
-    WorktreeOpenParams, WorktreeRemoveParams,
+    TabCreateParams, TabListParams, TabRenameParams, TabTarget, WorkspaceCandidatesParams,
+    WorkspaceCreateParams, WorkspaceRenameParams, WorkspaceTarget, WorktreeCreateParams,
+    WorktreeListParams, WorktreeOpenParams, WorktreeRemoveParams,
 };
 
 fn print_method_response(id: &'static str, method: Method) -> std::io::Result<i32> {
@@ -22,6 +22,13 @@ pub(super) fn workspace_list() -> std::io::Result<i32> {
 
 pub(super) fn workspace_create(params: WorkspaceCreateParams) -> std::io::Result<i32> {
     print_method_response("cli:workspace:create", Method::WorkspaceCreate(params))
+}
+
+pub(super) fn workspace_candidates(params: WorkspaceCandidatesParams) -> std::io::Result<i32> {
+    print_method_response(
+        "cli:workspace:candidates",
+        Method::WorkspaceCandidates(params),
+    )
 }
 
 pub(super) fn workspace_get(workspace_id: String) -> std::io::Result<i32> {
@@ -46,6 +53,50 @@ pub(super) fn workspace_close(workspace_id: String) -> std::io::Result<i32> {
     print_method_response(
         "cli:workspace:close",
         Method::WorkspaceClose(WorkspaceTarget { workspace_id }),
+    )
+}
+
+pub(super) fn workspace_resources(workspace_id: String) -> std::io::Result<i32> {
+    print_method_response(
+        "cli:workspace:resources",
+        Method::WorkspaceResources(WorkspaceTarget { workspace_id }),
+    )
+}
+pub(super) fn workspace_stop(workspace_id: String) -> std::io::Result<i32> {
+    print_method_response(
+        "cli:workspace:stop",
+        Method::WorkspaceStop(WorkspaceTarget { workspace_id }),
+    )
+}
+pub(super) fn workspace_pin(workspace_id: String, pinned: bool) -> std::io::Result<i32> {
+    let target = WorkspaceTarget { workspace_id };
+    print_method_response(
+        if pinned {
+            "cli:workspace:pin"
+        } else {
+            "cli:workspace:unpin"
+        },
+        if pinned {
+            Method::WorkspacePin(target)
+        } else {
+            Method::WorkspaceUnpin(target)
+        },
+    )
+}
+
+pub(super) fn workspace_extend(workspace_id: String, seconds: u64) -> std::io::Result<i32> {
+    print_method_response(
+        "cli:workspace:extend",
+        Method::WorkspaceExtend(crate::api::schema::WorkspaceExtendParams {
+            workspace_id,
+            seconds,
+        }),
+    )
+}
+pub(super) fn workspace_collect(workspace_id: String) -> std::io::Result<i32> {
+    print_method_response(
+        "cli:workspace:collect",
+        Method::WorkspaceCollect(WorkspaceTarget { workspace_id }),
     )
 }
 

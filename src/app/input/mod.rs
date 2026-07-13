@@ -105,6 +105,13 @@ impl App {
                 Mode::Navigator => {
                     handle_navigator_key(&mut self.state, &self.terminal_runtimes, key_event)
                 }
+                Mode::ControlPlane => {
+                    if super::control_plane::handle_key(&mut self.state.control_plane, key_event) {
+                        self.close_control_plane();
+                    } else {
+                        self.run_control_plane_request();
+                    }
+                }
                 Mode::Terminal => unreachable!(),
             },
         }
@@ -147,6 +154,18 @@ impl App {
                 }
                 self.insert_worktree_open_search_text(text);
                 true
+            }
+            Mode::ControlPlane => {
+                if let Some(input) = &mut self.state.control_plane.create_input {
+                    input.push_str(text);
+                    true
+                } else if self.state.control_plane.search_focused {
+                    self.state.control_plane.query.push_str(text);
+                    self.state.control_plane.clamp();
+                    true
+                } else {
+                    false
+                }
             }
             Mode::Navigator => {
                 if !self.state.navigator.search_focused {
@@ -553,6 +572,9 @@ pub(crate) fn modal_paste_target_active(state: &AppState) -> bool {
             .as_ref()
             .is_some_and(|open| open.search_focused),
         Mode::Navigator => state.navigator.search_focused,
+        Mode::ControlPlane => {
+            state.control_plane.search_focused || state.control_plane.create_input.is_some()
+        }
         _ => false,
     }
 }
