@@ -1,4 +1,7 @@
-use crate::app::{control_plane::ControlPlaneSection, AppState};
+use crate::app::{
+    control_plane::{ConnectionInputField, ControlPlaneSection},
+    AppState,
+};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -28,7 +31,13 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
             state.tabs[idx],
         );
     }
-    let prompt = if let Some(input) = &state.create_input {
+    let prompt = if let Some(input) = &state.connection_input {
+        format!(
+            "new remote connection · {:?} · ^T transport",
+            input.transport
+        )
+        .to_lowercase()
+    } else if let Some(input) = &state.create_input {
         format!(
             "new {}: {input}▏",
             if state.section == ControlPlaneSection::Workspaces {
@@ -49,8 +58,53 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
         state.search,
     );
     let rows = state.rows();
-    if rows.is_empty() {
-        let message = if state.query.is_empty() {
+    if let Some(input) = &state.connection_input {
+        let name_cursor = if input.field == ConnectionInputField::Name {
+            "▏"
+        } else {
+            ""
+        };
+        let target_cursor = if input.field == ConnectionInputField::Target {
+            "▏"
+        } else {
+            ""
+        };
+        let error = state
+            .error
+            .as_deref()
+            .map(|error| format!("\n\n! {error}"))
+            .unwrap_or_default();
+        frame.render_widget(
+            Paragraph::new(format!(
+                "name    {}{}\ntarget  {}{}\n\n[ {:?} ] transport\n\nenter next/save · tab field · ^T toggle · esc cancel{}",
+                input.name, name_cursor, input.target, target_cursor, input.transport, error
+            ))
+            .style(Style::default().fg(p.text)),
+            state.body,
+        );
+    } else if state.show_help {
+        let help = match state.section {
+            ControlPlaneSection::Connections => {
+                "↵  attach default session\n^N create session here\n^R refresh connections\n/  return to search\nEsc close actions"
+            }
+            ControlPlaneSection::Sessions => {
+                "↵  attach / switch\n^N create session\n^X stop session\n^D delete session\n^R refresh sessions\nEsc close actions"
+            }
+            ControlPlaneSection::Workspaces => {
+                "↵  focus workspace\n^N create workspace\n^X stop workspace\n^D delete workspace\np/u pin or unpin\ne extend · g collect\nEsc close actions"
+            }
+            ControlPlaneSection::Agents => {
+                "↵  focus agent\n^X stop agent\n^R refresh agents\nEsc close actions"
+            }
+        };
+        frame.render_widget(
+            Paragraph::new(help).style(Style::default().fg(p.text)),
+            state.body,
+        );
+    } else if rows.is_empty() {
+        let message = if state.loading {
+            "Loading live connections…"
+        } else if state.query.is_empty() {
             match state.section {
                 ControlPlaneSection::Connections => "No connections available",
                 ControlPlaneSection::Sessions => "No sessions available",
@@ -67,6 +121,7 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
     }
     for (line, (idx, row)) in rows
         .iter()
+        .filter(|_| !state.show_help && state.connection_input.is_none())
         .enumerate()
         .skip(state.scroll)
         .take(state.body.height as usize)
@@ -106,10 +161,16 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
             }
         }
     }
-    let footer = if state.pending_confirmation.is_some() {
+    let footer = if state.connection_input.is_some() {
+        "[ Save ] [ Cancel ]".into()
+    } else if state.pending_confirmation.is_some() {
         "[ Confirm ] [ Cancel ]".into()
     } else if let Some(error) = &state.error {
-        format!("[ Retry ]  Disconnected: {error}")
+        if state.reconnect_retry_target.is_some() {
+            format!("↻ retry  {error}")
+        } else {
+            format!("! {error} · esc dismiss")
+        }
     } else {
         let selected = state.selected_row();
         let can_stop = selected.as_ref().is_some_and(|row| row.can_stop);
@@ -121,23 +182,18 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
             )
         });
         let actions = match state.section {
-            ControlPlaneSection::Connections => "[ Refresh ]".into(),
+            ControlPlaneSection::Connections => "+ add  ^N session  ↻ refresh".into(),
             ControlPlaneSection::Sessions | ControlPlaneSection::Workspaces => format!(
-                "[ Create ] {} {} [ Refresh ]",
-                if can_stop { "[ Stop ]" } else { "        " },
-                if can_delete {
-                    "[ Delete ]"
-                } else {
-                    "          "
-                },
+                "+ create  {} {} ↻ refresh",
+                if can_stop { "■ stop" } else { "      " },
+                if can_delete { "× delete" } else { "        " },
             ),
-            ControlPlaneSection::Agents => format!(
-                "{} [ Refresh ]",
-                if can_stop { "[ Stop ]" } else { "        " },
-            ),
+            ControlPlaneSection::Agents => {
+                format!("{} ↻ refresh", if can_stop { "■ stop" } else { "      " },)
+            }
         };
         format!(
-            "{actions}  enter {} · / search · esc close",
+            "{actions}  ↵ {} · ? actions · esc close",
             match state.scope {
                 crate::app::control_plane::ControlPlaneScope::Finder => "focus",
                 crate::app::control_plane::ControlPlaneScope::Sessions => "attach/switch",

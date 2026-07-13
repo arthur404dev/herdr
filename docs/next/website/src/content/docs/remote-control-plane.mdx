@@ -65,7 +65,15 @@ Use `--remote` for a one-off OpenSSH target. Use a named connection for validati
 
 ## Discover and open workspaces
 
-Press `prefix+f` (default prefix: `ctrl+b`) to find workspaces and agents in the current session. Press `prefix+s` to manage connections and sessions across configured connections. Both views reuse the same public snapshots and do not make the TUI an authority. Settings moved to `prefix+shift+s`.
+Press `prefix+f` (default prefix: `ctrl+b`) to find workspaces and agents in the current session. Press `prefix+s` to manage connections and sessions across configured connections. Both open directly into fuzzy search: type to filter and press Enter to focus or switch. Common actions remain available without leaving search (`Ctrl+N` create, `Ctrl+X` stop, `Ctrl+D` delete, `Ctrl+R` refresh); press `?` for the contextual action reference. Mouse users can select the matching footer action.
+
+In Sessions, `+` adds a remote connection and `Ctrl+N` creates a session on the selected/current connection. The same connection operation is available publicly:
+
+```bash
+axis connection add build-host --transport netbird --target developer@build-host.example
+```
+
+The control plane uses live public snapshots and reports loading, disconnected, and mutation outcomes without making the TUI runtime authority. Settings moved to `prefix+shift+s`.
 
 Workspace discovery is bounded and explicit:
 

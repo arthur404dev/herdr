@@ -121,6 +121,45 @@ fn connection_list_show_and_errors_have_stable_streams_and_status() {
 }
 
 #[test]
+fn connection_add_preserves_config_and_is_immediately_listable() {
+    let dir = TestDir::new();
+    let added = run(
+        &dir,
+        "[theme]\nname = \"catppuccin-mocha\"\n",
+        &[
+            "add",
+            "build.host",
+            "--transport",
+            "netbird",
+            "--target",
+            "dev@example.mesh",
+            "--json",
+        ],
+    );
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let config = fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    assert!(config.contains("[theme]"));
+    assert!(config.contains("[connections.\"build.host\"]"));
+    assert!(config.contains("target = \"dev@example.mesh\""));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&added.stdout).unwrap()["type"],
+        "connection_added"
+    );
+
+    let list = run(&dir, &config, &["list", "--json"]);
+    let value: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert!(value["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|connection| connection["name"] == "build.host"));
+}
+
+#[test]
 fn connection_check_selects_named_transports_and_reports_timeout_and_malformed_json() {
     let dir = TestDir::new();
     let response = format!(
