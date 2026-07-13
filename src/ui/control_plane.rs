@@ -12,12 +12,12 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
     frame.render_widget(Clear, state.popup);
     frame.render_widget(
         Block::default()
-            .title(" Control plane ")
+            .title(format!(" {} ", state.scope.title()))
             .borders(Borders::ALL)
             .border_style(Style::default().fg(p.accent)),
         state.popup,
     );
-    for (idx, section) in ControlPlaneSection::ALL.iter().enumerate() {
+    for (idx, section) in state.scope.sections().iter().enumerate() {
         let style = if *section == state.section {
             Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
         } else {
@@ -29,7 +29,14 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
         );
     }
     let prompt = if let Some(input) = &state.create_input {
-        format!("new session: {input}▏")
+        format!(
+            "new {}: {input}▏",
+            if state.section == ControlPlaneSection::Workspaces {
+                "workspace"
+            } else {
+                "session"
+            }
+        )
     } else {
         format!(
             "search: {}{}",
@@ -42,6 +49,22 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
         state.search,
     );
     let rows = state.rows();
+    if rows.is_empty() {
+        let message = if state.query.is_empty() {
+            match state.section {
+                ControlPlaneSection::Connections => "No connections available",
+                ControlPlaneSection::Sessions => "No sessions available",
+                ControlPlaneSection::Workspaces => "No workspaces in this session",
+                ControlPlaneSection::Agents => "No agents in this session",
+            }
+        } else {
+            "No matches"
+        };
+        frame.render_widget(
+            Paragraph::new(message).style(Style::default().fg(p.subtext0)),
+            state.body,
+        );
+    }
     for (line, (idx, row)) in rows
         .iter()
         .enumerate()
@@ -88,8 +111,38 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
     } else if let Some(error) = &state.error {
         format!("[ Retry ]  Disconnected: {error}")
     } else {
-        "[ Create ] [ Stop ] [ Delete ] [ Retry ]  enter attach/switch · / search · esc close"
-            .into()
+        let selected = state.selected_row();
+        let can_stop = selected.as_ref().is_some_and(|row| row.can_stop);
+        let can_delete = selected.as_ref().is_some_and(|row| {
+            matches!(
+                row.target,
+                crate::app::control_plane::ControlPlaneTarget::Session(_)
+                    | crate::app::control_plane::ControlPlaneTarget::Workspace(_)
+            )
+        });
+        let actions = match state.section {
+            ControlPlaneSection::Connections => "[ Refresh ]".into(),
+            ControlPlaneSection::Sessions | ControlPlaneSection::Workspaces => format!(
+                "[ Create ] {} {} [ Refresh ]",
+                if can_stop { "[ Stop ]" } else { "        " },
+                if can_delete {
+                    "[ Delete ]"
+                } else {
+                    "          "
+                },
+            ),
+            ControlPlaneSection::Agents => format!(
+                "{} [ Refresh ]",
+                if can_stop { "[ Stop ]" } else { "        " },
+            ),
+        };
+        format!(
+            "{actions}  enter {} · / search · esc close",
+            match state.scope {
+                crate::app::control_plane::ControlPlaneScope::Finder => "focus",
+                crate::app::control_plane::ControlPlaneScope::Sessions => "attach/switch",
+            }
+        )
     };
     frame.render_widget(
         Paragraph::new(footer).style(Style::default().fg(if state.error.is_some() {
@@ -110,6 +163,7 @@ mod tests {
     #[test]
     fn control_plane_snapshot_shows_sections_status_and_current() {
         let mut app = AppState::test_new();
+        app.control_plane.scope = crate::app::control_plane::ControlPlaneScope::Sessions;
         app.control_plane.catalog.connections.push(ConnectionView {
             id: "local".into(),
             health: Freshness::Fresh,
@@ -133,8 +187,9 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(snapshot.contains("Control plane"));
+        assert!(snapshot.contains("Sessions"));
         assert!(snapshot.contains("Connections"));
+        assert!(!snapshot.contains("Workspaces"));
         assert!(snapshot.contains("local"));
         assert!(snapshot.contains("online"));
         assert!(snapshot.contains("●"));

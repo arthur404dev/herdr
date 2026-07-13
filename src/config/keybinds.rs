@@ -310,7 +310,8 @@ pub struct Keybinds {
     pub close_workspace: ActionKeybinds,
     pub workspace_picker: ActionKeybinds,
     pub goto: ActionKeybinds,
-    pub control_plane: ActionKeybinds,
+    pub finder: ActionKeybinds,
+    pub sessions: ActionKeybinds,
     pub detach: ActionKeybinds,
     pub reload_config: ActionKeybinds,
     pub open_notification_target: ActionKeybinds,
@@ -473,7 +474,8 @@ impl Config {
             close_workspace: empty_action!(),
             workspace_picker: empty_action!(),
             goto: empty_action!(),
-            control_plane: empty_action!(),
+            finder: empty_action!(),
+            sessions: empty_action!(),
             detach: empty_action!(),
             reload_config: empty_action!(),
             open_notification_target: empty_action!(),
@@ -596,7 +598,8 @@ impl Config {
             apply_action!(keybinds.close_workspace, close_workspace, source);
             apply_action!(keybinds.workspace_picker, workspace_picker, source);
             apply_action!(keybinds.goto, goto, source);
-            apply_action!(keybinds.control_plane, control_plane, source);
+            apply_action!(keybinds.finder, finder, source);
+            apply_action!(keybinds.sessions, sessions, source);
             apply_action!(keybinds.detach, detach, source);
             apply_action!(keybinds.reload_config, reload_config, source);
             apply_action!(
@@ -1543,14 +1546,28 @@ next_tab = "prefix+n"
     }
 
     #[test]
-    fn control_plane_defaults_to_prefix_f_and_user_conflict_wins() {
+    fn finder_and_sessions_defaults_and_legacy_control_plane_alias_work() {
         let config = Config::default();
         let kb = config.keybinds();
         assert_eq!(
-            binding_triggers(&kb.control_plane),
+            binding_triggers(&kb.finder),
             vec![BindingTrigger::Prefix((
                 KeyCode::Char('f'),
                 KeyModifiers::empty()
+            ))]
+        );
+        assert_eq!(
+            binding_triggers(&kb.sessions),
+            vec![BindingTrigger::Prefix((
+                KeyCode::Char('s'),
+                KeyModifiers::empty()
+            ))]
+        );
+        assert_eq!(
+            binding_triggers(&kb.settings),
+            vec![BindingTrigger::Prefix((
+                KeyCode::Char('s'),
+                KeyModifiers::SHIFT
             ))]
         );
 
@@ -1566,14 +1583,18 @@ next_tab = "prefix+n"
         config.keys.goto = crate::config::BindingConfig::one("prefix+f");
         config.keys.user_fields.insert("goto");
         let (_, _, _, kb) = config.validated_keybinds();
-        assert!(kb.control_plane.bindings.is_empty());
+        assert!(kb.finder.bindings.is_empty());
         assert!(!kb.workspace_picker.bindings.is_empty());
 
-        let mut config = Config::default();
-        config.keys.control_plane = crate::config::BindingConfig::one("prefix+w");
-        config.keys.user_fields.insert("control_plane");
-        let (_, _, _, kb) = config.validated_keybinds();
-        assert!(!kb.control_plane.bindings.is_empty());
+        let config: Config = toml::from_str(
+            r#"
+[keys]
+control_plane = "prefix+w"
+"#,
+        )
+        .expect("legacy control_plane key");
+        let kb = config.keybinds();
+        assert!(!kb.finder.bindings.is_empty());
         assert!(kb.workspace_picker.bindings.is_empty());
     }
 

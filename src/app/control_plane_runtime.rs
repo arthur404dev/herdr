@@ -1,15 +1,23 @@
 use crate::api::schema::{
     Method, WorkspaceCandidatesParams, WorkspaceExtendParams, WorkspaceTarget,
 };
-use crate::app::control_plane::{ControlPlaneRequest, ControlPlaneTarget};
+use crate::app::control_plane::{ControlPlaneRequest, ControlPlaneScope, ControlPlaneTarget};
 use crate::app::{App, Mode};
 use crate::control_plane::{HostRequest, SessionRef};
 use crate::control_plane_read::RuntimeAction;
 
 impl App {
-    pub(crate) fn open_control_plane(&mut self) {
+    pub(crate) fn open_control_plane(&mut self, scope: ControlPlaneScope) {
+        if scope == ControlPlaneScope::Finder && self.state.control_plane.current_session.is_none()
+        {
+            self.state.control_plane.current_session = Some(SessionRef {
+                connection: "local".into(),
+                session: crate::session::active_name()
+                    .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.into()),
+            });
+        }
         let target = self.state.control_plane.current_session.clone();
-        self.state.control_plane.open();
+        self.state.control_plane.open(scope);
         self.state.mode = Mode::ControlPlane;
         self.run_control_plane_request();
         if let Some(target) = target {

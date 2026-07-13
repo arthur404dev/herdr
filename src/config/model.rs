@@ -381,7 +381,7 @@ pub struct KeysConfig {
     pub prefix: String,
     /// Open keybinding help. Default: "prefix+?"
     pub help: BindingConfig,
-    /// Open settings. Default: "prefix+s"
+    /// Open settings. Default: "prefix+shift+s"
     pub settings: BindingConfig,
     /// Create a new workspace. Default: "prefix+shift+n"
     pub new_workspace: BindingConfig,
@@ -399,8 +399,10 @@ pub struct KeysConfig {
     pub workspace_picker: BindingConfig,
     /// Open the session navigator. Default: "prefix+g"
     pub goto: BindingConfig,
-    /// Open the connections/sessions/workspaces/agents control plane. Default: "prefix+f"
-    pub control_plane: BindingConfig,
+    /// Find workspaces and agents in the current session. Default: "prefix+f"
+    pub finder: BindingConfig,
+    /// Manage connections and sessions. Default: "prefix+s"
+    pub sessions: BindingConfig,
     /// Move workspace selection up in navigate mode. Default: "up".
     pub navigate_workspace_up: BindingConfig,
     /// Move workspace selection down in navigate mode. Default: "down".
@@ -520,8 +522,10 @@ pub(crate) struct KeysConfigOverlay {
     workspace_picker: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     goto: Option<BindingConfig>,
+    #[serde(alias = "control_plane", skip_serializing_if = "Option::is_none")]
+    finder: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    control_plane: Option<BindingConfig>,
+    sessions: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     navigate_workspace_up: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -640,7 +644,8 @@ impl<'de> Deserialize<'de> for KeysConfig {
         apply_field!(close_workspace);
         apply_field!(workspace_picker);
         apply_field!(goto);
-        apply_field!(control_plane);
+        apply_field!(finder);
+        apply_field!(sessions);
         apply_field!(navigate_workspace_up);
         apply_field!(navigate_workspace_down);
         apply_field!(navigate_pane_left);
@@ -739,7 +744,8 @@ impl KeysConfig {
         copy_effective_action_field!(close_workspace, keybinds.close_workspace);
         copy_effective_action_field!(workspace_picker, keybinds.workspace_picker);
         copy_effective_action_field!(goto, keybinds.goto);
-        copy_effective_action_field!(control_plane, keybinds.control_plane);
+        copy_effective_action_field!(finder, keybinds.finder);
+        copy_effective_action_field!(sessions, keybinds.sessions);
         copy_effective_action_field!(navigate_workspace_up, keybinds.navigate.workspace_up);
         copy_effective_action_field!(navigate_workspace_down, keybinds.navigate.workspace_down);
         copy_effective_action_field!(navigate_pane_left, keybinds.navigate.pane_left);
@@ -1203,7 +1209,7 @@ impl Default for KeysConfig {
         Self {
             prefix: "ctrl+b".into(),
             help: BindingConfig::one("prefix+?"),
-            settings: BindingConfig::one("prefix+s"),
+            settings: BindingConfig::one("prefix+shift+s"),
             new_workspace: BindingConfig::one("prefix+shift+n"),
             new_worktree: BindingConfig::one("prefix+shift+g"),
             open_worktree: BindingConfig::empty(),
@@ -1212,7 +1218,8 @@ impl Default for KeysConfig {
             close_workspace: BindingConfig::one("prefix+shift+d"),
             workspace_picker: BindingConfig::one("prefix+w"),
             goto: BindingConfig::one("prefix+g"),
-            control_plane: BindingConfig::one("prefix+f"),
+            finder: BindingConfig::one("prefix+f"),
+            sessions: BindingConfig::one("prefix+s"),
             navigate_workspace_up: BindingConfig::one("up"),
             navigate_workspace_down: BindingConfig::one("down"),
             navigate_pane_left: BindingConfig::one("h"),

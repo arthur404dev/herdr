@@ -216,7 +216,7 @@ impl App {
                         mouse.row,
                     ) {
                         self.state.control_plane.request =
-                            Some(crate::app::control_plane::ControlPlaneRequest::Retry);
+                            Some(crate::app::control_plane::ControlPlaneRequest::Refresh);
                         self.run_control_plane_request();
                     } else if let Some((idx, _)) = self
                         .state
@@ -226,9 +226,8 @@ impl App {
                         .enumerate()
                         .find(|(_, rect)| rect_contains(**rect, mouse.column, mouse.row))
                     {
-                        self.state.control_plane.select_section(
-                            crate::app::control_plane::ControlPlaneSection::ALL[idx],
-                        );
+                        let section = self.state.control_plane.scope.sections()[idx];
+                        self.state.control_plane.select_section(section);
                     } else if rect_contains(
                         self.state.control_plane.search,
                         mouse.column,
@@ -934,6 +933,42 @@ mod tests {
             retry.y,
         ));
         assert!(app.state.control_plane.error.is_some());
+    }
+
+    #[test]
+    fn control_plane_mouse_tabs_follow_active_scope() {
+        let mut app = app_for_mouse_test();
+        app.state.mode = Mode::ControlPlane;
+        app.state
+            .control_plane
+            .open(crate::app::control_plane::ControlPlaneScope::Finder);
+        app.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let agents = app.state.control_plane.tabs[1];
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            agents.x,
+            agents.y,
+        ));
+        assert_eq!(
+            app.state.control_plane.section,
+            crate::app::control_plane::ControlPlaneSection::Agents
+        );
+
+        app.state
+            .control_plane
+            .open(crate::app::control_plane::ControlPlaneScope::Sessions);
+        let sessions = app.state.control_plane.tabs[1];
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            sessions.x,
+            sessions.y,
+        ));
+        assert_eq!(
+            app.state.control_plane.section,
+            crate::app::control_plane::ControlPlaneSection::Sessions
+        );
     }
 
     #[test]

@@ -417,7 +417,12 @@ impl App {
             NavigateAction::OpenNavigator => {
                 self.state.open_navigator_from(&self.terminal_runtimes)
             }
-            NavigateAction::OpenControlPlane => self.open_control_plane(),
+            NavigateAction::OpenFinder => {
+                self.open_control_plane(crate::app::control_plane::ControlPlaneScope::Finder)
+            }
+            NavigateAction::OpenSessions => {
+                self.open_control_plane(crate::app::control_plane::ControlPlaneScope::Sessions)
+            }
         }
 
         finish_action_context(&mut self.state, context, previous_mode);
@@ -1323,7 +1328,8 @@ pub(crate) enum NavigateAction {
     OpenNotificationTarget,
     Detach,
     OpenNavigator,
-    OpenControlPlane,
+    OpenFinder,
+    OpenSessions,
 }
 
 fn copy_mode_survives_prefix_action(action: NavigateAction) -> bool {
@@ -1458,7 +1464,8 @@ fn non_indexed_action_for_key(
         ),
         (&kb.detach, NavigateAction::Detach),
         (&kb.goto, NavigateAction::OpenNavigator),
-        (&kb.control_plane, NavigateAction::OpenControlPlane),
+        (&kb.finder, NavigateAction::OpenFinder),
+        (&kb.sessions, NavigateAction::OpenSessions),
     ] {
         if action_matches(bindings, key, dispatch) {
             return Some(action);
@@ -1715,8 +1722,8 @@ pub(super) fn execute_navigate_action_in_context(
             leave_navigate_mode(state);
         }
         NavigateAction::OpenNavigator => state.open_navigator_from(terminal_runtimes),
-        // Runtime client ownership lives on App; pure-state dispatch cannot open this surface.
-        NavigateAction::OpenControlPlane => {}
+        // Runtime client ownership lives on App; pure-state dispatch cannot open these surfaces.
+        NavigateAction::OpenFinder | NavigateAction::OpenSessions => {}
     }
 
     finish_action_context(state, context, previous_mode);

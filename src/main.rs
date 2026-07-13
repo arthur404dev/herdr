@@ -201,13 +201,14 @@ const DEFAULT_CONFIG: &str = r##"# axis configuration
 
 # Prefix-mode actions
 # help = "prefix+?"
-# settings = "prefix+s"
+# settings = "prefix+shift+s"
 # detach = "prefix+q"
 # reload_config = "prefix+shift+r"
 # open_notification_target = "prefix+o"
 # workspace_picker = "prefix+w"
 # goto = "prefix+g"
-# control_plane = "prefix+f"
+# finder = "prefix+f"
+# sessions = "prefix+s"
 # new_workspace = "prefix+shift+n"
 # new_worktree = "prefix+shift+g"
 # open_worktree = ""    # optional, unset by default

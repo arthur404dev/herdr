@@ -137,7 +137,9 @@ A small keybinding override looks like this:
 [keys]
 prefix = "ctrl+b"
 goto = "prefix+g"
-control_plane = "prefix+f"
+finder = "prefix+f"
+sessions = "prefix+s"
+settings = "prefix+shift+s"
 new_tab = "prefix+c"
 next_tab = "prefix+n"
 previous_tab = "prefix+p"
@@ -147,6 +149,8 @@ navigate_pane_down = "ctrl+j"
 split_horizontal = "prefix+minus"
 ```
 
+The legacy `control_plane` key remains an alias for `finder`.
+
 The default keymap is prefix-first and avoids direct shortcuts that can steal input from shells, editors, tmux, or terminal apps. Common defaults include:
 
 ```toml
@@ -154,6 +158,9 @@ The default keymap is prefix-first and avoids direct shortcuts that can steal in
 detach = "prefix+q"
 workspace_picker = "prefix+w"
 goto = "prefix+g"
+finder = "prefix+f"
+sessions = "prefix+s"
+settings = "prefix+shift+s"
 new_workspace = "prefix+shift+n"
 new_worktree = "prefix+shift+g"
 rename_workspace = "prefix+shift+w"
