@@ -66,7 +66,7 @@ Use `--remote` for a one-off OpenSSH target. Use a named connection for validati
 
 ## Discover and open workspaces
 
-Press `prefix+f` (default prefix: `ctrl+b`) to find workspaces and agents in the current session. Agent results use their effective human label plus workspace and tab context rather than internal terminal IDs. Press `prefix+s` to manage connections and sessions across configured connections. Both open directly into fuzzy search: type to filter and press Enter to focus or switch. Common actions remain available without leaving search (`Ctrl+N` create, `Ctrl+X` stop, `Ctrl+D` delete, `Ctrl+R` refresh); press `?` for the contextual action reference. Mouse users can select the matching footer action.
+Press `prefix+f` (default prefix: `ctrl+b`) to find workspaces, directories, and agents in the current session. Open workspaces stay first with a filled marker; directory candidates beneath the session's first workspace directory follow. Type to fuzzy-filter, then press Enter to focus an open workspace or create one in the selected directory. Set `[session] finder_zoxide = true` to rank in-root zoxide hits first when zoxide is available; bounded filesystem discovery remains the fallback. Agent results use their effective human label plus workspace and tab context rather than internal terminal IDs. Press `prefix+s` to manage connections and sessions across configured connections. Common actions remain available without leaving search (`Ctrl+N` create, `Ctrl+X` stop, `Ctrl+D` delete, `Ctrl+R` refresh); press `?` for the contextual action reference. Mouse users can select rows and matching footer actions.
 
 In Sessions, `+` adds a remote connection and `Ctrl+N` creates a session on the selected/current connection. The same connection operation is available publicly:
 
@@ -83,7 +83,7 @@ axis workspace candidates --root ~/Projects --max-depth 3 --limit 50 --zoxide --
 axis workspace create --cwd ~/Projects/example --label example
 ```
 
-Directory roots are required by the API. The CLI defaults to its current directory when no `--root` is supplied. `--zoxide` adds results on Unix when zoxide is available; absence or failure produces no zoxide results rather than guessed paths. It is disabled on Windows until descendant process containment is available, while directory discovery still works. Clients should check `capabilities.methods` and `capabilities.workspace_candidates_zoxide` before enabling the optional source.
+Directory roots are required by the API. The CLI defaults to its current directory when no `--root` is supplied. `--zoxide` ranks entries inside those roots before filesystem candidates on Unix when zoxide is available; absence or failure falls back to directory discovery. Zoxide is disabled on Windows until descendant process containment is available, while directory discovery still works. Clients should check `capabilities.methods` and `capabilities.workspace_candidates_zoxide` before enabling the optional source.
 
 `axis catalog --json` returns the combined connection/session catalog used by machine clients. Workspace, tab, pane, agent, resource, and lifecycle operations retain CLI/API parity through the existing socket API.
 

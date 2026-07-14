@@ -404,6 +404,8 @@ sort = "priority"
 # Resume supported AI-agent panes into their native conversation sessions after
 # a Axis server restart. Requires official integrations that report session refs.
 # resume_agents_on_restore = true
+# Rank prefix+f directory candidates with zoxide when it is installed.
+# finder_zoxide = false
 
 [remote]
 # Whether axis manages the ssh config used for `axis --remote`.

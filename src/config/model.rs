@@ -247,12 +247,15 @@ pub struct SessionConfig {
     /// Resume supported AI-agent panes into their native conversation sessions
     /// when restoring a Axis session. Default: true.
     pub resume_agents_on_restore: bool,
+    /// Rank prefix+f directory candidates with zoxide when available. Default: false.
+    pub finder_zoxide: bool,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             resume_agents_on_restore: true,
+            finder_zoxide: false,
         }
     }
 }
@@ -1511,16 +1514,19 @@ new_cwd = "~/Projects"
     }
 
     #[test]
-    fn resume_agents_on_restore_defaults_on_and_parses() {
+    fn session_settings_parse_with_safe_defaults() {
         let default_config = Config::default();
         assert!(default_config.session.resume_agents_on_restore);
+        assert!(!default_config.session.finder_zoxide);
 
         let toml = r#"
 [session]
 resume_agents_on_restore = false
+finder_zoxide = true
 "#;
         let config: Config = toml::from_str(toml).unwrap();
         assert!(!config.session.resume_agents_on_restore);
+        assert!(config.session.finder_zoxide);
     }
 
     #[test]

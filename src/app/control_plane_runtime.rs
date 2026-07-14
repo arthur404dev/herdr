@@ -7,7 +7,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::api::schema::{
-    AgentTarget, Method, PaneTarget, WorkspaceCreateParams, WorkspaceExtendParams, WorkspaceTarget,
+    AgentTarget, Method, PaneTarget, WorkspaceCandidatesParams, WorkspaceCreateParams,
+    WorkspaceExtendParams, WorkspaceTarget,
 };
 use crate::app::control_plane::{ControlPlaneRequest, ControlPlaneScope, ControlPlaneTarget};
 use crate::app::{App, Mode};
@@ -159,6 +160,11 @@ struct RunningControlPlaneJob {
     label: &'static str,
     started: Instant,
     result: mpsc::Receiver<ControlPlaneJobResult>,
+    worker: JoinHandle<()>,
+}
+
+pub(crate) struct FinderDiscoveryJob {
+    result: mpsc::Receiver<Vec<crate::api::schema::WorkspaceCandidate>>,
     worker: JoinHandle<()>,
 }
 
@@ -540,6 +546,7 @@ impl App {
                 }
             }
             self.seed_local_finder();
+            self.start_finder_discovery();
             self.state.control_plane.request = None;
             return;
         }
@@ -607,6 +614,74 @@ impl App {
         self.state.control_plane.clamp();
     }
 
+    fn start_finder_discovery(&mut self) {
+        if self.finder_discovery_job.is_some() {
+            self.finder_discovery_pending = true;
+            self.state.control_plane.loading = true;
+            return;
+        }
+        let Some(root) = self
+            .state
+            .workspaces
+            .first()
+            .map(|workspace| workspace.identity_cwd.clone())
+        else {
+            self.state.control_plane.candidates.clear();
+            self.state.control_plane.loading = false;
+            return;
+        };
+        let open_paths = self
+            .state
+            .workspaces
+            .iter()
+            .filter_map(|workspace| std::fs::canonicalize(&workspace.identity_cwd).ok())
+            .collect::<std::collections::HashSet<_>>();
+        let params = WorkspaceCandidatesParams {
+            roots: vec![root.to_string_lossy().into_owned()],
+            max_depth: Some(crate::workspace_discovery::MAX_DEPTH),
+            limit: Some(crate::workspace_discovery::MAX_CANDIDATES),
+            zoxide: self.state.finder_zoxide,
+        };
+        let (sender, result) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let mut candidates = crate::workspace_discovery::discover(params).unwrap_or_default();
+            candidates.retain(|candidate| {
+                !open_paths.contains(&std::path::PathBuf::from(&candidate.path))
+            });
+            let _ = sender.send(candidates);
+        });
+        self.state.control_plane.loading = true;
+        self.finder_discovery_job = Some(FinderDiscoveryJob { result, worker });
+    }
+
+    fn poll_finder_discovery(&mut self) -> bool {
+        let Some(job) = self.finder_discovery_job.as_ref() else {
+            return false;
+        };
+        let candidates = match job.result.try_recv() {
+            Ok(candidates) => candidates,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
+        };
+        if let Some(job) = self.finder_discovery_job.take() {
+            let _ = job.worker.join();
+        }
+        self.state.control_plane.candidates = candidates;
+        if self.state.mode == Mode::ControlPlane
+            && self.state.control_plane.scope == ControlPlaneScope::Finder
+        {
+            self.state.control_plane.loading = false;
+            self.state.control_plane.clamp();
+        }
+        if std::mem::take(&mut self.finder_discovery_pending)
+            && self.state.mode == Mode::ControlPlane
+            && self.state.control_plane.scope == ControlPlaneScope::Finder
+        {
+            self.start_finder_discovery();
+        }
+        true
+    }
+
     pub(crate) fn close_control_plane(&mut self) {
         if !self.client_owned_control_plane {
             if let Some(jobs) = self.control_plane_jobs.as_mut() {
@@ -621,11 +696,12 @@ impl App {
     }
 
     pub(crate) fn poll_control_plane_jobs(&mut self) -> bool {
+        let finder_changed = self.poll_finder_discovery();
         if self.client_owned_control_plane {
-            return false;
+            return finder_changed;
         }
         let Some(jobs) = self.control_plane_jobs.as_mut() else {
-            return false;
+            return finder_changed;
         };
         let sessions_open = jobs.open;
         let results = jobs.drain(sessions_open);
@@ -644,12 +720,12 @@ impl App {
             }
             jobs.poll();
         }
-        changed
+        changed || finder_changed
     }
 
     fn run_local_finder_request(&mut self, request: ControlPlaneRequest) {
         match request {
-            ControlPlaneRequest::Refresh => {}
+            ControlPlaneRequest::Refresh => self.start_finder_discovery(),
             ControlPlaneRequest::Focus(ControlPlaneTarget::Workspace(workspace)) => {
                 self.runtime_workspace_focus("tui.finder.workspace.focus", workspace.workspace_id);
                 self.close_control_plane();
@@ -685,6 +761,7 @@ impl App {
                         env: Default::default(),
                     },
                 );
+                self.start_finder_discovery();
             }
             ControlPlaneRequest::Stop(ControlPlaneTarget::Workspace(workspace)) => {
                 self.dispatch_runtime_mutation(
@@ -704,6 +781,7 @@ impl App {
             }
             ControlPlaneRequest::DeleteWorkspace(workspace) => {
                 self.runtime_workspace_close("tui.finder.workspace.close", workspace.workspace_id);
+                self.start_finder_discovery();
             }
             ControlPlaneRequest::Pin(workspace, pinned) => {
                 self.dispatch_runtime_mutation(
@@ -955,6 +1033,50 @@ mod tests {
             api_rx,
             crate::api::EventHub::default(),
         )
+    }
+
+    #[test]
+    fn finder_discovers_from_first_workspace_and_excludes_open_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "axis-finder-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let open = root.join("open");
+        let available = root.join("available/deep");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::create_dir_all(&available).unwrap();
+
+        let mut app = test_app();
+        app.state.workspaces = vec![
+            crate::workspace::Workspace::test_new("root"),
+            crate::workspace::Workspace::test_new("open"),
+        ];
+        app.state.workspaces[0].identity_cwd = root.clone();
+        app.state.workspaces[1].identity_cwd = open.clone();
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.scope = ControlPlaneScope::Finder;
+        app.start_finder_discovery();
+        assert!(app.state.control_plane.loading);
+        while !app.poll_finder_discovery() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(!app.state.control_plane.loading);
+        let paths = app
+            .state
+            .control_plane
+            .candidates
+            .iter()
+            .map(|candidate| candidate.path.as_str())
+            .collect::<Vec<_>>();
+        assert!(!paths.contains(&root.to_string_lossy().as_ref()));
+        assert!(!paths.contains(&open.to_string_lossy().as_ref()));
+        assert!(paths.contains(&available.to_string_lossy().as_ref()));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn release(gate: &Arc<(Mutex<bool>, Condvar)>) {

@@ -97,7 +97,7 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
                 "↵  attach / switch\n^N create session\n^X stop session\n^D delete session\n^R refresh sessions\nEsc close actions"
             }
             ControlPlaneSection::Workspaces => {
-                "↵  focus workspace\n^N create workspace\n^X stop workspace\n^D delete workspace\np/u pin or unpin\ne extend · g collect\nEsc close actions"
+                "↵  focus open / create directory\n/  fuzzy search\n^N create workspace\n^X stop workspace\n^D delete workspace\np/u pin or unpin\ne extend · g collect\nEsc close actions"
             }
             ControlPlaneSection::Agents => {
                 "↵  focus agent\n^X stop agent\n^R refresh agents\nEsc close actions"

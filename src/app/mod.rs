@@ -153,6 +153,8 @@ pub struct App {
     pub(crate) config_reloaded_from_disk: bool,
     pub(crate) control_plane_service: Option<crate::connection::ConnectionService>,
     pub(crate) control_plane_jobs: Option<control_plane_runtime::ControlPlaneJobs>,
+    pub(crate) finder_discovery_job: Option<control_plane_runtime::FinderDiscoveryJob>,
+    pub(crate) finder_discovery_pending: bool,
     pub(crate) client_owned_control_plane: bool,
     pub(crate) pending_client_control_plane: Option<crate::protocol::ClientControlPlaneOperation>,
     pub(crate) pending_client_reconnect: Option<crate::control_plane::SessionRef>,
@@ -564,6 +566,7 @@ impl App {
             keybind_help: state::KeybindHelpState { scroll: 0 },
             navigator: state::NavigatorState::default(),
             control_plane: control_plane::ControlPlaneState::default(),
+            finder_zoxide: config.session.finder_zoxide,
             copy_mode: None,
             workspace_scroll: 0,
             agent_panel_scroll: 0,
@@ -786,6 +789,8 @@ impl App {
             config_reloaded_from_disk: false,
             control_plane_service,
             control_plane_jobs,
+            finder_discovery_job: None,
+            finder_discovery_pending: false,
             client_owned_control_plane: false,
             pending_client_control_plane: None,
             pending_client_reconnect: None,
@@ -1384,6 +1389,10 @@ impl App {
                     );
                 }
             }
+        }
+
+        if !invalid_section("session") {
+            self.state.finder_zoxide = config.session.finder_zoxide;
         }
 
         if !invalid_section("ui") {

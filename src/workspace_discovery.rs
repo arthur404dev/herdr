@@ -21,9 +21,10 @@ const ZOXIDE_TIMEOUT: Duration = Duration::from_millis(500);
 const ZOXIDE_CLEANUP_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub fn discover(params: WorkspaceCandidatesParams) -> Result<Vec<WorkspaceCandidate>, String> {
-    discover_with_zoxide(params, |limit, seen, out| {
+    discover_with_zoxide(params, |roots, limit, seen, out| {
         append_zoxide(
             Command::new("zoxide").args(["query", "-ls"]),
+            roots,
             limit,
             seen,
             out,
@@ -33,25 +34,29 @@ pub fn discover(params: WorkspaceCandidatesParams) -> Result<Vec<WorkspaceCandid
 
 fn discover_with_zoxide(
     params: WorkspaceCandidatesParams,
-    run_zoxide: impl FnOnce(usize, &mut HashSet<PathBuf>, &mut Vec<WorkspaceCandidate>),
+    run_zoxide: impl FnOnce(&[PathBuf], usize, &mut HashSet<PathBuf>, &mut Vec<WorkspaceCandidate>),
 ) -> Result<Vec<WorkspaceCandidate>, String> {
     let limit = params.limit.unwrap_or(100).min(MAX_CANDIDATES);
     let depth = params.max_depth.unwrap_or(2).min(MAX_DEPTH);
     if params.roots.len() > MAX_ROOTS {
         return Err(format!("at most {MAX_ROOTS} discovery roots are allowed"));
     }
+    let roots = params
+        .roots
+        .iter()
+        .map(|root| canonical_directory(root))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
-    for root in params.roots {
-        let root = canonical_directory(&root)?;
+    if ZOXIDE_SUPPORTED && params.zoxide && limit > 0 {
+        run_zoxide(&roots, limit, &mut seen, &mut candidates);
+    }
+    for root in roots {
         walk_root(&root, depth, limit, &mut seen, &mut candidates);
         if candidates.len() == limit {
             break;
         }
-    }
-    if ZOXIDE_SUPPORTED && params.zoxide && candidates.len() < limit {
-        run_zoxide(limit, &mut seen, &mut candidates);
     }
     Ok(candidates)
 }
@@ -116,6 +121,7 @@ fn walk_root(
 
 fn append_zoxide(
     command: &mut Command,
+    roots: &[PathBuf],
     limit: usize,
     seen: &mut HashSet<PathBuf>,
     out: &mut Vec<WorkspaceCandidate>,
@@ -163,20 +169,22 @@ fn append_zoxide(
         return;
     }
     let text = String::from_utf8_lossy(&bytes);
-    for line in text.lines() {
+    let mut ranked = text
+        .lines()
+        .filter_map(|line| {
+            let (score, raw_path) = line.trim().split_once(char::is_whitespace)?;
+            let score = score.parse::<f64>().ok()?;
+            let path = fs::canonicalize(raw_path.trim()).ok()?;
+            (score.is_finite() && path.is_dir() && roots.iter().any(|root| path.starts_with(root)))
+                .then_some((score, path))
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|(left, _), (right, _)| right.total_cmp(left));
+    for (score, path) in ranked {
         if out.len() == limit {
             break;
         }
-        let Some((score, raw_path)) = line.trim().split_once(char::is_whitespace) else {
-            continue;
-        };
-        let Ok(score) = score.parse::<f64>() else {
-            continue;
-        };
-        let Ok(path) = fs::canonicalize(raw_path.trim()) else {
-            continue;
-        };
-        if path.is_dir() && seen.insert(path.clone()) {
+        if seen.insert(path.clone()) {
             out.push(candidate(
                 path,
                 WorkspaceCandidateSource::Zoxide,
@@ -324,7 +332,7 @@ mod tests {
                 limit: None,
                 zoxide: true,
             },
-            |_, _, _| panic!("zoxide must stay disabled without descendant containment"),
+            |_, _, _, _| panic!("zoxide must stay disabled without descendant containment"),
         )
         .unwrap();
         assert_eq!(found.len(), 1);
@@ -334,12 +342,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn zoxide_failures_are_ignored_and_scored_spaced_paths_are_deduplicated() {
+    fn zoxide_failures_fall_back_and_hits_are_scoped_and_ranked() {
         let root = fixture();
         let spaced = root.join("spaced project");
+        let other = root.join("other project");
+        let outside = fixture();
         fs::create_dir_all(&spaced).unwrap();
+        fs::create_dir_all(&other).unwrap();
         let params = || WorkspaceCandidatesParams {
-            roots: vec![spaced.to_string_lossy().into_owned()],
+            roots: vec![root.to_string_lossy().into_owned()],
             max_depth: Some(0),
             limit: None,
             zoxide: true,
@@ -350,31 +361,43 @@ mod tests {
             command.args(["-c", "exit 1"]);
             command
         }] {
-            let found = discover_with_zoxide(params(), |limit, seen, out| {
-                append_zoxide(&mut command, limit, seen, out);
+            let found = discover_with_zoxide(params(), |roots, limit, seen, out| {
+                append_zoxide(&mut command, roots, limit, seen, out);
             })
             .unwrap();
             assert_eq!(found.len(), 1);
+            assert_eq!(found[0].source, WorkspaceCandidateSource::Directory);
         }
 
-        let other = root.join("other project");
-        fs::create_dir_all(&other).unwrap();
-        let output = format!("42.5  {}\n7 {}\n", spaced.display(), other.display());
+        let output = format!(
+            "7 {}\n99 {}\n42.5  {}\n",
+            other.display(),
+            outside.display(),
+            spaced.display()
+        );
         let mut command = Command::new("printf");
         command.arg("%s").arg(output);
-        let found = discover_with_zoxide(params(), |limit, seen, out| {
-            append_zoxide(&mut command, limit, seen, out);
+        let found = discover_with_zoxide(params(), |roots, limit, seen, out| {
+            append_zoxide(&mut command, roots, limit, seen, out);
         })
         .unwrap();
-        assert_eq!(found.len(), 2);
-        assert_eq!(found[0].source, WorkspaceCandidateSource::Directory);
-        assert_eq!(found[0].rank, None);
+        assert_eq!(found.len(), 3);
+        assert_eq!(
+            found[0].path,
+            fs::canonicalize(&spaced).unwrap().to_string_lossy()
+        );
+        assert_eq!(found[0].rank, Some(42.5));
         assert_eq!(
             found[1].path,
-            fs::canonicalize(other).unwrap().to_string_lossy()
+            fs::canonicalize(&other).unwrap().to_string_lossy()
         );
         assert_eq!(found[1].rank, Some(7.0));
+        assert_eq!(found[2].source, WorkspaceCandidateSource::Directory);
+        assert!(found
+            .iter()
+            .all(|candidate| candidate.path != outside.to_string_lossy()));
         fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
     }
 
     #[cfg(unix)]
@@ -390,8 +413,8 @@ mod tests {
 
         let mut oversized = Command::new("sh");
         oversized.args(["-c", "head -c 65537 /dev/zero"]);
-        let found = discover_with_zoxide(params(), |limit, seen, out| {
-            append_zoxide(&mut oversized, limit, seen, out);
+        let found = discover_with_zoxide(params(), |roots, limit, seen, out| {
+            append_zoxide(&mut oversized, roots, limit, seen, out);
         })
         .unwrap();
         assert_eq!(found.len(), 1);
@@ -399,8 +422,8 @@ mod tests {
         let mut hanging = Command::new("sh");
         hanging.args(["-c", "exec sleep 10"]);
         let started = Instant::now();
-        let found = discover_with_zoxide(params(), |limit, seen, out| {
-            append_zoxide(&mut hanging, limit, seen, out);
+        let found = discover_with_zoxide(params(), |roots, limit, seen, out| {
+            append_zoxide(&mut hanging, roots, limit, seen, out);
         })
         .unwrap();
         assert_eq!(found.len(), 1);
@@ -420,7 +443,13 @@ mod tests {
         ));
 
         let started = Instant::now();
-        append_zoxide(&mut command, 1, &mut HashSet::new(), &mut Vec::new());
+        append_zoxide(
+            &mut command,
+            std::slice::from_ref(&root),
+            1,
+            &mut HashSet::new(),
+            &mut Vec::new(),
+        );
         assert!(started.elapsed() < Duration::from_secs(2));
 
         let pid: libc::pid_t = fs::read_to_string(&pid_file)

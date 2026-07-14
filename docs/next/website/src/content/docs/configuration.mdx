@@ -518,6 +518,17 @@ kitty_graphics = false
 
 Leave this off unless you are testing terminal image behavior.
 
+## Workspace finder
+
+`prefix+f` keeps open workspaces first, then lists directories beneath the session's first workspace directory. Directory discovery is bounded and works on every supported platform. Fuzzy typing filters both groups.
+
+Zoxide ranking is opt-in. When enabled and available, matching zoxide entries appear by score before filesystem candidates; Axis falls back to directory discovery if zoxide is unavailable.
+
+```toml
+[session]
+finder_zoxide = false
+```
+
 ## Agent session restore
 
 Axis can restart supported agent panes in their native conversation sessions after a Axis server restart.

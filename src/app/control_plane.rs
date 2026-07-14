@@ -261,9 +261,9 @@ impl ControlPlaneState {
                     .map(|v| ControlPlaneRow {
                         target: ControlPlaneTarget::Workspace(v.id.clone()),
                         label: v.label.clone(),
-                        status: format!("{:?} · {}", v.agent_status, freshness(v.freshness))
+                        status: format!("open · {:?} · {}", v.agent_status, freshness(v.freshness))
                             .to_lowercase(),
-                        current: false,
+                        current: true,
                         can_focus: v.actions.focus,
                         can_stop: v.actions.stop,
                     })
@@ -883,6 +883,8 @@ mod tests {
         assert!(s.search_focused);
         assert_eq!(s.rows().len(), 1);
         assert_eq!(s.rows()[0].label, "current");
+        assert!(s.rows()[0].current);
+        assert!(s.rows()[0].status.starts_with("open ·"));
         handle_key(&mut s, key(KeyCode::Tab));
         assert_eq!(s.section, ControlPlaneSection::Agents);
         handle_key(&mut s, key(KeyCode::Tab));
