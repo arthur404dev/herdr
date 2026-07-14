@@ -44,6 +44,7 @@ impl App {
                 &self.state.workspaces,
                 &self.state.terminals,
                 &self.terminal_runtimes,
+                &self.state.session_root,
                 self.state.active,
                 self.state.selected,
                 self.state.sidebar_width,

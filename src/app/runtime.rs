@@ -157,8 +157,9 @@ impl App {
                         true
                     }
                     crossterm::event::KeyEventKind::Repeat => {
-                        if self.state.mode == Mode::Terminal
-                            && !self.suppressed_repeat_keys.contains(&key_id)
+                        if (self.state.mode == Mode::Terminal
+                            && !self.suppressed_repeat_keys.contains(&key_id))
+                            || super::non_terminal_repeat_allowed(self.state.mode, &key)
                         {
                             self.handle_key(key).await;
                             true

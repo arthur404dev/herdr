@@ -1052,21 +1052,21 @@ mod tests {
         app.state
             .control_plane
             .compute_geometry(Rect::new(0, 0, 80, 24));
-        let agents = app.state.control_plane.tabs[1];
+        let activities = app.state.control_plane.tabs[2];
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
-            agents.x,
-            agents.y,
+            activities.x,
+            activities.y,
         ));
         assert_eq!(
             app.state.control_plane.section,
-            crate::app::control_plane::ControlPlaneSection::Agents
+            crate::app::control_plane::ControlPlaneSection::Activities
         );
 
         app.state
             .control_plane
             .open(crate::app::control_plane::ControlPlaneScope::Sessions);
-        let sessions = app.state.control_plane.tabs[1];
+        let sessions = app.state.control_plane.tabs[2];
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             sessions.x,

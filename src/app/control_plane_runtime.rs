@@ -164,8 +164,8 @@ struct RunningControlPlaneJob {
 }
 
 pub(crate) struct FinderDiscoveryJob {
-    result: mpsc::Receiver<Vec<crate::api::schema::WorkspaceCandidate>>,
-    worker: JoinHandle<()>,
+    pub(crate) result: mpsc::Receiver<Vec<crate::api::schema::WorkspaceCandidate>>,
+    pub(crate) worker: JoinHandle<()>,
 }
 
 pub(crate) struct ControlPlaneJobs {
@@ -620,22 +620,16 @@ impl App {
             self.state.control_plane.loading = true;
             return;
         }
-        let Some(root) = self
-            .state
-            .workspaces
-            .first()
-            .map(|workspace| workspace.identity_cwd.clone())
-        else {
-            self.state.control_plane.candidates.clear();
-            self.state.control_plane.loading = false;
-            return;
-        };
-        let open_paths = self
+        let root = self.state.session_root.clone();
+        let mut open_paths = self
             .state
             .workspaces
             .iter()
             .filter_map(|workspace| std::fs::canonicalize(&workspace.identity_cwd).ok())
             .collect::<std::collections::HashSet<_>>();
+        if let Ok(root) = std::fs::canonicalize(&root) {
+            open_paths.insert(root);
+        }
         let params = WorkspaceCandidatesParams {
             roots: vec![root.to_string_lossy().into_owned()],
             max_depth: Some(crate::workspace_discovery::MAX_DEPTH),
@@ -1036,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn finder_discovers_from_first_workspace_and_excludes_open_paths() {
+    fn finder_discovers_from_session_root_and_excludes_open_paths() {
         let root = std::env::temp_dir().join(format!(
             "axis-finder-{}-{}",
             std::process::id(),
@@ -1055,8 +1049,11 @@ mod tests {
             crate::workspace::Workspace::test_new("root"),
             crate::workspace::Workspace::test_new("open"),
         ];
-        app.state.workspaces[0].identity_cwd = root.clone();
+        app.state.workspaces[0].identity_cwd = root.join("workspace");
+        std::fs::create_dir_all(&app.state.workspaces[0].identity_cwd).unwrap();
         app.state.workspaces[1].identity_cwd = open.clone();
+        app.state.session_root = root.clone();
+        app.state.active = Some(0);
         app.state.mode = Mode::ControlPlane;
         app.state.control_plane.scope = ControlPlaneScope::Finder;
         app.start_finder_discovery();

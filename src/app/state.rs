@@ -1362,6 +1362,8 @@ pub struct AppState {
     pub(crate) pane_process_snapshots:
         std::collections::HashMap<PaneId, crate::platform::PaneProcessSnapshot>,
     pub workspaces: Vec<Workspace>,
+    /// Directory where this named session was first opened; workspace discovery is scoped here.
+    pub session_root: std::path::PathBuf,
     pub active: Option<usize>,
     pub(crate) previous_pane_focus: Option<PaneFocusTarget>,
     pub selected: usize,
@@ -1730,6 +1732,7 @@ impl AppState {
             attention: crate::attention::AttentionRegistry::default(),
             pane_process_snapshots: std::collections::HashMap::new(),
             workspaces: Vec::new(),
+            session_root: crate::worktree::expand_tilde_absolute_path("~"),
             active: None,
             previous_pane_focus: None,
             selected: 0,

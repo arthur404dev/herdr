@@ -11,7 +11,7 @@ mod api;
 mod api_helpers;
 mod config_io;
 pub(crate) mod control_plane;
-mod control_plane_runtime;
+pub(crate) mod control_plane_runtime;
 mod creation;
 mod ids;
 mod input;
@@ -214,6 +214,14 @@ fn repeat_key_identity(
     (key.code, key.modifiers)
 }
 
+fn non_terminal_repeat_allowed(mode: Mode, key: &crate::input::TerminalKey) -> bool {
+    mode == Mode::ControlPlane
+        && matches!(
+            key.code,
+            crossterm::event::KeyCode::Up | crossterm::event::KeyCode::Down
+        )
+}
+
 fn auto_updates_enabled(no_session: bool) -> bool {
     !no_session && !cfg!(debug_assertions)
 }
@@ -380,6 +388,7 @@ impl App {
         // Try to restore previous session
         let mut restored_terminals = std::collections::HashMap::new();
         let mut restored_terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
+        let mut session_root = crate::worktree::expand_tilde_absolute_path("~");
         let (
             workspaces,
             active,
@@ -399,6 +408,7 @@ impl App {
                 std::collections::HashSet::new(),
             )
         } else if let Some(snap) = crate::persist::load() {
+            session_root = snap.session_root.clone().unwrap_or(session_root);
             let history = config
                 .experimental
                 .pane_history
@@ -522,6 +532,7 @@ impl App {
             attention: crate::attention::AttentionRegistry::default(),
             pane_process_snapshots: std::collections::HashMap::new(),
             workspaces,
+            session_root,
             active,
             previous_pane_focus: None,
             selected,
@@ -838,6 +849,9 @@ impl App {
         app.state.detach_exits = false;
         app.state.pane_id_aliases = pane_id_aliases;
         app.state.workspaces = workspaces;
+        if let Some(session_root) = &snapshot.session_root {
+            app.state.session_root.clone_from(session_root);
+        }
         app.state.terminals = terminals;
         app.terminal_runtimes = runtimes.into();
         app.state.active = snapshot
@@ -1636,9 +1650,9 @@ impl App {
                                 && !self.suppressed_repeat_keys.contains(&key_id)
                             {
                                 self.handle_terminal_key_headless(key);
+                            } else if non_terminal_repeat_allowed(self.state.mode, &key) {
+                                self.handle_non_terminal_key_headless(key);
                             }
-                            // Repeats in non-terminal modes are ignored
-                            // (same as monolithic behavior).
                         }
                         crossterm::event::KeyEventKind::Release => {
                             self.suppressed_repeat_keys.remove(&key_id);
@@ -3311,6 +3325,41 @@ density = "detailed"
     }
 
     #[tokio::test]
+    async fn held_arrow_scrolls_control_plane_rows() {
+        let mut app = test_app();
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.scope = control_plane::ControlPlaneScope::Finder;
+        app.state.control_plane.section = control_plane::ControlPlaneSection::Workspaces;
+        app.state.control_plane.current_session = Some(crate::control_plane::SessionRef {
+            connection: "local".into(),
+            session: "default".into(),
+        });
+        app.state.control_plane.body = ratatui::layout::Rect::new(0, 0, 40, 2);
+        app.state.control_plane.candidates = (0..5)
+            .map(|index| crate::api::schema::WorkspaceCandidate {
+                path: format!("/tmp/project-{index}"),
+                suggested_name: format!("project-{index}"),
+                source: crate::api::schema::WorkspaceCandidateSource::Directory,
+                rank: None,
+            })
+            .collect();
+
+        for _ in 0..3 {
+            assert!(
+                app.handle_raw_input_event(raw_key(
+                    KeyCode::Down,
+                    KeyModifiers::empty(),
+                    KeyEventKind::Repeat,
+                ))
+                .await
+            );
+        }
+
+        assert_eq!(app.state.control_plane.selected, 3);
+        assert_eq!(app.state.control_plane.scroll, 2);
+    }
+
+    #[tokio::test]
     async fn repeat_key_events_are_ignored_outside_terminal_mode() {
         let mut app = test_app();
         app.state.mode = Mode::ReleaseNotes;
@@ -4825,6 +4874,37 @@ last_pane = "prefix+tab"
         };
 
         assert!(input::is_modal_paste_shortcut(&key.as_key_event()));
+    }
+
+    #[test]
+    fn headless_held_arrow_moves_control_plane_selection() {
+        let mut app = test_app();
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.scope = control_plane::ControlPlaneScope::Sessions;
+        app.state.control_plane.section = control_plane::ControlPlaneSection::Connections;
+        app.state.control_plane.catalog.connections = ["one", "two"]
+            .into_iter()
+            .map(|id| crate::control_plane_read::ConnectionView {
+                id: id.into(),
+                health: crate::control_plane_read::Freshness::Fresh,
+                actions: crate::control_plane_read::Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: false,
+                },
+            })
+            .collect();
+
+        app.route_client_events(
+            vec![raw_key(
+                KeyCode::Down,
+                KeyModifiers::empty(),
+                KeyEventKind::Repeat,
+            )],
+            true,
+        );
+
+        assert_eq!(app.state.control_plane.selected, 1);
     }
 
     #[test]

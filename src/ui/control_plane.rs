@@ -1,5 +1,5 @@
 use crate::app::{
-    control_plane::{ConnectionInputField, ControlPlaneSection},
+    control_plane::{ConnectionInputField, ControlPlaneRowKind, ControlPlaneSection},
     AppState,
 };
 use ratatui::{
@@ -40,7 +40,7 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
     } else if let Some(input) = &state.create_input {
         format!(
             "new {}: {input}▏",
-            if state.section == ControlPlaneSection::Workspaces {
+            if state.scope == crate::app::control_plane::ControlPlaneScope::Finder {
                 "workspace"
             } else {
                 "session"
@@ -90,6 +90,14 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
         );
     } else if state.show_help {
         let help = match state.section {
+            ControlPlaneSection::All => match state.scope {
+                crate::app::control_plane::ControlPlaneScope::Finder => {
+                    "↵  focus / create directory\n/  fuzzy search everything\nTab filter results\n^R refresh\nEsc close actions"
+                }
+                crate::app::control_plane::ControlPlaneScope::Sessions => {
+                    "↵  attach / switch\n/  fuzzy search everything\nTab filter results\n^R refresh\nEsc close actions"
+                }
+            },
             ControlPlaneSection::Connections => {
                 "↵  attach default session\n^N create session here\n^R refresh connections\n/  return to search\nEsc close actions"
             }
@@ -99,8 +107,8 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
             ControlPlaneSection::Workspaces => {
                 "↵  focus open / create directory\n/  fuzzy search\n^N create workspace\n^X stop workspace\n^D delete workspace\np/u pin or unpin\ne extend · g collect\nEsc close actions"
             }
-            ControlPlaneSection::Agents => {
-                "↵  focus agent\n^X stop agent\n^R refresh agents\nEsc close actions"
+            ControlPlaneSection::Activities => {
+                "↵  focus activity\n^X stop activity\n^R refresh activity\nEsc close actions"
             }
         };
         frame.render_widget(
@@ -109,13 +117,19 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
         );
     } else if rows.is_empty() {
         let message = if state.loading {
-            "Loading live connections…"
+            match state.scope {
+                crate::app::control_plane::ControlPlaneScope::Finder => "Discovering directories…",
+                crate::app::control_plane::ControlPlaneScope::Sessions => {
+                    "Loading connections and sessions…"
+                }
+            }
         } else if state.query.is_empty() {
             match state.section {
+                ControlPlaneSection::All => "No results available",
                 ControlPlaneSection::Connections => "No connections available",
                 ControlPlaneSection::Sessions => "No sessions available",
-                ControlPlaneSection::Workspaces => "No workspaces in this session",
-                ControlPlaneSection::Agents => "No agents in this session",
+                ControlPlaneSection::Workspaces => "No workspaces or directories available",
+                ControlPlaneSection::Activities => "No live activity in this session",
             }
         } else {
             "No matches"
@@ -142,7 +156,10 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
         };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(format!("{marker} {current} {}", row.label), style),
+                Span::styled(
+                    format!("{marker} {current} {} {}", row_icon(row.kind), row.label),
+                    style,
+                ),
                 Span::styled(format!("  {}", row.status), Style::default().fg(p.subtext0)),
             ])),
             ratatui::layout::Rect::new(
@@ -188,21 +205,25 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
             )
         });
         let actions = match state.section {
+            ControlPlaneSection::All => "↻ refresh".into(),
             ControlPlaneSection::Connections => "+ add  ^N session  ↻ refresh".into(),
             ControlPlaneSection::Sessions | ControlPlaneSection::Workspaces => format!(
                 "+ create  {} {} ↻ refresh",
                 if can_stop { "■ stop" } else { "      " },
                 if can_delete { "× delete" } else { "        " },
             ),
-            ControlPlaneSection::Agents => {
+            ControlPlaneSection::Activities => {
                 format!("{} ↻ refresh", if can_stop { "■ stop" } else { "      " },)
             }
         };
         format!(
             "{actions}  ↵ {} · ? actions · esc close",
-            match state.scope {
-                crate::app::control_plane::ControlPlaneScope::Finder => "focus",
-                crate::app::control_plane::ControlPlaneScope::Sessions => "attach/switch",
+            match selected.as_ref().map(|row| row.kind) {
+                Some(ControlPlaneRowKind::Directory) => "create workspace",
+                Some(ControlPlaneRowKind::Connection | ControlPlaneRowKind::Session) => {
+                    "attach/switch"
+                }
+                _ => "focus",
             }
         )
     };
@@ -216,11 +237,37 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
     );
 }
 
+fn row_icon(kind: ControlPlaneRowKind) -> &'static str {
+    match kind {
+        ControlPlaneRowKind::Connection => "󰖟",
+        ControlPlaneRowKind::Session => "",
+        ControlPlaneRowKind::Workspace => "󰙅",
+        ControlPlaneRowKind::Directory => "",
+        ControlPlaneRowKind::Activity => "󰐊",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::control_plane_read::{Actions, ConnectionView, Freshness};
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn entity_kinds_have_distinct_nerd_font_icons() {
+        let icons = [
+            row_icon(ControlPlaneRowKind::Connection),
+            row_icon(ControlPlaneRowKind::Session),
+            row_icon(ControlPlaneRowKind::Workspace),
+            row_icon(ControlPlaneRowKind::Directory),
+            row_icon(ControlPlaneRowKind::Activity),
+        ];
+        assert!(icons.iter().all(|icon| !icon.is_empty()));
+        assert_eq!(
+            icons.iter().collect::<std::collections::HashSet<_>>().len(),
+            icons.len()
+        );
+    }
 
     #[test]
     fn control_plane_snapshot_shows_sections_status_and_current() {
@@ -249,9 +296,11 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
+        assert!(snapshot.contains("All"));
         assert!(snapshot.contains("Sessions"));
         assert!(snapshot.contains("Connections"));
         assert!(!snapshot.contains("Workspaces"));
+        assert!(snapshot.contains(row_icon(ControlPlaneRowKind::Connection)));
         assert!(snapshot.contains("local"));
         assert!(snapshot.contains("online"));
         assert!(snapshot.contains("●"));

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ratatui::layout::Direction;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,8 @@ pub struct SessionSnapshot {
     #[serde(default)]
     pub version: u32,
     pub workspaces: Vec<WorkspaceSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_root: Option<PathBuf>,
     pub active: Option<usize>,
     pub selected: usize,
     #[serde(default)]
@@ -188,6 +190,8 @@ struct RawSessionSnapshot {
     #[serde(default)]
     workspaces: Vec<serde_json::Value>,
     #[serde(default)]
+    session_root: Option<PathBuf>,
+    #[serde(default)]
     active: Option<usize>,
     #[serde(default)]
     selected: usize,
@@ -207,6 +211,7 @@ fn migrate_snapshot(raw: RawSessionSnapshot) -> Result<SessionSnapshot, String> 
             .into_iter()
             .map(migrate_workspace)
             .collect::<Result<Vec<_>, _>>()?,
+        session_root: raw.session_root,
         active: raw.active,
         selected: raw.selected,
         sidebar_width: raw.sidebar_width,
@@ -269,6 +274,7 @@ pub fn capture(
         crate::terminal::TerminalState,
     >,
     terminal_runtimes: &TerminalRuntimeRegistry,
+    session_root: &Path,
     active: Option<usize>,
     selected: usize,
     sidebar_width: u16,
@@ -281,6 +287,7 @@ pub fn capture(
             .iter()
             .map(|workspace| capture_workspace(workspace, terminals, terminal_runtimes))
             .collect(),
+        session_root: Some(session_root.to_path_buf()),
         active,
         selected,
         sidebar_width: Some(sidebar_width),
@@ -560,6 +567,7 @@ mod tests {
             &state.workspaces,
             &state.terminals,
             terminal_runtimes,
+            &state.session_root,
             state.active,
             state.selected,
             state.sidebar_width,
@@ -587,6 +595,7 @@ mod tests {
         let snap = SessionSnapshot {
             version: SNAPSHOT_VERSION,
             workspaces: vec![],
+            session_root: Some(PathBuf::from("/tmp/session-root")),
             active: None,
             selected: 0,
             sidebar_width: Some(26),
@@ -596,6 +605,10 @@ mod tests {
         let json = serde_json::to_string(&snap).unwrap();
         let restored = parse_snapshot(&json).unwrap();
         assert!(restored.workspaces.is_empty());
+        assert_eq!(
+            restored.session_root,
+            Some(PathBuf::from("/tmp/session-root"))
+        );
         assert_eq!(restored.active, None);
         assert_eq!(restored.sidebar_width, Some(26));
         assert_eq!(restored.sidebar_section_split, Some(0.5));
@@ -677,6 +690,7 @@ mod tests {
                 }],
                 active_tab: 0,
             }],
+            session_root: None,
             active: Some(0),
             selected: 0,
             sidebar_width: Some(26),
@@ -1246,6 +1260,7 @@ mod tests {
                 }],
                 active_tab: 0,
             }],
+            session_root: None,
             active: Some(0),
             selected: 0,
             sidebar_width: Some(26),

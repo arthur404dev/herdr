@@ -208,6 +208,7 @@ pub struct HeadlessServer {
     client_socket_path: PathBuf,
     client_socket_identity: SocketFileIdentity,
     clients: HashMap<u64, ClientConnection>,
+    finder_discovery_jobs: HashMap<u64, crate::app::control_plane_runtime::FinderDiscoveryJob>,
     #[cfg(unix)]
     next_client_id: u64,
     /// The client currently driving the shared pane runtime size, theme, and input keybindings.
@@ -408,6 +409,7 @@ impl HeadlessServer {
             client_socket_path: client_path,
             client_socket_identity,
             clients: HashMap::new(),
+            finder_discovery_jobs: HashMap::new(),
             #[cfg(unix)]
             next_client_id: 1,
             foreground_client_id: None,
@@ -584,7 +586,7 @@ impl HeadlessServer {
 
             match event {
                 LoopEvent::Timer => {
-                    if self.app.poll_control_plane_jobs() {
+                    if self.app.poll_control_plane_jobs() || self.poll_client_finder_discoveries() {
                         needs_render = true;
                         needs_full_render = true;
                     }
@@ -1169,6 +1171,7 @@ impl HeadlessServer {
             &self.app.state.workspaces,
             &self.app.state.terminals,
             &self.app.terminal_runtimes,
+            &self.app.state.session_root,
             self.app.state.active,
             self.app.state.selected,
             self.app.state.sidebar_width,
@@ -2866,6 +2869,9 @@ impl HeadlessServer {
             .and_then(|client| client.surface.as_ref())
             .and_then(ClientSurfaceState::active_workspace_id)
             .map(str::to_owned);
+        if let Some(job) = self.finder_discovery_jobs.remove(&client_id) {
+            self.app.finder_discovery_job = Some(job);
+        }
         let mut detached = false;
         let mut deferred_changed = false;
         let _ = self.with_app_client_surface(client_id, |this| {
@@ -2883,6 +2889,10 @@ impl HeadlessServer {
             }
             deferred_changed |= this.handle_deferred_requests_headless();
         });
+        if let Some(job) = self.app.finder_discovery_job.take() {
+            self.finder_discovery_jobs.insert(client_id, job);
+        }
+        self.app.finder_discovery_pending = false;
         self.send_pending_client_control_plane(client_id);
         if let Some(target) = self.app.pending_client_reconnect.take() {
             let epoch = self
@@ -2947,6 +2957,41 @@ impl HeadlessServer {
             self.sync_foreground_client_state();
         }
         foreground_changed || theme_changed || interaction || deferred_changed
+    }
+
+    fn poll_client_finder_discoveries(&mut self) -> bool {
+        let ready = self
+            .finder_discovery_jobs
+            .iter()
+            .filter_map(|(client_id, job)| match job.result.try_recv() {
+                Ok(candidates) => Some((*client_id, candidates)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((*client_id, Vec::new())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            })
+            .collect::<Vec<_>>();
+        let mut changed = false;
+        for (client_id, candidates) in ready {
+            if let Some(job) = self.finder_discovery_jobs.remove(&client_id) {
+                let _ = job.worker.join();
+            }
+            let Some(surface) = self
+                .clients
+                .get_mut(&client_id)
+                .and_then(|client| client.surface.as_mut())
+            else {
+                continue;
+            };
+            surface.control_plane.candidates = candidates;
+            if surface.mode == crate::app::Mode::ControlPlane
+                && surface.control_plane.scope
+                    == crate::app::control_plane::ControlPlaneScope::Finder
+            {
+                surface.control_plane.loading = false;
+                surface.control_plane.clamp();
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn poll_client_control_planes(&mut self) {
@@ -4969,6 +5014,7 @@ fn seed_startup_workspace_if_empty(app: &mut app::App) {
         return;
     }
 
+    app.state.session_root.clone_from(&cwd);
     match app.create_workspace_with_options(cwd.clone(), true) {
         Ok(_) => {
             info!(cwd = %cwd.display(), "created startup workspace");
@@ -5156,6 +5202,7 @@ mod tests {
             client_socket_path: socket_path,
             client_socket_identity,
             clients: HashMap::new(),
+            finder_discovery_jobs: HashMap::new(),
             #[cfg(unix)]
             next_client_id: 1,
             foreground_client_id: None,
@@ -5356,6 +5403,43 @@ mod tests {
             }
         );
         assert!(second_control.try_recv().is_err());
+        shutdown_test_runtimes(&mut server);
+    }
+
+    #[test]
+    fn finder_discovery_result_reaches_attached_client_surface() {
+        let mut server = test_headless_server();
+        connect_test_app_client(&mut server, 1, 80, 24);
+        let candidate = crate::api::schema::WorkspaceCandidate {
+            path: "/tmp/project".into(),
+            suggested_name: "project".into(),
+            source: crate::api::schema::WorkspaceCandidateSource::Directory,
+            rank: None,
+        };
+        let (sender, result) = std::sync::mpsc::sync_channel(1);
+        let output = candidate.clone();
+        let worker = std::thread::spawn(move || sender.send(vec![output]).unwrap());
+        server.finder_discovery_jobs.insert(
+            1,
+            crate::app::control_plane_runtime::FinderDiscoveryJob { result, worker },
+        );
+        let surface = server
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap();
+        surface.mode = crate::app::Mode::ControlPlane;
+        surface.control_plane.scope = crate::app::control_plane::ControlPlaneScope::Finder;
+        surface.control_plane.loading = true;
+
+        while !server.poll_client_finder_discoveries() {
+            std::thread::yield_now();
+        }
+        let state = &server.clients[&1].surface.as_ref().unwrap().control_plane;
+        assert_eq!(state.candidates, vec![candidate]);
+        assert!(!state.loading);
         shutdown_test_runtimes(&mut server);
     }
 

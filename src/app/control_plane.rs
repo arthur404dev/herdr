@@ -8,10 +8,11 @@ use crate::control_plane_read::{ControlPlaneCatalog, Freshness};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ControlPlaneSection {
     #[default]
+    All,
     Connections,
     Sessions,
     Workspaces,
-    Agents,
+    Activities,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -22,14 +23,18 @@ pub(crate) enum ControlPlaneScope {
 }
 
 impl ControlPlaneScope {
-    const FINDER_SECTIONS: [ControlPlaneSection; 2] =
-        [ControlPlaneSection::Workspaces, ControlPlaneSection::Agents];
-    const SESSION_SECTIONS: [ControlPlaneSection; 2] = [
+    const FINDER_SECTIONS: [ControlPlaneSection; 3] = [
+        ControlPlaneSection::All,
+        ControlPlaneSection::Workspaces,
+        ControlPlaneSection::Activities,
+    ];
+    const SESSION_SECTIONS: [ControlPlaneSection; 3] = [
+        ControlPlaneSection::All,
         ControlPlaneSection::Connections,
         ControlPlaneSection::Sessions,
     ];
 
-    pub(crate) fn sections(self) -> &'static [ControlPlaneSection; 2] {
+    pub(crate) fn sections(self) -> &'static [ControlPlaneSection; 3] {
         match self {
             Self::Finder => &Self::FINDER_SECTIONS,
             Self::Sessions => &Self::SESSION_SECTIONS,
@@ -47,10 +52,11 @@ impl ControlPlaneScope {
 impl ControlPlaneSection {
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::All => "All",
             Self::Connections => "Connections",
             Self::Sessions => "Sessions",
             Self::Workspaces => "Workspaces",
-            Self::Agents => "Agents",
+            Self::Activities => "Live Activity",
         }
     }
 }
@@ -67,8 +73,18 @@ pub(crate) enum ControlPlaneTarget {
     Agent(AgentRef),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlPlaneRowKind {
+    Connection,
+    Session,
+    Workspace,
+    Directory,
+    Activity,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ControlPlaneRow {
+    pub kind: ControlPlaneRowKind,
     pub target: ControlPlaneTarget,
     pub label: String,
     pub status: String,
@@ -161,7 +177,7 @@ pub(crate) struct ControlPlaneState {
     pub request: Option<ControlPlaneRequest>,
     pub popup: Rect,
     pub search: Rect,
-    pub tabs: [Rect; 2],
+    pub tabs: [Rect; 3],
     pub body: Rect,
     pub footer: Rect,
     pub create_button: Rect,
@@ -209,14 +225,26 @@ impl ControlPlaneState {
 
     pub(crate) fn rows(&self) -> Vec<ControlPlaneRow> {
         let query = self.query.trim().to_lowercase();
-        let matches = |text: &str| fuzzy_matches(&query, &text.to_lowercase());
-        match self.section {
+        if self.section == ControlPlaneSection::All {
+            return self.scope.sections()[1..]
+                .iter()
+                .flat_map(|section| self.rows_for_section(*section, &query))
+                .collect();
+        }
+        self.rows_for_section(self.section, &query)
+    }
+
+    fn rows_for_section(&self, section: ControlPlaneSection, query: &str) -> Vec<ControlPlaneRow> {
+        let matches = |text: &str| fuzzy_matches(query, &text.to_lowercase());
+        match section {
+            ControlPlaneSection::All => unreachable!("All rows are composed from scoped sections"),
             ControlPlaneSection::Connections => self
                 .catalog
                 .connections
                 .iter()
                 .filter(|v| matches(&v.id))
                 .map(|v| ControlPlaneRow {
+                    kind: ControlPlaneRowKind::Connection,
                     target: ControlPlaneTarget::Connection(v.id.clone()),
                     label: v.id.clone(),
                     status: freshness(v.health).into(),
@@ -233,6 +261,7 @@ impl ControlPlaneState {
                 .iter()
                 .filter(|v| matches(&format!("{} {}", v.id.connection, v.id.session)))
                 .map(|v| ControlPlaneRow {
+                    kind: ControlPlaneRowKind::Session,
                     target: ControlPlaneTarget::Session(v.id.clone()),
                     label: format!("{} / {}", v.id.connection, v.id.session),
                     status: if v.running {
@@ -259,6 +288,7 @@ impl ControlPlaneState {
                         matches(&format!("{} {} {}", v.id.connection, v.id.session, v.label))
                     })
                     .map(|v| ControlPlaneRow {
+                        kind: ControlPlaneRowKind::Workspace,
                         target: ControlPlaneTarget::Workspace(v.id.clone()),
                         label: v.label.clone(),
                         status: format!("open · {:?} · {}", v.agent_status, freshness(v.freshness))
@@ -276,6 +306,7 @@ impl ControlPlaneState {
                                 matches(&format!("{} {}", candidate.suggested_name, candidate.path))
                             })
                             .map(|candidate| ControlPlaneRow {
+                                kind: ControlPlaneRowKind::Directory,
                                 target: ControlPlaneTarget::Candidate {
                                     session: session.clone(),
                                     candidate: candidate.clone(),
@@ -296,7 +327,7 @@ impl ControlPlaneState {
                 }
                 rows
             }
-            ControlPlaneSection::Agents => self
+            ControlPlaneSection::Activities => self
                 .catalog
                 .agents
                 .iter()
@@ -312,6 +343,7 @@ impl ControlPlaneState {
                     ))
                 })
                 .map(|v| ControlPlaneRow {
+                    kind: ControlPlaneRowKind::Activity,
                     target: ControlPlaneTarget::Agent(v.id.clone()),
                     label: v.label.clone(),
                     status: format!("{} · {:?} · {}", v.context, v.state, freshness(v.freshness))
@@ -400,13 +432,13 @@ impl ControlPlaneState {
             self.popup.width.saturating_sub(2),
             self.popup.height.saturating_sub(2),
         );
-        let tab_width = inner.width / 2;
+        let tab_width = inner.width / 3;
         self.tabs = std::array::from_fn(|i| {
             Rect::new(
                 inner.x + tab_width * i as u16,
                 inner.y,
-                if i == 1 {
-                    inner.width - tab_width
+                if i == 2 {
+                    inner.width - tab_width * 2
                 } else {
                     tab_width
                 },
@@ -444,7 +476,7 @@ impl ControlPlaneState {
         );
         self.session_button = button(7, 10);
         self.stop_button = button(
-            if self.section == ControlPlaneSection::Agents {
+            if self.section == ControlPlaneSection::Activities {
                 0
             } else {
                 10
@@ -455,17 +487,20 @@ impl ControlPlaneState {
         self.retry_button = button(
             match self.section {
                 ControlPlaneSection::Connections => 19,
-                ControlPlaneSection::Agents => 7,
+                ControlPlaneSection::Activities => 7,
+                ControlPlaneSection::All => 7,
                 _ => 26,
             },
             9,
         );
         self.help_button = button(
             match (self.scope, self.section) {
+                (ControlPlaneScope::Sessions, ControlPlaneSection::All) => 28,
                 (ControlPlaneScope::Sessions, ControlPlaneSection::Connections) => 48,
                 (ControlPlaneScope::Sessions, _) => 55,
+                (ControlPlaneScope::Finder, ControlPlaneSection::All) => 28,
                 (ControlPlaneScope::Finder, ControlPlaneSection::Workspaces) => 47,
-                (ControlPlaneScope::Finder, ControlPlaneSection::Agents) => 28,
+                (ControlPlaneScope::Finder, ControlPlaneSection::Activities) => 28,
                 _ => inner.width,
             },
             9,
@@ -623,20 +658,23 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
     if let Some(input) = &mut state.create_input {
         match key.code {
             KeyCode::Enter => {
-                if let (Some(connection), false) = (session_connection, input.trim().is_empty()) {
-                    state.request = Some(if state.section == ControlPlaneSection::Workspaces {
-                        ControlPlaneRequest::CreateWorkspace {
-                            root: input.trim().into(),
-                        }
+                if input.trim().is_empty() {
+                    state.error = Some(if state.scope == ControlPlaneScope::Finder {
+                        "workspace path cannot be empty".into()
                     } else {
-                        ControlPlaneRequest::CreateSession {
-                            connection,
-                            session: input.trim().into(),
-                        }
+                        "session name cannot be empty".into()
+                    });
+                } else if state.scope == ControlPlaneScope::Finder {
+                    state.request = Some(ControlPlaneRequest::CreateWorkspace {
+                        root: input.trim().into(),
                     });
                     state.create_input = None;
-                } else if input.trim().is_empty() {
-                    state.error = Some("session name cannot be empty".into());
+                } else if let Some(connection) = session_connection {
+                    state.request = Some(ControlPlaneRequest::CreateSession {
+                        connection,
+                        session: input.trim().into(),
+                    });
+                    state.create_input = None;
                 } else {
                     state.error = Some("no connection is available for this session".into());
                     state.create_input = None;
@@ -681,7 +719,8 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
             if control
                 && matches!(
                     state.section,
-                    ControlPlaneSection::Connections
+                    ControlPlaneSection::All
+                        | ControlPlaneSection::Connections
                         | ControlPlaneSection::Sessions
                         | ControlPlaneSection::Workspaces
                 ) =>
@@ -691,13 +730,21 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
         KeyCode::Char('x') if control => state.stop(),
         KeyCode::Char('d') if control => state.delete(),
         KeyCode::Char('r') if control => state.request = Some(ControlPlaneRequest::Refresh),
-        KeyCode::Tab | KeyCode::Right | KeyCode::BackTab | KeyCode::Left => {
+        KeyCode::Tab | KeyCode::Right => {
             let sections = state.scope.sections();
-            state.select_section(if state.section == sections[0] {
-                sections[1]
-            } else {
-                sections[0]
-            });
+            let index = sections
+                .iter()
+                .position(|section| *section == state.section)
+                .unwrap_or(0);
+            state.select_section(sections[(index + 1) % sections.len()]);
+        }
+        KeyCode::BackTab | KeyCode::Left => {
+            let sections = state.scope.sections();
+            let index = sections
+                .iter()
+                .position(|section| *section == state.section)
+                .unwrap_or(0);
+            state.select_section(sections[(index + sections.len() - 1) % sections.len()]);
         }
         KeyCode::Up => {
             state.search_focused = false;
@@ -719,7 +766,8 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
             if !state.search_focused
                 && matches!(
                     state.section,
-                    ControlPlaneSection::Connections
+                    ControlPlaneSection::All
+                        | ControlPlaneSection::Connections
                         | ControlPlaneSection::Sessions
                         | ControlPlaneSection::Workspaces
                 ) =>
@@ -844,9 +892,46 @@ mod tests {
             )))
         ));
         handle_key(&mut s, key(KeyCode::Tab));
-        assert_eq!(s.section, ControlPlaneSection::Sessions);
+        assert_eq!(s.section, ControlPlaneSection::Connections);
         handle_key(&mut s, key(KeyCode::Char('r')));
         assert_eq!(s.request.take(), Some(ControlPlaneRequest::Refresh));
+    }
+
+    #[test]
+    fn sessions_open_on_all_and_combine_connection_and_session_rows() {
+        let mut state = ControlPlaneState::default();
+        state.catalog.connections.push(ConnectionView {
+            id: "local".into(),
+            health: Freshness::Fresh,
+            actions: Actions {
+                inspect: true,
+                focus: true,
+                stop: false,
+            },
+        });
+        state
+            .catalog
+            .sessions
+            .push(crate::control_plane_read::SessionView {
+                id: SessionRef {
+                    connection: "local".into(),
+                    session: "default".into(),
+                },
+                running: true,
+                freshness: Freshness::Fresh,
+                actions: Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: true,
+                },
+            });
+
+        state.open(ControlPlaneScope::Sessions);
+        let rows = state.rows();
+        assert_eq!(state.section, ControlPlaneSection::All);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].kind, ControlPlaneRowKind::Connection);
+        assert_eq!(rows[1].kind, ControlPlaneRowKind::Session);
     }
 
     #[test]
@@ -879,23 +964,25 @@ mod tests {
         }
 
         s.open(ControlPlaneScope::Finder);
-        assert_eq!(s.section, ControlPlaneSection::Workspaces);
+        assert_eq!(s.section, ControlPlaneSection::All);
         assert!(s.search_focused);
         assert_eq!(s.rows().len(), 1);
         assert_eq!(s.rows()[0].label, "current");
         assert!(s.rows()[0].current);
         assert!(s.rows()[0].status.starts_with("open ·"));
         handle_key(&mut s, key(KeyCode::Tab));
-        assert_eq!(s.section, ControlPlaneSection::Agents);
-        handle_key(&mut s, key(KeyCode::Tab));
         assert_eq!(s.section, ControlPlaneSection::Workspaces);
+        handle_key(&mut s, key(KeyCode::Tab));
+        assert_eq!(s.section, ControlPlaneSection::Activities);
+        handle_key(&mut s, key(KeyCode::Tab));
+        assert_eq!(s.section, ControlPlaneSection::All);
     }
 
     #[test]
     fn agent_rows_use_human_labels_and_workspace_tab_context() {
         let mut state = ControlPlaneState {
             scope: ControlPlaneScope::Finder,
-            section: ControlPlaneSection::Agents,
+            section: ControlPlaneSection::Activities,
             current_session: Some(SessionRef {
                 connection: "local".into(),
                 session: "default".into(),
@@ -934,7 +1021,8 @@ mod tests {
     #[test]
     fn workspace_candidates_are_searchable_typed_rows_with_rank() {
         let mut s = ControlPlaneState {
-            section: ControlPlaneSection::Workspaces,
+            scope: ControlPlaneScope::Finder,
+            section: ControlPlaneSection::All,
             current_session: Some(SessionRef {
                 connection: "local".into(),
                 session: "main".into(),
@@ -949,6 +1037,7 @@ mod tests {
             rank: Some(42.0),
         });
         let row = s.rows().pop().expect("candidate row");
+        assert_eq!(row.kind, ControlPlaneRowKind::Directory);
         assert!(matches!(row.target, ControlPlaneTarget::Candidate { .. }));
         assert!(row.status.contains("zoxide 42.0"));
     }

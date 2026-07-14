@@ -520,7 +520,7 @@ Leave this off unless you are testing terminal image behavior.
 
 ## Workspace finder
 
-`prefix+f` keeps open workspaces first, then lists directories beneath the session's first workspace directory. Directory discovery is bounded and works on every supported platform. Fuzzy typing filters both groups.
+`prefix+f` opens on **All**, combining open workspaces, directories beneath the session root, and live activity in one fuzzy-searchable list. The session root is the directory where the named session was first opened and defaults to the user's home directory. Entity icons distinguish each result type. The Workspaces and Live Activity tabs remain available as scoped filters. Directory discovery is bounded and works on every supported platform.
 
 Zoxide ranking is opt-in. When enabled and available, matching zoxide entries appear by score before filesystem candidates; Axis falls back to directory discovery if zoxide is unavailable.
 
