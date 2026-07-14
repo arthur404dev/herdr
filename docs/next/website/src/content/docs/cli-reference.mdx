@@ -131,11 +131,12 @@ axis connection attach <name> [--session <name>]
 axis catalog --json
 
 axis session list [--connection <name>] [--json]
-axis session create|inspect|attach|stop <name|connection/name> [--connection <name>] [--json]
+axis session create <name|connection/name> [--root PATH] [--connection <name>] [--json]
+axis session inspect|attach|stop <name|connection/name> [--connection <name>] [--json]
 axis session delete <name|connection/name> [--connection <name>] [--force] [--json]
 ```
 
-Use canonical `connection/session` names for remote operations. Plain local session forms remain compatible, including `default` as the explicit default session name. See [Remote control plane](/docs/remote-control-plane/) for local, OpenSSH, and NetBird configuration and `--remote` compatibility.
+Use canonical `connection/session` names for remote operations. `session create --root` accepts an absolute or `~`-relative path on the destination host. Connection-aware session lists include configured stopped sessions and discovered directory candidates; plain local session forms retain their established output shape for compatibility, including `default` as the explicit default session name. See [Remote control plane](/docs/remote-control-plane/) for local, OpenSSH, and NetBird configuration and `--remote` compatibility.
 
 ## Workspaces
 

@@ -989,6 +989,9 @@ mod tests {
                     session: "main".into(),
                 },
                 running: true,
+                configured: false,
+                root: None,
+                root_conflict: false,
                 freshness: crate::control_plane_read::Freshness::Fresh,
                 actions: crate::control_plane_read::Actions {
                     inspect: true,

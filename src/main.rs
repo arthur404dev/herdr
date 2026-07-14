@@ -404,8 +404,29 @@ sort = "priority"
 # Resume supported AI-agent panes into their native conversation sessions after
 # a Axis server restart. Requires official integrations that report session refs.
 # resume_agents_on_restore = true
-# Rank prefix+f directory candidates with zoxide when it is installed.
+# Legacy global zoxide toggle. Prefer [discovery.workspaces].zoxide.
 # finder_zoxide = false
+
+# Durable host-local sessions are always shown in prefix+s, even while stopped.
+# [sessions.tao]
+# root = "~/Workspace/work/tao"
+#
+# Optional per-session replacement for [discovery.workspaces].
+# [sessions.tao.workspaces]
+# roots = [".", "./tools"]
+# max_depth = 3
+# zoxide = true
+
+[discovery.sessions]
+# Immediate children of these host-local roots become prefix+s candidates.
+roots = []
+max_depth = 1
+
+[discovery.workspaces]
+# Relative roots resolve inside the active session root and may not escape it.
+roots = ["."]
+max_depth = 4
+zoxide = false
 
 [remote]
 # Whether axis manages the ssh config used for `axis --remote`.

@@ -108,6 +108,7 @@ impl RealControlPlaneJobExecutor {
             ControlPlaneRequest::CreateSession {
                 connection,
                 session,
+                root,
             } => self
                 .client
                 .execute_session_action(
@@ -115,7 +116,7 @@ impl RealControlPlaneJobExecutor {
                         connection,
                         session: session.clone(),
                     },
-                    HostRequest::SessionCreate { session },
+                    HostRequest::SessionCreate { session, root },
                 )
                 .map(|_| ()),
             ControlPlaneRequest::Stop(ControlPlaneTarget::Session(session)) => self
@@ -620,19 +621,24 @@ impl App {
             self.state.control_plane.loading = true;
             return;
         }
-        let root = self.state.session_root.clone();
+        let roots = self.state.workspace_discovery_roots.clone();
         let mut open_paths = self
             .state
             .workspaces
             .iter()
             .filter_map(|workspace| std::fs::canonicalize(&workspace.identity_cwd).ok())
             .collect::<std::collections::HashSet<_>>();
-        if let Ok(root) = std::fs::canonicalize(&root) {
-            open_paths.insert(root);
+        for root in &roots {
+            if let Ok(root) = std::fs::canonicalize(root) {
+                open_paths.insert(root);
+            }
         }
         let params = WorkspaceCandidatesParams {
-            roots: vec![root.to_string_lossy().into_owned()],
-            max_depth: Some(crate::workspace_discovery::MAX_DEPTH),
+            roots: roots
+                .iter()
+                .map(|root| root.to_string_lossy().into_owned())
+                .collect(),
+            max_depth: Some(self.state.finder_max_depth),
             limit: Some(crate::workspace_discovery::MAX_CANDIDATES),
             zoxide: self.state.finder_zoxide,
         };
@@ -860,6 +866,15 @@ impl App {
                 self.state.control_plane.error = None;
                 self.close_control_plane();
             }
+            ControlPlaneRequest::Focus(ControlPlaneTarget::SessionDirectory {
+                connection,
+                suggested_name,
+                root,
+            }) => self.submit_control_plane_request(ControlPlaneRequest::CreateSession {
+                connection,
+                session: suggested_name,
+                root: Some(root),
+            }),
             ControlPlaneRequest::CreateConnection {
                 name,
                 transport,
@@ -889,6 +904,15 @@ impl App {
                 self.close_control_plane();
                 return;
             }
+            ControlPlaneRequest::Focus(ControlPlaneTarget::SessionDirectory {
+                connection,
+                suggested_name,
+                root,
+            }) => ClientControlPlaneOperation::CreateSession {
+                connection,
+                session: suggested_name,
+                root: Some(root),
+            },
             ControlPlaneRequest::CreateConnection {
                 name,
                 transport,
@@ -913,9 +937,11 @@ impl App {
             ControlPlaneRequest::CreateSession {
                 connection,
                 session,
+                root,
             } => ClientControlPlaneOperation::CreateSession {
                 connection,
                 session,
+                root,
             },
             ControlPlaneRequest::Stop(ControlPlaneTarget::Session(session)) => {
                 ClientControlPlaneOperation::StopSession(session)
@@ -1053,6 +1079,7 @@ mod tests {
         std::fs::create_dir_all(&app.state.workspaces[0].identity_cwd).unwrap();
         app.state.workspaces[1].identity_cwd = open.clone();
         app.state.session_root = root.clone();
+        app.state.workspace_discovery_roots = vec![root.clone()];
         app.state.active = Some(0);
         app.state.mode = Mode::ControlPlane;
         app.state.control_plane.scope = ControlPlaneScope::Finder;

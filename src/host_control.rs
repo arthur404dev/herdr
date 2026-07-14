@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 
 use crate::control_plane::{
     ControlError, ControlErrorCode, ControlErrorData, HostCapabilities, HostControlRequest,
-    HostControlResponse, HostRequest, HostResult, SessionRecord, SessionRef,
+    HostControlResponse, HostRequest, HostResult, SessionCandidate, SessionRecord, SessionRef,
     HOST_CONTROL_PROTOCOL_VERSION,
 };
 
@@ -45,14 +45,25 @@ impl HostControl {
                     session: vec!["inspect".into(), "focus".into(), "stop".into()],
                 },
             }),
-            HostRequest::SessionList {} => crate::session::list_sessions()
-                .map(|sessions| HostResult::SessionList {
-                    sessions: sessions.into_iter().map(record).collect(),
+            HostRequest::SessionList {} => {
+                session_catalog().map(|(sessions, candidates)| HostResult::SessionList {
+                    sessions,
+                    candidates,
                 })
-                .map_err(internal),
-            HostRequest::SessionCreate { session } => {
+            }
+            HostRequest::SessionCreate { session, root } => {
                 let target = target(&session)?;
-                crate::session::create_session(target.as_deref())
+                let configured = crate::config::Config::load()
+                    .config
+                    .sessions
+                    .get(&session)
+                    .map(|configured| configured.root.clone());
+                let root = root.as_deref().or(configured.as_deref());
+                let root = root
+                    .map(crate::session::resolve_root)
+                    .transpose()
+                    .map_err(|message| (ControlErrorCode::Validation, message))?;
+                crate::session::create_session(target.as_deref(), root.as_deref())
                     .map(|info| HostResult::SessionCreated {
                         session: record(info),
                     })
@@ -181,10 +192,106 @@ fn existing(
     }
 }
 
+fn session_catalog(
+) -> Result<(Vec<SessionRecord>, Vec<SessionCandidate>), (ControlErrorCode, String)> {
+    let mut records = crate::session::list_sessions()
+        .map_err(internal)?
+        .into_iter()
+        .map(record)
+        .map(|record| (record.reference.session.clone(), record))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let loaded = crate::config::Config::load();
+    if loaded
+        .invalid_sections
+        .iter()
+        .any(|section| matches!(section.as_str(), "sessions" | "discovery"))
+    {
+        return Err((ControlErrorCode::Validation, loaded.diagnostics.join("; ")));
+    }
+    let config = loaded.config;
+    let mut configured_roots = std::collections::HashSet::new();
+    for (name, configured) in config.sessions {
+        if crate::session::validate_name(&name).is_err() {
+            continue;
+        }
+        let root = crate::session::resolve_root(&configured.root)
+            .unwrap_or_else(|_| crate::worktree::expand_tilde_absolute_path(&configured.root));
+        configured_roots.insert(root.clone());
+        let root = root.to_string_lossy().into_owned();
+        records
+            .entry(name.clone())
+            .and_modify(|record| {
+                record.configured = true;
+                if let Some(stored) = &record.root {
+                    record.root_conflict =
+                        crate::worktree::canonical_or_original(std::path::Path::new(stored))
+                            != crate::worktree::canonical_or_original(std::path::Path::new(&root));
+                } else {
+                    record.root = Some(root.clone());
+                }
+            })
+            .or_insert_with(|| SessionRecord {
+                reference: reference(&name),
+                running: false,
+                root: Some(root),
+                configured: true,
+                root_conflict: false,
+            });
+    }
+    let sessions = records.into_values().collect::<Vec<_>>();
+    let mut known_roots = sessions
+        .iter()
+        .filter_map(|session| session.root.as_deref())
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect::<std::collections::HashSet<_>>();
+    known_roots.extend(configured_roots);
+    let discovery = config.discovery.sessions;
+    let roots = discovery
+        .roots
+        .iter()
+        .map(|root| crate::worktree::expand_tilde_absolute_path(root))
+        .filter(|root| root.is_dir())
+        .collect::<Vec<_>>();
+    if roots.is_empty() {
+        return Ok((sessions, Vec::new()));
+    }
+    let root_set = roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect::<std::collections::HashSet<_>>();
+    let candidates =
+        crate::workspace_discovery::discover(crate::api::schema::WorkspaceCandidatesParams {
+            roots: roots
+                .iter()
+                .map(|root| root.to_string_lossy().into_owned())
+                .collect(),
+            max_depth: Some(discovery.max_depth),
+            limit: Some(crate::workspace_discovery::MAX_CANDIDATES),
+            zoxide: false,
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|candidate| {
+            let path = std::path::PathBuf::from(&candidate.path);
+            !root_set.contains(&path) && !known_roots.contains(&path)
+        })
+        .map(|candidate| SessionCandidate {
+            suggested_name: candidate.suggested_name,
+            root: candidate.path,
+        })
+        .collect();
+    Ok((sessions, candidates))
+}
+
 fn record(info: crate::session::SessionInfo) -> SessionRecord {
+    let target = crate::session::parse_target_name(&info.name).ok().flatten();
     SessionRecord {
         reference: reference(&info.name),
         running: info.running,
+        root: crate::session::stored_root(target.as_deref())
+            .map(|root| root.to_string_lossy().into_owned()),
+        configured: false,
+        root_conflict: false,
     }
 }
 
@@ -310,6 +417,156 @@ mod tests {
     }
 
     #[test]
+    fn session_list_includes_configured_stopped_sessions() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let base = std::env::temp_dir().join(format!(
+            "axis-configured-session-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let discovery_root = base.join("projects");
+        let root = discovery_root.join("tao");
+        let candidate = discovery_root.join("project-x");
+        let config_dir = base.join(crate::config::app_dir_name());
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&candidate).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("config.toml"),
+            format!(
+                "[sessions.tao]\nroot = {:?}\n\n[discovery.sessions]\nroots = [{:?}]\nmax_depth = 1\n",
+                root.to_string_lossy(),
+                discovery_root.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let previous = std::env::var_os("XDG_CONFIG_HOME");
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &base) };
+
+        let response = HostControl.execute(HostControlRequest {
+            version: HOST_CONTROL_PROTOCOL_VERSION,
+            id: "configured-list".into(),
+            request: HostRequest::SessionList {},
+        });
+        let HostControlResponse::Success {
+            result:
+                HostResult::SessionList {
+                    sessions,
+                    candidates,
+                },
+            ..
+        } = response
+        else {
+            panic!("expected session list");
+        };
+        assert!(sessions.iter().any(|session| {
+            session.reference.session == "tao"
+                && !session.running
+                && session.configured
+                && session.root.as_deref() == Some(root.to_string_lossy().as_ref())
+        }));
+        assert_eq!(
+            candidates,
+            vec![SessionCandidate {
+                suggested_name: "project-x".into(),
+                root: candidate.to_string_lossy().into_owned(),
+            }]
+        );
+
+        match previous {
+            Some(value) => unsafe { std::env::set_var("XDG_CONFIG_HOME", value) },
+            None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn configured_root_conflict_is_visible_in_session_record() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let base = std::env::temp_dir().join(format!(
+            "axis-session-root-conflict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let stored = base.join("stored");
+        let configured = base.join("configured");
+        let config_dir = base.join(crate::config::app_dir_name());
+        std::fs::create_dir_all(&stored).unwrap();
+        std::fs::create_dir_all(&configured).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("config.toml"),
+            format!(
+                "[sessions.tao]\nroot = {:?}\n",
+                configured.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let previous = std::env::var_os("XDG_CONFIG_HOME");
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &base) };
+        crate::session::remember_root_if_missing(Some("tao"), &stored).unwrap();
+
+        let (sessions, _) = session_catalog().unwrap();
+        let tao = sessions
+            .iter()
+            .find(|session| session.reference.session == "tao")
+            .unwrap();
+        assert!(tao.configured);
+        assert!(tao.root_conflict);
+        assert_eq!(tao.root.as_deref(), Some(stored.to_string_lossy().as_ref()));
+
+        match previous {
+            Some(value) => unsafe { std::env::set_var("XDG_CONFIG_HOME", value) },
+            None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn invalid_configured_root_returns_validation_error() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let base = std::env::temp_dir().join(format!(
+            "axis-invalid-session-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config_dir = base.join(crate::config::app_dir_name());
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("config.toml"),
+            format!(
+                "[sessions.missing]\nroot = {:?}\n",
+                base.join("missing").to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let previous = std::env::var_os("XDG_CONFIG_HOME");
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &base) };
+
+        let response = HostControl.execute(HostControlRequest {
+            version: HOST_CONTROL_PROTOCOL_VERSION,
+            id: "invalid-root".into(),
+            request: HostRequest::SessionList {},
+        });
+        assert_eq!(response_error(response), ControlErrorCode::Validation);
+
+        match previous {
+            Some(value) => unsafe { std::env::set_var("XDG_CONFIG_HOME", value) },
+            None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn missing_delete_succeeds_as_already_absent() {
         let response = HostControl.execute(HostControlRequest {
             version: HOST_CONTROL_PROTOCOL_VERSION,
@@ -385,8 +642,12 @@ mod tests {
                             session: format!("session-{index:04}-{}", "x".repeat(40)),
                         },
                         running: false,
+                        root: None,
+                        configured: false,
+                        root_conflict: false,
                     })
                     .collect(),
+                candidates: Vec::new(),
             },
         };
         let mut output = Vec::new();

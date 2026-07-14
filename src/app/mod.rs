@@ -371,6 +371,38 @@ fn resolve_effective_theme(
     )
 }
 
+pub(crate) fn resolved_workspace_discovery(
+    config: &Config,
+    session_name: &str,
+    session_root: &std::path::Path,
+) -> (Vec<std::path::PathBuf>, usize, bool) {
+    let policy = config
+        .sessions
+        .get(session_name)
+        .and_then(|session| session.workspaces.as_ref())
+        .unwrap_or(&config.discovery.workspaces);
+    let canonical_session_root =
+        std::fs::canonicalize(session_root).unwrap_or_else(|_| session_root.to_path_buf());
+    let roots = policy
+        .roots
+        .iter()
+        .filter_map(|raw| {
+            let path = if raw.starts_with('~') || std::path::Path::new(raw).is_absolute() {
+                crate::worktree::expand_tilde_absolute_path(raw)
+            } else {
+                session_root.join(raw)
+            };
+            let path = std::fs::canonicalize(path).ok()?;
+            (path.is_dir() && path.starts_with(&canonical_session_root)).then_some(path)
+        })
+        .collect();
+    (
+        roots,
+        policy.max_depth.min(crate::workspace_discovery::MAX_DEPTH),
+        policy.zoxide || config.session.finder_zoxide,
+    )
+}
+
 impl App {
     pub fn new(
         config: &Config,
@@ -385,10 +417,24 @@ impl App {
         let render_notify = Arc::new(Notify::new());
         let render_dirty = Arc::new(AtomicBool::new(false));
 
-        // Try to restore previous session
+        // Try to restore previous session. Host metadata owns the durable root;
+        // configured roots seed sessions that do not have metadata yet.
         let mut restored_terminals = std::collections::HashMap::new();
         let mut restored_terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
-        let mut session_root = crate::worktree::expand_tilde_absolute_path("~");
+        let active_session = crate::session::active_name();
+        let session_name = active_session
+            .as_deref()
+            .unwrap_or(crate::session::DEFAULT_SESSION_NAME);
+        let durable_session_root =
+            crate::session::stored_root(active_session.as_deref()).or_else(|| {
+                config
+                    .sessions
+                    .get(session_name)
+                    .and_then(|configured| crate::session::resolve_root(&configured.root).ok())
+            });
+        let mut session_root = durable_session_root
+            .clone()
+            .unwrap_or_else(|| crate::worktree::expand_tilde_absolute_path("~"));
         let (
             workspaces,
             active,
@@ -408,7 +454,9 @@ impl App {
                 std::collections::HashSet::new(),
             )
         } else if let Some(snap) = crate::persist::load() {
-            session_root = snap.session_root.clone().unwrap_or(session_root);
+            if durable_session_root.is_none() {
+                session_root = snap.session_root.clone().unwrap_or(session_root);
+            }
             let history = config
                 .experimental
                 .pane_history
@@ -524,6 +572,9 @@ impl App {
         let theme_runtime = theme_runtime_config(config, true);
         let (theme_palette, theme_name) = resolve_effective_theme(&theme_runtime, None);
 
+        let (workspace_discovery_roots, finder_max_depth, finder_zoxide) =
+            resolved_workspace_discovery(config, session_name, &session_root);
+
         let mut state = AppState {
             terminals: std::collections::HashMap::new(),
             direct_attach_resize_locks: std::collections::HashSet::new(),
@@ -577,7 +628,9 @@ impl App {
             keybind_help: state::KeybindHelpState { scroll: 0 },
             navigator: state::NavigatorState::default(),
             control_plane: control_plane::ControlPlaneState::default(),
-            finder_zoxide: config.session.finder_zoxide,
+            workspace_discovery_roots,
+            finder_max_depth,
+            finder_zoxide,
             copy_mode: None,
             workspace_scroll: 0,
             agent_panel_scroll: 0,
@@ -1405,8 +1458,19 @@ impl App {
             }
         }
 
-        if !invalid_section("session") {
-            self.state.finder_zoxide = config.session.finder_zoxide;
+        if !invalid_section("session")
+            && !invalid_section("sessions")
+            && !invalid_section("discovery")
+        {
+            let active_session = crate::session::active_name();
+            let session_name = active_session
+                .as_deref()
+                .unwrap_or(crate::session::DEFAULT_SESSION_NAME);
+            let (roots, max_depth, zoxide) =
+                resolved_workspace_discovery(config, session_name, &self.state.session_root);
+            self.state.workspace_discovery_roots = roots;
+            self.state.finder_max_depth = max_depth;
+            self.state.finder_zoxide = zoxide;
         }
 
         if !invalid_section("ui") {
@@ -1833,6 +1897,48 @@ mod tests {
             scroll: 0,
             preview: true,
         }
+    }
+
+    #[test]
+    fn workspace_discovery_roots_are_session_scoped_and_overridable() {
+        let root = std::env::temp_dir().join(format!(
+            "axis-discovery-policy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let tools = root.join("tools");
+        let outside = root.with_extension("outside");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let config: Config = toml::from_str(&format!(
+            r#"
+[discovery.workspaces]
+roots = ["."]
+max_depth = 4
+
+[sessions.tao]
+root = {:?}
+
+[sessions.tao.workspaces]
+roots = [".", "./tools", {:?}]
+max_depth = 2
+zoxide = true
+"#,
+            root.to_string_lossy(),
+            outside.to_string_lossy(),
+        ))
+        .unwrap();
+
+        let (roots, depth, zoxide) = resolved_workspace_discovery(&config, "tao", &root);
+        assert_eq!(roots, vec![root.clone(), tools]);
+        assert_eq!(depth, 2);
+        assert!(zoxide);
+
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
     }
 
     fn test_app() -> App {

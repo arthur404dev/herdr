@@ -4959,7 +4959,13 @@ pub fn run_server() -> io::Result<()> {
             api_rx,
             event_hub,
         );
-        seed_startup_workspace_if_empty(&mut app);
+        seed_startup_workspace_if_empty(&mut app, &loaded_config.config);
+        if let Err(err) = crate::session::remember_root_if_missing(
+            crate::session::active_name().as_deref(),
+            &app.state.session_root,
+        ) {
+            warn!(err = %err, "failed to persist session root metadata");
+        }
 
         // The server runs headless — disable local notification side effects.
         // Sound and terminal notifications are forwarded to connected clients
@@ -5001,8 +5007,21 @@ pub fn run_server() -> io::Result<()> {
     result
 }
 
-fn seed_startup_workspace_if_empty(app: &mut app::App) {
-    let Some(cwd) = take_startup_cwd() else {
+fn seed_startup_workspace_if_empty(app: &mut app::App, config: &config::Config) {
+    let startup_cwd = take_startup_cwd();
+    let active_session = crate::session::active_name();
+    let session_name = active_session
+        .as_deref()
+        .unwrap_or(crate::session::DEFAULT_SESSION_NAME);
+    let cwd = crate::session::stored_root(active_session.as_deref())
+        .or_else(|| {
+            config
+                .sessions
+                .get(session_name)
+                .and_then(|configured| crate::session::resolve_root(&configured.root).ok())
+        })
+        .or(startup_cwd);
+    let Some(cwd) = cwd else {
         return;
     };
 
@@ -5015,6 +5034,11 @@ fn seed_startup_workspace_if_empty(app: &mut app::App) {
     }
 
     app.state.session_root.clone_from(&cwd);
+    let (roots, max_depth, zoxide) =
+        app::resolved_workspace_discovery(config, session_name, &app.state.session_root);
+    app.state.workspace_discovery_roots = roots;
+    app.state.finder_max_depth = max_depth;
+    app.state.finder_zoxide = zoxide;
     match app.create_workspace_with_options(cwd.clone(), true) {
         Ok(_) => {
             info!(cwd = %cwd.display(), "created startup workspace");

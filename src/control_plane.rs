@@ -187,7 +187,11 @@ pub enum HostRequest {
     #[serde(rename = "session.list")]
     SessionList {},
     #[serde(rename = "session.create")]
-    SessionCreate { session: String },
+    SessionCreate {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root: Option<String>,
+    },
     #[serde(rename = "session.inspect")]
     SessionInspect { session: String },
     #[serde(rename = "session.stop")]
@@ -201,8 +205,19 @@ impl HostControlRequest {
         validate_envelope(self.version, &self.id)?;
         match &self.request {
             HostRequest::HostStatus {} | HostRequest::SessionList {} => Ok(()),
-            HostRequest::SessionCreate { session }
-            | HostRequest::SessionInspect { session }
+            HostRequest::SessionCreate { session, root } => {
+                validate_name(session)?;
+                if root.as_ref().is_some_and(|root| {
+                    root.is_empty()
+                        || root.len() > 4096
+                        || root.contains(['\n', '\r', '\0'])
+                        || (!root.starts_with('~') && !std::path::Path::new(root).is_absolute())
+                }) {
+                    return Err(ControlErrorCode::Validation);
+                }
+                Ok(())
+            }
+            HostRequest::SessionInspect { session }
             | HostRequest::SessionStop { session }
             | HostRequest::SessionDelete { session } => validate_name(session),
         }
@@ -246,6 +261,8 @@ pub enum HostResult {
     },
     SessionList {
         sessions: Vec<SessionRecord>,
+        #[serde(default)]
+        candidates: Vec<SessionCandidate>,
     },
     SessionCreated {
         session: SessionRecord,
@@ -272,9 +289,22 @@ pub struct HostCapabilities {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct SessionCandidate {
+    pub suggested_name: String,
+    pub root: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SessionRecord {
     pub reference: SessionRef,
     pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub root_conflict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -505,15 +535,15 @@ pub const HOST_METHOD_CONTRACTS: &[MethodContract] = &[
         "session.list",
         "{}",
         "no params",
-        "session records",
+        "session records and directory candidates",
         LIST_ERRORS,
         Safe,
         "none"
     ),
     contract!(
         "session.create",
-        "session: name",
-        "valid unique session name",
+        "session: name, root?: host-local directory",
+        "valid unique session name and optional canonical directory root",
         "session record",
         CREATE_ERRORS,
         NonIdempotent,
@@ -554,15 +584,15 @@ pub const RUNTIME_METHOD_CONTRACTS: &[MethodContract] = &[
         "session.list",
         "{}",
         "no params",
-        "session records",
+        "session records and directory candidates",
         LIST_ERRORS,
         Safe,
         "none"
     ),
     contract!(
         "session.create",
-        "session: name",
-        "valid unique session name",
+        "session: name, root?: host-local directory",
+        "valid unique session name and optional canonical directory root",
         "session record",
         CREATE_ERRORS,
         NonIdempotent,
@@ -721,7 +751,7 @@ pub const CLI_GRAMMAR: &[&str] = &[
     "axis connection check <name> [--json]",
     "axis connection attach <name> [--session <name>]",
     "axis session list [--connection <name>] [--json]",
-    "axis session create <name> [--connection <name>] [--json]",
+    "axis session create <name> [--root <path>] [--connection <name>] [--json]",
     "axis session inspect <name> [--connection <name>] [--json]",
     "axis session stop <name> [--connection <name>] [--json]",
     "axis session delete <name> [--connection <name>] [--json]",
@@ -950,10 +980,22 @@ target = "dev.mesh"
             assert!(HOST_METHOD_CONTRACTS.iter().any(|c| c.method == method));
         }
         let valid: HostControlRequest = serde_json::from_str(
-            r#"{"version":1,"id":"r1","method":"session.create","params":{"session":"work"}}"#,
+            r#"{"version":1,"id":"r1","method":"session.create","params":{"session":"work","root":"~/Workspace/work"}}"#,
         )
         .unwrap();
-        assert!(matches!(valid.request, HostRequest::SessionCreate { .. }));
+        assert!(matches!(
+            valid.request,
+            HostRequest::SessionCreate { root: Some(root), .. } if root == "~/Workspace/work"
+        ));
+
+        let compatible: HostControlRequest = serde_json::from_str(
+            r#"{"version":1,"id":"r2","method":"session.create","params":{"session":"work"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            compatible.request,
+            HostRequest::SessionCreate { root: None, .. }
+        ));
         let success = HostControlResponse::Success {
             version: 1,
             id: "r1".into(),
@@ -1178,7 +1220,15 @@ target = "dev.mesh"
             );
         }
         assert_eq!(
-            host(1, "r", HostRequest::SessionCreate { session: "".into() }).validate(),
+            host(
+                1,
+                "r",
+                HostRequest::SessionCreate {
+                    session: "".into(),
+                    root: None,
+                },
+            )
+            .validate(),
             Err(ControlErrorCode::Validation)
         );
     }

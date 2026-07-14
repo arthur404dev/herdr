@@ -260,6 +260,57 @@ impl Default for SessionConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionDiscoveryConfig {
+    pub roots: Vec<String>,
+    pub max_depth: usize,
+}
+
+impl Default for SessionDiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            max_depth: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceDiscoveryConfig {
+    pub roots: Vec<String>,
+    pub max_depth: usize,
+    pub zoxide: bool,
+}
+
+impl Default for WorkspaceDiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            roots: vec![".".into()],
+            max_depth: crate::workspace_discovery::MAX_DEPTH,
+            zoxide: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiscoveryConfig {
+    pub sessions: SessionDiscoveryConfig,
+    pub workspaces: WorkspaceDiscoveryConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfiguredSessionConfig {
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspaces: Option<WorkspaceDiscoveryConfig>,
+}
+
+pub type ConfiguredSessions = std::collections::BTreeMap<String, ConfiguredSessionConfig>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigReloadStatus {
@@ -358,6 +409,10 @@ pub struct Config {
     pub theme: ThemeConfig,
     pub terminal: TerminalConfig,
     pub session: SessionConfig,
+    /// Durable host-local session definitions, keyed by session name.
+    pub sessions: ConfiguredSessions,
+    /// Host-local session and workspace directory discovery policy.
+    pub discovery: DiscoveryConfig,
     pub update: UpdateConfig,
     pub keys: KeysConfig,
     pub ui: UiConfig,
@@ -1527,6 +1582,51 @@ finder_zoxide = true
         let config: Config = toml::from_str(toml).unwrap();
         assert!(!config.session.resume_agents_on_restore);
         assert!(config.session.finder_zoxide);
+    }
+
+    #[test]
+    fn configured_sessions_and_discovery_roots_parse() {
+        let config: Config = toml::from_str(
+            r#"
+[sessions.tao]
+root = "~/Workspace/work/tao"
+
+[sessions.tao.workspaces]
+roots = [".", "./tools"]
+max_depth = 3
+zoxide = true
+
+[discovery.sessions]
+roots = ["~/Workspace/work"]
+max_depth = 1
+
+[discovery.workspaces]
+roots = ["."]
+max_depth = 4
+"#,
+        )
+        .unwrap();
+
+        let tao = &config.sessions["tao"];
+        assert_eq!(tao.root, "~/Workspace/work/tao");
+        let workspaces = tao.workspaces.as_ref().unwrap();
+        assert_eq!(workspaces.roots, [".", "./tools"]);
+        assert_eq!(workspaces.max_depth, 3);
+        assert!(workspaces.zoxide);
+        assert_eq!(config.discovery.sessions.roots, ["~/Workspace/work"]);
+        assert_eq!(config.discovery.sessions.max_depth, 1);
+        assert_eq!(config.discovery.workspaces.roots, ["."]);
+        assert_eq!(config.discovery.workspaces.max_depth, 4);
+
+        let invalid: Config = toml::from_str(
+            r#"
+[discovery.sessions]
+roots = ["relative"]
+max_depth = 0
+"#,
+        )
+        .unwrap();
+        assert!(invalid.validate_discovery().is_err());
     }
 
     #[test]

@@ -994,18 +994,30 @@ fn execute_control_plane_operation(
             Err(error) => return (None, None, Some(error.message)),
         };
         let mut client = crate::control_plane_read::ControlPlaneClient::new(service);
+        let reconnect = match &operation {
+            ClientControlPlaneOperation::CreateSession {
+                connection,
+                session,
+                root: Some(_),
+            } => Some(crate::control_plane::SessionRef {
+                connection: connection.clone(),
+                session: session.clone(),
+            }),
+            _ => None,
+        };
         let result = match operation {
             ClientControlPlaneOperation::Refresh => Ok(()),
             ClientControlPlaneOperation::CreateSession {
                 connection,
                 session,
+                root,
             } => client
                 .execute_session_action(
                     &crate::control_plane::SessionRef {
                         connection,
                         session: session.clone(),
                     },
-                    crate::control_plane::HostRequest::SessionCreate { session },
+                    crate::control_plane::HostRequest::SessionCreate { session, root },
                 )
                 .map(|_| ()),
             ClientControlPlaneOperation::StopSession(session) => client
@@ -1028,7 +1040,12 @@ fn execute_control_plane_operation(
             | ClientControlPlaneOperation::DefaultSession { .. } => unreachable!(),
         };
         client.refresh_sessions_only();
-        return (Some(client.catalog().clone()), None, result.err());
+        let error = result.err();
+        return (
+            Some(client.catalog().clone()),
+            error.is_none().then_some(reconnect).flatten(),
+            error,
+        );
     }
 
     let service = match crate::connection::ConnectionService::from_config(

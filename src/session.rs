@@ -237,7 +237,53 @@ impl std::fmt::Display for CreateSessionError {
     }
 }
 
-pub fn create_session(name: Option<&str>) -> Result<SessionInfo, CreateSessionError> {
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SessionMetadata {
+    root: PathBuf,
+}
+
+fn metadata_path_for(name: Option<&str>) -> PathBuf {
+    data_dir_for(name).join("metadata.json")
+}
+
+pub fn stored_root(name: Option<&str>) -> Option<PathBuf> {
+    let content = std::fs::read_to_string(metadata_path_for(name)).ok()?;
+    serde_json::from_str::<SessionMetadata>(&content)
+        .ok()
+        .map(|metadata| metadata.root)
+}
+
+fn store_root(name: Option<&str>, root: &Path) -> std::io::Result<()> {
+    let path = metadata_path_for(name);
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(
+        &temporary,
+        serde_json::to_vec(&SessionMetadata { root: root.into() })?,
+    )?;
+    std::fs::rename(temporary, path)
+}
+
+pub fn remember_root_if_missing(name: Option<&str>, root: &Path) -> std::io::Result<()> {
+    if stored_root(name).is_some() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(data_dir_for(name))?;
+    store_root(name, root)
+}
+
+pub fn resolve_root(raw: &str) -> Result<PathBuf, String> {
+    let expanded = crate::worktree::expand_tilde_absolute_path(raw);
+    let root = std::fs::canonicalize(&expanded)
+        .map_err(|err| format!("cannot resolve session root {raw:?}: {err}"))?;
+    root.is_dir()
+        .then_some(root)
+        .ok_or_else(|| format!("session root {raw:?} is not a directory"))
+}
+
+pub fn create_session(
+    name: Option<&str>,
+    root: Option<&Path>,
+) -> Result<SessionInfo, CreateSessionError> {
     let dir = data_dir_for(name);
     let parent = dir.parent().ok_or_else(|| {
         CreateSessionError::Internal("session directory has no parent".to_string())
@@ -254,6 +300,24 @@ pub fn create_session(name: Option<&str>) -> Result<SessionInfo, CreateSessionEr
         }
     })?;
 
+    let root = root
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| crate::worktree::expand_tilde_absolute_path("~"));
+    let root = std::fs::canonicalize(&root).map_err(|err| {
+        let _ = std::fs::remove_dir(&dir);
+        CreateSessionError::Unavailable(format!("cannot resolve session root: {err}"))
+    })?;
+    if !root.is_dir() {
+        let _ = std::fs::remove_dir(&dir);
+        return Err(CreateSessionError::Unavailable(
+            "session root is not a directory".into(),
+        ));
+    }
+    if let Err(err) = store_root(name, &root) {
+        let _ = std::fs::remove_dir(&dir);
+        return Err(CreateSessionError::Internal(err.to_string()));
+    }
+
     let result = (|| {
         let exe =
             std::env::current_exe().map_err(|err| CreateSessionError::Internal(err.to_string()))?;
@@ -263,6 +327,7 @@ pub fn create_session(name: Option<&str>) -> Result<SessionInfo, CreateSessionEr
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .env(crate::server::autodetect::STARTUP_CWD_ENV_VAR, &root)
             .env_remove(crate::api::SOCKET_PATH_ENV_VAR)
             .env_remove("AXIS_CLIENT_SOCKET_PATH");
         match name {
@@ -288,7 +353,11 @@ pub fn create_session(name: Option<&str>) -> Result<SessionInfo, CreateSessionEr
             START_WAIT_TIMEOUT.as_millis()
         )))
     })();
-    if result.is_err() {
+    if matches!(
+        &result,
+        Err(CreateSessionError::Unavailable(_) | CreateSessionError::Internal(_))
+    ) {
+        let _ = std::fs::remove_file(metadata_path_for(name));
         let _ = std::fs::remove_dir(&dir);
     }
     result
@@ -595,6 +664,35 @@ mod tests {
         let client = crate::ipc::connect_local_stream(&path).unwrap();
         let server = listener.accept().unwrap();
         (client, server, path)
+    }
+
+    #[test]
+    fn session_root_metadata_is_durable_and_immutable() {
+        let _guard = env_lock().lock().unwrap();
+        let base = std::env::temp_dir().join(format!(
+            "axis-session-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let first = base.join("first");
+        let second = base.join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let previous = std::env::var_os("XDG_CONFIG_HOME");
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &base) };
+
+        remember_root_if_missing(Some("work"), &first).unwrap();
+        remember_root_if_missing(Some("work"), &second).unwrap();
+        assert_eq!(stored_root(Some("work")), Some(first));
+
+        match previous {
+            Some(value) => unsafe { std::env::set_var("XDG_CONFIG_HOME", value) },
+            None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

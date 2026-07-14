@@ -48,6 +48,43 @@ pub(crate) fn app_dir_name() -> &'static str {
     io::app_dir_name()
 }
 
+fn validate_path_text(field: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > 4096 || value.contains(['\0', '\n', '\r']) {
+        return Err(format!("{field} contains an invalid path"));
+    }
+    Ok(())
+}
+
+fn validate_host_root(field: &str, value: &str) -> Result<(), String> {
+    validate_path_text(field, value)?;
+    if !value.starts_with('~') && !std::path::Path::new(value).is_absolute() {
+        return Err(format!("{field} must be absolute or start with ~"));
+    }
+    Ok(())
+}
+
+fn validate_workspace_discovery(
+    field: &str,
+    config: &model::WorkspaceDiscoveryConfig,
+) -> Result<(), String> {
+    if config.roots.len() > crate::workspace_discovery::MAX_ROOTS {
+        return Err(format!(
+            "{field}.roots exceeds maximum of {}",
+            crate::workspace_discovery::MAX_ROOTS
+        ));
+    }
+    if config.max_depth > crate::workspace_discovery::MAX_DEPTH {
+        return Err(format!(
+            "{field}.max_depth must not exceed {}",
+            crate::workspace_discovery::MAX_DEPTH
+        ));
+    }
+    for root in &config.roots {
+        validate_path_text(&format!("{field}.roots"), root)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn test_config_env_lock() -> &'static std::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -55,6 +92,55 @@ pub(crate) fn test_config_env_lock() -> &'static std::sync::Mutex<()> {
 }
 
 impl Config {
+    pub fn validate_configured_sessions(&self) -> Result<(), String> {
+        if self.sessions.len() > crate::control_plane::MAX_CONNECTIONS {
+            return Err(format!(
+                "sessions: exceeds maximum of {}",
+                crate::control_plane::MAX_CONNECTIONS
+            ));
+        }
+        let mut roots = std::collections::HashSet::new();
+        for (name, session) in &self.sessions {
+            crate::session::validate_name(name)?;
+            let field = format!("sessions.{name}.root");
+            validate_host_root(&field, &session.root)?;
+            let root = crate::session::resolve_root(&session.root)
+                .map_err(|error| format!("{field}: {error}"))?;
+            if !roots.insert(root) {
+                return Err(format!(
+                    "sessions.{name}.root duplicates another session root"
+                ));
+            }
+            if let Some(workspaces) = &session.workspaces {
+                validate_workspace_discovery(&format!("sessions.{name}.workspaces"), workspaces)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_discovery(&self) -> Result<(), String> {
+        if self.discovery.sessions.roots.len() > crate::workspace_discovery::MAX_ROOTS {
+            return Err(format!(
+                "discovery.sessions.roots exceeds maximum of {}",
+                crate::workspace_discovery::MAX_ROOTS
+            ));
+        }
+        if self.discovery.sessions.max_depth == 0
+            || self.discovery.sessions.max_depth > crate::workspace_discovery::MAX_DEPTH
+        {
+            return Err(format!(
+                "discovery.sessions.max_depth must be between 1 and {}",
+                crate::workspace_discovery::MAX_DEPTH
+            ));
+        }
+        for root in &self.discovery.sessions.roots {
+            validate_host_root("discovery.sessions.roots", root)?;
+            crate::session::resolve_root(root)
+                .map_err(|error| format!("discovery.sessions.roots: {error}"))?;
+        }
+        validate_workspace_discovery("discovery.workspaces", &self.discovery.workspaces)
+    }
+
     pub fn should_show_onboarding(&self) -> bool {
         self.onboarding.unwrap_or(true)
     }

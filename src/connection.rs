@@ -731,7 +731,7 @@ fn record(name: &str, config: &ConnectionConfig) -> ConnectionRecord {
 
 fn rewrite_result_connection(mut result: HostResult, connection: &str) -> HostResult {
     match &mut result {
-        HostResult::SessionList { sessions } => {
+        HostResult::SessionList { sessions, .. } => {
             for session in sessions {
                 session.reference.connection = connection.into();
             }

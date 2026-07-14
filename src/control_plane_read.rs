@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::api::schema::{AgentInfo, AgentStatus, WorkspaceInfo};
 use crate::connection::ConnectionService;
 use crate::control_plane::{
-    AgentRef, HostCapabilities, HostRequest, HostResult, SessionRecord, SessionRef, WorkspaceRef,
+    AgentRef, HostCapabilities, HostRequest, HostResult, SessionCandidate, SessionRecord,
+    SessionRef, WorkspaceRef,
 };
 
 pub const MAX_CATALOG_ITEMS: usize = 4096;
@@ -71,8 +72,21 @@ pub struct ConnectionView {
 pub struct SessionView {
     pub id: SessionRef,
     pub running: bool,
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(default)]
+    pub root_conflict: bool,
     pub freshness: Freshness,
     pub actions: Actions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCandidateView {
+    pub connection: String,
+    pub suggested_name: String,
+    pub root: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +114,7 @@ pub struct AgentView {
 pub struct ControlPlaneCatalog {
     pub connections: Vec<ConnectionView>,
     pub sessions: Vec<SessionView>,
+    pub session_candidates: Vec<SessionCandidateView>,
     pub workspaces: Vec<WorkspaceView>,
     pub agents: Vec<AgentView>,
 }
@@ -109,6 +124,7 @@ impl ControlPlaneCatalog {
         &mut self,
         connection: &str,
         sessions: Vec<SessionRecord>,
+        candidates: Vec<SessionCandidate>,
         capabilities: ControlPlaneCapabilities,
     ) {
         self.connections.retain(|item| item.id != connection);
@@ -119,14 +135,31 @@ impl ControlPlaneCatalog {
         });
         self.sessions
             .retain(|item| item.id.connection != connection);
+        self.session_candidates
+            .retain(|item| item.connection != connection);
+        self.session_candidates
+            .extend(
+                candidates
+                    .into_iter()
+                    .map(|candidate| SessionCandidateView {
+                        connection: connection.into(),
+                        suggested_name: candidate.suggested_name,
+                        root: candidate.root,
+                    }),
+            );
         self.sessions.extend(sessions.into_iter().map(|item| {
             let running = item.running;
+            let configured = item.configured;
+            let root_conflict = item.root_conflict;
             SessionView {
                 id: item.reference,
                 running,
+                configured,
+                root: item.root,
+                root_conflict,
                 freshness: Freshness::Fresh,
                 actions: Actions {
-                    focus: running && capabilities.session.focus,
+                    focus: (running || configured) && !root_conflict && capabilities.session.focus,
                     ..capabilities.session
                 },
             }
@@ -181,6 +214,8 @@ impl ControlPlaneCatalog {
                 item.actions = Actions::NONE;
             }
         }
+        self.session_candidates
+            .retain(|item| item.connection != connection);
         for item in &mut self.workspaces {
             if item.id.connection == connection {
                 item.freshness = Freshness::Stale;
@@ -199,10 +234,27 @@ impl ControlPlaneCatalog {
         self.connections.sort_by(|a, b| a.id.cmp(&b.id));
         self.connections.dedup_by(|a, b| a.id == b.id);
         self.connections.truncate(MAX_CATALOG_ITEMS);
-        self.sessions
-            .sort_by(|a, b| key_session(&a.id).cmp(&key_session(&b.id)));
+        self.sessions.sort_by(|a, b| {
+            let rank = |session: &SessionView| {
+                if session.running {
+                    0
+                } else if session.configured {
+                    1
+                } else {
+                    2
+                }
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| key_session(&a.id).cmp(&key_session(&b.id)))
+        });
         self.sessions.dedup_by(|a, b| a.id == b.id);
         self.sessions.truncate(MAX_CATALOG_ITEMS);
+        self.session_candidates
+            .sort_by(|a, b| (&a.connection, &a.root).cmp(&(&b.connection, &b.root)));
+        self.session_candidates
+            .dedup_by(|a, b| a.connection == b.connection && a.root == b.root);
+        self.session_candidates.truncate(MAX_CATALOG_ITEMS);
         self.workspaces
             .sort_by(|a, b| key_workspace(&a.id).cmp(&key_workspace(&b.id)));
         self.workspaces.dedup_by(|a, b| a.id == b.id);
@@ -247,8 +299,11 @@ impl ControlPlaneClient {
                     continue;
                 }
             };
-            let sessions = match host.execute(HostRequest::SessionList {}) {
-                Ok(HostResult::SessionList { sessions }) => sessions,
+            let (sessions, candidates) = match host.execute(HostRequest::SessionList {}) {
+                Ok(HostResult::SessionList {
+                    sessions,
+                    candidates,
+                }) => (sessions, candidates),
                 _ => {
                     self.catalog.disconnect(&connection.name);
                     continue;
@@ -257,6 +312,7 @@ impl ControlPlaneClient {
             self.catalog.replace_connection(
                 &connection.name,
                 sessions,
+                candidates,
                 host_actions(&host_capabilities),
             );
         }
@@ -268,7 +324,7 @@ impl ControlPlaneClient {
         action: HostRequest,
     ) -> Result<HostResult, String> {
         let valid_target = match &action {
-            HostRequest::SessionCreate { session: name }
+            HostRequest::SessionCreate { session: name, .. }
             | HostRequest::SessionInspect { session: name }
             | HostRequest::SessionStop { session: name }
             | HostRequest::SessionDelete { session: name } => name == &session.session,
@@ -376,6 +432,9 @@ mod tests {
                 session: name.into(),
             },
             running: true,
+            root: None,
+            configured: false,
+            root_conflict: false,
         }
     }
 
@@ -396,7 +455,7 @@ mod tests {
     #[test]
     fn disconnect_preserves_known_runtime_as_stale() {
         let mut model = ControlPlaneCatalog::default();
-        model.replace_connection("local", vec![session("main")], capabilities());
+        model.replace_connection("local", vec![session("main")], Vec::new(), capabilities());
         model.replace_runtime(
             "local",
             "main",
@@ -451,7 +510,7 @@ mod tests {
                 stop: false,
             },
         };
-        model.replace_connection("local", vec![session("main")], capabilities);
+        model.replace_connection("local", vec![session("main")], Vec::new(), capabilities);
         model.replace_runtime(
             "local",
             "main",

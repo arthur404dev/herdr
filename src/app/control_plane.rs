@@ -65,6 +65,11 @@ impl ControlPlaneSection {
 pub(crate) enum ControlPlaneTarget {
     Connection(String),
     Session(SessionRef),
+    SessionDirectory {
+        connection: String,
+        suggested_name: String,
+        root: String,
+    },
     Workspace(WorkspaceRef),
     Candidate {
         session: SessionRef,
@@ -107,6 +112,7 @@ pub(crate) enum ControlPlaneRequest {
     CreateSession {
         connection: String,
         session: String,
+        root: Option<String>,
     },
     CreateWorkspace {
         root: String,
@@ -162,6 +168,7 @@ pub(crate) struct ControlPlaneState {
     pub reconnect_retry_target: Option<SessionRef>,
     pub pending_confirmation: Option<ControlPlaneRequest>,
     pub create_input: Option<String>,
+    pub pending_session_root: Option<String>,
     pub connection_input: Option<ConnectionInput>,
     pub pending_connection_input: Option<ConnectionInput>,
     pub show_help: bool,
@@ -209,6 +216,7 @@ impl ControlPlaneState {
         self.search_focused = true;
         self.pending_confirmation = None;
         self.create_input = None;
+        self.pending_session_root = None;
         self.connection_input = None;
         self.pending_connection_input = None;
         self.show_help = false;
@@ -255,25 +263,61 @@ impl ControlPlaneState {
                     can_stop: false,
                 })
                 .collect(),
-            ControlPlaneSection::Sessions => self
-                .catalog
-                .sessions
-                .iter()
-                .filter(|v| matches(&format!("{} {}", v.id.connection, v.id.session)))
-                .map(|v| ControlPlaneRow {
-                    kind: ControlPlaneRowKind::Session,
-                    target: ControlPlaneTarget::Session(v.id.clone()),
-                    label: format!("{} / {}", v.id.connection, v.id.session),
-                    status: if v.running {
-                        freshness(v.freshness).into()
-                    } else {
-                        "stopped".into()
-                    },
-                    current: self.current_session.as_ref() == Some(&v.id),
-                    can_focus: v.actions.focus,
-                    can_stop: v.actions.stop,
-                })
-                .collect(),
+            ControlPlaneSection::Sessions => {
+                let mut rows = self
+                    .catalog
+                    .sessions
+                    .iter()
+                    .filter(|v| matches(&format!("{} {}", v.id.connection, v.id.session)))
+                    .map(|v| ControlPlaneRow {
+                        kind: ControlPlaneRowKind::Session,
+                        target: ControlPlaneTarget::Session(v.id.clone()),
+                        label: format!("{} / {}", v.id.connection, v.id.session),
+                        status: {
+                            let state = if v.root_conflict {
+                                "root conflict"
+                            } else if v.running {
+                                freshness(v.freshness)
+                            } else if v.configured {
+                                "configured"
+                            } else {
+                                "stopped"
+                            };
+                            v.root
+                                .as_deref()
+                                .map_or_else(|| state.into(), |root| format!("{state} · {root}"))
+                        },
+                        current: self.current_session.as_ref() == Some(&v.id),
+                        can_focus: v.actions.focus,
+                        can_stop: v.actions.stop,
+                    })
+                    .collect::<Vec<_>>();
+                rows.extend(
+                    self.catalog
+                        .session_candidates
+                        .iter()
+                        .filter(|candidate| {
+                            matches(&format!(
+                                "{} {} {}",
+                                candidate.connection, candidate.suggested_name, candidate.root
+                            ))
+                        })
+                        .map(|candidate| ControlPlaneRow {
+                            kind: ControlPlaneRowKind::Directory,
+                            target: ControlPlaneTarget::SessionDirectory {
+                                connection: candidate.connection.clone(),
+                                suggested_name: candidate.suggested_name.clone(),
+                                root: candidate.root.clone(),
+                            },
+                            label: candidate.suggested_name.clone(),
+                            status: format!("candidate · {}", candidate.root),
+                            current: false,
+                            can_focus: true,
+                            can_stop: false,
+                        }),
+                );
+                rows
+            }
             ControlPlaneSection::Workspaces => {
                 let mut rows: Vec<_> = self
                     .catalog
@@ -382,9 +426,25 @@ impl ControlPlaneState {
         }
     }
     pub(crate) fn activate(&mut self) {
-        if let Some(row) = self.selected_row().filter(|r| r.can_focus) {
-            self.request = Some(ControlPlaneRequest::Focus(row.target));
+        let Some(row) = self.selected_row().filter(|row| row.can_focus) else {
+            return;
+        };
+        if let ControlPlaneTarget::SessionDirectory {
+            connection,
+            suggested_name,
+            root,
+        } = &row.target
+        {
+            if self.catalog.sessions.iter().any(|session| {
+                session.id.connection == *connection && session.id.session == *suggested_name
+            }) {
+                self.create_input = Some(suggested_name.clone());
+                self.pending_session_root = Some(root.clone());
+                self.search_focused = false;
+                return;
+            }
         }
+        self.request = Some(ControlPlaneRequest::Focus(row.target));
     }
     pub(crate) fn stop(&mut self) {
         if let Some(row) = self.selected_row().filter(|r| r.can_stop) {
@@ -645,6 +705,7 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
         .and_then(|row| match row.target {
             ControlPlaneTarget::Connection(connection) => Some(connection),
             ControlPlaneTarget::Session(session) => Some(session.connection),
+            ControlPlaneTarget::SessionDirectory { connection, .. } => Some(connection),
             _ => None,
         })
         .or_else(|| state.current_connection.clone())
@@ -673,6 +734,7 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
                     state.request = Some(ControlPlaneRequest::CreateSession {
                         connection,
                         session: input.trim().into(),
+                        root: state.pending_session_root.take(),
                     });
                     state.create_input = None;
                 } else {
@@ -684,7 +746,10 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
                 input.pop();
             }
             KeyCode::Char(c) => input.push(c),
-            KeyCode::Esc => state.create_input = None,
+            KeyCode::Esc => {
+                state.create_input = None;
+                state.pending_session_root = None;
+            }
             _ => {}
         }
         return false;
@@ -725,7 +790,8 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
                         | ControlPlaneSection::Workspaces
                 ) =>
         {
-            state.create_input = Some(String::new())
+            state.create_input = Some(String::new());
+            state.pending_session_root = None;
         }
         KeyCode::Char('x') if control => state.stop(),
         KeyCode::Char('d') if control => state.delete(),
@@ -772,7 +838,8 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
                         | ControlPlaneSection::Workspaces
                 ) =>
         {
-            state.create_input = Some(String::new())
+            state.create_input = Some(String::new());
+            state.pending_session_root = None;
         }
         KeyCode::Char('s') if !state.search_focused => state.stop(),
         KeyCode::Char('d') if !state.search_focused => state.delete(),
@@ -918,6 +985,9 @@ mod tests {
                     session: "default".into(),
                 },
                 running: true,
+                configured: false,
+                root: None,
+                root_conflict: false,
                 freshness: Freshness::Fresh,
                 actions: Actions {
                     inspect: true,
@@ -926,12 +996,30 @@ mod tests {
                 },
             });
 
+        state
+            .catalog
+            .session_candidates
+            .push(crate::control_plane_read::SessionCandidateView {
+                connection: "local".into(),
+                suggested_name: "project-x".into(),
+                root: "/work/project-x".into(),
+            });
+
         state.open(ControlPlaneScope::Sessions);
         let rows = state.rows();
         assert_eq!(state.section, ControlPlaneSection::All);
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].kind, ControlPlaneRowKind::Connection);
         assert_eq!(rows[1].kind, ControlPlaneRowKind::Session);
+        assert_eq!(rows[2].kind, ControlPlaneRowKind::Directory);
+        state.selected = 2;
+        state.activate();
+        assert!(matches!(
+            state.request,
+            Some(ControlPlaneRequest::Focus(
+                ControlPlaneTarget::SessionDirectory { ref root, .. }
+            )) if root == "/work/project-x"
+        ));
     }
 
     #[test]
@@ -1139,6 +1227,7 @@ mod tests {
             Some(ControlPlaneRequest::CreateSession {
                 connection: "local".into(),
                 session: "d".into(),
+                root: None,
             })
         );
         s.pending_confirmation = Some(ControlPlaneRequest::Refresh);
@@ -1170,6 +1259,7 @@ mod tests {
             Some(ControlPlaneRequest::CreateSession {
                 connection: "local".into(),
                 session: "review".into(),
+                root: None,
             })
         );
         assert!(state.create_input.is_none());
@@ -1235,6 +1325,9 @@ mod tests {
                     session: "main".into(),
                 },
                 running: true,
+                configured: false,
+                root: None,
+                root_conflict: false,
                 freshness: Freshness::Fresh,
                 actions: Actions {
                     inspect: true,

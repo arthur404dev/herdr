@@ -7,12 +7,14 @@ use super::{model::LoadedConfig, Config, CONFIG_PATH_ENV_VAR};
 const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "advanced",
     "connections",
+    "discovery",
     "experimental",
     "keys",
     "onboarding",
     "remote",
     "resources",
     "session",
+    "sessions",
     "terminal",
     "theme",
     "ui",
@@ -115,6 +117,17 @@ impl Config {
                             config.resources = Default::default();
                             diagnostics.push(format!("invalid resource policy: {error}"));
                             invalid_sections.push("resources".to_string());
+                        }
+                        if let Err(error) = config.validate_configured_sessions() {
+                            config.sessions.clear();
+                            diagnostics.push(format!("invalid configured sessions: {error}"));
+                            invalid_sections.push("sessions".to_string());
+                        }
+                        if let Err(error) = config.validate_discovery() {
+                            config.discovery = Default::default();
+                            diagnostics
+                                .push(format!("invalid directory discovery config: {error}"));
+                            invalid_sections.push("discovery".to_string());
                         }
                         crate::platform::configure_workspace_resources(config.resources);
                         diagnostics.extend(config.collect_diagnostics());
@@ -409,6 +422,22 @@ fn load_live_config_from_str(content: &str) -> Result<LoadedConfig, Vec<String>>
     );
     load_live_section(
         table,
+        "sessions",
+        "configured sessions",
+        &mut diagnostics,
+        &mut invalid_sections,
+        |section| config.sessions = section,
+    );
+    load_live_section(
+        table,
+        "discovery",
+        "directory discovery config",
+        &mut diagnostics,
+        &mut invalid_sections,
+        |section| config.discovery = section,
+    );
+    load_live_section(
+        table,
         "update",
         "update config",
         &mut diagnostics,
@@ -469,6 +498,20 @@ fn load_live_config_from_str(content: &str) -> Result<LoadedConfig, Vec<String>>
             "invalid resource policy: {error}; resource policy disabled"
         ));
         invalid_sections.push("resources".to_string());
+    }
+    if let Err(error) = config.validate_configured_sessions() {
+        config.sessions.clear();
+        diagnostics.push(format!(
+            "invalid configured sessions: {error}; keeping current sessions settings"
+        ));
+        invalid_sections.push("sessions".to_string());
+    }
+    if let Err(error) = config.validate_discovery() {
+        config.discovery = Default::default();
+        diagnostics.push(format!(
+            "invalid directory discovery config: {error}; keeping current discovery settings"
+        ));
+        invalid_sections.push("discovery".to_string());
     }
     load_live_section(
         table,

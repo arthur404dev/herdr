@@ -219,7 +219,10 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
         format!(
             "{actions}  ↵ {} · ? actions · esc close",
             match selected.as_ref().map(|row| row.kind) {
-                Some(ControlPlaneRowKind::Directory) => "create workspace",
+                Some(ControlPlaneRowKind::Directory) => match state.scope {
+                    crate::app::control_plane::ControlPlaneScope::Finder => "create workspace",
+                    crate::app::control_plane::ControlPlaneScope::Sessions => "create session",
+                },
                 Some(ControlPlaneRowKind::Connection | ControlPlaneRowKind::Session) => {
                     "attach/switch"
                 }

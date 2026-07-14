@@ -69,7 +69,10 @@ fn list(service: &ConnectionService, args: &[String]) -> io::Result<i32> {
         Err(error) => return Ok(fail(error)),
     };
     match client.execute(HostRequest::SessionList {}) {
-        Ok(HostResult::SessionList { sessions }) => {
+        Ok(HostResult::SessionList {
+            sessions,
+            candidates,
+        }) => {
             if !connection_aware {
                 // Preserve the established local JSON/table shape while sourcing the
                 // session set through the same typed host-control path as remotes.
@@ -103,18 +106,32 @@ fn list(service: &ConnectionService, args: &[String]) -> io::Result<i32> {
                 return Ok(0);
             }
             if json {
-                print_json(&serde_json::json!({ "sessions": sessions }))?;
+                print_json(&serde_json::json!({
+                    "sessions": sessions,
+                    "candidates": candidates,
+                }))?;
             } else {
-                println!("{:<32} status", "session");
+                println!("{:<32} {:<12} root", "session", "status");
                 for session in sessions {
                     println!(
-                        "{:<32} {}",
+                        "{:<32} {:<12} {}",
                         canonical(&session.reference),
-                        if session.running {
+                        if session.root_conflict {
+                            "conflict"
+                        } else if session.running {
                             "running"
+                        } else if session.configured {
+                            "configured"
                         } else {
                             "stopped"
-                        }
+                        },
+                        session.root.as_deref().unwrap_or("-")
+                    );
+                }
+                for candidate in candidates {
+                    println!(
+                        "{:<32} {:<12} {}",
+                        candidate.suggested_name, "candidate", candidate.root
                     );
                 }
             }
@@ -128,7 +145,7 @@ fn list(service: &ConnectionService, args: &[String]) -> io::Result<i32> {
 fn named(service: &ConnectionService, operation: Operation, args: &[String]) -> io::Result<i32> {
     let connection_aware = args.first().is_some_and(|arg| arg.contains('/'))
         || args.iter().any(|arg| arg == "--connection");
-    let (connection, session, json, force) = match parse_named(operation, args) {
+    let (connection, session, root, json, force) = match parse_named(operation, args) {
         Ok(options) => options,
         Err(_) => return Ok(2),
     };
@@ -143,7 +160,7 @@ fn named(service: &ConnectionService, operation: Operation, args: &[String]) -> 
         Err(error) => return Ok(fail(error)),
     };
     let request = match operation {
-        Operation::Create => HostRequest::SessionCreate { session },
+        Operation::Create => HostRequest::SessionCreate { session, root },
         Operation::Inspect => HostRequest::SessionInspect { session },
         Operation::Stop => HostRequest::SessionStop { session },
         Operation::Delete => HostRequest::SessionDelete { session },
@@ -257,7 +274,7 @@ fn attach(service: &ConnectionService, args: &[String]) -> io::Result<i32> {
         usage("attach");
         return Ok(0);
     }
-    let (connection, session, _, _) = match parse_named(Operation::Inspect, args) {
+    let (connection, session, _, _, _) = match parse_named(Operation::Inspect, args) {
         Ok(options) => options,
         Err(_) => return Ok(2),
     };
@@ -309,7 +326,7 @@ fn parse_list(args: &[String]) -> Result<(String, bool), UsageError> {
 fn parse_named(
     operation: Operation,
     args: &[String],
-) -> Result<(String, String, bool, bool), UsageError> {
+) -> Result<(String, String, Option<String>, bool, bool), UsageError> {
     let Some(raw) = args.first().filter(|value| !value.starts_with('-')) else {
         return Err(usage(operation.name()));
     };
@@ -321,6 +338,7 @@ fn parse_named(
         None => (LOCAL.to_string(), raw.clone()),
     };
     crate::session::validate_name(&session).map_err(|_| usage(operation.name()))?;
+    let mut root = None;
     let mut json = false;
     let mut force = false;
     let mut index = 1;
@@ -334,6 +352,15 @@ fn parse_named(
                 force = true;
                 index += 1;
             }
+            "--root" if matches!(operation, Operation::Create) && root.is_none() => {
+                root = Some(
+                    args.get(index + 1)
+                        .filter(|value| !value.is_empty())
+                        .cloned()
+                        .ok_or_else(|| usage(operation.name()))?,
+                );
+                index += 2;
+            }
             "--connection" if connection == LOCAL && !raw.contains('/') => {
                 connection = args
                     .get(index + 1)
@@ -345,7 +372,7 @@ fn parse_named(
             _ => return Err(usage(operation.name())),
         }
     }
-    Ok((connection, session, json, force))
+    Ok((connection, session, root, json, force))
 }
 
 fn confirm_delete(connection: &str, session: &str) -> io::Result<bool> {
@@ -394,6 +421,8 @@ fn usage(command: &str) -> UsageError {
             "[--connection <name>] [--json]"
         } else if command == "delete" {
             "<name|connection/name> [--connection <name>] [--force] [--json]"
+        } else if command == "create" {
+            "<name|connection/name> [--root <path>] [--connection <name>] [--json]"
         } else {
             "<name|connection/name> [--connection <name>] [--json]"
         }
@@ -403,7 +432,10 @@ fn usage(command: &str) -> UsageError {
 fn print_help() {
     eprintln!("axis session commands:");
     eprintln!("  axis session list [--connection <name>] [--json]");
-    eprintln!("  axis session create|inspect|attach|stop <name|connection/name> [--connection <name>] [--json]");
+    eprintln!("  axis session create <name|connection/name> [--root <path>] [--connection <name>] [--json]");
+    eprintln!(
+        "  axis session inspect|attach|stop <name|connection/name> [--connection <name>] [--json]"
+    );
     eprintln!(
         "  axis session delete <name|connection/name> [--connection <name>] [--force] [--json]"
     );

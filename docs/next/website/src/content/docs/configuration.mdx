@@ -518,16 +518,36 @@ kitty_graphics = false
 
 Leave this off unless you are testing terminal image behavior.
 
-## Workspace finder
+## Session and workspace discovery
 
-`prefix+f` opens on **All**, combining open workspaces, directories beneath the session root, and live activity in one fuzzy-searchable list. The session root is the directory where the named session was first opened and defaults to the user's home directory. Entity icons distinguish each result type. The Workspaces and Live Activity tabs remain available as scoped filters. Directory discovery is bounded and works on every supported platform.
-
-Zoxide ranking is opt-in. When enabled and available, matching zoxide entries appear by score before filesystem candidates; Axis falls back to directory discovery if zoxide is unavailable.
+Durable host-local session definitions remain visible in `prefix+s` while stopped. Session discovery roots contribute bounded directory candidates without requiring one entry for every project:
 
 ```toml
-[session]
-finder_zoxide = false
+[sessions.tao]
+root = "~/Workspace/work/tao"
+
+[discovery.sessions]
+roots = ["~/Workspace/work"]
+max_depth = 1
 ```
+
+Selecting a directory candidate creates a normal persisted session rooted there. Configured sessions start on selection rather than eagerly at Axis startup. Session roots are canonicalized on the destination host and persisted independently from workspace snapshots.
+
+`prefix+f` opens on **All**, combining open workspaces, directories from the active session's resolved workspace roots, and live activity. Relative roots resolve against the session root and cannot escape it. The Workspaces and Live Activity tabs remain available as scoped filters. Directory discovery is bounded and works on every supported platform.
+
+```toml
+[discovery.workspaces]
+roots = ["."]
+max_depth = 4
+zoxide = false
+
+[sessions.tao.workspaces]
+roots = [".", "./tools"]
+max_depth = 3
+zoxide = true
+```
+
+A per-session workspace section replaces the global workspace discovery settings. Zoxide is optional ranking only: matching entries inside the resolved roots appear before filesystem candidates, and Axis falls back to directory discovery if zoxide is unavailable. The older `[session] finder_zoxide` setting remains compatible.
 
 ## Agent session restore
 

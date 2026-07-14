@@ -47,6 +47,7 @@ Use canonical `connection/session` names when operating across hosts. `--connect
 ```bash
 axis session list --connection dev --json
 axis session create dev/review
+axis session create dev/experiment --root ~/Workspace/experiments/experiment
 axis session inspect dev/review --json
 axis session attach dev/review
 axis session stop dev/review
@@ -66,9 +67,32 @@ Use `--remote` for a one-off OpenSSH target. Use a named connection for validati
 
 ## Discover and open workspaces
 
-Press `prefix+f` (default prefix: `ctrl+b`) to find workspaces, directories, and live activity in the current session. It opens on **All**: open workspaces stay first with a filled marker, directory candidates beneath the session root follow, then live activity. The root is the directory where the named session was first opened and defaults to the user's home directory. Nerd Font icons identify each entity type. Type to fuzzy-filter everything, then press Enter to focus an open workspace or activity, or create a workspace in the selected directory. The Workspaces and Live Activity tabs scope the same results. Set `[session] finder_zoxide = true` to rank in-root zoxide hits first when zoxide is available; bounded filesystem discovery remains the fallback. Activity results use their effective human label plus workspace and tab context rather than internal terminal IDs.
+Press `prefix+f` (default prefix: `ctrl+b`) to find workspaces, directories, and live activity in the current session. It opens on **All**: open workspaces stay first with a filled marker, directory candidates from the session's resolved workspace roots follow, then live activity. A session root is persisted independently of its workspaces; new workspaces inherit it by default. Nerd Font icons identify each entity type. Type to fuzzy-filter everything, then press Enter to focus an open workspace or activity, or create a workspace in the selected directory. The Workspaces and Live Activity tabs scope the same results. `[discovery.workspaces]` controls the default roots, depth, and optional zoxide ranking; a configured session can replace those defaults with `[sessions.<name>.workspaces]`. Zoxide only ranks paths inside the resolved roots, and bounded filesystem discovery remains the fallback. Activity results use their effective human label plus workspace and tab context rather than internal terminal IDs.
 
-`prefix+s` also opens on **All**, combining connections and sessions in one fuzzy-searchable list while retaining its scoped tabs. Common actions remain available without leaving search (`Ctrl+N` create, `Ctrl+X` stop, `Ctrl+D` delete, `Ctrl+R` refresh); press `?` for the contextual action reference. Mouse users can select rows and matching footer actions.
+`prefix+s` also opens on **All**, combining connections, running or configured sessions, and discovered session directories in one fuzzy-searchable list while retaining its scoped tabs. Configure durable named worlds and bounded directory discovery on each host:
+
+```toml
+[sessions.tao]
+root = "~/Workspace/work/tao"
+
+[sessions.daloopa]
+root = "~/Workspace/work/daloopa"
+
+[discovery.sessions]
+roots = ["~/Workspace/work"]
+max_depth = 1
+
+[discovery.workspaces]
+roots = ["."]
+max_depth = 4
+zoxide = true
+
+[sessions.tao.workspaces]
+roots = [".", "./tools"]
+max_depth = 3
+```
+
+Configured sessions remain visible while stopped and start on selection; Axis does not eagerly start every configured session. Children under session discovery roots appear as candidates and become normal persisted sessions when selected. Common actions remain available without leaving search (`Ctrl+N` create, `Ctrl+X` stop, `Ctrl+D` delete, `Ctrl+R` refresh); press `?` for the contextual action reference. Mouse users can select rows and matching footer actions.
 
 In Sessions, `+` adds a remote connection and `Ctrl+N` creates a session on the selected/current connection. The same connection operation is available publicly:
 

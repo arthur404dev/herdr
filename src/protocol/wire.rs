@@ -431,6 +431,7 @@ pub enum ClientControlPlaneOperation {
     CreateSession {
         connection: String,
         session: String,
+        root: Option<String>,
     },
     StopSession(SessionRef),
     DeleteSession(SessionRef),
@@ -1300,6 +1301,7 @@ mod tests {
             operation: ClientControlPlaneOperation::CreateSession {
                 connection: "dev".into(),
                 session: "review".into(),
+                root: Some("/srv/review".into()),
             },
         };
         let encoded = bincode::serde::encode_to_vec(&request, bincode::config::standard()).unwrap();
