@@ -69,6 +69,7 @@ case "$request" in
   *session.list*) result='{"type":"session_list","sessions":[{"reference":{"connection":"local","session":"work"},"running":true}]}' ;;
   *session.inspect*) result='{"type":"session_inspected","session":{"reference":{"connection":"local","session":"work"},"running":true}}' ;;
   *session.stop*) result='{"type":"session_stopped","session":{"connection":"local","session":"work"},"already_stopped":false}' ;;
+  *session.reset*) result='{"type":"session_reset","session":{"connection":"local","session":"work"},"already_stopped":false}' ;;
   *session.delete*) result='{"type":"session_deleted","session":{"connection":"local","session":"work"},"already_absent":false}' ;;
   *) result='{"type":"session_created","session":{"reference":{"connection":"local","session":"work"},"running":true}}' ;;
 esac
@@ -92,6 +93,10 @@ fn remote_lifecycle_uses_canonical_refs_and_typed_json() {
             "session_inspected",
         ),
         (vec!["stop", "host/work", "--json"], "session_stopped"),
+        (
+            vec!["reset", "host/work", "--force", "--json"],
+            "session_reset",
+        ),
         (
             vec!["delete", "host/work", "--force", "--json"],
             "session_deleted",
@@ -118,6 +123,14 @@ fn delete_confirmation_path_safety_and_netbird_list_are_bounded() {
     let temp = Temp::new();
     helper(&temp, "ssh");
     helper(&temp, "netbird");
+    let reset_confirmation = run(&temp, &["reset", "host/work", "--json"]);
+    assert_eq!(reset_confirmation.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&reset_confirmation.stderr).unwrap()["error"]
+            ["code"],
+        "confirmation_required"
+    );
+
     let confirmation = run(&temp, &["delete", "host/work", "--json"]);
     assert_eq!(confirmation.status.code(), Some(1));
     assert_eq!(

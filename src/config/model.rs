@@ -244,6 +244,9 @@ pub struct TerminalConfig {
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct SessionConfig {
+    /// Restore saved workspaces, tabs, panes, layout, and focus when a stopped
+    /// Axis session starts again. Default: true.
+    pub restore_on_start: bool,
     /// Resume supported AI-agent panes into their native conversation sessions
     /// when restoring a Axis session. Default: true.
     pub resume_agents_on_restore: bool,
@@ -254,6 +257,7 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
+            restore_on_start: true,
             resume_agents_on_restore: true,
             finder_zoxide: false,
         }
@@ -1571,15 +1575,18 @@ new_cwd = "~/Projects"
     #[test]
     fn session_settings_parse_with_safe_defaults() {
         let default_config = Config::default();
+        assert!(default_config.session.restore_on_start);
         assert!(default_config.session.resume_agents_on_restore);
         assert!(!default_config.session.finder_zoxide);
 
         let toml = r#"
 [session]
+restore_on_start = false
 resume_agents_on_restore = false
 finder_zoxide = true
 "#;
         let config: Config = toml::from_str(toml).unwrap();
+        assert!(!config.session.restore_on_start);
         assert!(!config.session.resume_agents_on_restore);
         assert!(config.session.finder_zoxide);
     }

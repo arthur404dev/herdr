@@ -479,6 +479,17 @@ Existing panes keep their current buffer until they are recreated.
 
 Panes only show a scrollbar when the app writes to the primary screen. Full-screen apps that switch to the alternate screen (vim, htop, Claude Code with `CLAUDE_CODE_NO_FLICKER=1`) produce no scrollback, so no scrollbar appears and wheel events are routed to the app instead. Scroll with the app's own keys or UI.
 
+## Session restore on startup
+
+By default, starting a stopped Axis session restores its saved workspaces, tabs, panes, cwd, layout, and focus. Disable that startup restore when you always want a fresh session after the server stops:
+
+```toml
+[session]
+restore_on_start = false
+```
+
+You can also toggle it from Settings > Session > restore previous session after restart. This setting never resets an already-running session when another client attaches.
+
 ## Pane screen history
 
 By default, full session restart restores workspaces, tabs, panes, cwd, layout, and focus without saving pane contents.

@@ -88,6 +88,20 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
             .style(Style::default().fg(p.text)),
             state.body,
         );
+    } else if let Some(pending) = &state.pending_confirmation {
+        let message = match pending {
+            crate::app::control_plane::ControlPlaneRequest::ResetSession(session) => format!(
+                "Reset {}/{}?\n\nThis stops all pane processes and clears saved workspaces, tabs, panes, screen history, and Attention state.\n\nProject files, worktrees, configuration, plugins, and agent-owned conversations are preserved. This cannot be undone.",
+                session.connection, session.session
+            ),
+            _ => "Confirm this destructive action?".into(),
+        };
+        frame.render_widget(
+            Paragraph::new(message)
+                .style(Style::default().fg(p.text))
+                .wrap(ratatui::widgets::Wrap { trim: false }),
+            state.body,
+        );
     } else if state.show_help {
         let help = match state.section {
             ControlPlaneSection::All => match state.scope {
@@ -102,7 +116,7 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
                 "↵  attach default session\n^N create session here\n^R refresh connections\n/  return to search\nEsc close actions"
             }
             ControlPlaneSection::Sessions => {
-                "↵  attach / switch\n^N create session\n^X stop session\n^D delete session\n^R refresh sessions\nEsc close actions"
+                "↵  attach / switch\n^N create session\n^X stop session\n^K reset session\n^D delete session\n^R refresh sessions\nEsc close actions"
             }
             ControlPlaneSection::Workspaces => {
                 "↵  focus open / create directory\n/  fuzzy search\n^N create workspace\n^X stop workspace\n^D delete workspace\np/u pin or unpin\ne extend · g collect\nEsc close actions"
@@ -141,7 +155,11 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
     }
     for (line, (idx, row)) in rows
         .iter()
-        .filter(|_| !state.show_help && state.connection_input.is_none())
+        .filter(|_| {
+            !state.show_help
+                && state.connection_input.is_none()
+                && state.pending_confirmation.is_none()
+        })
         .enumerate()
         .skip(state.scroll)
         .take(state.body.height as usize)
@@ -197,6 +215,12 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
     } else {
         let selected = state.selected_row();
         let can_stop = selected.as_ref().is_some_and(|row| row.can_stop);
+        let can_reset = selected.as_ref().is_some_and(|row| {
+            matches!(
+                row.target,
+                crate::app::control_plane::ControlPlaneTarget::Session(_)
+            )
+        });
         let can_delete = selected.as_ref().is_some_and(|row| {
             matches!(
                 row.target,
@@ -207,7 +231,13 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
         let actions = match state.section {
             ControlPlaneSection::All => "↻ refresh".into(),
             ControlPlaneSection::Connections => "+ add  ^N session  ↻ refresh".into(),
-            ControlPlaneSection::Sessions | ControlPlaneSection::Workspaces => format!(
+            ControlPlaneSection::Sessions => format!(
+                "+ create  {} {} {} ↻ refresh",
+                if can_stop { "■ stop" } else { "      " },
+                if can_reset { "↺ reset" } else { "       " },
+                if can_delete { "× delete" } else { "        " },
+            ),
+            ControlPlaneSection::Workspaces => format!(
                 "+ create  {} {} ↻ refresh",
                 if can_stop { "■ stop" } else { "      " },
                 if can_delete { "× delete" } else { "        " },
@@ -270,6 +300,37 @@ mod tests {
             icons.iter().collect::<std::collections::HashSet<_>>().len(),
             icons.len()
         );
+    }
+
+    #[test]
+    fn reset_confirmation_explains_scope_and_preservation() {
+        let mut app = AppState::test_new();
+        app.control_plane.scope = crate::app::control_plane::ControlPlaneScope::Sessions;
+        app.control_plane.pending_confirmation = Some(
+            crate::app::control_plane::ControlPlaneRequest::ResetSession(
+                crate::control_plane::SessionRef {
+                    connection: "local".into(),
+                    session: "default".into(),
+                },
+            ),
+        );
+        app.control_plane
+            .compute_geometry(ratatui::layout::Rect::new(0, 0, 100, 30));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("backend");
+        terminal
+            .draw(|frame| render_control_plane_overlay(&app, frame))
+            .expect("draw");
+        let snapshot = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        assert!(snapshot.contains("Reset local/default?"));
+        assert!(snapshot.contains("Project files, worktrees, configuration"));
+        assert!(snapshot.contains("cannot be undone"));
     }
 
     #[test]

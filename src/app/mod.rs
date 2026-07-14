@@ -453,6 +453,17 @@ impl App {
                 None,
                 std::collections::HashSet::new(),
             )
+        } else if !config.session.restore_on_start {
+            crate::persist::clear();
+            (
+                Vec::new(),
+                None,
+                0,
+                config.ui.sidebar_width,
+                state::SidebarWidthSource::ConfigDefault,
+                None,
+                std::collections::HashSet::new(),
+            )
         } else if let Some(snap) = crate::persist::load() {
             if durable_session_root.is_none() {
                 session_root = snap.session_root.clone().unwrap_or(session_root);
@@ -705,6 +716,7 @@ impl App {
             pane_gaps: config.ui.pane_gaps,
             show_agent_labels_on_pane_borders: config.ui.show_agent_labels_on_pane_borders,
             hide_tab_bar_when_single_tab: config.ui.hide_tab_bar_when_single_tab,
+            restore_session_on_start: config.session.restore_on_start,
             pane_history_persistence: config.experimental.pane_history,
             reveal_hidden_cursor_for_cjk_ime: config.experimental.reveal_hidden_cursor_for_cjk_ime,
             cjk_ime_agent_filter_configured: !config.experimental.cjk_ime_agents.is_empty(),
@@ -1540,6 +1552,10 @@ impl App {
                 self.state.sound = config.ui.sound.clone();
                 self.state.toast_config = config.ui.toast.clone();
             }
+        }
+
+        if !invalid_section("session") {
+            self.state.restore_session_on_start = config.session.restore_on_start;
         }
 
         if !invalid_section("experimental") {
@@ -3012,6 +3028,38 @@ density = "detailed"
 
         std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn app_new_clears_saved_runtime_when_restore_on_start_is_disabled() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let root = unique_temp_path("fresh-session-start");
+        let previous = std::env::var_os("XDG_CONFIG_HOME");
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &root) };
+        let session_dir = crate::session::data_dir();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::write(session_dir.join("session.json"), "saved").unwrap();
+        std::fs::write(session_dir.join("session-history.json"), "history").unwrap();
+        let mut config = Config::default();
+        config.session.restore_on_start = false;
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let app = App::new(
+            &config,
+            false,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+
+        assert!(app.state.workspaces.is_empty());
+        assert!(!session_dir.join("session.json").exists());
+        assert!(!session_dir.join("session-history.json").exists());
+        match previous {
+            Some(value) => unsafe { std::env::set_var("XDG_CONFIG_HOME", value) },
+            None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

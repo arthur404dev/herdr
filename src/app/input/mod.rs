@@ -328,6 +328,9 @@ impl App {
                         SettingsAction::SaveAgentBorderLabels(enabled) => {
                             self.save_agent_border_labels(enabled)
                         }
+                        SettingsAction::SaveRestoreSessionOnStart(enabled) => {
+                            self.save_restore_session_on_start(enabled)
+                        }
                         SettingsAction::SavePaneHistory(enabled) => {
                             self.save_pane_history_persistence(enabled)
                         }

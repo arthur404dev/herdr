@@ -832,11 +832,13 @@ mod tests {
         let loaded = load_live_config_from_str(
             r#"
 [session]
+restore_on_start = false
 resume_agents_on_restore = true
 "#,
         )
         .unwrap();
 
+        assert!(!loaded.config.session.restore_on_start);
         assert!(loaded.config.session.resume_agents_on_restore);
         assert!(loaded.diagnostics.is_empty());
         assert!(loaded.invalid_sections.is_empty());

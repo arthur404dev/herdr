@@ -434,6 +434,10 @@ pub enum ClientControlPlaneOperation {
         root: Option<String>,
     },
     StopSession(SessionRef),
+    ResetSession {
+        session: SessionRef,
+        reconnect: bool,
+    },
     DeleteSession(SessionRef),
     AddConnection {
         name: String,

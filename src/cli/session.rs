@@ -27,6 +27,7 @@ pub(super) fn run_session_command(args: &[String]) -> io::Result<i32> {
         Some("inspect") => named(&service, Operation::Inspect, &args[1..]),
         Some("attach") => attach(&service, &args[1..]),
         Some("stop") => named(&service, Operation::Stop, &args[1..]),
+        Some("reset") => named(&service, Operation::Reset, &args[1..]),
         Some("delete") => named(&service, Operation::Delete, &args[1..]),
         Some("help" | "--help" | "-h") => {
             print_help();
@@ -44,6 +45,7 @@ enum Operation {
     Create,
     Inspect,
     Stop,
+    Reset,
     Delete,
 }
 
@@ -53,6 +55,7 @@ impl Operation {
             Self::Create => "create",
             Self::Inspect => "inspect",
             Self::Stop => "stop",
+            Self::Reset => "reset",
             Self::Delete => "delete",
         }
     }
@@ -149,10 +152,16 @@ fn named(service: &ConnectionService, operation: Operation, args: &[String]) -> 
         Ok(options) => options,
         Err(_) => return Ok(2),
     };
-    if matches!(operation, Operation::Delete) && !force && !confirm_delete(&connection, &session)? {
+    if matches!(operation, Operation::Reset | Operation::Delete)
+        && !force
+        && !confirm_destructive(operation, &connection, &session)?
+    {
         return Ok(fail(ConnectionError {
             code: "confirmation_required",
-            message: "session delete requires confirmation or --force".into(),
+            message: format!(
+                "session {} requires confirmation or --force",
+                operation.name()
+            ),
         }));
     }
     let client = match service.host_control(&connection) {
@@ -163,6 +172,7 @@ fn named(service: &ConnectionService, operation: Operation, args: &[String]) -> 
         Operation::Create => HostRequest::SessionCreate { session, root },
         Operation::Inspect => HostRequest::SessionInspect { session },
         Operation::Stop => HostRequest::SessionStop { session },
+        Operation::Reset => HostRequest::SessionReset { session },
         Operation::Delete => HostRequest::SessionDelete { session },
     };
     if !connection_aware && connection == LOCAL {
@@ -187,6 +197,18 @@ fn render_legacy_result(
                 print_json(&serde_json::json!({ "stopped": true, "session": info }))?;
             } else {
                 println!("stopped session {}", session.session);
+            }
+            Ok(0)
+        }
+        Ok(HostResult::SessionReset { session, .. }) if matches!(operation, Operation::Reset) => {
+            let target = crate::session::parse_target_name(&session.session)
+                .ok()
+                .flatten();
+            let info = crate::session::session_info(target.as_deref());
+            if json {
+                print_json(&serde_json::json!({ "reset": true, "session": info }))?;
+            } else {
+                println!("reset session {}", session.session);
             }
             Ok(0)
         }
@@ -251,6 +273,9 @@ fn render_result_value(result: HostResult, json: bool) -> io::Result<i32> {
                 },
                 canonical(session)
             ),
+            HostResult::SessionReset { session, .. } => {
+                println!("reset session {}", canonical(session))
+            }
             HostResult::SessionDeleted {
                 session,
                 already_absent,
@@ -348,7 +373,7 @@ fn parse_named(
                 json = true;
                 index += 1;
             }
-            "--force" if matches!(operation, Operation::Delete) && !force => {
+            "--force" if matches!(operation, Operation::Reset | Operation::Delete) && !force => {
                 force = true;
                 index += 1;
             }
@@ -375,12 +400,22 @@ fn parse_named(
     Ok((connection, session, root, json, force))
 }
 
-fn confirm_delete(connection: &str, session: &str) -> io::Result<bool> {
+fn confirm_destructive(operation: Operation, connection: &str, session: &str) -> io::Result<bool> {
     if !io::stdin().is_terminal() {
         return Ok(false);
     }
+    if matches!(operation, Operation::Reset) {
+        eprintln!(
+            "Reset stops pane processes and clears saved workspaces, tabs, panes, screen history, and Attention state. Project files and worktrees are preserved."
+        );
+    }
     eprint!(
-        "Delete session {}? [y/N] ",
+        "{} session {}? [y/N] ",
+        if matches!(operation, Operation::Reset) {
+            "Reset"
+        } else {
+            "Delete"
+        },
         canonical(&SessionRef {
             connection: connection.into(),
             session: session.into()
@@ -419,7 +454,7 @@ fn usage(command: &str) -> UsageError {
         "usage: axis session {command} {}",
         if command == "list" {
             "[--connection <name>] [--json]"
-        } else if command == "delete" {
+        } else if matches!(command, "reset" | "delete") {
             "<name|connection/name> [--connection <name>] [--force] [--json]"
         } else if command == "create" {
             "<name|connection/name> [--root <path>] [--connection <name>] [--json]"
@@ -437,7 +472,7 @@ fn print_help() {
         "  axis session inspect|attach|stop <name|connection/name> [--connection <name>] [--json]"
     );
     eprintln!(
-        "  axis session delete <name|connection/name> [--connection <name>] [--force] [--json]"
+        "  axis session reset|delete <name|connection/name> [--connection <name>] [--force] [--json]"
     );
     eprintln!("  create conflicts if present; stop and delete are idempotent");
 }

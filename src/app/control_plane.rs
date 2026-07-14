@@ -118,6 +118,7 @@ pub(crate) enum ControlPlaneRequest {
         root: String,
     },
     Stop(ControlPlaneTarget),
+    ResetSession(SessionRef),
     DeleteSession(SessionRef),
     DeleteWorkspace(WorkspaceRef),
     Pin(WorkspaceRef, bool),
@@ -190,6 +191,7 @@ pub(crate) struct ControlPlaneState {
     pub create_button: Rect,
     pub session_button: Rect,
     pub stop_button: Rect,
+    pub reset_button: Rect,
     pub delete_button: Rect,
     pub retry_button: Rect,
     pub help_button: Rect,
@@ -460,6 +462,12 @@ impl ControlPlaneState {
     pub(crate) fn collect(&mut self) {
         self.pending_confirmation = self.selected_workspace_request(ControlPlaneRequest::Collect);
     }
+    pub(crate) fn reset(&mut self) {
+        self.pending_confirmation = self.selected_row().and_then(|row| match row.target {
+            ControlPlaneTarget::Session(id) => Some(ControlPlaneRequest::ResetSession(id)),
+            _ => None,
+        });
+    }
     pub(crate) fn delete(&mut self) {
         self.pending_confirmation = self.selected_row().and_then(|row| match row.target {
             ControlPlaneTarget::Session(id) => Some(ControlPlaneRequest::DeleteSession(id)),
@@ -543,7 +551,8 @@ impl ControlPlaneState {
             },
             6,
         );
-        self.delete_button = button(17, 8);
+        self.reset_button = button(17, 7);
+        self.delete_button = button(25, 8);
         self.retry_button = button(
             match self.section {
                 ControlPlaneSection::Connections => 19,
@@ -794,6 +803,7 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
             state.pending_session_root = None;
         }
         KeyCode::Char('x') if control => state.stop(),
+        KeyCode::Char('k') if control => state.reset(),
         KeyCode::Char('d') if control => state.delete(),
         KeyCode::Char('r') if control => state.request = Some(ControlPlaneRequest::Refresh),
         KeyCode::Tab | KeyCode::Right => {
@@ -1309,6 +1319,49 @@ mod tests {
         state.create_input = None;
         handle_key(&mut state, key(KeyCode::Char('?')));
         assert!(state.show_help);
+    }
+
+    #[test]
+    fn reset_session_requires_confirmation() {
+        let session = SessionRef {
+            connection: "local".into(),
+            session: "main".into(),
+        };
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Sessions,
+            ..ControlPlaneState::default()
+        };
+        state
+            .catalog
+            .sessions
+            .push(crate::control_plane_read::SessionView {
+                id: session.clone(),
+                running: true,
+                configured: false,
+                root: None,
+                root_conflict: false,
+                freshness: Freshness::Fresh,
+                actions: Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: true,
+                },
+            });
+
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        );
+
+        assert_eq!(
+            state.pending_confirmation,
+            Some(ControlPlaneRequest::ResetSession(session.clone()))
+        );
+        handle_key(&mut state, key(KeyCode::Enter));
+        assert_eq!(
+            state.request,
+            Some(ControlPlaneRequest::ResetSession(session))
+        );
     }
 
     #[test]

@@ -128,6 +128,15 @@ impl RealControlPlaneJobExecutor {
                     },
                 )
                 .map(|_| ()),
+            ControlPlaneRequest::ResetSession(session) => self
+                .client
+                .execute_session_action(
+                    &session,
+                    HostRequest::SessionReset {
+                        session: session.session.clone(),
+                    },
+                )
+                .map(|_| ()),
             ControlPlaneRequest::DeleteSession(session) => self
                 .client
                 .execute_session_action(
@@ -500,6 +509,7 @@ fn operation_label(operation: &ControlPlaneOperation) -> &'static str {
             "session create"
         }
         ControlPlaneOperation::Request(ControlPlaneRequest::Stop(_)) => "session stop",
+        ControlPlaneOperation::Request(ControlPlaneRequest::ResetSession(_)) => "session reset",
         ControlPlaneOperation::Request(ControlPlaneRequest::DeleteSession(_)) => "session delete",
         ControlPlaneOperation::Request(_) => "Sessions request",
         ControlPlaneOperation::Open => "Sessions open",
@@ -946,6 +956,10 @@ impl App {
             ControlPlaneRequest::Stop(ControlPlaneTarget::Session(session)) => {
                 ClientControlPlaneOperation::StopSession(session)
             }
+            ControlPlaneRequest::ResetSession(session) => {
+                let reconnect = self.state.control_plane.current_session.as_ref() == Some(&session);
+                ClientControlPlaneOperation::ResetSession { session, reconnect }
+            }
             ControlPlaneRequest::DeleteSession(session) => {
                 ClientControlPlaneOperation::DeleteSession(session)
             }
@@ -1053,6 +1067,42 @@ mod tests {
             api_rx,
             crate::api::EventHub::default(),
         )
+    }
+
+    #[test]
+    fn session_reset_reconnects_only_when_resetting_current_session() {
+        let mut app = test_app();
+        let current = SessionRef {
+            connection: "local".into(),
+            session: "default".into(),
+        };
+        app.state.control_plane.current_session = Some(current.clone());
+
+        app.run_client_owned_control_plane_request(ControlPlaneRequest::ResetSession(
+            current.clone(),
+        ));
+        assert_eq!(
+            app.pending_client_control_plane,
+            Some(ClientControlPlaneOperation::ResetSession {
+                session: current,
+                reconnect: true,
+            })
+        );
+
+        let other = SessionRef {
+            connection: "local".into(),
+            session: "other".into(),
+        };
+        app.run_client_owned_control_plane_request(ControlPlaneRequest::ResetSession(
+            other.clone(),
+        ));
+        assert_eq!(
+            app.pending_client_control_plane,
+            Some(ClientControlPlaneOperation::ResetSession {
+                session: other,
+                reconnect: false,
+            })
+        );
     }
 
     #[test]

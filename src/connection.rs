@@ -739,7 +739,9 @@ fn rewrite_result_connection(mut result: HostResult, connection: &str) -> HostRe
         HostResult::SessionCreated { session } | HostResult::SessionInspected { session } => {
             session.reference.connection = connection.into();
         }
-        HostResult::SessionStopped { session, .. } | HostResult::SessionDeleted { session, .. } => {
+        HostResult::SessionStopped { session, .. }
+        | HostResult::SessionReset { session, .. }
+        | HostResult::SessionDeleted { session, .. } => {
             session.connection = connection.into();
         }
         HostResult::HostStatus { .. } => {}

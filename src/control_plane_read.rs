@@ -327,6 +327,7 @@ impl ControlPlaneClient {
             HostRequest::SessionCreate { session: name, .. }
             | HostRequest::SessionInspect { session: name }
             | HostRequest::SessionStop { session: name }
+            | HostRequest::SessionReset { session: name }
             | HostRequest::SessionDelete { session: name } => name == &session.session,
             _ => false,
         };

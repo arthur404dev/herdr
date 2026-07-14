@@ -34,6 +34,10 @@ If the Axis server stops and starts again, the original pane processes are gone.
 
 Snapshot restore does not preserve running shells, servers, tests, or arbitrary processes. Panes that cannot use a stronger restore path come back as new shells in their saved directories.
 
+Set `[session].restore_on_start = false` to discard the saved runtime shape whenever a stopped server starts. This does not affect attaching to an already-running session.
+
+To clear one session immediately, use `axis session reset <name>` or Reset in the Control Center. Reset stops pane processes and removes Axis's saved workspaces, tabs, panes, screen history, and in-memory Attention state. It preserves project files, worktrees, configuration, plugins, and agent-owned conversation data.
+
 ## Pane screen history replay
 
 Pane screen history restores recent terminal contents after a full server restart. It restores what Axis can show, not the old process.

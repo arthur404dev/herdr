@@ -9,12 +9,13 @@ pub const HOST_CONTROL_PROTOCOL_VERSION: u32 = 1;
 /// and client-owned Sessions control-plane messages share the current source advance to 17.
 ///
 /// Migration/rejection map: v16 omits both capability entries (though `workspace.create` exists),
-/// rejects `workspace.candidates`, and has no client-owned Sessions messages; v17 adds them.
+/// rejects `workspace.candidates`, and has no client-owned Sessions messages; v17 adds them,
+/// including the session reset operation.
 /// Invalid roots are rejected; missing/failing zoxide is an empty optional source. Clients should
 /// gate discovery on `capabilities.methods` and fall back to an explicitly supplied path.
 #[allow(dead_code)] // Executable control-plane contract consumed by tests and downstream clients.
 pub const WIRE_PROTOCOL_ASSESSMENT: &str =
-    "v0.7.3=16; source=17; workspace.candidates and client-owned Sessions added; bumped";
+    "v0.7.3=16; source=17; workspace.candidates and client-owned Sessions/reset added; bumped";
 pub const MAX_CONNECTIONS: usize = 128;
 pub const MAX_NAME_LEN: usize = 64;
 pub const MAX_TARGET_LEN: usize = 512;
@@ -196,6 +197,8 @@ pub enum HostRequest {
     SessionInspect { session: String },
     #[serde(rename = "session.stop")]
     SessionStop { session: String },
+    #[serde(rename = "session.reset")]
+    SessionReset { session: String },
     #[serde(rename = "session.delete")]
     SessionDelete { session: String },
 }
@@ -219,6 +222,7 @@ impl HostControlRequest {
             }
             HostRequest::SessionInspect { session }
             | HostRequest::SessionStop { session }
+            | HostRequest::SessionReset { session }
             | HostRequest::SessionDelete { session } => validate_name(session),
         }
     }
@@ -271,6 +275,10 @@ pub enum HostResult {
         session: SessionRecord,
     },
     SessionStopped {
+        session: SessionRef,
+        already_stopped: bool,
+    },
+    SessionReset {
         session: SessionRef,
         already_stopped: bool,
     },
@@ -568,6 +576,15 @@ pub const HOST_METHOD_CONTRACTS: &[MethodContract] = &[
         "stops runtime; preserves data"
     ),
     contract!(
+        "session.reset",
+        "session: name/ref",
+        "existing session",
+        "reset state",
+        STOP_ERRORS,
+        Idempotent,
+        "stops runtime; clears saved runtime shape only"
+    ),
+    contract!(
         "session.delete",
         "session: name/ref",
         "stopped session",
@@ -615,6 +632,15 @@ pub const RUNTIME_METHOD_CONTRACTS: &[MethodContract] = &[
         STOP_ERRORS,
         Idempotent,
         "stops runtime; preserves data"
+    ),
+    contract!(
+        "session.reset",
+        "session: SessionRef",
+        "valid existing SessionRef",
+        "reset state",
+        STOP_ERRORS,
+        Idempotent,
+        "stops runtime; clears saved runtime shape only"
     ),
     contract!(
         "session.delete",
@@ -754,6 +780,7 @@ pub const CLI_GRAMMAR: &[&str] = &[
     "axis session create <name> [--root <path>] [--connection <name>] [--json]",
     "axis session inspect <name> [--connection <name>] [--json]",
     "axis session stop <name> [--connection <name>] [--json]",
+    "axis session reset <name> [--connection <name>] [--json]",
     "axis session delete <name> [--connection <name>] [--json]",
     "axis workspace list --session <session-ref> [--json]",
     "axis workspace candidates [--root <path>] [--max-depth <n>] [--limit <n>] [--zoxide] [--json]",
@@ -779,7 +806,7 @@ pub fn parse_contract_cli(args: &[&str]) -> Result<(), ControlErrorCode> {
         ["connection", "attach", name] => name_arg(name),
         ["connection", "attach", name, "--session", session] => name_arg(name) && name_arg(session),
         ["session", "list", rest @ ..] => optional_connection_json(rest),
-        ["session", "create" | "inspect" | "stop" | "delete", name, rest @ ..] => {
+        ["session", "create" | "inspect" | "stop" | "reset" | "delete", name, rest @ ..] => {
             name_arg(name) && optional_connection_json(rest)
         }
         ["workspace", "list", "--session", reference, rest @ ..] => {
@@ -974,6 +1001,7 @@ target = "dev.mesh"
             "session.create",
             "session.inspect",
             "session.stop",
+            "session.reset",
             "session.delete",
         ];
         for method in methods {
@@ -1063,8 +1091,8 @@ target = "dev.mesh"
         }
         assert!(!schema.contains("Space"));
         assert!(!schema.contains("\"space_id\""));
-        assert_eq!(HOST_METHOD_CONTRACTS.len(), 6);
-        assert_eq!(RUNTIME_METHOD_CONTRACTS.len(), 18);
+        assert_eq!(HOST_METHOD_CONTRACTS.len(), 7);
+        assert_eq!(RUNTIME_METHOD_CONTRACTS.len(), 19);
         for contract in HOST_METHOD_CONTRACTS.iter().chain(RUNTIME_METHOD_CONTRACTS) {
             assert!(
                 !contract.params.is_empty()
@@ -1111,7 +1139,7 @@ target = "dev.mesh"
             );
             assert_errors(
                 contracts,
-                &["session.stop"],
+                &["session.stop", "session.reset"],
                 &[
                     ControlErrorCode::Validation,
                     ControlErrorCode::NotFound,
@@ -1250,7 +1278,7 @@ target = "dev.mesh"
 
     #[test]
     fn cli_grammar_is_exact_and_executable() {
-        assert_eq!(CLI_GRAMMAR.len(), 22);
+        assert_eq!(CLI_GRAMMAR.len(), 23);
         let valid = [
             vec!["connection", "list"],
             vec!["connection", "show", "local", "--json"],
@@ -1260,6 +1288,7 @@ target = "dev.mesh"
             vec!["session", "create", "work"],
             vec!["session", "inspect", "work", "--json"],
             vec!["session", "stop", "work", "--connection", "local"],
+            vec!["session", "reset", "work"],
             vec!["session", "delete", "work"],
             vec!["workspace", "list", "--session", "local/main"],
             vec![

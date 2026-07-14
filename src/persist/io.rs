@@ -7,12 +7,20 @@ use super::snapshot::{
     SessionSnapshot, SNAPSHOT_VERSION,
 };
 
+fn session_path_for(name: Option<&str>) -> PathBuf {
+    crate::session::data_dir_for(name).join("session.json")
+}
+
+fn session_history_path_for(name: Option<&str>) -> PathBuf {
+    crate::session::data_dir_for(name).join("session-history.json")
+}
+
 fn session_path() -> PathBuf {
-    crate::session::data_dir().join("session.json")
+    session_path_for(crate::session::active_name().as_deref())
 }
 
 fn session_history_path() -> PathBuf {
-    crate::session::data_dir().join("session-history.json")
+    session_history_path_for(crate::session::active_name().as_deref())
 }
 
 // Follow symlinks manually so a write through a (possibly dangling) symlink
@@ -94,13 +102,20 @@ pub fn save(snapshot: &SessionSnapshot, history: Option<&SessionHistorySnapshot>
 }
 
 pub fn clear() {
-    let path = session_path();
-    if let Err(err) = clear_path(&path) {
+    let name = crate::session::active_name();
+    let path = session_path_for(name.as_deref());
+    if let Err(err) = clear_for(name.as_deref()) {
         crate::logging::session_clear_failed(&path, &err.to_string());
         return;
     }
-    clear_history();
     crate::logging::session_cleared(&path);
+}
+
+/// Remove only the saved runtime shape for a stopped session.
+/// Configuration, plugins, logs, source files, and worktrees are preserved.
+pub fn clear_for(name: Option<&str>) -> std::io::Result<()> {
+    clear_path(&session_path_for(name))?;
+    clear_path(&session_history_path_for(name))
 }
 
 pub fn clear_history() {

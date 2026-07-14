@@ -401,6 +401,9 @@ sort = "priority"
 # droid = "off"
 
 [session]
+# Restore saved workspaces, tabs, panes, layout, and focus when a stopped Axis
+# session starts again. Set false to start fresh after every server stop.
+# restore_on_start = true
 # Resume supported AI-agent panes into their native conversation sessions after
 # a Axis server restart. Requires official integrations that report session refs.
 # resume_agents_on_restore = true

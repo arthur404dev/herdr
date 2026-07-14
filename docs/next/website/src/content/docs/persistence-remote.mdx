@@ -22,17 +22,19 @@ axis session list
 axis session attach work
 axis session attach side-project
 axis session stop work
+axis session reset work
 axis session delete side-project
 ```
 
-A named session has its own panes, tabs, workspaces, sockets, and runtime state. It still shares the same global config file.
+A named session has its own panes, tabs, workspaces, sockets, and runtime state. It still shares the same global config file. Reset stops its pane processes and clears saved runtime state without deleting project files, worktrees, plugins, or agent-owned conversations.
 
 Use `--json` for scripts:
 
 ```bash
 axis session list --json
 axis session stop work --json
-axis session delete side-project --json
+axis session reset work --force --json
+axis session delete side-project --force --json
 ```
 
 ## Remote attach over SSH

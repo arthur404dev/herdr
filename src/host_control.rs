@@ -42,7 +42,12 @@ impl HostControl {
                     .unwrap_or_else(|_| "axis".into()),
                 capabilities: HostCapabilities {
                     host: vec!["inspect".into()],
-                    session: vec!["inspect".into(), "focus".into(), "stop".into()],
+                    session: vec![
+                        "inspect".into(),
+                        "focus".into(),
+                        "stop".into(),
+                        "reset".into(),
+                    ],
                 },
             }),
             HostRequest::SessionList {} => {
@@ -84,6 +89,19 @@ impl HostControl {
                     crate::session::stop_session(target.as_deref()).map_err(stop_error)?;
                 }
                 Ok(HostResult::SessionStopped {
+                    session: reference(&session),
+                    already_stopped,
+                })
+            }
+            HostRequest::SessionReset { session } => {
+                let target = target(&session)?;
+                let info = existing(target.as_deref(), &session)?;
+                let already_stopped = !info.running;
+                if !already_stopped {
+                    crate::session::stop_session(target.as_deref()).map_err(stop_error)?;
+                }
+                crate::persist::clear_for(target.as_deref()).map_err(internal)?;
+                Ok(HostResult::SessionReset {
                     session: reference(&session),
                     already_stopped,
                 })
@@ -169,6 +187,7 @@ fn known_method(method: &str) -> bool {
             | "session.create"
             | "session.inspect"
             | "session.stop"
+            | "session.reset"
             | "session.delete"
     )
 }
@@ -585,6 +604,79 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn reset_clears_saved_runtime_shape_but_preserves_session_metadata() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "axis-host-control-reset-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let previous = std::env::var_os("XDG_CONFIG_HOME");
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &root) };
+        let session_dir = crate::session::data_dir_for(Some("work"));
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::write(session_dir.join("session.json"), b"saved").unwrap();
+        std::fs::write(session_dir.join("session-history.json"), b"history").unwrap();
+        std::fs::write(session_dir.join("plugins.json"), b"plugins").unwrap();
+        let project_root = root.join("project");
+        std::fs::create_dir_all(&project_root).unwrap();
+        crate::session::remember_root_if_missing(Some("work"), &project_root).unwrap();
+
+        let response = HostControl.execute(HostControlRequest {
+            version: HOST_CONTROL_PROTOCOL_VERSION,
+            id: "reset".into(),
+            request: HostRequest::SessionReset {
+                session: "work".into(),
+            },
+        });
+
+        assert!(matches!(
+            response,
+            HostControlResponse::Success {
+                result: HostResult::SessionReset {
+                    already_stopped: true,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(!session_dir.join("session.json").exists());
+        assert!(!session_dir.join("session-history.json").exists());
+        assert!(session_dir.join("plugins.json").exists());
+        assert_eq!(
+            crate::session::stored_root(Some("work")),
+            Some(project_root)
+        );
+
+        let default_dir = crate::session::data_dir_for(None);
+        std::fs::write(default_dir.join("session.json"), b"default saved").unwrap();
+        let default_response = HostControl.execute(HostControlRequest {
+            version: HOST_CONTROL_PROTOCOL_VERSION,
+            id: "reset-default".into(),
+            request: HostRequest::SessionReset {
+                session: crate::session::DEFAULT_SESSION_NAME.into(),
+            },
+        });
+        assert!(matches!(
+            default_response,
+            HostControlResponse::Success {
+                result: HostResult::SessionReset { .. },
+                ..
+            }
+        ));
+        assert!(!default_dir.join("session.json").exists());
+
+        match previous {
+            Some(value) => unsafe { std::env::set_var("XDG_CONFIG_HOME", value) },
+            None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

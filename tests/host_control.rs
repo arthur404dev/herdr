@@ -71,7 +71,7 @@ fn host_control_subprocess_covers_session_lifecycle_and_idempotency() {
     );
     assert_eq!(
         status["result"]["capabilities"]["session"],
-        serde_json::json!(["inspect", "focus", "stop"])
+        serde_json::json!(["inspect", "focus", "stop", "reset"])
     );
 
     let created = exchange(
@@ -120,21 +120,46 @@ fn host_control_subprocess_covers_session_lifecycle_and_idempotency() {
     );
     assert_eq!(in_use["error"]["code"], "in_use");
 
-    let stopped = exchange(
+    let reset = exchange(
         &root,
-        &request("7", "session.stop", serde_json::json!({"session": session})),
+        &request(
+            "7",
+            "session.reset",
+            serde_json::json!({"session": session}),
+        ),
     );
-    assert_eq!(stopped["result"]["already_stopped"], false);
+    assert_eq!(reset["result"]["type"], "session_reset");
+    assert_eq!(reset["result"]["already_stopped"], false);
+    let session_dir = root
+        .join(if cfg!(debug_assertions) {
+            "axis-dev"
+        } else {
+            "axis"
+        })
+        .join("sessions")
+        .join(session);
+    assert!(!session_dir.join("session.json").exists());
+    assert!(!session_dir.join("session-history.json").exists());
+
     let stopped_again = exchange(
         &root,
         &request("8", "session.stop", serde_json::json!({"session": session})),
     );
     assert_eq!(stopped_again["result"]["already_stopped"], true);
+    let reset_again = exchange(
+        &root,
+        &request(
+            "9",
+            "session.reset",
+            serde_json::json!({"session": session}),
+        ),
+    );
+    assert_eq!(reset_again["result"]["already_stopped"], true);
 
     let deleted = exchange(
         &root,
         &request(
-            "9",
+            "10",
             "session.delete",
             serde_json::json!({"session": session}),
         ),
@@ -143,7 +168,7 @@ fn host_control_subprocess_covers_session_lifecycle_and_idempotency() {
     let deleted_again = exchange(
         &root,
         &request(
-            "10",
+            "11",
             "session.delete",
             serde_json::json!({"session": session}),
         ),
@@ -153,7 +178,7 @@ fn host_control_subprocess_covers_session_lifecycle_and_idempotency() {
     let missing = exchange(
         &root,
         &request(
-            "11",
+            "12",
             "session.inspect",
             serde_json::json!({"session": session}),
         ),

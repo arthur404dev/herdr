@@ -278,6 +278,14 @@ fn session_command() -> Command {
                 .arg(json_flag()),
         )
         .subcommand(
+            Command::new("reset")
+                .about("Stop a session and clear its saved runtime state")
+                .arg(target())
+                .arg(option("connection", "NAME"))
+                .arg(flag("force"))
+                .arg(json_flag()),
+        )
+        .subcommand(
             Command::new("delete")
                 .about("Delete a session")
                 .arg(target())

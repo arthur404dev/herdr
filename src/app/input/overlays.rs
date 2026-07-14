@@ -285,6 +285,12 @@ impl App {
                     ) {
                         self.state.control_plane.stop();
                     } else if rect_contains(
+                        self.state.control_plane.reset_button,
+                        mouse.column,
+                        mouse.row,
+                    ) {
+                        self.state.control_plane.reset();
+                    } else if rect_contains(
                         self.state.control_plane.delete_button,
                         mouse.column,
                         mouse.row,

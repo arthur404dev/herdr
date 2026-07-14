@@ -1028,6 +1028,21 @@ fn execute_control_plane_operation(
                     },
                 )
                 .map(|_| ()),
+            ClientControlPlaneOperation::ResetSession { session, reconnect } => {
+                let result = client.execute_session_action(
+                    &session,
+                    crate::control_plane::HostRequest::SessionReset {
+                        session: session.session.clone(),
+                    },
+                );
+                if reconnect {
+                    return match result {
+                        Ok(_) => (None, Some(session), None),
+                        Err(error) => (None, None, Some(error)),
+                    };
+                }
+                result.map(|_| ())
+            }
             ClientControlPlaneOperation::DeleteSession(session) => client
                 .execute_session_action(
                     &session,
@@ -1096,6 +1111,51 @@ fn spawn_control_plane_worker_with(
         }
     });
     tx
+}
+
+fn prepare_reconnect_attachment(
+    connection: String,
+    session: String,
+    cols: u16,
+    rows: u16,
+    negotiated_encoding: RenderEncoding,
+    max_frame_size: usize,
+) -> ReconnectPreparation {
+    let service =
+        crate::connection::ConnectionService::from_config(&crate::config::Config::load().config)
+            .map_err(|error| error.message)?;
+    let propagate_keybindings = service
+        .propagate_keybindings(&connection)
+        .map_err(|error| error.message)?;
+    let next_attachment = service
+        .begin_attachment(&connection, Some(&session))
+        .map_err(|error| error.message)?;
+    let socket = next_attachment
+        .socket()
+        .ok_or_else(|| "new attachment has no client socket".to_string())?;
+    let mut next_stream =
+        crate::ipc::connect_local_stream(socket).map_err(|error| error.to_string())?;
+    do_handshake(
+        &mut next_stream,
+        cols,
+        rows,
+        0,
+        0,
+        negotiated_encoding,
+        false,
+        Some(propagate_keybindings),
+    )
+    .map_err(|error| error.to_string())?;
+    write_to_server(
+        &mut next_stream,
+        &ClientMessage::ReconnectArrived {
+            connection,
+            session,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let pending = await_reconnect_accepted(&mut next_stream, max_frame_size)?;
+    Ok((next_attachment, next_stream, pending))
 }
 
 fn spawn_reconnect_preparation(
@@ -1717,6 +1777,8 @@ async fn run_client_loop(
     let mut _attachment: Option<crate::connection::ClientAttachment> = None;
     let mut transport_generation = 0_u64;
     let mut reconnect_in_progress = false;
+    let mut self_reset_in_progress = false;
+    let mut self_reset_reconnect = false;
     let mut pending_events = initial_pending
         .into_iter()
         .map(|message| ClientLoopEvent::ServerMessage(0, message))
@@ -1736,6 +1798,18 @@ async fn run_client_loop(
                 _ = tokio::time::sleep(Duration::from_millis(100)) => ClientLoopEvent::Timer,
             }
         };
+
+        if self_reset_in_progress
+            && !matches!(
+                &event,
+                ClientLoopEvent::ControlPlaneCompleted { .. }
+                    | ClientLoopEvent::ReconnectPrepared { .. }
+                    | ClientLoopEvent::ServerDisconnected(_)
+                    | ClientLoopEvent::Timer
+            )
+        {
+            continue;
+        }
 
         match event {
             #[cfg(unix)]
@@ -1998,43 +2072,14 @@ async fn run_client_loop(
                             connection,
                             session,
                             move || {
-                                let service = crate::connection::ConnectionService::from_config(
-                                    &crate::config::Config::load().config,
-                                )
-                                .map_err(|error| error.message)?;
-                                let propagate_keybindings = service
-                                    .propagate_keybindings(&worker_connection)
-                                    .map_err(|error| error.message)?;
-                                let next_attachment = service
-                                    .begin_attachment(&worker_connection, Some(&worker_session))
-                                    .map_err(|error| error.message)?;
-                                let socket = next_attachment.socket().ok_or_else(|| {
-                                    "new attachment has no client socket".to_string()
-                                })?;
-                                let mut next_stream = crate::ipc::connect_local_stream(socket)
-                                    .map_err(|error| error.to_string())?;
-                                do_handshake(
-                                    &mut next_stream,
+                                prepare_reconnect_attachment(
+                                    worker_connection,
+                                    worker_session,
                                     worker_cols,
                                     worker_rows,
-                                    0,
-                                    0,
                                     negotiated_encoding,
-                                    false,
-                                    Some(propagate_keybindings),
+                                    max_frame_size,
                                 )
-                                .map_err(|error| error.to_string())?;
-                                write_to_server(
-                                    &mut next_stream,
-                                    &ClientMessage::ReconnectArrived {
-                                        connection: worker_connection,
-                                        session: worker_session,
-                                    },
-                                )
-                                .map_err(|error| error.to_string())?;
-                                let pending =
-                                    await_reconnect_accepted(&mut next_stream, max_frame_size)?;
-                                Ok((next_attachment, next_stream, pending))
                             },
                         );
                     }
@@ -2044,6 +2089,15 @@ async fn run_client_loop(
                         request_id,
                         operation,
                     } => {
+                        if matches!(
+                            &operation,
+                            ClientControlPlaneOperation::ResetSession {
+                                reconnect: true,
+                                ..
+                            }
+                        ) {
+                            self_reset_in_progress = true;
+                        }
                         if control_plane_worker
                             .try_send((
                                 transport_generation,
@@ -2054,6 +2108,7 @@ async fn run_client_loop(
                             ))
                             .is_err()
                         {
+                            self_reset_in_progress = false;
                             write_to_server(
                                 &mut write_stream,
                                 &ClientMessage::ControlPlaneResult {
@@ -2086,6 +2141,7 @@ async fn run_client_loop(
                 if source_generation != transport_generation {
                     continue;
                 }
+                let resetting = self_reset_reconnect;
                 match result {
                     Ok((next_attachment, next_stream, pending)) => {
                         let next_generation = transport_generation + 1;
@@ -2096,6 +2152,9 @@ async fn run_client_loop(
                             next_generation,
                         ) {
                             Ok(reader) => reader,
+                            Err(error) if resetting => {
+                                return Err(ClientError::ConnectionLost(error));
+                            }
                             Err(error) => {
                                 write_to_server(
                                     &mut write_stream,
@@ -2111,22 +2170,24 @@ async fn run_client_loop(
                                 continue;
                             }
                         };
-                        let result = ClientMessage::ReconnectResult {
-                            client_id,
-                            epoch,
-                            connection,
-                            session,
-                            error: None,
-                        };
-                        if let Err(error) = write_to_server(&mut write_stream, &result) {
-                            next_reader.stop_and_join();
-                            return Err(ClientError::ConnectionLost(error));
-                        }
-                        if let Err(error) =
-                            write_to_server(&mut write_stream, &ClientMessage::Detach)
-                        {
-                            next_reader.stop_and_join();
-                            return Err(ClientError::ConnectionLost(error));
+                        if !resetting {
+                            let result = ClientMessage::ReconnectResult {
+                                client_id,
+                                epoch,
+                                connection,
+                                session,
+                                error: None,
+                            };
+                            if let Err(error) = write_to_server(&mut write_stream, &result) {
+                                next_reader.stop_and_join();
+                                return Err(ClientError::ConnectionLost(error));
+                            }
+                            if let Err(error) =
+                                write_to_server(&mut write_stream, &ClientMessage::Detach)
+                            {
+                                next_reader.stop_and_join();
+                                return Err(ClientError::ConnectionLost(error));
+                            }
                         }
 
                         server_reader.stop_and_join();
@@ -2134,10 +2195,15 @@ async fn run_client_loop(
                         server_reader = next_reader;
                         write_stream = next_stream;
                         _attachment = Some(next_attachment);
+                        self_reset_in_progress = false;
+                        self_reset_reconnect = false;
                         state.blit_encoder = render_ansi::BlitEncoder::new();
                         pending_events.extend(pending.into_iter().map(|message| {
                             ClientLoopEvent::ServerMessage(next_generation, message)
                         }));
+                    }
+                    Err(error) if resetting => {
+                        return Err(ClientError::ConnectionLost(io::Error::other(error)));
                     }
                     Err(error) => {
                         write_to_server(
@@ -2166,6 +2232,35 @@ async fn run_client_loop(
                 if generation != transport_generation {
                     continue;
                 }
+                if self_reset_in_progress {
+                    if let Some(target) = reconnect {
+                        self_reset_reconnect = true;
+                        reconnect_in_progress = true;
+                        let (worker_cols, worker_rows) = state.reported_size;
+                        let worker_connection = target.connection.clone();
+                        let worker_session = target.session.clone();
+                        spawn_reconnect_preparation(
+                            event_tx.clone(),
+                            transport_generation,
+                            client_id,
+                            epoch,
+                            target.connection,
+                            target.session,
+                            move || {
+                                prepare_reconnect_attachment(
+                                    worker_connection,
+                                    worker_session,
+                                    worker_cols,
+                                    worker_rows,
+                                    negotiated_encoding,
+                                    max_frame_size,
+                                )
+                            },
+                        );
+                        continue;
+                    }
+                    self_reset_in_progress = false;
+                }
                 write_to_server(
                     &mut write_stream,
                     &ClientMessage::ControlPlaneResult {
@@ -2173,14 +2268,14 @@ async fn run_client_loop(
                         epoch,
                         request_id,
                         catalog,
-                        reconnect,
+                        reconnect: None,
                         error,
                     },
                 )
                 .map_err(ClientError::ConnectionLost)?;
             }
             ClientLoopEvent::ServerDisconnected(generation) => {
-                if generation == transport_generation {
+                if generation == transport_generation && !self_reset_in_progress {
                     return Err(ClientError::ConnectionLost(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "server closed connection",
@@ -3049,6 +3144,46 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn client_control_plane_reset_returns_fresh_reconnect_target() {
+        let _lock = env_lock().lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "axis-client-reset-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config_path = root.join("config.toml");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&config_path, "").unwrap();
+        let _config = EnvVarGuard::set(
+            crate::config::CONFIG_PATH_ENV_VAR,
+            config_path.to_str().unwrap(),
+        );
+        let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", root.to_str().unwrap());
+        let session_dir = crate::session::data_dir_for(Some("work"));
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::write(session_dir.join("session.json"), "saved").unwrap();
+        let target = crate::control_plane::SessionRef {
+            connection: "local".into(),
+            session: "work".into(),
+        };
+
+        let (catalog, reconnect, error) =
+            execute_control_plane_operation(ClientControlPlaneOperation::ResetSession {
+                session: target.clone(),
+                reconnect: true,
+            });
+
+        assert!(catalog.is_none());
+        assert_eq!(reconnect, Some(target));
+        assert!(error.is_none(), "{error:?}");
+        assert!(!session_dir.join("session.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

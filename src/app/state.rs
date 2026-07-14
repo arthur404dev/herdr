@@ -916,6 +916,7 @@ pub enum SettingsSection {
     Sound,
     Toast,
     PaneLabels,
+    Session,
     Experiments,
     Integrations,
 }
@@ -926,6 +927,7 @@ impl SettingsSection {
         Self::Sound,
         Self::Toast,
         Self::PaneLabels,
+        Self::Session,
         Self::Integrations,
         Self::Experiments,
     ];
@@ -936,6 +938,7 @@ impl SettingsSection {
             Self::Sound => "sound",
             Self::Toast => "toasts",
             Self::PaneLabels => "pane labels",
+            Self::Session => "session",
             Self::Experiments => "experiments",
             Self::Integrations => "integrations",
         }
@@ -1470,6 +1473,7 @@ pub struct AppState {
     pub pane_gaps: bool,
     pub show_agent_labels_on_pane_borders: bool,
     pub hide_tab_bar_when_single_tab: bool,
+    pub restore_session_on_start: bool,
     pub pane_history_persistence: bool,
     /// Expose the focused pane's cursor anchor to the outer terminal even when
     /// the pane requested `?25l`. See `[experimental] reveal_hidden_cursor_for_cjk_ime`.
@@ -1556,6 +1560,10 @@ impl AppState {
 
     pub fn agent_border_labels_enabled(&self) -> bool {
         self.show_agent_labels_on_pane_borders
+    }
+
+    pub fn restore_session_on_start_enabled(&self) -> bool {
+        self.restore_session_on_start
     }
 
     pub fn pane_history_persistence_enabled(&self) -> bool {
@@ -1826,6 +1834,7 @@ impl AppState {
             pane_gaps: false,
             show_agent_labels_on_pane_borders: false,
             hide_tab_bar_when_single_tab: false,
+            restore_session_on_start: true,
             pane_history_persistence: false,
             reveal_hidden_cursor_for_cjk_ime: false,
             cjk_ime_agent_filter_configured: false,

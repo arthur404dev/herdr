@@ -19,7 +19,7 @@ use crate::{
     config::ToastDelivery,
 };
 
-pub(crate) const SETTINGS_POPUP_WIDTH: u16 = 76;
+pub(crate) const SETTINGS_POPUP_WIDTH: u16 = 86;
 pub(crate) const SETTINGS_POPUP_BASE_HEIGHT: u16 = 22;
 
 pub(crate) fn settings_popup_height(app: &AppState) -> u16 {
@@ -147,6 +147,17 @@ pub(super) fn render_settings_overlay(app: &AppState, frame: &mut Frame, area: R
                 "agent border labels",
                 "show detected agent names in split pane borders",
                 app.agent_border_labels_enabled(),
+                app.settings.list.selected,
+            );
+        }
+        SettingsSection::Session => {
+            render_settings_toggle(
+                frame,
+                content_area,
+                p,
+                "restore previous session after restart",
+                "restore saved workspaces, tabs, panes, layout, and focus",
+                app.restore_session_on_start_enabled(),
                 app.settings.list.selected,
             );
         }
@@ -453,6 +464,32 @@ mod tests {
     use super::*;
     use crate::app::{state::SettingsSection, Mode};
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn session_restore_setting_renders_current_choice() {
+        let mut app = AppState::test_new();
+        app.restore_session_on_start = true;
+        app.settings.section = SettingsSection::Session;
+        app.settings.list.selected = 0;
+        app.mode = Mode::Settings;
+
+        let mut terminal =
+            Terminal::new(TestBackend::new(100, 24)).expect("test terminal should initialize");
+        terminal
+            .draw(|frame| render_settings_overlay(&app, frame, Rect::new(0, 0, 100, 24)))
+            .expect("settings overlay should render");
+
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        assert!(rendered.contains("restore previous session after restart"));
+        assert!(rendered.contains("on ✓"));
+    }
 
     #[test]
     fn experiments_pane_history_uses_settings_checkmark_marker() {
