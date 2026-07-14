@@ -19,6 +19,7 @@ type = "remote"
 transport = "openssh"
 target = "dev-host"
 default_session = "main"
+propagate_keybindings = true
 
 [connections.mesh]
 type = "remote"
@@ -27,7 +28,7 @@ target = "mesh-host"
 default_session = "main"
 ```
 
-`openssh` resolves `target` through your OpenSSH configuration. `netbird` expects a reachable NetBird peer name and uses NetBird's native SSH transport. Both transports probe the remote platform, install or update the current signed Axis release when needed, validate host-control protocol compatibility, and open the client bridge. NetBird commands are fixed Axis operations rather than configurable command templates. Compatible running servers are handed off during an update; if a transport cannot safely hand off, Axis reports the capability as unsupported instead of stopping processes implicitly. Check records before attaching:
+`openssh` resolves `target` through your OpenSSH configuration. `netbird` expects a reachable NetBird peer name and uses NetBird's native SSH transport. Named remote connections propagate the source client's keybindings by default, preserving muscle memory when switching sessions. Set `propagate_keybindings = false` (or use `axis connection add ... --keybindings server`) to use the destination server's bindings instead. Both transports probe the remote platform, install or update the current signed Axis release when needed, validate host-control protocol compatibility, and open the client bridge. NetBird commands are fixed Axis operations rather than configurable command templates. Compatible running servers are handed off during an update; if a transport cannot safely hand off, Axis reports the capability as unsupported instead of stopping processes implicitly. Check records before attaching:
 
 ```bash
 axis connection list
@@ -65,7 +66,7 @@ Use `--remote` for a one-off OpenSSH target. Use a named connection for validati
 
 ## Discover and open workspaces
 
-Press `prefix+f` (default prefix: `ctrl+b`) to find workspaces and agents in the current session. Press `prefix+s` to manage connections and sessions across configured connections. Both open directly into fuzzy search: type to filter and press Enter to focus or switch. Common actions remain available without leaving search (`Ctrl+N` create, `Ctrl+X` stop, `Ctrl+D` delete, `Ctrl+R` refresh); press `?` for the contextual action reference. Mouse users can select the matching footer action.
+Press `prefix+f` (default prefix: `ctrl+b`) to find workspaces and agents in the current session. Agent results use their effective human label plus workspace and tab context rather than internal terminal IDs. Press `prefix+s` to manage connections and sessions across configured connections. Both open directly into fuzzy search: type to filter and press Enter to focus or switch. Common actions remain available without leaving search (`Ctrl+N` create, `Ctrl+X` stop, `Ctrl+D` delete, `Ctrl+R` refresh); press `?` for the contextual action reference. Mouse users can select the matching footer action.
 
 In Sessions, `+` adds a remote connection and `Ctrl+N` creates a session on the selected/current connection. The same connection operation is available publicly:
 
@@ -73,7 +74,7 @@ In Sessions, `+` adds a remote connection and `Ctrl+N` creates a session on the 
 axis connection add build-host --transport netbird --target developer@build-host.example
 ```
 
-The control plane uses live public snapshots and reports loading, disconnected, and mutation outcomes without making the TUI runtime authority. Settings moved to `prefix+shift+s`.
+The control plane uses live public snapshots and reports loading, disconnected, and mutation outcomes without making the TUI runtime authority. The default desktop and mobile chrome always show the active connection and session: `● local · default` for local work and `◆ connection · session` for remote work. Settings moved to `prefix+shift+s`.
 
 Workspace discovery is bounded and explicit:
 

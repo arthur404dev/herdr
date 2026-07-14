@@ -10,13 +10,15 @@ struct TestDir(PathBuf);
 
 impl TestDir {
     fn new() -> Self {
+        static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "axis-connection-cli-{}-{nonce}",
-            std::process::id()
+            "axis-connection-cli-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -145,6 +147,7 @@ fn connection_add_preserves_config_and_is_immediately_listable() {
     assert!(config.contains("[theme]"));
     assert!(config.contains("[connections.\"build.host\"]"));
     assert!(config.contains("target = \"dev@example.mesh\""));
+    assert!(config.contains("propagate_keybindings = true"));
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&added.stdout).unwrap()["type"],
         "connection_added"
@@ -156,7 +159,29 @@ fn connection_add_preserves_config_and_is_immediately_listable() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|connection| connection["name"] == "build.host"));
+        .any(|connection| {
+            connection["name"] == "build.host" && connection["propagate_keybindings"] == true
+        }));
+
+    let server_keys = run(
+        &dir,
+        &config,
+        &[
+            "add",
+            "server-keys",
+            "--transport",
+            "openssh",
+            "--target",
+            "server.example",
+            "--keybindings",
+            "server",
+            "--json",
+        ],
+    );
+    assert!(server_keys.status.success());
+    let updated = fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    assert!(updated.contains("[connections.\"server-keys\"]"));
+    assert!(updated.contains("propagate_keybindings = false"));
 }
 
 #[test]
