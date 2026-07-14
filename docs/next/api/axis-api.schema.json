@@ -7644,6 +7644,39 @@
           ],
           "type": "object"
         },
+        "PaneProcess": {
+          "properties": {
+            "depth": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "executable": {
+              "type": "string"
+            },
+            "parent_pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "pid",
+            "executable"
+          ],
+          "type": "object"
+        },
         "PaneProcessInfo": {
           "properties": {
             "foreground_process_group_id": {
@@ -7662,6 +7695,24 @@
             },
             "pane_id": {
               "type": "string"
+            },
+            "process_snapshot_authoritative": {
+              "default": false,
+              "type": "boolean"
+            },
+            "process_snapshot_complete": {
+              "default": false,
+              "type": "boolean"
+            },
+            "process_snapshot_supported": {
+              "default": false,
+              "type": "boolean"
+            },
+            "processes": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/PaneProcess"
+              },
+              "type": "array"
             },
             "shell_pid": {
               "format": "uint32",

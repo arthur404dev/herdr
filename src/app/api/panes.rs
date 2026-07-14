@@ -200,7 +200,7 @@ impl App {
         let Some((ws_idx, pane_id)) = self.resolve_optional_pane(params.pane_id.as_deref()) else {
             return encode_error(id, "pane_not_found", "pane not found");
         };
-        let Some((runtime, _workspace_id)) = self.lookup_runtime(ws_idx, pane_id) else {
+        let Some((runtime, workspace_id)) = self.lookup_runtime(ws_idx, pane_id) else {
             return encode_error(id, "pane_not_found", "pane not found");
         };
         let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
@@ -209,7 +209,7 @@ impl App {
         let shell_pid = runtime.child_pid();
         let foreground_job = shell_pid.and_then(crate::detect::foreground_job);
         let foreground_process_group_id = foreground_job.as_ref().map(|job| job.process_group_id);
-        let foreground_processes = foreground_job
+        let foreground_processes: Vec<PaneProcessInfoProcess> = foreground_job
             .map(|job| {
                 job.processes
                     .into_iter()
@@ -225,6 +225,35 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
+        let process_snapshot = shell_pid
+            .and_then(|shell_pid| {
+                crate::platform::pane_processes_batch(&[crate::platform::PaneProcessRequest {
+                    workspace_id: &workspace_id,
+                    pane_id: &public_pane_id,
+                    shell_pid,
+                    limit: 128,
+                }])
+                .pop()
+            })
+            .unwrap_or(crate::platform::PaneProcessSnapshot {
+                supported: false,
+                complete: false,
+                authoritative: false,
+                processes: Vec::new(),
+            });
+        let process_snapshot_supported = process_snapshot.supported;
+        let process_snapshot_complete = process_snapshot.complete;
+        let process_snapshot_authoritative = process_snapshot.authoritative;
+        let processes = process_snapshot
+            .processes
+            .into_iter()
+            .map(|process| crate::api::schema::PaneProcess {
+                pid: process.pid,
+                parent_pid: process.parent_pid,
+                executable: process.executable,
+                depth: process.depth,
+            })
+            .collect();
 
         encode_success(
             id,
@@ -235,6 +264,10 @@ impl App {
                     foreground_process_group_id,
                     tty: None,
                     foreground_processes,
+                    process_snapshot_supported,
+                    process_snapshot_complete,
+                    process_snapshot_authoritative,
+                    processes,
                 },
             },
         )

@@ -23,6 +23,11 @@ use crate::events::AppEvent;
 use crate::workspace::{GitStatusCacheEntry, Workspace, WorkspaceGitStatus};
 use std::collections::HashMap;
 
+const PROCESS_SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_TRACKED_PROCESS_PANES: usize = 4096;
+const MAX_PROCESS_SNAPSHOT_PANES: usize = 256;
+const MAX_PROCESSES_PER_PANE: usize = 128;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceGitRefreshItem {
     pub(crate) workspace_id: String,
@@ -288,6 +293,7 @@ impl App {
         changed |= self.clear_due_selection_highlight(now);
 
         self.start_git_status_refresh_if_due(now);
+        self.start_process_snapshot_refresh_if_due(now);
         if crate::workspace_lifecycle::next_deadline()
             .is_some_and(|deadline| unix_now() >= deadline)
         {
@@ -548,6 +554,83 @@ impl App {
             .then_some(self.last_git_remote_status_refresh + GIT_REMOTE_STATUS_REFRESH_INTERVAL)
     }
 
+    pub(crate) fn process_snapshot_deadline(&self) -> Option<Instant> {
+        (!self.process_snapshot_in_flight && !self.state.workspaces.is_empty())
+            .then_some(self.next_process_snapshot_refresh)
+    }
+
+    pub(crate) fn start_process_snapshot_refresh_if_due(&mut self, now: Instant) {
+        if self.process_snapshot_in_flight || now < self.next_process_snapshot_refresh {
+            return;
+        }
+        let mut panes = Vec::new();
+        'workspaces: for (ws_idx, workspace) in self.state.workspaces.iter().enumerate() {
+            for tab in &workspace.tabs {
+                for (pane_id, pane) in &tab.panes {
+                    let Some(shell_pid) = self
+                        .terminal_runtimes
+                        .get(&pane.attached_terminal_id)
+                        .and_then(|runtime| runtime.child_pid())
+                    else {
+                        continue;
+                    };
+                    let Some(public_pane_id) = self.public_pane_id(ws_idx, *pane_id) else {
+                        continue;
+                    };
+                    panes.push((*pane_id, workspace.id.clone(), public_pane_id, shell_pid));
+                    if panes.len() >= MAX_TRACKED_PROCESS_PANES {
+                        break 'workspaces;
+                    }
+                }
+            }
+        }
+
+        let live_panes = panes
+            .iter()
+            .map(|(pane_id, _, _, _)| *pane_id)
+            .collect::<std::collections::HashSet<_>>();
+        self.state
+            .pane_process_snapshots
+            .retain(|pane_id, _| live_panes.contains(pane_id));
+        if panes.is_empty() {
+            self.process_snapshot_cursor = 0;
+            self.next_process_snapshot_refresh = now + PROCESS_SNAPSHOT_REFRESH_INTERVAL;
+            return;
+        }
+        if panes.len() > MAX_PROCESS_SNAPSHOT_PANES {
+            let start = self.process_snapshot_cursor % panes.len();
+            panes.rotate_left(start);
+            self.process_snapshot_cursor =
+                (start + MAX_PROCESS_SNAPSHOT_PANES).rem_euclid(panes.len());
+            panes.truncate(MAX_PROCESS_SNAPSHOT_PANES);
+        } else {
+            self.process_snapshot_cursor = 0;
+        }
+
+        self.process_snapshot_in_flight = true;
+        self.next_process_snapshot_refresh = now + PROCESS_SNAPSHOT_REFRESH_INTERVAL;
+        let event_tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let requests = panes
+                .iter()
+                .map(|(_, workspace_id, public_pane_id, shell_pid)| {
+                    crate::platform::PaneProcessRequest {
+                        workspace_id,
+                        pane_id: public_pane_id,
+                        shell_pid: *shell_pid,
+                        limit: MAX_PROCESSES_PER_PANE,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let snapshots = panes
+                .iter()
+                .map(|(pane_id, _, _, _)| *pane_id)
+                .zip(crate::platform::pane_processes_batch(&requests))
+                .collect();
+            let _ = event_tx.blocking_send(AppEvent::PaneProcessSnapshotsRefreshed { snapshots });
+        });
+    }
+
     pub(crate) fn next_loop_deadline(&self, now: Instant, needs_render: bool) -> Option<Instant> {
         self.next_loop_deadline_with_resize_poll(now, needs_render, true, true)
     }
@@ -586,6 +669,9 @@ impl App {
             include_git_refresh
                 .then(|| self.git_refresh_deadline())
                 .flatten(),
+            include_git_refresh
+                .then(|| self.process_snapshot_deadline())
+                .flatten(),
             self.next_auto_update_check,
             self.next_agent_manifest_update_check,
             self.agent_metadata_deadline,
@@ -598,6 +684,7 @@ impl App {
         ]
         .into_iter()
         .flatten()
+        .map(|deadline| deadline.max(now))
         .min()
     }
 

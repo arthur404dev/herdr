@@ -183,7 +183,12 @@ can make the next decision without private layout state.
 
 `pane.process_info` returns the pane's shell pid, foreground process group id
 when available, and foreground processes with pid, name, argv/cmdline, and cwd
-when the platform exposes them.
+when the platform exposes them. It also returns a bounded `processes` snapshot
+with `pid`, optional `parent_pid`, sanitized executable basename, and optional
+tree `depth`. `process_snapshot_supported`, `process_snapshot_complete`, and
+`process_snapshot_authoritative` distinguish unavailable, partial observed, and
+Linux cgroup-owned results. The process tree never includes argv or environment
+values and is not used as stop authority.
 
 `layout.export` returns a portable tab layout tree. Omit `tab_id` and `pane_id`
 to export the active tab, pass `tab_id` to export that tab, or pass `pane_id` to

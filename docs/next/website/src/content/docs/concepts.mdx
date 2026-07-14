@@ -56,7 +56,9 @@ Agent states are:
 
 ## Attention
 
-Attention is one queue built from two sources: projected agent rows and explicit items raised through the CLI or socket API. Priority mode deterministically combines agent state with explicit `critical`, `warning`, and `info` severity; grouped mode keeps agents in workspace order. Optional workspace, tab, or pane targets make an item focusable. Untargeted items do not invent a navigation destination.
+Attention is one queue built from projected pane activity and explicit items raised through the CLI or socket API. Agent rows include a bounded summary of ongoing processes in their pane. A non-agent pane appears while it has ongoing commands. In detailed density, focusing the pane expands its process tree; Linux labels processes placed in Axis's owned pane cgroup as `owned`, while macOS and Windows currently label ancestry/session snapshots as `observed`. Completed commands disappear without creating notifications.
+
+Priority mode deterministically combines agent state with explicit `critical`, `warning`, and `info` severity; grouped mode keeps pane activity in workspace order. Process activity does not outrank blocked or unseen agents. Optional workspace, tab, or pane targets make an explicit item focusable. Untargeted items do not invent a navigation destination.
 
 Explicit items are server-owned, in-memory state keyed by `(source, key)`. Raising the same identity updates it. The registry holds at most 256 identities, lives only for the server process, and removes items only through explicit clear or server shutdown. It is not persisted and has no TTL, expiry, or history.
 

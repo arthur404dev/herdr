@@ -387,6 +387,24 @@ pub struct PaneProcessInfo {
     pub tty: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub foreground_processes: Vec<PaneProcessInfoProcess>,
+    #[serde(default)]
+    pub process_snapshot_supported: bool,
+    #[serde(default)]
+    pub process_snapshot_complete: bool,
+    #[serde(default)]
+    pub process_snapshot_authoritative: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<PaneProcess>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneProcess {
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pid: Option<u32>,
+    pub executable: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

@@ -6,8 +6,8 @@ pub(crate) fn replace_file(
 }
 
 use std::{
-    collections::HashMap,
-    io::Write,
+    collections::{BTreeSet, HashMap},
+    io::{BufRead, Write},
     os::fd::RawFd,
     path::PathBuf,
     process::{Command, Stdio},
@@ -16,8 +16,8 @@ use std::{
 };
 
 use super::{
-    read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess,
-    LimitedRead, Signal,
+    pane_process_snapshot, read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob,
+    ForegroundProcess, LimitedRead, PaneProcessRequest, PaneProcessSnapshot, Signal,
 };
 
 #[path = "linux_resources.rs"]
@@ -346,6 +346,167 @@ fn parse_agent_env_hint(environ: &[u8]) -> Option<crate::detect::Agent> {
         return crate::detect::parse_agent_label(value);
     }
     None
+}
+
+pub fn pane_processes_batch(requests: &[PaneProcessRequest<'_>]) -> Vec<PaneProcessSnapshot> {
+    let mut snapshots = requests
+        .iter()
+        .map(authoritative_pane_process_snapshot)
+        .collect::<Vec<_>>();
+    if snapshots.iter().all(Option::is_some) {
+        return snapshots.into_iter().flatten().collect();
+    }
+
+    let proc_snapshot = proc_process_snapshot();
+    requests
+        .iter()
+        .zip(snapshots.drain(..))
+        .map(|(request, snapshot)| {
+            snapshot.unwrap_or_else(|| session_process_snapshot(request, proc_snapshot.as_ref()))
+        })
+        .collect()
+}
+
+fn authoritative_pane_process_snapshot(
+    request: &PaneProcessRequest<'_>,
+) -> Option<PaneProcessSnapshot> {
+    let path = resources::owned_pane_path(request.workspace_id, request.pane_id)?;
+    let (pids, shell_is_member, mut complete) =
+        cgroup_pid_sample(&path, request.shell_pid, request.limit).ok()?;
+    if !shell_is_member {
+        return None;
+    }
+    let records = pids
+        .into_iter()
+        .filter_map(|pid| match process_observation(pid) {
+            Some((pid, parent_pid, name, _)) => Some((pid, parent_pid, name)),
+            None => {
+                complete = false;
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    Some(pane_process_snapshot(
+        records,
+        request.shell_pid,
+        request.limit,
+        true,
+        complete,
+        true,
+    ))
+}
+
+fn cgroup_pid_sample(
+    path: &std::path::Path,
+    shell_pid: u32,
+    limit: usize,
+) -> std::io::Result<(Vec<u32>, bool, bool)> {
+    let file = std::fs::File::open(path.join("cgroup.procs"))?;
+    let mut pids = BTreeSet::new();
+    let mut shell_is_member = false;
+    let mut complete = !std::fs::read_dir(path)?
+        .flatten()
+        .any(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_dir()));
+    for line in std::io::BufReader::new(file).lines() {
+        let Some(pid) = line.ok().and_then(|line| line.trim().parse::<u32>().ok()) else {
+            complete = false;
+            continue;
+        };
+        shell_is_member |= pid == shell_pid;
+        pids.insert(pid);
+        if pids.len() > limit {
+            complete = false;
+            pids.pop_last();
+        }
+    }
+    if limit > 0 && shell_is_member && !pids.contains(&shell_pid) {
+        if pids.len() >= limit {
+            pids.pop_last();
+        }
+        pids.insert(shell_pid);
+    }
+    Ok((pids.into_iter().collect(), shell_is_member, complete))
+}
+
+type ProcessObservation = (u32, Option<u32>, String, i32);
+
+fn proc_process_snapshot() -> Option<(Vec<ProcessObservation>, bool)> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut records = Vec::new();
+    let mut complete = true;
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|value| value.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        match process_observation(pid) {
+            Some(record) => records.push(record),
+            None => complete = false,
+        }
+    }
+    Some((records, complete))
+}
+
+#[cfg(test)]
+fn session_process_snapshots(
+    requests: &[PaneProcessRequest<'_>],
+    snapshot: Option<&(Vec<ProcessObservation>, bool)>,
+) -> Vec<PaneProcessSnapshot> {
+    requests
+        .iter()
+        .map(|request| session_process_snapshot(request, snapshot))
+        .collect()
+}
+
+fn session_process_snapshot(
+    request: &PaneProcessRequest<'_>,
+    snapshot: Option<&(Vec<ProcessObservation>, bool)>,
+) -> PaneProcessSnapshot {
+    let Some((observations, complete)) = snapshot else {
+        return pane_process_snapshot([], request.shell_pid, request.limit, false, false, false);
+    };
+    let Some(target_session) = observations
+        .iter()
+        .find(|record| record.0 == request.shell_pid)
+        .map(|record| record.3)
+    else {
+        return pane_process_snapshot([], request.shell_pid, request.limit, true, false, false);
+    };
+    let records = observations
+        .iter()
+        .filter(|record| record.3 == target_session)
+        .map(|record| (record.0, record.1, record.2.clone()));
+    pane_process_snapshot(
+        records,
+        request.shell_pid,
+        request.limit,
+        true,
+        *complete,
+        false,
+    )
+}
+
+fn process_observation(pid: u32) -> Option<(u32, Option<u32>, String, i32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    process_observation_from_stat(&stat)
+}
+
+fn process_observation_from_stat(stat: &str) -> Option<(u32, Option<u32>, String, i32)> {
+    let pid = stat.get(..stat.find(' ')?)?.parse().ok()?;
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    let name = stat.get(open + 1..close)?.to_owned();
+    let fields = stat
+        .get(close + 2..)?
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let parent_pid = fields.get(1)?.parse::<u32>().ok().filter(|pid| *pid != 0);
+    let session = fields.get(3)?.parse().ok()?;
+    Some((pid, parent_pid, name, session))
 }
 
 pub fn session_processes(child_pid: u32) -> Vec<u32> {
@@ -953,6 +1114,68 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["new"]
         );
+    }
+
+    #[test]
+    fn pane_process_stat_parsing_keeps_parent_session_and_tricky_name() {
+        assert_eq!(
+            process_observation_from_stat("123 (name with ) paren) S 42 456 789 0 456"),
+            Some((123, Some(42), "name with ) paren".into(), 789))
+        );
+    }
+
+    #[test]
+    fn proc_batch_fixture_preserves_request_order_bounds_and_isolation() {
+        let requests = [
+            PaneProcessRequest {
+                workspace_id: "b",
+                pane_id: "2",
+                shell_pid: 20,
+                limit: 8,
+            },
+            PaneProcessRequest {
+                workspace_id: "a",
+                pane_id: "1",
+                shell_pid: 10,
+                limit: 1,
+            },
+        ];
+        let observations = vec![
+            (10, Some(1), "shell-a".into(), 100),
+            (11, Some(10), "agent-a".into(), 100),
+            (20, Some(1), "shell-b".into(), 200),
+            (21, Some(20), "agent-b".into(), 200),
+        ];
+
+        let snapshots = session_process_snapshots(&requests, Some(&(observations, true)));
+
+        assert_eq!(
+            snapshots
+                .iter()
+                .map(|snapshot| snapshot
+                    .processes
+                    .iter()
+                    .map(|process| process.pid)
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            vec![vec![20, 21], vec![10]]
+        );
+        assert!(snapshots[0].complete);
+        assert!(!snapshots[1].complete);
+    }
+
+    #[test]
+    fn cgroup_pid_fixture_is_sorted_bounded_and_tracks_shell_membership() {
+        let root =
+            std::env::temp_dir().join(format!("axis-pane-process-cgroup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("cgroup.procs"), "30\n10\n20\n").unwrap();
+
+        let sample = cgroup_pid_sample(&root, 20, 2).unwrap();
+
+        assert_eq!(sample, (vec![10, 20], true, false));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

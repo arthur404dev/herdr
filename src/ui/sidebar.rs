@@ -33,6 +33,9 @@ pub(crate) struct AgentPanelEntry {
     pub last_agent_state_change_seq: Option<u64>,
     pub custom_status: Option<String>,
     pub state_labels: std::collections::HashMap<String, String>,
+    pub processes: Vec<crate::platform::PaneProcess>,
+    pub process_snapshot_complete: bool,
+    pub process_snapshot_authoritative: bool,
 }
 
 #[derive(Clone)]
@@ -231,6 +234,25 @@ pub(crate) fn agent_panel_entries_from(
     agent_panel_entries_with_runtimes(app, Some(terminal_runtimes))
 }
 
+fn active_pane_processes(
+    app: &AppState,
+    pane_id: crate::layout::PaneId,
+) -> (Vec<crate::platform::PaneProcess>, bool, bool) {
+    let Some(snapshot) = app.pane_process_snapshots.get(&pane_id) else {
+        return (Vec::new(), true, false);
+    };
+    (
+        snapshot
+            .processes
+            .iter()
+            .filter(|process| process.depth != Some(0))
+            .cloned()
+            .collect(),
+        snapshot.complete,
+        snapshot.authoritative,
+    )
+}
+
 fn agent_panel_entries_with_runtimes(
     app: &AppState,
     terminal_runtimes: Option<&TerminalRuntimeRegistry>,
@@ -244,30 +266,65 @@ fn agent_panel_entries_with_runtimes(
         }
     };
 
-    let mut entries: Vec<_> = app
-        .workspaces
-        .iter()
-        .enumerate()
-        .flat_map(|(ws_idx, ws)| {
-            let multi_tab = ws.tabs.len() > 1;
-            let workspace_label = ws.display_name_from(&app.terminals, terminal_runtimes);
-            ws.pane_details(&app.terminals)
-                .into_iter()
-                .map(move |detail| AgentPanelEntry {
+    let mut entries = Vec::new();
+    let mut agent_panes = std::collections::HashSet::new();
+    for (ws_idx, ws) in app.workspaces.iter().enumerate() {
+        let multi_tab = ws.tabs.len() > 1;
+        let workspace_label = ws.display_name_from(&app.terminals, terminal_runtimes);
+        for detail in ws.pane_details(&app.terminals) {
+            agent_panes.insert((ws_idx, detail.pane_id));
+            let (processes, process_snapshot_complete, process_snapshot_authoritative) =
+                active_pane_processes(app, detail.pane_id);
+            entries.push(AgentPanelEntry {
+                ws_idx,
+                tab_idx: detail.tab_idx,
+                pane_id: detail.pane_id,
+                primary_label: workspace_label.clone(),
+                primary_tab_label: multi_tab.then_some(detail.tab_label),
+                agent_label: Some(detail.agent_label),
+                state: detail.state,
+                seen: detail.seen,
+                last_agent_state_change_seq: detail.last_agent_state_change_seq,
+                custom_status: detail.custom_status,
+                state_labels: detail.state_labels,
+                processes,
+                process_snapshot_complete,
+                process_snapshot_authoritative,
+            });
+        }
+
+        for (tab_idx, tab) in ws.tabs.iter().enumerate() {
+            for pane_id in tab.layout.pane_ids() {
+                if agent_panes.contains(&(ws_idx, pane_id)) {
+                    continue;
+                }
+                let (processes, process_snapshot_complete, process_snapshot_authoritative) =
+                    active_pane_processes(app, pane_id);
+                if processes.is_empty() {
+                    continue;
+                }
+                entries.push(AgentPanelEntry {
                     ws_idx,
-                    tab_idx: detail.tab_idx,
-                    pane_id: detail.pane_id,
+                    tab_idx,
+                    pane_id,
                     primary_label: workspace_label.clone(),
-                    primary_tab_label: multi_tab.then_some(detail.tab_label),
-                    agent_label: Some(detail.agent_label),
-                    state: detail.state,
-                    seen: detail.seen,
-                    last_agent_state_change_seq: detail.last_agent_state_change_seq,
-                    custom_status: detail.custom_status,
-                    state_labels: detail.state_labels,
-                })
-        })
-        .collect();
+                    primary_tab_label: multi_tab.then(|| {
+                        ws.tab_display_name(tab_idx)
+                            .unwrap_or_else(|| (tab_idx + 1).to_string())
+                    }),
+                    agent_label: None,
+                    state: AgentState::Unknown,
+                    seen: true,
+                    last_agent_state_change_seq: None,
+                    custom_status: None,
+                    state_labels: std::collections::HashMap::new(),
+                    processes,
+                    process_snapshot_complete,
+                    process_snapshot_authoritative,
+                });
+            }
+        }
+    }
 
     if matches!(app.agent_panel_sort, AgentPanelSort::Priority) {
         entries.sort_by_key(|entry| {
@@ -367,28 +424,57 @@ fn explicit_severity_color(
     }
 }
 
+fn process_summary(processes: &[crate::platform::PaneProcess]) -> String {
+    let Some(first) = processes.first() else {
+        return String::new();
+    };
+    if processes.len() == 1 {
+        return first.executable.clone();
+    }
+    if processes
+        .iter()
+        .all(|process| process.executable == first.executable)
+    {
+        format!("{} ×{}", first.executable, processes.len())
+    } else {
+        format!("{} +{}", first.executable, processes.len() - 1)
+    }
+}
+
 fn compact_attention_label(entry: &AttentionPanelEntry, max_width: usize) -> String {
     let (primary, detail) = match entry {
         AttentionPanelEntry::Agent(entry) => {
             let status = entry
                 .custom_status
-                .as_deref()
+                .clone()
                 .or_else(|| {
                     entry
                         .state_labels
                         .get(agent_panel_status_key(entry.state, entry.seen))
-                        .map(String::as_str)
+                        .cloned()
                 })
-                .unwrap_or_else(|| state_label(entry.state, entry.seen));
-            (entry.primary_label.as_str(), status)
+                .unwrap_or_else(|| {
+                    if entry.agent_label.is_none() && !entry.processes.is_empty() {
+                        "running".into()
+                    } else {
+                        state_label(entry.state, entry.seen).into()
+                    }
+                });
+            let process = process_summary(&entry.processes);
+            let detail = if process.is_empty() {
+                status
+            } else {
+                format!("{status} · {process}")
+            };
+            (entry.primary_label.clone(), detail)
         }
         AttentionPanelEntry::Explicit {
             item,
             primary_label,
-        } => (primary_label.as_str(), item.title.as_str()),
+        } => (primary_label.clone(), item.title.clone()),
     };
-    let primary = safe_attention_text(primary);
-    let detail = safe_attention_text(detail);
+    let primary = safe_attention_text(&primary);
+    let detail = safe_attention_text(&detail);
     let separator = " | ";
     let separator_width = display_width(separator);
     let available = max_width.saturating_sub(separator_width);
@@ -774,7 +860,15 @@ pub(crate) fn attention_panel_entry_height(
         return 1;
     }
     match entry {
-        AttentionPanelEntry::Agent(_) => 2,
+        AttentionPanelEntry::Agent(detail) => {
+            let expanded = app.is_active_pane(detail.ws_idx, detail.tab_idx, detail.pane_id);
+            let process_rows = if expanded {
+                detail.processes.len().min(6) + usize::from(detail.processes.len() > 6)
+            } else {
+                0
+            };
+            2u16.saturating_add(u16::try_from(process_rows).unwrap_or(u16::MAX))
+        }
         AttentionPanelEntry::Explicit { item, .. } => {
             let message_width = width.saturating_sub(3).max(1);
             let message_rows = Paragraph::new(explicit_attention_message(item))
@@ -1539,7 +1633,13 @@ fn render_detailed_agent_entry(
         .state_labels
         .get(agent_panel_status_key(detail.state, detail.seen))
         .map(String::as_str)
-        .unwrap_or_else(|| state_label(detail.state, detail.seen));
+        .unwrap_or_else(|| {
+            if detail.agent_label.is_none() && !detail.processes.is_empty() {
+                "running"
+            } else {
+                state_label(detail.state, detail.seen)
+            }
+        });
     let row_style = if is_active {
         Style::default().bg(p.surface_dim)
     } else {
@@ -1589,6 +1689,24 @@ fn render_detailed_agent_entry(
             metadata_style,
         ));
     }
+    if !detail.processes.is_empty() {
+        status_spans.push(Span::styled(" · ", metadata_style));
+        status_spans.push(Span::styled(
+            safe_attention_text(&process_summary(&detail.processes)),
+            metadata_style,
+        ));
+        status_spans.push(Span::styled(
+            if detail.process_snapshot_authoritative {
+                " · owned"
+            } else {
+                " · observed"
+            },
+            metadata_style,
+        ));
+        if !detail.process_snapshot_complete {
+            status_spans.push(Span::styled(" · partial", metadata_style));
+        }
+    }
     if row_offset <= 1 && row_offset.saturating_add(visible_height) > 1 {
         frame.render_widget(
             Paragraph::new(Line::from(status_spans)).style(row_style),
@@ -1599,6 +1717,61 @@ fn render_detailed_agent_entry(
                 1,
             ),
         );
+    }
+
+    if is_active {
+        let process_rows = detail.processes.len().min(6);
+        for (index, process) in detail.processes.iter().take(process_rows).enumerate() {
+            let logical_row = 2u16.saturating_add(u16::try_from(index).unwrap_or(u16::MAX));
+            if logical_row < row_offset || logical_row >= row_offset.saturating_add(visible_height)
+            {
+                continue;
+            }
+            let depth = process.depth.unwrap_or(1).saturating_sub(1).min(4);
+            let indent = "  ".repeat(depth);
+            let branch = if index + 1 == process_rows && detail.processes.len() <= process_rows {
+                "└─ "
+            } else {
+                "├─ "
+            };
+            let text = format!("   {indent}{branch}{}", process.executable);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    truncate_end(&safe_attention_text(&text), body.width as usize),
+                    metadata_style,
+                )))
+                .style(row_style),
+                Rect::new(
+                    body.x,
+                    row_y.saturating_add(logical_row.saturating_sub(row_offset)),
+                    body.width,
+                    1,
+                ),
+            );
+        }
+        if detail.processes.len() > process_rows {
+            let logical_row = 2u16.saturating_add(u16::try_from(process_rows).unwrap_or(u16::MAX));
+            if logical_row >= row_offset && logical_row < row_offset.saturating_add(visible_height)
+            {
+                let suffix = if detail.process_snapshot_complete {
+                    format!("   └─ +{} more", detail.processes.len() - process_rows)
+                } else {
+                    format!(
+                        "   └─ +{} more (partial)",
+                        detail.processes.len() - process_rows
+                    )
+                };
+                frame.render_widget(
+                    Paragraph::new(Span::styled(suffix, metadata_style)).style(row_style),
+                    Rect::new(
+                        body.x,
+                        row_y.saturating_add(logical_row.saturating_sub(row_offset)),
+                        body.width,
+                        1,
+                    ),
+                );
+            }
+        }
     }
 }
 
@@ -2082,6 +2255,65 @@ mod tests {
     }
 
     #[test]
+    fn ongoing_commands_create_one_process_group_for_a_non_agent_pane() {
+        let mut app = crate::app::state::AppState::test_new();
+        let workspace = Workspace::test_new("dev");
+        let pane_id = workspace.tabs[0].root_pane;
+        app.workspaces.push(workspace);
+        app.active = Some(0);
+        app.attention_component.density = UiComponentDensity::Detailed;
+        app.pane_process_snapshots.insert(
+            pane_id,
+            crate::platform::PaneProcessSnapshot {
+                supported: true,
+                complete: true,
+                authoritative: false,
+                processes: vec![
+                    crate::platform::PaneProcess {
+                        pid: 10,
+                        parent_pid: Some(1),
+                        executable: "bash".into(),
+                        depth: Some(0),
+                    },
+                    crate::platform::PaneProcess {
+                        pid: 20,
+                        parent_pid: Some(10),
+                        executable: "bun".into(),
+                        depth: Some(1),
+                    },
+                    crate::platform::PaneProcess {
+                        pid: 21,
+                        parent_pid: Some(20),
+                        executable: "node".into(),
+                        depth: Some(2),
+                    },
+                ],
+            },
+        );
+
+        let entries = agent_panel_entries(&app);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].agent_label, None);
+        assert_eq!(
+            entries[0]
+                .processes
+                .iter()
+                .map(|process| process.executable.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bun", "node"]
+        );
+        assert_eq!(
+            compact_attention_label(&AttentionPanelEntry::Agent(entries[0].clone()), 40),
+            "dev | running · bun +1"
+        );
+        assert_eq!(
+            attention_panel_entry_height(&app, &AttentionPanelEntry::Agent(entries[0].clone()), 40),
+            4
+        );
+    }
+
+    #[test]
     fn compact_agent_attention_prefers_custom_status() {
         let entry = AttentionPanelEntry::Agent(AgentPanelEntry {
             ws_idx: 0,
@@ -2095,6 +2327,9 @@ mod tests {
             last_agent_state_change_seq: None,
             custom_status: Some("tests".into()),
             state_labels: std::collections::HashMap::new(),
+            processes: Vec::new(),
+            process_snapshot_complete: true,
+            process_snapshot_authoritative: false,
         });
 
         assert_eq!(compact_attention_label(&entry, 30), "axis | tests");
@@ -2114,6 +2349,9 @@ mod tests {
             last_agent_state_change_seq: None,
             custom_status: None,
             state_labels: std::collections::HashMap::new(),
+            processes: Vec::new(),
+            process_snapshot_complete: true,
+            process_snapshot_authoritative: false,
         });
 
         let label = compact_attention_label(&entry, 22);
@@ -2321,6 +2559,9 @@ mod tests {
             last_agent_state_change_seq: None,
             custom_status: None,
             state_labels: std::collections::HashMap::new(),
+            processes: Vec::new(),
+            process_snapshot_complete: true,
+            process_snapshot_authoritative: false,
         };
 
         let label = format_agent_panel_primary_label(&entry, 18);

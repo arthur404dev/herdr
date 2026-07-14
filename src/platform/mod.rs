@@ -4,6 +4,149 @@
 //! modules don't scatter `#[cfg]` branches through product logic.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneProcess {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub executable: String,
+    pub depth: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneProcessSnapshot {
+    pub supported: bool,
+    pub complete: bool,
+    pub authoritative: bool,
+    pub processes: Vec<PaneProcess>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneProcessRequest<'a> {
+    pub workspace_id: &'a str,
+    pub pane_id: &'a str,
+    pub shell_pid: u32,
+    pub limit: usize,
+}
+
+pub(crate) fn pane_process_snapshot(
+    records: impl IntoIterator<Item = (u32, Option<u32>, String)>,
+    shell_pid: u32,
+    limit: usize,
+    supported: bool,
+    mut complete: bool,
+    authoritative: bool,
+) -> PaneProcessSnapshot {
+    let mut records = records
+        .into_iter()
+        .filter(|(pid, _, _)| *pid != 0)
+        .collect::<Vec<_>>();
+    records.sort_unstable_by_key(|(pid, _, _)| *pid);
+    records.dedup_by_key(|(pid, _, _)| *pid);
+    if records.len() > limit {
+        complete = false;
+        let shell = records
+            .iter()
+            .find(|(pid, _, _)| *pid == shell_pid)
+            .cloned();
+        records.truncate(limit);
+        if limit > 0 && !records.iter().any(|(pid, _, _)| *pid == shell_pid) {
+            if let Some(shell) = shell {
+                records[limit - 1] = shell;
+                records.sort_unstable_by_key(|(pid, _, _)| *pid);
+            }
+        }
+    }
+
+    let parents = records
+        .iter()
+        .map(|(pid, parent_pid, _)| (*pid, *parent_pid))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut processes = records
+        .iter()
+        .map(|(pid, parent_pid, executable)| PaneProcess {
+            pid: *pid,
+            parent_pid: *parent_pid,
+            executable: sanitize_executable_name(executable),
+            depth: pane_process_depth(*pid, shell_pid, &parents),
+        })
+        .collect::<Vec<_>>();
+    processes = order_pane_processes(processes, shell_pid);
+
+    PaneProcessSnapshot {
+        supported,
+        complete,
+        authoritative,
+        processes,
+    }
+}
+
+fn order_pane_processes(processes: Vec<PaneProcess>, shell_pid: u32) -> Vec<PaneProcess> {
+    let mut pending = processes
+        .into_iter()
+        .map(|process| (process.pid, process))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut children = std::collections::HashMap::<u32, Vec<u32>>::new();
+    for process in pending.values() {
+        if let Some(parent_pid) = process.parent_pid {
+            children.entry(parent_pid).or_default().push(process.pid);
+        }
+    }
+    for child_pids in children.values_mut() {
+        child_pids.sort_unstable_by(|left, right| right.cmp(left));
+    }
+
+    let mut ordered = Vec::with_capacity(pending.len());
+    let mut roots = vec![shell_pid];
+    while !pending.is_empty() {
+        let Some(root) = roots
+            .pop()
+            .or_else(|| pending.first_key_value().map(|(pid, _)| *pid))
+        else {
+            break;
+        };
+        let mut stack = vec![root];
+        while let Some(pid) = stack.pop() {
+            let Some(process) = pending.remove(&pid) else {
+                continue;
+            };
+            ordered.push(process);
+            if let Some(child_pids) = children.get(&pid) {
+                stack.extend(child_pids.iter().copied());
+            }
+        }
+    }
+    ordered
+}
+
+fn pane_process_depth(
+    pid: u32,
+    shell_pid: u32,
+    parents: &std::collections::HashMap<u32, Option<u32>>,
+) -> Option<usize> {
+    let mut current = pid;
+    for depth in 0..=parents.len() {
+        if current == shell_pid {
+            return Some(depth);
+        }
+        current = parents.get(&current).copied().flatten()?;
+    }
+    None
+}
+
+fn sanitize_executable_name(value: &str) -> String {
+    let basename = value.rsplit(['/', '\\']).next().unwrap_or(value).trim();
+    let sanitized = basename
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(256)
+        .collect::<String>();
+    if sanitized.is_empty() {
+        "unknown".into()
+    } else {
+        sanitized
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForegroundProcess {
     pub pid: u32,
     pub name: String,
@@ -325,6 +468,70 @@ impl PrefixInputSource for RealPrefixInputSource {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_process_snapshot_is_bounded_deterministic_and_keeps_orphans() {
+        let snapshot = pane_process_snapshot(
+            [
+                (30, Some(20), "/usr/bin/node\n".into()),
+                (10, Some(1), "shell".into()),
+                (40, Some(999), "orphan".into()),
+                (20, Some(10), "agent".into()),
+            ],
+            10,
+            3,
+            true,
+            true,
+            false,
+        );
+
+        assert_eq!(
+            snapshot.processes,
+            vec![
+                PaneProcess {
+                    pid: 10,
+                    parent_pid: Some(1),
+                    executable: "shell".into(),
+                    depth: Some(0),
+                },
+                PaneProcess {
+                    pid: 20,
+                    parent_pid: Some(10),
+                    executable: "agent".into(),
+                    depth: Some(1),
+                },
+                PaneProcess {
+                    pid: 30,
+                    parent_pid: Some(20),
+                    executable: "node".into(),
+                    depth: Some(2),
+                },
+            ]
+        );
+        assert!(!snapshot.complete);
+        assert!(!snapshot.authoritative);
+    }
+
+    #[test]
+    fn pane_process_snapshot_sanitizes_names_without_dropping_missing_parents() {
+        let snapshot = pane_process_snapshot(
+            [
+                (7, None, "C:\\Tools\\agent.exe\0secret".into()),
+                (8, Some(999), "\n\t".into()),
+            ],
+            7,
+            8,
+            true,
+            true,
+            true,
+        );
+
+        assert_eq!(snapshot.processes[0].executable, "agent.exesecret");
+        assert_eq!(snapshot.processes[0].depth, Some(0));
+        assert_eq!(snapshot.processes[1].executable, "unknown");
+        assert_eq!(snapshot.processes[1].depth, None);
+        assert!(snapshot.complete && snapshot.authoritative);
+    }
 
     #[test]
     fn detached_custom_command_preserves_unix_login_shell_flag() {

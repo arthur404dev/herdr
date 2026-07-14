@@ -4631,6 +4631,7 @@ impl HeadlessServer {
 
         if self.has_app_client() {
             self.app.start_git_status_refresh_if_due(now);
+            self.app.start_process_snapshot_refresh_if_due(now);
         }
         let lifecycle_now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

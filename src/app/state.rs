@@ -1358,6 +1358,9 @@ pub struct AppState {
     pub(crate) public_pane_id_aliases: std::collections::HashMap<String, PaneId>,
     /// Explicit runtime attention raised through the public API; never persisted.
     pub(crate) attention: crate::attention::AttentionRegistry,
+    /// Ephemeral server-owned process observations used by API and Attention rendering.
+    pub(crate) pane_process_snapshots:
+        std::collections::HashMap<PaneId, crate::platform::PaneProcessSnapshot>,
     pub workspaces: Vec<Workspace>,
     pub active: Option<usize>,
     pub(crate) previous_pane_focus: Option<PaneFocusTarget>,
@@ -1724,6 +1727,7 @@ impl AppState {
             pane_id_aliases: std::collections::HashMap::new(),
             public_pane_id_aliases: std::collections::HashMap::new(),
             attention: crate::attention::AttentionRegistry::default(),
+            pane_process_snapshots: std::collections::HashMap::new(),
             workspaces: Vec::new(),
             active: None,
             previous_pane_focus: None,

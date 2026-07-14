@@ -164,6 +164,10 @@ pub enum AppEvent {
         results: Vec<WorkspaceGitStatus>,
         cache_updates: Vec<(std::path::PathBuf, GitStatusCacheEntry)>,
     },
+    /// Bounded pane process observations refreshed outside the render path.
+    PaneProcessSnapshotsRefreshed {
+        snapshots: Vec<(PaneId, crate::platform::PaneProcessSnapshot)>,
+    },
     /// A plugin action or event command finished.
     PluginCommandFinished {
         log_id: String,

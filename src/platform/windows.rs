@@ -63,7 +63,10 @@ use windows_sys::{
     },
 };
 
-use super::{ClipboardImage, ForegroundJob, Signal};
+use super::{
+    pane_process_snapshot, ClipboardImage, ForegroundJob, PaneProcessRequest, PaneProcessSnapshot,
+    Signal,
+};
 
 const STILL_ACTIVE: u32 = 259;
 
@@ -314,9 +317,15 @@ fn foreground_process_from_entry(entry: &WindowsProcessEntry) -> super::Foregrou
 }
 
 fn snapshot_processes() -> Vec<WindowsProcessEntry> {
+    snapshot_processes_with_details(true).unwrap_or_default()
+}
+
+fn snapshot_processes_with_details(
+    include_command_lines: bool,
+) -> Option<Vec<WindowsProcessEntry>> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
-        return Vec::new();
+        return None;
     }
     let _snapshot = ProcessHandle(snapshot);
 
@@ -329,12 +338,17 @@ fn snapshot_processes() -> Vec<WindowsProcessEntry> {
     while ok {
         let pid = entry.th32ProcessID;
         let name = nul_terminated_utf16_to_string(&entry.szExeFile);
-        let cmdline = process_command_line(pid);
+        let cmdline = include_command_lines
+            .then(|| process_command_line(pid))
+            .flatten();
         let argv = cmdline.as_deref().and_then(command_line_to_argv);
-        let argv0 = argv
-            .as_ref()
-            .and_then(|argv| argv.first().cloned())
-            .or_else(|| (!name.is_empty()).then(|| name.clone()));
+        let argv0 = include_command_lines
+            .then(|| {
+                argv.as_ref()
+                    .and_then(|argv| argv.first().cloned())
+                    .or_else(|| (!name.is_empty()).then(|| name.clone()))
+            })
+            .flatten();
         output.push(WindowsProcessEntry {
             pid,
             parent_pid: entry.th32ParentProcessID,
@@ -345,7 +359,53 @@ fn snapshot_processes() -> Vec<WindowsProcessEntry> {
         });
         ok = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
     }
-    output
+    Some(output)
+}
+
+pub fn pane_processes_batch(requests: &[PaneProcessRequest<'_>]) -> Vec<PaneProcessSnapshot> {
+    let entries = snapshot_processes_with_details(false);
+    pane_processes_from_entries(requests, entries.as_deref())
+}
+
+fn pane_processes_from_entries(
+    requests: &[PaneProcessRequest<'_>],
+    entries: Option<&[WindowsProcessEntry]>,
+) -> Vec<PaneProcessSnapshot> {
+    requests
+        .iter()
+        .map(|request| {
+            let Some(entries) = entries else {
+                return pane_process_snapshot(
+                    [],
+                    request.shell_pid,
+                    request.limit,
+                    true,
+                    false,
+                    false,
+                );
+            };
+            let Some(shell) = entries.iter().find(|entry| entry.pid == request.shell_pid) else {
+                return pane_process_snapshot(
+                    [],
+                    request.shell_pid,
+                    request.limit,
+                    true,
+                    false,
+                    false,
+                );
+            };
+            let records = std::iter::once(shell)
+                .chain(descendant_entries(request.shell_pid, entries))
+                .map(|entry| {
+                    (
+                        entry.pid,
+                        (entry.parent_pid != 0).then_some(entry.parent_pid),
+                        entry.name.clone(),
+                    )
+                });
+            pane_process_snapshot(records, request.shell_pid, request.limit, true, true, false)
+        })
+        .collect()
 }
 
 fn process_command_line(pid: u32) -> Option<String> {
@@ -926,6 +986,52 @@ mod tests {
 
         assert_eq!(job.process_group_id, 10);
         assert_eq!(job.processes[0].name, "powershell.exe");
+    }
+
+    #[test]
+    fn windows_pane_batch_fixture_preserves_request_order_bounds_and_isolation() {
+        let entries = vec![
+            test_entry(30, 20, "node.exe", &["node.exe", "--secret"]),
+            test_entry(10, 1, "powershell.exe", &["powershell.exe"]),
+            test_entry(20, 10, "agent.exe", &["agent.exe", "token"]),
+            test_entry(40, 1, "cmd.exe", &["cmd.exe"]),
+            test_entry(41, 40, "other.exe", &["other.exe"]),
+        ];
+        let requests = [
+            super::PaneProcessRequest {
+                workspace_id: "b",
+                pane_id: "2",
+                shell_pid: 40,
+                limit: 8,
+            },
+            super::PaneProcessRequest {
+                workspace_id: "a",
+                pane_id: "1",
+                shell_pid: 10,
+                limit: 2,
+            },
+        ];
+
+        let snapshots = super::pane_processes_from_entries(&requests, Some(&entries));
+
+        assert_eq!(
+            snapshots
+                .iter()
+                .map(|snapshot| snapshot
+                    .processes
+                    .iter()
+                    .map(|process| process.pid)
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            vec![vec![40, 41], vec![10, 20]]
+        );
+        assert!(!snapshots[1].complete);
+        assert!(!snapshots[1].authoritative);
+        assert!(snapshots
+            .iter()
+            .flat_map(|snapshot| &snapshot.processes)
+            .all(|process| !process.executable.contains("secret")
+                && !process.executable.contains("token")));
     }
 
     #[test]

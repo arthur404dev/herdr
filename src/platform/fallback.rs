@@ -8,7 +8,7 @@ pub(crate) fn replace_file(
 use std::path::PathBuf;
 use std::process::Command;
 
-use super::{ClipboardImage, ForegroundJob, Signal};
+use super::{ClipboardImage, ForegroundJob, PaneProcessRequest, PaneProcessSnapshot, Signal};
 
 /// Unsupported platform stub.
 pub fn raise_server_nofile_limit() {}
@@ -68,6 +68,19 @@ pub fn foreground_process_group_id(_child_pid: u32) -> Option<u32> {
 /// Unsupported platform stub.
 pub fn process_cwd(_pid: u32) -> Option<PathBuf> {
     None
+}
+
+/// Unsupported platform stub.
+pub fn pane_processes_batch(requests: &[PaneProcessRequest<'_>]) -> Vec<PaneProcessSnapshot> {
+    requests
+        .iter()
+        .map(|_| PaneProcessSnapshot {
+            supported: false,
+            complete: false,
+            authoritative: false,
+            processes: Vec::new(),
+        })
+        .collect()
 }
 
 /// Unsupported platform stub.

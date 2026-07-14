@@ -252,6 +252,8 @@ Those commands include `foreground_cwd` when Axis can resolve the cwd of the for
 
 `pane get` and `pane list` include `scroll` when terminal scroll metrics are available. `scroll.offset_from_bottom == 0` means the pane is at the bottom of its scrollback.
 
+`pane process-info` includes the existing foreground-job details plus a bounded `processes` snapshot with parent ids, executable names, and tree depth. `process_snapshot_authoritative` is true only when Linux cgroup membership proves pane ownership; macOS and Windows return useful observed snapshots without claiming containment. `process_snapshot_complete = false` means the platform denied some observations or the bound was reached. Full arguments are intentionally excluded from the tree because command lines can contain secrets.
+
 Report display-only pane metadata without taking over semantic state:
 
 ```bash

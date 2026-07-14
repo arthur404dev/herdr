@@ -109,6 +109,14 @@ impl App {
             return;
         }
 
+        if let AppEvent::PaneProcessSnapshotsRefreshed { snapshots } = ev {
+            self.process_snapshot_in_flight = false;
+            self.state.pane_process_snapshots.extend(snapshots);
+            self.render_dirty.store(true, Ordering::Release);
+            self.render_notify.notify_one();
+            return;
+        }
+
         if let AppEvent::PluginCommandFinished {
             log_id,
             finished_unix_ms,
@@ -1347,6 +1355,43 @@ mod tests {
             },
         );
         app
+    }
+
+    #[test]
+    fn process_snapshot_event_updates_ephemeral_server_state() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let pane_id = crate::layout::PaneId::from_raw(7);
+        app.process_snapshot_in_flight = true;
+
+        app.handle_internal_event(AppEvent::PaneProcessSnapshotsRefreshed {
+            snapshots: vec![(
+                pane_id,
+                crate::platform::PaneProcessSnapshot {
+                    supported: true,
+                    complete: true,
+                    authoritative: false,
+                    processes: vec![crate::platform::PaneProcess {
+                        pid: 42,
+                        parent_pid: Some(7),
+                        executable: "node".into(),
+                        depth: Some(1),
+                    }],
+                },
+            )],
+        });
+
+        assert!(!app.process_snapshot_in_flight);
+        assert_eq!(
+            app.state.pane_process_snapshots[&pane_id].processes[0].executable,
+            "node"
+        );
     }
 
     #[tokio::test]

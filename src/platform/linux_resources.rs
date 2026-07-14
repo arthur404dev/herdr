@@ -307,6 +307,16 @@ fn workspace_path(workspace_id: &str) -> Result<PathBuf, String> {
     Ok(axis_root()?.join(format!("workspace-{}", encode(workspace_id))))
 }
 
+pub(super) fn owned_pane_path(workspace_id: &str, pane_id: &str) -> Option<PathBuf> {
+    if !with_registry(|state| state.owned.contains(workspace_id)) {
+        return None;
+    }
+    let path = workspace_path(workspace_id)
+        .ok()?
+        .join(format!("pane-{}", encode(pane_id)));
+    path.is_dir().then_some(path)
+}
+
 pub fn configure_workspace_resources(policy: ResourcePolicyConfig) {
     with_registry_mut(|state| state.policy = policy);
     crate::workspace_lifecycle::configure(

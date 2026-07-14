@@ -5,6 +5,7 @@ pub(crate) fn replace_file(
     std::fs::rename(source, destination)
 }
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::fd::RawFd;
@@ -15,8 +16,8 @@ use std::ptr::NonNull;
 use std::sync::OnceLock;
 
 use super::{
-    read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess,
-    LimitedRead, Signal,
+    pane_process_snapshot, read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob,
+    ForegroundProcess, LimitedRead, PaneProcessRequest, PaneProcessSnapshot, Signal,
 };
 
 const PROC_PGRP_ONLY: u32 = 2;
@@ -932,6 +933,85 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(OsStr::from_bytes(&vip_path[..nul])))
 }
 
+pub fn pane_processes_batch(requests: &[PaneProcessRequest<'_>]) -> Vec<PaneProcessSnapshot> {
+    let sessions = requests
+        .iter()
+        .filter_map(|request| {
+            let session = unsafe { libc::getsid(request.shell_pid as libc::c_int) };
+            (request.shell_pid != 0 && session > 0).then_some(session)
+        })
+        .collect::<BTreeSet<_>>();
+    let mut entries = Vec::new();
+    let mut complete = true;
+    for pid in all_pids() {
+        let session = unsafe { libc::getsid(pid as libc::pid_t) };
+        if !sessions.contains(&session) {
+            continue;
+        }
+        let Some(info) = process_bsdinfo(pid) else {
+            complete = false;
+            continue;
+        };
+        let Some(name) = comm_from_bsdinfo(&info) else {
+            complete = false;
+            continue;
+        };
+        entries.push(MacProcessEntry {
+            pid,
+            parent_pid: (info.pbi_ppid > 0).then_some(info.pbi_ppid),
+            name,
+            session,
+        });
+    }
+    pane_processes_from_entries(requests, &entries, complete)
+}
+
+#[derive(Debug)]
+struct MacProcessEntry {
+    pid: u32,
+    parent_pid: Option<u32>,
+    name: String,
+    session: libc::pid_t,
+}
+
+fn pane_processes_from_entries(
+    requests: &[PaneProcessRequest<'_>],
+    entries: &[MacProcessEntry],
+    complete: bool,
+) -> Vec<PaneProcessSnapshot> {
+    requests
+        .iter()
+        .map(|request| {
+            let Some(session) = entries
+                .iter()
+                .find(|entry| entry.pid == request.shell_pid)
+                .map(|entry| entry.session)
+            else {
+                return pane_process_snapshot(
+                    [],
+                    request.shell_pid,
+                    request.limit,
+                    true,
+                    false,
+                    false,
+                );
+            };
+            let records = entries
+                .iter()
+                .filter(|entry| entry.session == session)
+                .map(|entry| (entry.pid, entry.parent_pid, entry.name.clone()));
+            pane_process_snapshot(
+                records,
+                request.shell_pid,
+                request.limit,
+                true,
+                complete,
+                false,
+            )
+        })
+        .collect()
+}
+
 pub fn session_processes(child_pid: u32) -> Vec<u32> {
     if child_pid == 0 {
         return Vec::new();
@@ -1038,6 +1118,66 @@ mod tests {
             target_nofile_soft_limit(16_384, libc::RLIM_INFINITY, 8192),
             None
         );
+    }
+
+    #[test]
+    fn macos_pane_batch_fixture_preserves_request_order_bounds_and_isolation() {
+        let entries = vec![
+            MacProcessEntry {
+                pid: 10,
+                parent_pid: Some(1),
+                name: "shell-a".into(),
+                session: 100,
+            },
+            MacProcessEntry {
+                pid: 11,
+                parent_pid: Some(10),
+                name: "agent-a".into(),
+                session: 100,
+            },
+            MacProcessEntry {
+                pid: 20,
+                parent_pid: Some(1),
+                name: "shell-b".into(),
+                session: 200,
+            },
+            MacProcessEntry {
+                pid: 21,
+                parent_pid: Some(20),
+                name: "agent-b".into(),
+                session: 200,
+            },
+        ];
+        let requests = [
+            PaneProcessRequest {
+                workspace_id: "b",
+                pane_id: "2",
+                shell_pid: 20,
+                limit: 8,
+            },
+            PaneProcessRequest {
+                workspace_id: "a",
+                pane_id: "1",
+                shell_pid: 10,
+                limit: 1,
+            },
+        ];
+
+        let snapshots = pane_processes_from_entries(&requests, &entries, true);
+
+        assert_eq!(
+            snapshots
+                .iter()
+                .map(|snapshot| snapshot
+                    .processes
+                    .iter()
+                    .map(|process| process.pid)
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            vec![vec![20, 21], vec![10]]
+        );
+        assert!(snapshots[0].complete);
+        assert!(!snapshots[1].complete);
     }
 
     fn build_procargs2(exec_path: &str, argv: &[&str], env: &[&str]) -> Vec<u8> {
