@@ -213,6 +213,7 @@ pub fn create_remote_connection(
     name: &str,
     transport: crate::control_plane::RemoteTransport,
     target: &str,
+    propagate_keybindings: bool,
 ) -> Result<(), String> {
     let path = config_path();
     let parent = path
@@ -242,6 +243,7 @@ pub fn create_remote_connection(
         crate::control_plane::ConnectionConfig::Remote {
             transport,
             target: target.into(),
+            propagate_keybindings,
             default_session: None,
             keybindings: Default::default(),
         },
@@ -266,6 +268,12 @@ pub fn create_remote_connection(
         &section,
         "target",
         &toml::Value::String(target.into()).to_string(),
+    );
+    let content = upsert_section_bool(
+        &content,
+        &section,
+        "propagate_keybindings",
+        propagate_keybindings,
     );
     let temporary = parent.join(format!(
         ".config.toml.{}.{}.tmp",

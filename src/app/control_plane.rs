@@ -86,6 +86,7 @@ pub(crate) enum ControlPlaneRequest {
         name: String,
         transport: RemoteTransport,
         target: String,
+        propagate_keybindings: bool,
     },
     CreateSession {
         connection: String,
@@ -114,6 +115,7 @@ pub(crate) struct ConnectionInput {
     pub name: String,
     pub target: String,
     pub transport: RemoteTransport,
+    pub propagate_keybindings: bool,
     pub field: ConnectionInputField,
 }
 
@@ -123,6 +125,7 @@ impl Default for ConnectionInput {
             name: String::new(),
             target: String::new(),
             transport: RemoteTransport::Netbird,
+            propagate_keybindings: true,
             field: ConnectionInputField::Name,
         }
     }
@@ -170,6 +173,7 @@ pub(crate) struct ControlPlaneState {
     pub connection_name_input: Rect,
     pub connection_target_input: Rect,
     pub connection_transport_button: Rect,
+    pub connection_keybindings_button: Rect,
     pub governance: Rect,
     pub pin_button: Rect,
     pub unpin_button: Rect,
@@ -303,14 +307,15 @@ impl ControlPlaneState {
                 })
                 .filter(|v| {
                     matches(&format!(
-                        "{} {} {}",
-                        v.id.connection, v.id.session, v.id.agent_id
+                        "{} {} {} {} {}",
+                        v.id.connection, v.id.session, v.id.agent_id, v.label, v.context
                     ))
                 })
                 .map(|v| ControlPlaneRow {
                     target: ControlPlaneTarget::Agent(v.id.clone()),
-                    label: v.id.agent_id.clone(),
-                    status: format!("{:?} · {}", v.state, freshness(v.freshness)).to_lowercase(),
+                    label: v.label.clone(),
+                    status: format!("{} · {:?} · {}", v.context, v.state, freshness(v.freshness))
+                        .to_lowercase(),
                     current: false,
                     can_focus: v.actions.focus,
                     can_stop: v.actions.stop,
@@ -524,6 +529,12 @@ impl ControlPlaneState {
             20.min(self.body.width),
             self.body.height.saturating_sub(3).min(1),
         );
+        self.connection_keybindings_button = Rect::new(
+            self.body.x,
+            self.body.y.saturating_add(4),
+            28.min(self.body.width),
+            self.body.height.saturating_sub(4).min(1),
+        );
     }
     pub(crate) fn row_at(&self, col: u16, row: u16) -> Option<usize> {
         contains(self.body, col, row)
@@ -559,6 +570,9 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
                     RemoteTransport::Netbird => RemoteTransport::Openssh,
                 };
             }
+            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                input.propagate_keybindings = !input.propagate_keybindings;
+            }
             KeyCode::Enter if input.field == ConnectionInputField::Name => {
                 input.field = ConnectionInputField::Target;
             }
@@ -570,6 +584,7 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
                         name: input.name.trim().into(),
                         transport: input.transport,
                         target: input.target.trim().into(),
+                        propagate_keybindings: input.propagate_keybindings,
                     });
                     state.connection_input = None;
                 }
@@ -875,6 +890,46 @@ mod tests {
     }
 
     #[test]
+    fn agent_rows_use_human_labels_and_workspace_tab_context() {
+        let mut state = ControlPlaneState {
+            scope: ControlPlaneScope::Finder,
+            section: ControlPlaneSection::Agents,
+            current_session: Some(SessionRef {
+                connection: "local".into(),
+                session: "default".into(),
+            }),
+            ..ControlPlaneState::default()
+        };
+        state
+            .catalog
+            .agents
+            .push(crate::control_plane_read::AgentView {
+                id: AgentRef {
+                    connection: "local".into(),
+                    session: "default".into(),
+                    workspace_id: "workspace-1".into(),
+                    tab_id: "tab-1".into(),
+                    pane_id: "pane-1".into(),
+                    agent_id: "terminal-opaque-id".into(),
+                },
+                label: "homelab · pi".into(),
+                context: "tab 1".into(),
+                state: crate::api::schema::AgentStatus::Working,
+                freshness: Freshness::Fresh,
+                actions: Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: true,
+                },
+            });
+
+        let row = state.rows().pop().expect("agent row");
+        assert_eq!(row.label, "homelab · pi");
+        assert!(row.status.contains("tab 1"));
+        assert!(!row.label.contains("terminal-opaque-id"));
+    }
+
+    #[test]
     fn workspace_candidates_are_searchable_typed_rows_with_rank() {
         let mut s = ControlPlaneState {
             section: ControlPlaneSection::Workspaces,
@@ -1053,6 +1108,7 @@ mod tests {
                 name: "build".into(),
                 transport: RemoteTransport::Netbird,
                 target: "dev@example.mesh".into(),
+                propagate_keybindings: true,
             })
         );
     }

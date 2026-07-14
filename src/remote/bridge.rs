@@ -396,17 +396,24 @@ pub(super) fn copy_flush<R: io::Read, W: io::Write>(
     }
 }
 
-pub(crate) fn run_client_at(local_socket: &Path) -> io::Result<()> {
-    run_client_process(local_socket, "", RemoteKeybindings::Local)
+pub(crate) fn run_client_at(
+    local_socket: &Path,
+    keybindings: RemoteKeybindings,
+    connection: &str,
+    session: &str,
+) -> io::Result<()> {
+    run_client_process(local_socket, "", keybindings, Some((connection, session)))
 }
 
 pub(super) fn run_client_process(
     local_socket: &Path,
     reattach_command: &str,
     keybindings: RemoteKeybindings,
+    context: Option<(&str, &str)>,
 ) -> io::Result<()> {
     let exe = std::env::current_exe()?;
-    let status = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .arg("client")
         .env(
             crate::server::socket_paths::CLIENT_SOCKET_PATH_ENV_VAR,
@@ -418,8 +425,13 @@ pub(super) fn run_client_process(
         .env_remove(crate::api::SOCKET_PATH_ENV_VAR)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()?;
+        .stderr(Stdio::inherit());
+    if let Some((connection, session)) = context {
+        command
+            .env(crate::remote::CONNECTION_CONTEXT_ENV_VAR, connection)
+            .env(crate::remote::SESSION_CONTEXT_ENV_VAR, session);
+    }
+    let status = command.status()?;
 
     if status.success() {
         Ok(())

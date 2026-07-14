@@ -158,6 +158,7 @@ impl App {
                                             name: input.name.trim().into(),
                                             transport: input.transport,
                                             target: input.target.trim().into(),
+                                            propagate_keybindings: input.propagate_keybindings,
                                         },
                                     );
                                     self.run_control_plane_request();
@@ -204,6 +205,13 @@ impl App {
                                     crate::control_plane::RemoteTransport::Openssh
                                 }
                             };
+                            self.state.control_plane.error = None;
+                        } else if rect_contains(
+                            self.state.control_plane.connection_keybindings_button,
+                            mouse.column,
+                            mouse.row,
+                        ) {
+                            input.propagate_keybindings = !input.propagate_keybindings;
                             self.state.control_plane.error = None;
                         }
                         return true;
@@ -1083,7 +1091,7 @@ mod tests {
             .push(crate::control_plane_read::WorkspaceView {
                 id: crate::control_plane::WorkspaceRef {
                     connection: "local".into(),
-                    session: "main".into(),
+                    session: crate::session::DEFAULT_SESSION_NAME.into(),
                     workspace_id: "w1".into(),
                 },
                 label: "project".into(),

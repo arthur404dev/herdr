@@ -5561,13 +5561,16 @@ mod tests {
                 .current_session,
             Some(target)
         );
-        assert!(server.clients[&2]
+        let other = server.clients[&2]
             .surface
             .as_ref()
             .unwrap()
             .control_plane
             .current_session
-            .is_none());
+            .as_ref()
+            .expect("local session context");
+        assert_eq!(other.connection, "local");
+        assert_eq!(other.session, crate::session::DEFAULT_SESSION_NAME);
         shutdown_test_runtimes(&mut server);
     }
 

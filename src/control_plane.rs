@@ -88,6 +88,8 @@ pub enum ConnectionConfig {
     Remote {
         transport: RemoteTransport,
         target: String,
+        #[serde(default = "default_propagate_keybindings")]
+        propagate_keybindings: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_session: Option<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -100,6 +102,10 @@ pub enum ConnectionConfig {
 pub enum RemoteTransport {
     Openssh,
     Netbird,
+}
+
+const fn default_propagate_keybindings() -> bool {
+    true
 }
 
 pub type ConnectionConfigs = BTreeMap<String, ConnectionConfig>;
@@ -843,6 +849,7 @@ mod tests {
                     ConnectionConfig::Remote {
                         transport,
                         target: target.into(),
+                        propagate_keybindings: true,
                         default_session: None,
                         keybindings: BTreeMap::new(),
                     },

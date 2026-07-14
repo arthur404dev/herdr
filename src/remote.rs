@@ -1,3 +1,6 @@
+pub(crate) const CONNECTION_CONTEXT_ENV_VAR: &str = "AXIS_CONNECTION_CONTEXT";
+pub(crate) const SESSION_CONTEXT_ENV_VAR: &str = "AXIS_SESSION_CONTEXT";
+
 #[cfg(unix)]
 mod bridge;
 #[cfg(unix)]

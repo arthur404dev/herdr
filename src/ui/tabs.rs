@@ -5,7 +5,7 @@ use ratatui::{
     Frame,
 };
 
-use super::text::display_width_u16;
+use super::text::{display_width_u16, truncate_end};
 use super::widgets::panel_contrast_fg;
 use crate::app::AppState;
 
@@ -251,18 +251,37 @@ pub(super) fn render_tab_bar(app: &AppState, frame: &mut Frame, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let Some(active_ws_idx) = app.active else {
-        return;
-    };
-    let Some(ws) = app.workspaces.get(active_ws_idx) else {
-        return;
-    };
     let p = &app.palette;
 
     frame.render_widget(
         Paragraph::new(" ".repeat(area.width as usize)).style(Style::default().bg(p.panel_bg)),
         area,
     );
+    if app.view.session_context_rect.width > 0 {
+        let (label, color) = super::status::session_context(app);
+        let label = truncate_end(
+            &label,
+            app.view.session_context_rect.width.saturating_sub(1) as usize,
+        );
+        frame.render_widget(
+            Paragraph::new(format!(" {label}")).style(Style::default().fg(color).bg(p.panel_bg)),
+            app.view.session_context_rect,
+        );
+    }
+    let Some(active_ws_idx) = app.active else {
+        return;
+    };
+    let Some(ws) = app.workspaces.get(active_ws_idx) else {
+        return;
+    };
+    if !app
+        .top_bar
+        .components
+        .contains(&crate::config::UiComponentId::Tabs)
+        || (app.hide_tab_bar_when_single_tab && ws.tabs.len() == 1)
+    {
+        return;
+    }
 
     let first_visible_idx = app
         .view
@@ -461,6 +480,57 @@ mod tests {
         assert_eq!(style.bg, Some(app.palette.accent));
         assert!(!style.add_modifier.contains(Modifier::DIM));
         assert!(!style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn desktop_chrome_keeps_session_visible_without_a_workspace() {
+        let mut app = AppState::test_new();
+        app.workspaces.clear();
+        app.active = None;
+        app.control_plane.current_session = Some(crate::control_plane::SessionRef {
+            connection: "dev".into(),
+            session: "review".into(),
+        });
+        app.view.tab_bar_rect = Rect::new(0, 0, 40, 1);
+        app.view.session_context_rect = Rect::new(16, 0, 24, 1);
+        let mut terminal = Terminal::new(TestBackend::new(40, 1)).unwrap();
+        terminal
+            .draw(|frame| render_tab_bar(&app, frame, app.view.tab_bar_rect))
+            .unwrap();
+        let row = buffer_row_text(terminal.backend().buffer(), app.view.tab_bar_rect, 0);
+        assert!(row.contains("◆ dev · review"), "tab row: {row:?}");
+    }
+
+    #[test]
+    fn tab_bar_shows_remote_session_context_with_text_and_symbol() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![Workspace::test_new("test")];
+        app.active = Some(0);
+        app.control_plane.current_session = Some(crate::control_plane::SessionRef {
+            connection: "dev-prometheus".into(),
+            session: "review".into(),
+        });
+        app.view.tab_bar_rect = Rect::new(0, 0, 60, 1);
+        app.view.tab_content_rect = Rect::new(0, 0, 30, 1);
+        app.view.session_context_rect = Rect::new(31, 0, 29, 1);
+        let view = compute_tab_bar_view(
+            &app.workspaces[0],
+            app.view.tab_content_rect,
+            0,
+            true,
+            false,
+        );
+        app.view.tab_hit_areas = view.tab_hit_areas;
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
+        terminal
+            .draw(|frame| render_tab_bar(&app, frame, app.view.tab_bar_rect))
+            .unwrap();
+        let row = buffer_row_text(terminal.backend().buffer(), app.view.tab_bar_rect, 0);
+        assert!(
+            row.contains("◆ dev-prometheus · review"),
+            "tab row: {row:?}"
+        );
     }
 
     #[test]

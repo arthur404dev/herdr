@@ -189,7 +189,7 @@ fn resize_background_tab_panes_for_desktop(
     let Some(ws) = app.active.and_then(|ws_idx| app.workspaces.get(ws_idx)) else {
         return;
     };
-    let (_, terminal_area) = desktop_tab_bar_and_terminal_area(app, ws, main_area, top_bar_enabled);
+    let (_, terminal_area) = desktop_tab_bar_and_terminal_area(main_area, top_bar_enabled);
     for (tab_idx, tab) in ws.tabs.iter().enumerate() {
         if tab_idx == ws.active_tab_index() {
             continue;
@@ -238,14 +238,8 @@ fn desktop_right_sidebar_width(_app: &AppState) -> u16 {
     0
 }
 
-fn desktop_tab_bar_and_terminal_area(
-    app: &AppState,
-    ws: &crate::workspace::Workspace,
-    main_area: Rect,
-    top_bar_enabled: bool,
-) -> (Rect, Rect) {
-    let hide_single_tab_bar = app.hide_tab_bar_when_single_tab && ws.tabs.len() == 1;
-    if top_bar_enabled && !hide_single_tab_bar && main_area.height > 1 {
+fn desktop_tab_bar_and_terminal_area(main_area: Rect, top_bar_enabled: bool) -> (Rect, Rect) {
+    if top_bar_enabled && main_area.height > 1 {
         let [tab_bar_rect, terminal_area] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(main_area);
         (tab_bar_rect, terminal_area)
@@ -269,7 +263,7 @@ fn compute_view_internal(
 
     let sidebar_w = desktop_sidebar_width(app);
     let right_sidebar_w = desktop_right_sidebar_width(app);
-    let top_bar_enabled = section_component_enabled(&app.top_bar, UiComponentId::Tabs);
+    let top_bar_enabled = app.top_bar.enabled;
     let pane_chrome_enabled = section_component_enabled(&app.bottom_bar, UiComponentId::PaneStatus);
 
     let [sidebar_area, main_area, right_sidebar_area] = Layout::horizontal([
@@ -279,11 +273,8 @@ fn compute_view_internal(
     ])
     .areas(area);
 
-    let (tab_bar_rect, terminal_area) = app
-        .active
-        .and_then(|i| app.workspaces.get(i))
-        .map(|ws| desktop_tab_bar_and_terminal_area(app, ws, main_area, top_bar_enabled))
-        .unwrap_or((Rect::default(), main_area));
+    let (tab_bar_rect, terminal_area) =
+        desktop_tab_bar_and_terminal_area(main_area, top_bar_enabled);
 
     let (workspace_list_rect, attention_rect, sidebar_section_divider_rect) =
         if sidebar_area.width == 0 {
@@ -313,14 +304,43 @@ fn compute_view_internal(
         compute_workspace_card_areas(app, workspace_list_rect)
     };
 
+    let session_context_width = status::session_context_width(app)
+        .saturating_add(2)
+        .min(tab_bar_rect.width / 2);
+    let show_session_context = tab_bar_rect.width >= 24 && session_context_width >= 10;
+    let session_context_rect = if show_session_context {
+        Rect::new(
+            tab_bar_rect.x + tab_bar_rect.width.saturating_sub(session_context_width),
+            tab_bar_rect.y,
+            session_context_width,
+            tab_bar_rect.height,
+        )
+    } else {
+        Rect::default()
+    };
+    let tab_content_rect = Rect::new(
+        tab_bar_rect.x,
+        tab_bar_rect.y,
+        tab_bar_rect.width.saturating_sub(
+            session_context_rect
+                .width
+                .saturating_add(u16::from(show_session_context)),
+        ),
+        tab_bar_rect.height,
+    );
     let tab_bar_view = app
         .active
         .and_then(|ws_idx| app.workspaces.get(ws_idx))
-        .filter(|_| tab_bar_rect.width > 0 && tab_bar_rect.height > 0)
+        .filter(|ws| {
+            tab_bar_rect.width > 0
+                && tab_bar_rect.height > 0
+                && app.top_bar.components.contains(&UiComponentId::Tabs)
+                && !(app.hide_tab_bar_when_single_tab && ws.tabs.len() == 1)
+        })
         .map(|ws| {
             compute_tab_bar_view(
                 ws,
-                tab_bar_rect,
+                tab_content_rect,
                 app.tab_scroll,
                 app.tab_scroll_follow_active,
                 app.mouse_capture,
@@ -382,6 +402,8 @@ fn compute_view_internal(
         sidebar_section_divider_rect,
         workspace_card_areas,
         tab_bar_rect,
+        tab_content_rect,
+        session_context_rect,
         tab_hit_areas: tab_bar_view.tab_hit_areas,
         tab_scroll_left_hit_area: tab_bar_view.scroll_left_hit_area,
         tab_scroll_right_hit_area: tab_bar_view.scroll_right_hit_area,
@@ -457,6 +479,8 @@ fn compute_mobile_view(
         sidebar_section_divider_rect: Rect::default(),
         workspace_card_areas: Vec::new(),
         tab_bar_rect: Rect::default(),
+        tab_content_rect: Rect::default(),
+        session_context_rect: Rect::default(),
         tab_hit_areas: Vec::new(),
         tab_scroll_left_hit_area: Rect::default(),
         tab_scroll_right_hit_area: Rect::default(),
@@ -1228,8 +1252,8 @@ mod tests {
 
         compute_view(&mut app, Rect::new(0, 0, 80, 20));
         let single_tab_terminal_area = app.view.terminal_area;
-        assert_eq!(app.view.tab_bar_rect, Rect::default());
-        assert_eq!(single_tab_terminal_area, Rect::new(26, 0, 54, 20));
+        assert_eq!(app.view.tab_bar_rect, Rect::new(26, 0, 54, 1));
+        assert_eq!(single_tab_terminal_area, Rect::new(26, 1, 54, 19));
         assert!(app.view.tab_hit_areas.is_empty());
         assert_eq!(app.view.new_tab_hit_area, Rect::default());
 
@@ -1246,7 +1270,7 @@ mod tests {
         compute_view(&mut app, Rect::new(0, 0, 80, 20));
 
         assert_eq!(app.view.terminal_area, single_tab_terminal_area);
-        assert_eq!(app.view.tab_bar_rect, Rect::default());
+        assert_eq!(app.view.tab_bar_rect, Rect::new(26, 0, 54, 1));
         assert!(app.view.tab_hit_areas.is_empty());
         assert_eq!(app.view.new_tab_hit_area, Rect::default());
     }

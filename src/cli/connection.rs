@@ -140,7 +140,7 @@ fn attach(service: &ConnectionService, args: &[String]) -> std::io::Result<i32> 
 
 fn add(args: &[String]) -> std::io::Result<i32> {
     let usage =
-        "usage: axis connection add <name> --transport <openssh|netbird> --target <host> [--json]";
+        "usage: axis connection add <name> --transport <openssh|netbird> --target <host> [--keybindings <local|server>] [--json]";
     let json = args.iter().any(|argument| argument == "--json");
     let Some(name) = args.first().filter(|name| !name.starts_with('-')) else {
         print_add_usage(json, usage);
@@ -148,6 +148,8 @@ fn add(args: &[String]) -> std::io::Result<i32> {
     };
     let mut transport = None;
     let mut target = None;
+    let mut propagate_keybindings = true;
+    let mut keybindings_seen = false;
     let mut json_seen = false;
     let mut index = 1;
     while index < args.len() {
@@ -169,6 +171,17 @@ fn add(args: &[String]) -> std::io::Result<i32> {
                 }
             }
             ("--target", Some(value)) if target.is_none() => target = Some(value.clone()),
+            ("--keybindings", Some(value)) if !keybindings_seen => {
+                keybindings_seen = true;
+                propagate_keybindings = match value.as_str() {
+                    "local" => true,
+                    "server" => false,
+                    _ => {
+                        print_add_usage(json, usage);
+                        return Ok(2);
+                    }
+                };
+            }
             _ => {
                 print_add_usage(json, usage);
                 return Ok(2);
@@ -180,7 +193,7 @@ fn add(args: &[String]) -> std::io::Result<i32> {
         print_add_usage(json, usage);
         return Ok(2);
     };
-    match crate::config::create_remote_connection(name, transport, &target) {
+    match crate::config::create_remote_connection(name, transport, &target, propagate_keybindings) {
         Ok(()) => {
             if json {
                 println!(
@@ -195,6 +208,7 @@ fn add(args: &[String]) -> std::io::Result<i32> {
                                 crate::control_plane::RemoteTransport::Netbird => "netbird",
                             },
                             "target": target,
+                            "propagate_keybindings": propagate_keybindings,
                         }
                     })
                 );
@@ -310,7 +324,7 @@ fn print_help() {
     eprintln!("  axis connection check <name> [--timeout MS] [--json]");
     eprintln!("  axis connection attach <name> [--session <name>]");
     eprintln!(
-        "  axis connection add <name> --transport <openssh|netbird> --target <host> [--json]"
+        "  axis connection add <name> --transport <openssh|netbird> --target <host> [--keybindings <local|server>] [--json]"
     );
 }
 

@@ -575,6 +575,8 @@ impl App {
                 sidebar_section_divider_rect: Rect::default(),
                 workspace_card_areas: Vec::new(),
                 tab_bar_rect: Rect::default(),
+                tab_content_rect: Rect::default(),
+                session_context_rect: Rect::default(),
                 tab_hit_areas: Vec::new(),
                 tab_scroll_left_hit_area: Rect::default(),
                 tab_scroll_right_hit_area: Rect::default(),
@@ -703,6 +705,14 @@ impl App {
                 crate::detect::manifest_update::auto_update(manifest_update_tx)
             });
         }
+
+        let local_session = crate::session::active_name()
+            .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.into());
+        state.control_plane.current_connection = Some("local".into());
+        state.control_plane.current_session = Some(crate::control_plane::SessionRef {
+            connection: "local".into(),
+            session: local_session,
+        });
 
         let last_focus = state.active.and_then(|idx| {
             state

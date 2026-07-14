@@ -1544,7 +1544,11 @@ impl AppState {
     }
 
     pub(crate) fn refresh_tab_bar_view(&mut self) {
-        let area = self.view.tab_bar_rect;
+        let area = if self.view.tab_content_rect == ratatui::layout::Rect::default() {
+            self.view.tab_bar_rect
+        } else {
+            self.view.tab_content_rect
+        };
         let Some(ws) = self.active.and_then(|idx| self.workspaces.get(idx)) else {
             self.tab_scroll = 0;
             self.view.tab_hit_areas.clear();

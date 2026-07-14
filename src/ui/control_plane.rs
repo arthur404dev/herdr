@@ -33,7 +33,7 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
     }
     let prompt = if let Some(input) = &state.connection_input {
         format!(
-            "new remote connection · {:?} · ^T transport",
+            "new remote connection · {:?} · ^T transport · ^K keybinds",
             input.transport
         )
         .to_lowercase()
@@ -76,8 +76,14 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
             .unwrap_or_default();
         frame.render_widget(
             Paragraph::new(format!(
-                "name    {}{}\ntarget  {}{}\n\n[ {:?} ] transport\n\nenter next/save · tab field · ^T toggle · esc cancel{}",
-                input.name, name_cursor, input.target, target_cursor, input.transport, error
+                "name    {}{}\ntarget  {}{}\n\n[ {:?} ] transport\n[ {} ] keybindings\n\nenter next/save · tab field · ^T/^K toggle · esc cancel{}",
+                input.name,
+                name_cursor,
+                input.target,
+                target_cursor,
+                input.transport,
+                if input.propagate_keybindings { "source" } else { "server" },
+                error
             ))
             .style(Style::default().fg(p.text)),
             state.body,

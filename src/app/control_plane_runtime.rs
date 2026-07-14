@@ -559,8 +559,21 @@ impl App {
         let Some(target) = self.state.control_plane.current_session.clone() else {
             return;
         };
-        if target.connection != "local" {
-            return;
+        let mut agent_labels = std::collections::HashMap::new();
+        for (workspace_index, workspace) in self.state.workspaces.iter().enumerate() {
+            let workspace_label =
+                workspace.display_name_from(&self.state.terminals, &self.terminal_runtimes);
+            for detail in workspace.pane_details(&self.state.terminals) {
+                if let Some(pane_id) = self.public_pane_id(workspace_index, detail.pane_id) {
+                    agent_labels.insert(
+                        pane_id,
+                        (
+                            format!("{workspace_label} · {}", detail.agent_label),
+                            format!("tab {}", detail.tab_label),
+                        ),
+                    );
+                }
+            }
         }
         self.state.control_plane.catalog.replace_runtime(
             &target.connection,
@@ -585,6 +598,12 @@ impl App {
                 },
             },
         );
+        for agent in &mut self.state.control_plane.catalog.agents {
+            if let Some((label, context)) = agent_labels.get(&agent.id.pane_id) {
+                agent.label.clone_from(label);
+                agent.context.clone_from(context);
+            }
+        }
         self.state.control_plane.clamp();
     }
 
@@ -773,7 +792,8 @@ impl App {
                 name,
                 transport,
                 target,
-            } => self.create_connection(name, transport, target),
+                propagate_keybindings,
+            } => self.create_connection(name, transport, target, propagate_keybindings),
             ControlPlaneRequest::Retry => {
                 if let Some(target) = self.state.control_plane.reconnect_retry_target.clone() {
                     self.pending_client_reconnect = Some(target);
@@ -801,18 +821,21 @@ impl App {
                 name,
                 transport,
                 target,
+                propagate_keybindings,
             } => {
                 self.state.control_plane.pending_connection_input =
                     Some(crate::app::control_plane::ConnectionInput {
                         name: name.clone(),
                         transport,
                         target: target.clone(),
+                        propagate_keybindings,
                         field: crate::app::control_plane::ConnectionInputField::Target,
                     });
                 ClientControlPlaneOperation::AddConnection {
                     name,
                     transport,
                     target,
+                    propagate_keybindings,
                 }
             }
             ControlPlaneRequest::CreateSession {
@@ -851,8 +874,14 @@ impl App {
         name: String,
         transport: crate::control_plane::RemoteTransport,
         target: String,
+        propagate_keybindings: bool,
     ) {
-        match crate::config::create_remote_connection(&name, transport, &target) {
+        match crate::config::create_remote_connection(
+            &name,
+            transport,
+            &target,
+            propagate_keybindings,
+        ) {
             Ok(()) => {
                 self.apply_config_from_disk(false);
                 self.state.control_plane.current_connection = Some(name);
@@ -866,6 +895,7 @@ impl App {
                         name,
                         target,
                         transport,
+                        propagate_keybindings,
                         field: crate::app::control_plane::ConnectionInputField::Target,
                     });
                 self.state.control_plane.error = Some(error);
@@ -1516,6 +1546,29 @@ mod tests {
                         .all(|connection| connection.id != "stale-host")
                 })
         }));
+    }
+
+    #[test]
+    fn finder_projects_the_current_remote_server_runtime() {
+        let mut app = test_app();
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("remote-project")];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.control_plane.current_session = Some(SessionRef {
+            connection: "dev-prometheus".into(),
+            session: "default".into(),
+        });
+
+        app.seed_local_finder();
+
+        assert!(!app.state.control_plane.catalog.workspaces.is_empty());
+        assert!(app
+            .state
+            .control_plane
+            .catalog
+            .workspaces
+            .iter()
+            .all(|workspace| workspace.id.connection == "dev-prometheus"));
     }
 
     #[test]

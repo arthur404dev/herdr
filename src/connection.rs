@@ -25,6 +25,8 @@ pub struct ConnectionRecord {
     pub target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub propagate_keybindings: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -72,6 +74,7 @@ pub enum AttachmentState {
 pub struct ClientAttachment {
     state: AttachmentState,
     resource: Option<AttachmentResource>,
+    propagate_keybindings: bool,
 }
 
 enum AttachmentResource {
@@ -127,19 +130,32 @@ impl ClientAttachment {
             session: session.clone(),
             error: None,
         };
+        let propagate_keybindings = match service.propagate_keybindings(connection) {
+            Ok(value) => value,
+            Err(error) => {
+                return self.finish_switch(
+                    connection,
+                    session,
+                    self.propagate_keybindings,
+                    Err(error),
+                )
+            }
+        };
         let prepared = service.prepare_attachment(connection, &session);
-        self.finish_switch(connection, session, prepared)
+        self.finish_switch(connection, session, propagate_keybindings, prepared)
     }
 
     fn finish_switch(
         &mut self,
         connection: &str,
         session: String,
+        propagate_keybindings: bool,
         prepared: Result<AttachmentResource, ConnectionError>,
     ) -> Result<(), ConnectionError> {
         match prepared {
             Ok(resource) => {
                 self.resource = Some(resource);
+                self.propagate_keybindings = propagate_keybindings;
                 self.state = AttachmentState::Connected {
                     connection: connection.into(),
                     session,
@@ -175,8 +191,31 @@ impl ClientAttachment {
             message: "client attachment is disconnected; retry before running it".into(),
         })?;
         #[cfg(unix)]
+        let (connection, session) = match &self.state {
+            AttachmentState::Connected {
+                connection,
+                session,
+            } => (connection.as_str(), session.as_str()),
+            AttachmentState::Disconnected { .. } => {
+                return Err(ConnectionError {
+                    code: "disconnected",
+                    message: "client attachment is disconnected; retry before running it".into(),
+                })
+            }
+        };
+        #[cfg(unix)]
         {
-            crate::remote::run_client_at(socket).map_err(|error| ConnectionError {
+            crate::remote::run_client_at(
+                socket,
+                if self.propagate_keybindings {
+                    crate::remote::RemoteKeybindings::Local
+                } else {
+                    crate::remote::RemoteKeybindings::Server
+                },
+                connection,
+                session,
+            )
+            .map_err(|error| ConnectionError {
                 code: "attach_failed",
                 message: error.to_string(),
             })
@@ -457,6 +496,16 @@ impl ConnectionService {
             })
     }
 
+    pub fn propagate_keybindings(&self, name: &str) -> Result<bool, ConnectionError> {
+        Ok(match self.config(name)? {
+            ConnectionConfig::Local { .. } => true,
+            ConnectionConfig::Remote {
+                propagate_keybindings,
+                ..
+            } => *propagate_keybindings,
+        })
+    }
+
     pub fn default_session(&self, name: &str) -> Result<String, ConnectionError> {
         let config = self.config(name)?;
         Ok(match config {
@@ -483,6 +532,7 @@ impl ConnectionService {
                 session,
             },
             resource: Some(resource),
+            propagate_keybindings: self.propagate_keybindings(name)?,
         })
     }
 
@@ -660,10 +710,12 @@ fn record(name: &str, config: &ConnectionConfig) -> ConnectionRecord {
             transport: None,
             target: None,
             default_session: default_session.clone(),
+            propagate_keybindings: None,
         },
         ConnectionConfig::Remote {
             transport,
             target,
+            propagate_keybindings,
             default_session,
             ..
         } => ConnectionRecord {
@@ -672,6 +724,7 @@ fn record(name: &str, config: &ConnectionConfig) -> ConnectionRecord {
             transport: Some(*transport),
             target: Some(target.clone()),
             default_session: default_session.clone(),
+            propagate_keybindings: Some(*propagate_keybindings),
         },
     }
 }
@@ -720,6 +773,7 @@ fn missing_record(name: &str) -> ConnectionRecord {
         transport: None,
         target: None,
         default_session: None,
+        propagate_keybindings: None,
     }
 }
 
@@ -830,6 +884,7 @@ mod tests {
                     ConnectionConfig::Remote {
                         transport: ConfigTransport::Netbird,
                         target: "dev.mesh".into(),
+                        propagate_keybindings: true,
                         default_session: None,
                         keybindings: BTreeMap::new(),
                     },
@@ -838,6 +893,27 @@ mod tests {
             #[cfg(unix)]
             manage_ssh_config: false,
         }
+    }
+
+    #[test]
+    fn remote_keybinding_propagation_is_per_connection() {
+        let service = service();
+        assert!(service.propagate_keybindings("here").unwrap());
+        assert!(service.propagate_keybindings("mesh").unwrap());
+
+        let mut config = crate::config::Config::default();
+        config.connections.insert(
+            "server-keys".into(),
+            ConnectionConfig::Remote {
+                transport: ConfigTransport::Openssh,
+                target: "server.example".into(),
+                propagate_keybindings: false,
+                default_session: None,
+                keybindings: BTreeMap::new(),
+            },
+        );
+        let service = ConnectionService::from_config(&config).unwrap();
+        assert!(!service.propagate_keybindings("server-keys").unwrap());
     }
 
     #[test]
@@ -851,6 +927,7 @@ mod tests {
                 transport: None,
                 target: None,
                 default_session: None,
+                propagate_keybindings: None,
             }]
         );
         assert_eq!(
@@ -886,7 +963,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_string(&records).unwrap(),
-            r#"[{"name":"here","kind":"local","default_session":"main"},{"name":"mesh","kind":"remote","transport":"netbird","target":"dev.mesh"}]"#
+            r#"[{"name":"here","kind":"local","default_session":"main"},{"name":"mesh","kind":"remote","transport":"netbird","target":"dev.mesh","propagate_keybindings":true}]"#
         );
     }
 
@@ -958,6 +1035,7 @@ mod tests {
             resource: Some(AttachmentResource::Local {
                 socket: "/tmp/old.sock".into(),
             }),
+            propagate_keybindings: true,
         };
 
         let error = attachment
@@ -989,6 +1067,7 @@ mod tests {
             resource: Some(AttachmentResource::Local {
                 socket: "/tmp/local.sock".into(),
             }),
+            propagate_keybindings: true,
         };
         attachment.disconnect();
         assert!(attachment.socket().is_none());
@@ -1019,6 +1098,7 @@ mod tests {
                 socket: "/tmp/local-active.sock".into(),
                 dropped: old_dropped.clone(),
             }),
+            propagate_keybindings: true,
         };
 
         attachment.resource = None;
@@ -1033,7 +1113,7 @@ mod tests {
         };
         assert_eq!(
             attachment
-                .finish_switch("remote-a", "work".into(), Err(failure))
+                .finish_switch("remote-a", "work".into(), true, Err(failure))
                 .unwrap_err()
                 .code,
             "connection"
@@ -1045,6 +1125,7 @@ mod tests {
             .finish_switch(
                 "remote-a",
                 "work".into(),
+                true,
                 Ok(AttachmentResource::Fake {
                     socket: "/tmp/remote-a.sock".into(),
                     dropped: remote_a_dropped.clone(),
@@ -1056,6 +1137,7 @@ mod tests {
             .finish_switch(
                 "remote-b",
                 "work".into(),
+                false,
                 Ok(AttachmentResource::Fake {
                     socket: "/tmp/remote-b.sock".into(),
                     dropped: Arc::new(AtomicBool::new(false)),

@@ -87,6 +87,10 @@ pub struct WorkspaceView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentView {
     pub id: AgentRef,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub context: String,
     pub state: AgentStatus,
     pub freshness: Freshness,
     pub actions: Actions,
@@ -301,6 +305,12 @@ fn workspace_view(
 }
 
 fn agent_view(connection: &str, session: &str, item: AgentInfo, actions: Actions) -> AgentView {
+    let label = item
+        .display_agent
+        .or(item.name)
+        .or(item.agent)
+        .unwrap_or_else(|| item.terminal_id.clone());
+    let context = format!("{} · {}", item.workspace_id, item.tab_id);
     AgentView {
         id: AgentRef {
             connection: connection.into(),
@@ -310,6 +320,8 @@ fn agent_view(connection: &str, session: &str, item: AgentInfo, actions: Actions
             pane_id: item.pane_id,
             agent_id: item.terminal_id,
         },
+        label,
+        context,
         state: item.agent_status,
         freshness: Freshness::Fresh,
         actions,

@@ -11,7 +11,7 @@ use super::sidebar::{
     next_entry_is_indented_workspace, workspace_list_entries_expanded, AgentPanelEntry,
     WorkspaceListEntry,
 };
-use super::status::{agent_icon, state_dot};
+use super::status::{agent_icon, session_context, session_context_width, state_dot};
 use super::text::{display_width_u16, truncate_end};
 use crate::app::state::{Palette, ToastKind, ToastNotification};
 use crate::app::AppState;
@@ -315,7 +315,18 @@ fn render_header_status(
     }
     let p = &app.palette;
     let Some(ws) = app.active.and_then(|idx| app.workspaces.get(idx)) else {
-        frame.render_widget(Paragraph::new(" no workspace"), area);
+        frame.render_widget(
+            Paragraph::new(" no workspace"),
+            Rect::new(area.x, area.y, area.width, 1),
+        );
+        if area.height > 1 {
+            let (context, color) = session_context(app);
+            frame.render_widget(
+                Paragraph::new(truncate_end(&context, area.width as usize))
+                    .style(Style::default().fg(color).bg(p.panel_bg)),
+                Rect::new(area.x, area.y + 1, area.width, 1),
+            );
+        }
         return;
     };
 
@@ -361,9 +372,20 @@ fn render_header_status(
     );
 
     if area.height > 1 {
+        let context_width = session_context_width(app)
+            .saturating_add(1)
+            .min(area.width / 2);
+        let agent_width = area.width.saturating_sub(context_width);
         frame.render_widget(
-            Paragraph::new(agent_summary_line(app, p, area.width)),
-            Rect::new(area.x, area.y + 1, area.width, 1),
+            Paragraph::new(agent_summary_line(app, p, agent_width)),
+            Rect::new(area.x, area.y + 1, agent_width, 1),
+        );
+        let (context, color) = session_context(app);
+        frame.render_widget(
+            Paragraph::new(truncate_end(&context, context_width as usize))
+                .style(Style::default().fg(color).bg(p.panel_bg))
+                .alignment(Alignment::Right),
+            Rect::new(area.x + agent_width, area.y + 1, context_width, 1),
         );
     }
 }
@@ -1147,6 +1169,37 @@ mod tests {
             custom_status: None,
             state_labels: std::collections::HashMap::new(),
         }
+    }
+
+    #[test]
+    fn mobile_header_keeps_session_visible_without_a_workspace() {
+        let mut app = AppState::test_new();
+        app.workspaces.clear();
+        app.active = None;
+        app.control_plane.current_session = Some(crate::control_plane::SessionRef {
+            connection: "dev".into(),
+            session: "review".into(),
+        });
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(32, 2)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_header_status(
+                    &app,
+                    &TerminalRuntimeRegistry::new(),
+                    frame,
+                    Rect::new(0, 0, 32, 2),
+                )
+            })
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains("◆ dev · review"), "header: {text:?}");
     }
 
     #[test]

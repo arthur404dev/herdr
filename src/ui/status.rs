@@ -9,10 +9,33 @@ use ratatui::{
 use super::text::display_width_u16;
 use super::widgets::panel_contrast_fg;
 use crate::{
-    app::state::{CopyFeedback, Palette, ToastKind, ToastNotification},
+    app::{
+        state::{CopyFeedback, Palette, ToastKind, ToastNotification},
+        AppState,
+    },
     config::{ToastAxisPosition, ToastClipboardPosition},
     detect::AgentState,
 };
+
+pub(super) fn session_context(app: &AppState) -> (String, Color) {
+    let session = app.control_plane.current_session.as_ref();
+    let connection = session
+        .map(|session| session.connection.as_str())
+        .or(app.control_plane.current_connection.as_deref())
+        .unwrap_or("local");
+    let session_name = session
+        .map(|session| session.session.as_str())
+        .unwrap_or(crate::session::DEFAULT_SESSION_NAME);
+    if connection == "local" {
+        (format!("● local · {session_name}"), app.palette.green)
+    } else {
+        (format!("◆ {connection} · {session_name}"), app.palette.blue)
+    }
+}
+
+pub(super) fn session_context_width(app: &AppState) -> u16 {
+    display_width_u16(&session_context(app).0)
+}
 
 pub(crate) fn copy_feedback_rect(
     area: Rect,
@@ -257,6 +280,16 @@ mod tests {
         CopyFeedback {
             message: "copied to clipboard".to_string(),
         }
+    }
+
+    #[test]
+    fn local_session_context_is_explicit_without_relying_on_color() {
+        let mut app = AppState::test_new();
+        app.control_plane.current_session = Some(crate::control_plane::SessionRef {
+            connection: "local".into(),
+            session: "default".into(),
+        });
+        assert_eq!(session_context(&app).0, "● local · default");
     }
 
     #[test]

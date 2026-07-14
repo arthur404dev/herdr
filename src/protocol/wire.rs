@@ -438,6 +438,7 @@ pub enum ClientControlPlaneOperation {
         name: String,
         transport: RemoteTransport,
         target: String,
+        propagate_keybindings: bool,
     },
 }
 

@@ -681,18 +681,30 @@ fn handshake_read_timeout() -> Duration {
     LOCAL_HANDSHAKE_READ_TIMEOUT
 }
 
-fn requested_keybindings() -> ClientKeybindings {
-    match std::env::var(crate::remote::REMOTE_KEYBINDINGS_ENV_VAR)
-        .ok()
-        .as_deref()
-    {
-        Some("local") => crate::config::Config::load()
+fn requested_keybindings(propagate: Option<bool>) -> ClientKeybindings {
+    let use_local = propagate.unwrap_or_else(|| {
+        std::env::var(crate::remote::REMOTE_KEYBINDINGS_ENV_VAR)
+            .ok()
+            .as_deref()
+            == Some("local")
+    });
+    if use_local {
+        crate::config::Config::load()
             .config
             .local_keybindings_profile_toml()
             .map(|keys_toml| ClientKeybindings::Local { keys_toml })
-            .unwrap_or(ClientKeybindings::Server),
-        _ => ClientKeybindings::Server,
+            .unwrap_or(ClientKeybindings::Server)
+    } else {
+        ClientKeybindings::Server
     }
+}
+
+fn requested_session_context() -> Option<crate::control_plane::SessionRef> {
+    let context = crate::control_plane::SessionRef {
+        connection: std::env::var(crate::remote::CONNECTION_CONTEXT_ENV_VAR).ok()?,
+        session: std::env::var(crate::remote::SESSION_CONTEXT_ENV_VAR).ok()?,
+    };
+    context.validate().is_ok().then_some(context)
 }
 
 fn read_server_message_with_timeout(
@@ -776,6 +788,7 @@ fn do_handshake(
     cell_height_px: u32,
     requested_encoding: RenderEncoding,
     direct_attach_requested: bool,
+    propagate_keybindings: Option<bool>,
 ) -> Result<RenderEncoding, ClientError> {
     stream
         .set_nonblocking(false)
@@ -789,7 +802,7 @@ fn do_handshake(
         cell_width_px,
         cell_height_px,
         requested_encoding,
-        keybindings: requested_keybindings(),
+        keybindings: requested_keybindings(propagate_keybindings),
         launch_mode: if direct_attach_requested {
             ClientLaunchMode::TerminalAttach
         } else {
@@ -821,11 +834,14 @@ fn do_handshake(
     }
 }
 
+const MAX_RECONNECT_PRELUDE_BYTES: usize = 64 * 1024 * 1024;
+
 fn await_reconnect_accepted(
     stream: &mut LocalStream,
     max_frame_size: usize,
 ) -> Result<Vec<ServerMessage>, String> {
     let mut pending = Vec::new();
+    let mut pending_bytes = 0_usize;
     let deadline = std::time::Instant::now() + handshake_read_timeout();
     loop {
         let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
@@ -843,6 +859,14 @@ fn await_reconnect_accepted(
             Ok(message) => {
                 if pending.len() >= 256 {
                     return Err("destination reconnect prelude exceeded 256 messages".into());
+                }
+                let message_bytes =
+                    bincode::serde::encode_to_vec(&message, bincode::config::standard())
+                        .map_err(|error| format!("failed to size reconnect prelude: {error}"))?
+                        .len();
+                pending_bytes = pending_bytes.saturating_add(message_bytes);
+                if pending_bytes > MAX_RECONNECT_PRELUDE_BYTES {
+                    return Err("destination reconnect prelude exceeded 64 MiB".into());
                 }
                 pending.push(message);
             }
@@ -930,9 +954,15 @@ fn execute_control_plane_operation(
         name,
         transport,
         target,
+        propagate_keybindings,
     } = operation
     {
-        if let Err(error) = crate::config::create_remote_connection(&name, transport, &target) {
+        if let Err(error) = crate::config::create_remote_connection(
+            &name,
+            transport,
+            &target,
+            propagate_keybindings,
+        ) {
             return (None, None, Some(error));
         }
     } else if let ClientControlPlaneOperation::DefaultSession { connection } = operation {
@@ -1226,6 +1256,7 @@ fn connect_terminal_session_stream(
         0,
         RenderEncoding::TerminalAnsi,
         true,
+        None,
     ) {
         Ok(RenderEncoding::TerminalAnsi) => {}
         Ok(encoding) => {
@@ -1458,12 +1489,32 @@ fn run_client_with_mode(
         cell_height_px,
         requested_encoding,
         direct_attach_requested,
+        None,
     ) {
         Ok(encoding) => encoding,
         Err(err) => {
             eprintln!("axis: {err}");
             std::process::exit(1);
         }
+    };
+
+    let initial_pending = if let Some(context) = requested_session_context() {
+        write_to_server(
+            &mut stream,
+            &ClientMessage::ReconnectArrived {
+                connection: context.connection,
+                session: context.session,
+            },
+        )?;
+        let max_frame_size = if kitty_graphics_enabled {
+            MAX_GRAPHICS_FRAME_SIZE
+        } else {
+            MAX_FRAME_SIZE
+        };
+        await_reconnect_accepted(&mut stream, max_frame_size)
+            .map_err(|error| io::Error::other(error.to_string()))?
+    } else {
+        Vec::new()
     };
 
     if let Some((terminal_id, takeover)) = attach_request {
@@ -1529,6 +1580,7 @@ fn run_client_with_mode(
             loop_config,
             negotiated_encoding,
             attach_escape,
+            initial_pending,
         )
         .await
     });
@@ -1573,6 +1625,7 @@ async fn run_client_loop(
     config: ClientLoopConfig,
     negotiated_encoding: RenderEncoding,
     attach_escape: Option<AttachEscapeState>,
+    initial_pending: Vec<ServerMessage>,
 ) -> Result<(), ClientError> {
     #[cfg(windows)]
     let _ = config.mouse_scroll_lines;
@@ -1647,7 +1700,10 @@ async fn run_client_loop(
     let mut _attachment: Option<crate::connection::ClientAttachment> = None;
     let mut transport_generation = 0_u64;
     let mut reconnect_in_progress = false;
-    let mut pending_events = std::collections::VecDeque::new();
+    let mut pending_events = initial_pending
+        .into_iter()
+        .map(|message| ClientLoopEvent::ServerMessage(0, message))
+        .collect::<std::collections::VecDeque<_>>();
 
     // This (foreground) client owns the prefix ASCII input-source switch; a no-op on non-macOS.
     use crate::platform::PrefixInputSource;
@@ -1929,6 +1985,9 @@ async fn run_client_loop(
                                     &crate::config::Config::load().config,
                                 )
                                 .map_err(|error| error.message)?;
+                                let propagate_keybindings = service
+                                    .propagate_keybindings(&worker_connection)
+                                    .map_err(|error| error.message)?;
                                 let next_attachment = service
                                     .begin_attachment(&worker_connection, Some(&worker_session))
                                     .map_err(|error| error.message)?;
@@ -1945,6 +2004,7 @@ async fn run_client_loop(
                                     0,
                                     negotiated_encoding,
                                     false,
+                                    Some(propagate_keybindings),
                                 )
                                 .map_err(|error| error.to_string())?;
                                 write_to_server(
@@ -2814,12 +2874,52 @@ mod tests {
             std::env::set_var(key, value);
             Self { key, previous }
         }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
     }
 
     impl Drop for EnvVarGuard {
         fn drop(&mut self) {
             restore_env_var(self.key, self.previous.clone());
         }
+    }
+
+    #[test]
+    fn named_remote_switch_can_propagate_source_keybindings() {
+        let _lock = env_lock().lock().unwrap();
+        let _remote_mode = EnvVarGuard::remove(crate::remote::REMOTE_KEYBINDINGS_ENV_VAR);
+        assert!(matches!(
+            requested_keybindings(Some(true)),
+            ClientKeybindings::Local { .. }
+        ));
+        assert_eq!(
+            requested_keybindings(Some(false)),
+            ClientKeybindings::Server
+        );
+        drop(_remote_mode);
+        let _inherited_local = EnvVarGuard::set(crate::remote::REMOTE_KEYBINDINGS_ENV_VAR, "local");
+        assert_eq!(
+            requested_keybindings(Some(false)),
+            ClientKeybindings::Server
+        );
+    }
+
+    #[test]
+    fn named_attach_reports_connection_and_session_context() {
+        let _lock = env_lock().lock().unwrap();
+        let _connection = EnvVarGuard::set(crate::remote::CONNECTION_CONTEXT_ENV_VAR, "dev");
+        let _session = EnvVarGuard::set(crate::remote::SESSION_CONTEXT_ENV_VAR, "review");
+        assert_eq!(
+            requested_session_context(),
+            Some(crate::control_plane::SessionRef {
+                connection: "dev".into(),
+                session: "review".into(),
+            })
+        );
     }
 
     #[test]
@@ -2955,6 +3055,7 @@ mod tests {
                 name: "build".into(),
                 transport: crate::control_plane::RemoteTransport::Openssh,
                 target: "dev@example.test".into(),
+                propagate_keybindings: true,
             });
 
         assert!(error.is_none(), "{error:?}");

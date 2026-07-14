@@ -168,6 +168,7 @@ pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
     let connection = crate::control_plane::ConnectionConfig::Remote {
         transport: crate::control_plane::RemoteTransport::Openssh,
         target: remote.target,
+        propagate_keybindings: matches!(remote.keybindings, RemoteKeybindings::Local),
         default_session: None,
         keybindings: BTreeMap::new(),
     };
@@ -188,12 +189,17 @@ pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
     let _bridge = transport
         .open_bridge(BridgeRequest {
             axis: prepared_remote.remote_axis.shell_path,
-            session: session_name,
+            session: session_name.clone(),
             local_socket: local_socket.clone(),
         })
         .map_err(io::Error::from)?;
 
-    run_client_process(&local_socket, &reattach_command, remote.keybindings)
+    run_client_process(
+        &local_socket,
+        &reattach_command,
+        remote.keybindings,
+        Some(("remote", &session_name)),
+    )
 }
 
 pub(crate) struct PreparedNamedConnection {
@@ -848,6 +854,7 @@ mod tests {
         crate::control_plane::ConnectionConfig::Remote {
             transport,
             target: "peer".to_string(),
+            propagate_keybindings: true,
             default_session: None,
             keybindings: BTreeMap::new(),
         }
