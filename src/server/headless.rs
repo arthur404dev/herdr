@@ -2982,10 +2982,7 @@ impl HeadlessServer {
                 continue;
             };
             surface.control_plane.candidates = candidates;
-            if surface.mode == crate::app::Mode::ControlPlane
-                && surface.control_plane.scope
-                    == crate::app::control_plane::ControlPlaneScope::Finder
-            {
+            if surface.mode == crate::app::Mode::ControlPlane {
                 surface.control_plane.loading = false;
                 surface.control_plane.clamp();
                 changed = true;
@@ -3003,7 +3000,6 @@ impl HeadlessServer {
                 client.surface.as_ref().and_then(|surface| {
                     let state = &surface.control_plane;
                     (surface.mode == crate::app::Mode::ControlPlane
-                        && state.scope == crate::app::control_plane::ControlPlaneScope::Sessions
                         && state.pending_client_request_id.is_none()
                         && state
                             .next_client_poll
@@ -3103,19 +3099,24 @@ impl HeadlessServer {
             return false;
         }
         let _ = self.with_app_client_surface(client_id, |this| {
-            let state = &mut this.app.state.control_plane;
-            state.pending_client_request_id = None;
-            state.next_client_poll = Some(Instant::now() + Duration::from_secs(1));
-            state.loading = false;
-            if let Some(catalog) = catalog {
-                state.catalog = catalog;
-                state.clamp();
+            {
+                let state = &mut this.app.state.control_plane;
+                state.pending_client_request_id = None;
+                state.next_client_poll = Some(Instant::now() + Duration::from_secs(1));
+                state.loading = false;
+                state.error = error;
+                if state.error.is_some() {
+                    state.connection_input = state.pending_connection_input.take();
+                } else {
+                    state.pending_connection_input = None;
+                }
             }
-            state.error = error;
-            if state.error.is_some() {
-                state.connection_input = state.pending_connection_input.take();
-            } else {
-                state.pending_connection_input = None;
+            // Reuse the shared estate-assignment + reseed path so estate
+            // connections/sessions survive while local Workspaces/Activities are
+            // re-seeded from the server-owned runtime. Direct assignment would
+            // wipe local runtime rows.
+            if let Some(catalog) = catalog {
+                this.app.apply_control_plane_catalog(catalog);
             }
             if let Some(target) = reconnect {
                 this.app.pending_client_reconnect = Some(target);
@@ -5455,7 +5456,6 @@ mod tests {
             .as_mut()
             .unwrap();
         surface.mode = crate::app::Mode::ControlPlane;
-        surface.control_plane.scope = crate::app::control_plane::ControlPlaneScope::Finder;
         surface.control_plane.loading = true;
 
         while !server.poll_client_finder_discoveries() {
@@ -5511,6 +5511,78 @@ mod tests {
             .control_plane
             .error
             .is_none());
+        shutdown_test_runtimes(&mut server);
+    }
+
+    #[test]
+    fn client_control_plane_result_preserves_local_runtime_rows() {
+        let mut server = workspace_test_server(&["local-ws"]);
+        connect_test_app_client(&mut server, 1, 80, 24);
+
+        // Simulate opening the control plane: seed local runtime rows into the
+        // client's surface catalog before the estate catalog arrives.
+        let _ = server.with_app_client_surface(1, |this| {
+            this.app.state.control_plane.current_session = Some(crate::control_plane::SessionRef {
+                connection: "local".into(),
+                session: "default".into(),
+            });
+            this.app.apply_control_plane_catalog(
+                crate::control_plane_read::ControlPlaneCatalog::default(),
+            );
+        });
+        let seeded = server.clients[&1]
+            .surface
+            .as_ref()
+            .unwrap()
+            .control_plane
+            .catalog
+            .workspaces
+            .len();
+        assert!(seeded > 0, "open must seed local runtime workspaces");
+
+        let surface = server
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap();
+        surface.mode = crate::app::Mode::ControlPlane;
+        surface.control_plane.client_epoch = 5;
+        surface.control_plane.pending_client_request_id = Some(8);
+
+        let mut estate = crate::control_plane_read::ControlPlaneCatalog::default();
+        estate.disconnect("remote-host");
+        assert!(
+            server.handle_server_event(ServerEvent::ClientControlPlaneResult {
+                client_id: 1,
+                claimed_client_id: 1,
+                epoch: 5,
+                request_id: 8,
+                catalog: Some(estate),
+                reconnect: None,
+                error: None,
+            })
+        );
+
+        let catalog = &server.clients[&1]
+            .surface
+            .as_ref()
+            .unwrap()
+            .control_plane
+            .catalog;
+        assert!(
+            catalog
+                .connections
+                .iter()
+                .any(|connection| connection.id == "remote-host"),
+            "estate connections must survive the client-owned refresh"
+        );
+        assert_eq!(
+            catalog.workspaces.len(),
+            seeded,
+            "local runtime workspaces must be re-seeded after client-owned estate refresh"
+        );
         shutdown_test_runtimes(&mut server);
     }
 

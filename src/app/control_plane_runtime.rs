@@ -10,7 +10,7 @@ use crate::api::schema::{
     AgentTarget, Method, PaneTarget, WorkspaceCandidatesParams, WorkspaceCreateParams,
     WorkspaceExtendParams, WorkspaceTarget,
 };
-use crate::app::control_plane::{ControlPlaneRequest, ControlPlaneScope, ControlPlaneTarget};
+use crate::app::control_plane::{ControlPlaneRequest, ControlPlaneTarget};
 use crate::app::{App, Mode};
 use crate::control_plane::{HostRequest, SessionRef};
 use crate::control_plane_read::{ControlPlaneCatalog, ControlPlaneClient};
@@ -528,6 +528,47 @@ fn refresh_like(operation: &ControlPlaneOperation) -> bool {
     )
 }
 
+/// Contextual finder request with no runtime target: always runs against the
+/// currently attached session's local runtime.
+fn is_contextual_finder_request(request: &ControlPlaneRequest) -> bool {
+    matches!(request, ControlPlaneRequest::CreateWorkspace { .. })
+}
+
+/// Target-bearing finder request: runs against the local runtime only when its
+/// target session matches the currently attached session. Returns the target's
+/// `SessionRef` so callers can gate execution.
+fn finder_request_target_session(request: &ControlPlaneRequest) -> Option<SessionRef> {
+    match request {
+        ControlPlaneRequest::Focus(ControlPlaneTarget::Workspace(workspace)) => Some(SessionRef {
+            connection: workspace.connection.clone(),
+            session: workspace.session.clone(),
+        }),
+        ControlPlaneRequest::Focus(ControlPlaneTarget::Agent(agent)) => Some(SessionRef {
+            connection: agent.connection.clone(),
+            session: agent.session.clone(),
+        }),
+        ControlPlaneRequest::Focus(ControlPlaneTarget::Candidate { session, .. }) => {
+            Some(session.clone())
+        }
+        ControlPlaneRequest::Stop(ControlPlaneTarget::Workspace(workspace)) => Some(SessionRef {
+            connection: workspace.connection.clone(),
+            session: workspace.session.clone(),
+        }),
+        ControlPlaneRequest::Stop(ControlPlaneTarget::Agent(agent)) => Some(SessionRef {
+            connection: agent.connection.clone(),
+            session: agent.session.clone(),
+        }),
+        ControlPlaneRequest::DeleteWorkspace(workspace)
+        | ControlPlaneRequest::Pin(workspace, _)
+        | ControlPlaneRequest::Extend(workspace)
+        | ControlPlaneRequest::Collect(workspace) => Some(SessionRef {
+            connection: workspace.connection.clone(),
+            session: workspace.session.clone(),
+        }),
+        _ => None,
+    }
+}
+
 fn executor_factory(
     service: crate::connection::ConnectionService,
 ) -> impl Fn() -> Box<dyn ControlPlaneJobExecutor> + Send + Sync + 'static {
@@ -539,29 +580,19 @@ fn executor_factory(
 }
 
 impl App {
-    pub(crate) fn open_control_plane(&mut self, scope: ControlPlaneScope) {
-        if scope == ControlPlaneScope::Finder && self.state.control_plane.current_session.is_none()
-        {
+    pub(crate) fn open_control_plane(&mut self) {
+        if self.state.control_plane.current_session.is_none() {
             self.state.control_plane.current_session = Some(SessionRef {
                 connection: "local".into(),
                 session: crate::session::active_name()
                     .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.into()),
             });
         }
-        self.state.control_plane.open(scope);
+        self.state.control_plane.open();
         self.state.mode = Mode::ControlPlane;
-        if scope == ControlPlaneScope::Finder {
-            if let Some(jobs) = self.control_plane_jobs.as_mut() {
-                if let Err(error) = jobs.submit(ControlPlaneOperation::Close) {
-                    self.state.control_plane.error = Some(error);
-                }
-            }
-            self.seed_local_finder();
-            self.start_finder_discovery();
-            self.state.control_plane.request = None;
-            return;
-        }
         self.state.control_plane.request = None;
+        self.seed_local_finder();
+        self.start_finder_discovery();
         if self.client_owned_control_plane {
             self.pending_client_control_plane = Some(ClientControlPlaneOperation::Refresh);
         } else if let Some(jobs) = self.control_plane_jobs.as_mut() {
@@ -571,6 +602,13 @@ impl App {
         } else {
             self.state.control_plane.error = Some("control plane is unavailable".into());
         }
+    }
+
+    /// Assign an estate catalog, then re-seed local runtime rows so workspaces/agents survive.
+    pub(crate) fn apply_control_plane_catalog(&mut self, catalog: ControlPlaneCatalog) {
+        self.state.control_plane.catalog = catalog;
+        self.seed_local_finder();
+        self.state.control_plane.clamp();
     }
 
     fn seed_local_finder(&mut self) {
@@ -700,15 +738,12 @@ impl App {
             let _ = job.worker.join();
         }
         self.state.control_plane.candidates = candidates;
-        if self.state.mode == Mode::ControlPlane
-            && self.state.control_plane.scope == ControlPlaneScope::Finder
-        {
+        if self.state.mode == Mode::ControlPlane {
             self.state.control_plane.loading = false;
             self.state.control_plane.clamp();
         }
         if std::mem::take(&mut self.finder_discovery_pending)
             && self.state.mode == Mode::ControlPlane
-            && self.state.control_plane.scope == ControlPlaneScope::Finder
         {
             self.start_finder_discovery();
         }
@@ -733,25 +768,32 @@ impl App {
         if self.client_owned_control_plane {
             return finder_changed;
         }
-        let Some(jobs) = self.control_plane_jobs.as_mut() else {
-            return finder_changed;
-        };
-        let sessions_open = jobs.open;
-        let results = jobs.drain(sessions_open);
-        let mut changed = false;
-        if sessions_open {
-            for result in results {
-                self.state.control_plane.loading = false;
-                changed |= result.changed;
-                if let Some(catalog) = result.catalog {
-                    self.state.control_plane.catalog = catalog;
+        let mut pending_catalog = None;
+        let changed = {
+            let Some(jobs) = self.control_plane_jobs.as_mut() else {
+                return finder_changed;
+            };
+            let sessions_open = jobs.open;
+            let results = jobs.drain(sessions_open);
+            let mut changed = false;
+            if sessions_open {
+                for result in results {
+                    self.state.control_plane.loading = false;
+                    changed |= result.changed;
+                    if let Some(catalog) = result.catalog {
+                        pending_catalog = Some(catalog);
+                    }
+                    if let Some(error) = result.error {
+                        self.state.control_plane.error = error;
+                    }
+                    self.state.control_plane.clamp();
                 }
-                if let Some(error) = result.error {
-                    self.state.control_plane.error = error;
-                }
-                self.state.control_plane.clamp();
+                jobs.poll();
             }
-            jobs.poll();
+            changed
+        };
+        if let Some(catalog) = pending_catalog {
+            self.apply_control_plane_catalog(catalog);
         }
         changed || finder_changed
     }
@@ -876,18 +918,30 @@ impl App {
             }
             return;
         }
-        if matches!(request, ControlPlaneRequest::CreateWorkspace { .. })
-            || self.state.control_plane.scope == ControlPlaneScope::Finder
-                && !matches!(
-                    request,
-                    ControlPlaneRequest::CreateSession { .. }
-                        | ControlPlaneRequest::CreateConnection { .. }
-                        | ControlPlaneRequest::ResetSession(_)
-                )
-        {
+        // Contextual finder request (no runtime target): always runs against
+        // the currently attached session's local runtime, then re-seeds rows.
+        if is_contextual_finder_request(&request) {
             self.run_local_finder_request(request);
             self.seed_local_finder();
             return;
+        }
+        // Target-bearing finder request: only execute against the local runtime
+        // when the target session matches the currently attached session. A
+        // non-current target must not mutate the wrong runtime and must not fall
+        // through to the Sessions executor or client-owned path.
+        if let Some(target_session) = finder_request_target_session(&request) {
+            if self.state.control_plane.current_session.as_ref() == Some(&target_session) {
+                self.run_local_finder_request(request);
+                return;
+            }
+            self.state.control_plane.error = Some(format!(
+                "action targets {}:{}; switch to that session first",
+                target_session.connection, target_session.session
+            ));
+            return;
+        }
+        if matches!(&request, ControlPlaneRequest::Refresh) {
+            self.start_finder_discovery();
         }
         if self.client_owned_control_plane {
             self.run_client_owned_control_plane_request(request);
@@ -1178,7 +1232,6 @@ mod tests {
         app.state.workspace_discovery_roots = vec![root.clone()];
         app.state.active = Some(0);
         app.state.mode = Mode::ControlPlane;
-        app.state.control_plane.scope = ControlPlaneScope::Finder;
         app.start_finder_discovery();
         assert!(app.state.control_plane.loading);
         while !app.poll_finder_discovery() {
@@ -1380,10 +1433,16 @@ mod tests {
             output: None,
         }));
 
-        app.open_control_plane(ControlPlaneScope::Sessions);
+        app.open_control_plane();
         assert_eq!(app.state.mode, Mode::ControlPlane);
         started_rx.recv().expect("job started");
-        assert!(!app.poll_control_plane_jobs());
+        let started = Instant::now();
+        let _ = app.poll_control_plane_jobs();
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(app
+            .control_plane_jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.busy));
 
         release(&gate);
     }
@@ -1398,10 +1457,17 @@ mod tests {
             gate: Arc::clone(&gate),
             output: None,
         }));
-        app.open_control_plane(ControlPlaneScope::Sessions);
+        app.open_control_plane();
         started_rx.recv().expect("open started");
 
         let started = std::time::Instant::now();
+        // `open()` focuses the search field, so the first Esc clears focus and
+        // keeps the palette open; the second Esc closes it.
+        app.handle_non_terminal_key_headless(crate::input::TerminalKey::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.state.mode, Mode::ControlPlane);
         app.handle_non_terminal_key_headless(crate::input::TerminalKey::new(
             crossterm::event::KeyCode::Esc,
             crossterm::event::KeyModifiers::NONE,
@@ -1429,13 +1495,13 @@ mod tests {
             first: true,
         }));
 
-        app.open_control_plane(ControlPlaneScope::Sessions);
+        app.open_control_plane();
         assert_eq!(operations_rx.recv().unwrap(), "open");
         app.submit_control_plane_request(ControlPlaneRequest::CreateWorkspace {
             root: "must-not-run".into(),
         });
         app.close_control_plane();
-        app.open_control_plane(ControlPlaneScope::Sessions);
+        app.open_control_plane();
 
         assert!(app.poll_control_plane_jobs());
         assert!(app
@@ -1459,7 +1525,7 @@ mod tests {
             started: started_tx,
             gate: Arc::clone(&gate),
         }));
-        app.open_control_plane(ControlPlaneScope::Sessions);
+        app.open_control_plane();
         while app.control_plane_jobs.as_ref().unwrap().busy {
             app.control_plane_jobs.as_mut().unwrap().drain(true);
             std::thread::yield_now();
@@ -1470,7 +1536,7 @@ mod tests {
         });
         started_rx.recv().unwrap();
         app.close_control_plane();
-        app.open_control_plane(ControlPlaneScope::Sessions);
+        app.open_control_plane();
         release(&gate);
         let deadline = Instant::now() + Duration::from_secs(1);
         while app.state.control_plane.error.is_none() && Instant::now() < deadline {
@@ -1633,7 +1699,7 @@ mod tests {
             output: Some(output),
         }));
 
-        app.open_control_plane(ControlPlaneScope::Sessions);
+        app.open_control_plane();
         // Headless client surfaces swap their modal mode back out before the
         // server timer advances background work.
         app.state.mode = Mode::Terminal;
@@ -1813,76 +1879,179 @@ mod tests {
             .all(|workspace| workspace.id.connection == "dev-prometheus"));
     }
 
+    #[test]
+    fn open_control_plane_seeds_local_runtime_and_starts_discovery() {
+        let mut app = test_app();
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("seeded")];
+        app.state.active = Some(0);
+        app.control_plane_jobs = Some(ControlPlaneJobs::with_executor(RecordingExecutor {
+            operations: mpsc::sync_channel(8).0,
+            gate: Arc::new((Mutex::new(true), Condvar::new())),
+            first: false,
+        }));
+
+        app.open_control_plane();
+
+        assert_eq!(app.state.mode, Mode::ControlPlane);
+        assert!(app.state.control_plane.current_session.is_some());
+        assert!(
+            !app.state.control_plane.catalog.workspaces.is_empty(),
+            "open must seed local workspaces before estate catalog arrives"
+        );
+        assert!(
+            app.finder_discovery_job.is_some() || app.finder_discovery_pending,
+            "open must start quickstart discovery"
+        );
+        assert!(app.state.control_plane.loading);
+    }
+
+    #[test]
+    fn estate_catalog_assignment_reseeds_local_runtime_rows() {
+        let mut app = test_app();
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("local-ws")];
+        app.state.active = Some(0);
+        app.state.control_plane.current_session = Some(SessionRef {
+            connection: "local".into(),
+            session: "default".into(),
+        });
+        app.seed_local_finder();
+        let local_count = app.state.control_plane.catalog.workspaces.len();
+        assert!(local_count > 0);
+
+        let mut estate = ControlPlaneCatalog::default();
+        estate.disconnect("remote-host");
+        app.apply_control_plane_catalog(estate);
+
+        assert!(
+            app.state
+                .control_plane
+                .catalog
+                .connections
+                .iter()
+                .any(|connection| connection.id == "remote-host"),
+            "estate connections must survive"
+        );
+        assert_eq!(
+            app.state.control_plane.catalog.workspaces.len(),
+            local_count,
+            "local runtime workspaces must be re-seeded after estate catalog replace"
+        );
+    }
+
+    #[test]
+    fn refresh_preserves_estate_path_and_restarts_discovery() {
+        let (operations_tx, operations_rx) = mpsc::sync_channel(8);
+        let mut app = test_app();
+        app.client_owned_control_plane = false;
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.current_session = Some(SessionRef {
+            connection: "local".into(),
+            session: "default".into(),
+        });
+        app.control_plane_jobs = Some(ControlPlaneJobs::with_executor(RecordingExecutor {
+            operations: operations_tx,
+            gate: Arc::new((Mutex::new(true), Condvar::new())),
+            first: false,
+        }));
+        app.state.control_plane.request = Some(ControlPlaneRequest::Refresh);
+        app.run_control_plane_request();
+
+        assert_eq!(
+            operations_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "refresh",
+            "refresh must keep estate Sessions path"
+        );
+        assert!(
+            app.finder_discovery_job.is_some() || app.finder_discovery_pending,
+            "refresh must also restart discovery"
+        );
+    }
+
+    #[test]
+    fn client_owned_refresh_also_restarts_discovery() {
+        let mut app = test_app();
+        app.client_owned_control_plane = true;
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.current_session = Some(SessionRef {
+            connection: "local".into(),
+            session: "default".into(),
+        });
+        app.state.control_plane.request = Some(ControlPlaneRequest::Refresh);
+        app.run_control_plane_request();
+
+        assert_eq!(
+            app.pending_client_control_plane,
+            Some(ClientControlPlaneOperation::Refresh)
+        );
+        assert!(
+            app.finder_discovery_job.is_some() || app.finder_discovery_pending,
+            "client-owned refresh must restart discovery alongside estate refresh"
+        );
+    }
+
     #[tokio::test]
-    async fn commands_have_runtime_paths_in_every_exposed_scope() {
-        for scope in [
-            ControlPlaneScope::Finder,
-            ControlPlaneScope::Palette,
-            ControlPlaneScope::Sessions,
-        ] {
-            for command in 0..6 {
-                let mut app = test_app();
-                app.client_owned_control_plane = true;
-                app.state.control_plane.scope = scope;
-                let session = SessionRef {
+    async fn commands_have_runtime_paths() {
+        for command in 0..6 {
+            let mut app = test_app();
+            app.client_owned_control_plane = true;
+            let session = SessionRef {
+                connection: "local".into(),
+                session: "default".into(),
+            };
+            app.state.control_plane.current_session = Some(session.clone());
+            app.state.control_plane.request = Some(match command {
+                0 => ControlPlaneRequest::CreateWorkspace {
+                    root: "/tmp/project".into(),
+                },
+                1 => ControlPlaneRequest::CreateSession {
                     connection: "local".into(),
-                    session: "default".into(),
-                };
-                app.state.control_plane.current_session = Some(session.clone());
-                app.state.control_plane.request = Some(match command {
-                    0 => ControlPlaneRequest::CreateWorkspace {
-                        root: "/tmp/project".into(),
-                    },
-                    1 => ControlPlaneRequest::CreateSession {
-                        connection: "local".into(),
-                        session: "new".into(),
-                        root: None,
-                    },
-                    2 => ControlPlaneRequest::CreateConnection {
-                        name: "remote".into(),
-                        transport: crate::control_plane::RemoteTransport::Openssh,
-                        target: "example.com".into(),
-                        propagate_keybindings: false,
-                    },
-                    3 => ControlPlaneRequest::Refresh,
-                    4 => ControlPlaneRequest::ResetSession(session.clone()),
-                    5 => ControlPlaneRequest::ToggleSound,
-                    _ => unreachable!(),
-                });
+                    session: "new".into(),
+                    root: None,
+                },
+                2 => ControlPlaneRequest::CreateConnection {
+                    name: "remote".into(),
+                    transport: crate::control_plane::RemoteTransport::Openssh,
+                    target: "example.com".into(),
+                    propagate_keybindings: false,
+                },
+                3 => ControlPlaneRequest::Refresh,
+                4 => ControlPlaneRequest::ResetSession(session.clone()),
+                5 => ControlPlaneRequest::ToggleSound,
+                _ => unreachable!(),
+            });
 
-                app.run_control_plane_request();
+            app.run_control_plane_request();
 
-                assert!(
-                    app.state
-                        .control_plane
-                        .error
-                        .as_deref()
-                        .is_none_or(|error| !error.contains("unavailable")),
-                    "command {command} unavailable in {scope:?}: {:?}",
-                    app.state.control_plane.error
-                );
-                match command {
-                    1 => assert!(matches!(
-                        app.pending_client_control_plane,
-                        Some(ClientControlPlaneOperation::CreateSession { .. })
-                    )),
-                    2 => assert!(matches!(
-                        app.pending_client_control_plane,
-                        Some(ClientControlPlaneOperation::AddConnection { .. })
-                    )),
-                    3 if scope == ControlPlaneScope::Sessions => assert_eq!(
-                        app.pending_client_control_plane,
-                        Some(ClientControlPlaneOperation::Refresh)
-                    ),
-                    4 => assert_eq!(
-                        app.pending_client_control_plane,
-                        Some(ClientControlPlaneOperation::ResetSession {
-                            session: session.clone(),
-                            reconnect: true,
-                        })
-                    ),
-                    _ => {}
-                }
+            assert!(
+                app.state
+                    .control_plane
+                    .error
+                    .as_deref()
+                    .is_none_or(|error| !error.contains("unavailable")),
+                "command {command} unavailable: {:?}",
+                app.state.control_plane.error
+            );
+            match command {
+                1 => assert!(matches!(
+                    app.pending_client_control_plane,
+                    Some(ClientControlPlaneOperation::CreateSession { .. })
+                )),
+                2 => assert!(matches!(
+                    app.pending_client_control_plane,
+                    Some(ClientControlPlaneOperation::AddConnection { .. })
+                )),
+                3 => assert_eq!(
+                    app.pending_client_control_plane,
+                    Some(ClientControlPlaneOperation::Refresh)
+                ),
+                4 => assert_eq!(
+                    app.pending_client_control_plane,
+                    Some(ClientControlPlaneOperation::ResetSession {
+                        session: session.clone(),
+                        reconnect: true,
+                    })
+                ),
+                _ => {}
             }
         }
     }
@@ -1891,7 +2060,6 @@ mod tests {
     fn finder_focus_returns_immediately_to_terminal() {
         let mut app = test_app();
         app.state.mode = Mode::ControlPlane;
-        app.state.control_plane.scope = ControlPlaneScope::Finder;
         app.state.control_plane.request = Some(ControlPlaneRequest::Focus(
             ControlPlaneTarget::Agent(crate::control_plane::AgentRef {
                 connection: "local".into(),
@@ -1903,13 +2071,186 @@ mod tests {
             }),
         ));
 
-        app.run_control_plane_request();
+        let request = app.state.control_plane.request.take().unwrap();
+        app.run_local_finder_request(request);
 
         assert_eq!(app.state.mode, Mode::Terminal);
     }
 
+    fn sample_workspace() -> crate::control_plane::WorkspaceRef {
+        crate::control_plane::WorkspaceRef {
+            connection: "local".into(),
+            session: "default".into(),
+            workspace_id: "ws".into(),
+        }
+    }
+
+    fn sample_agent() -> crate::control_plane::AgentRef {
+        crate::control_plane::AgentRef {
+            connection: "local".into(),
+            session: "default".into(),
+            workspace_id: "ws".into(),
+            tab_id: "tab".into(),
+            pane_id: "pane".into(),
+            agent_id: "agent".into(),
+        }
+    }
+
+    fn local_runtime_requests() -> Vec<ControlPlaneRequest> {
+        let workspace = sample_workspace();
+        let agent = sample_agent();
+        vec![
+            ControlPlaneRequest::Focus(ControlPlaneTarget::Workspace(workspace.clone())),
+            ControlPlaneRequest::Focus(ControlPlaneTarget::Agent(agent.clone())),
+            ControlPlaneRequest::Focus(ControlPlaneTarget::Candidate {
+                session: SessionRef {
+                    connection: "local".into(),
+                    session: "default".into(),
+                },
+                candidate: crate::api::schema::WorkspaceCandidate {
+                    path: "/tmp/candidate".into(),
+                    suggested_name: "candidate".into(),
+                    source: crate::api::schema::WorkspaceCandidateSource::Directory,
+                    rank: None,
+                },
+            }),
+            ControlPlaneRequest::CreateWorkspace {
+                root: "/tmp/project".into(),
+            },
+            ControlPlaneRequest::Stop(ControlPlaneTarget::Workspace(workspace.clone())),
+            ControlPlaneRequest::Stop(ControlPlaneTarget::Agent(agent)),
+            ControlPlaneRequest::DeleteWorkspace(workspace.clone()),
+            ControlPlaneRequest::Pin(workspace.clone(), true),
+            ControlPlaneRequest::Extend(workspace.clone()),
+            ControlPlaneRequest::Collect(workspace),
+        ]
+    }
+
+    #[tokio::test]
+    async fn local_runtime_actions_bypass_sessions_when_client_owned() {
+        for request in local_runtime_requests() {
+            let mut app = test_app();
+            app.client_owned_control_plane = true;
+            app.state.mode = Mode::ControlPlane;
+            app.state.control_plane.current_session = Some(SessionRef {
+                connection: "local".into(),
+                session: "default".into(),
+            });
+            app.state.control_plane.request = Some(request.clone());
+            app.run_control_plane_request();
+            assert!(
+                app.state
+                    .control_plane
+                    .error
+                    .as_deref()
+                    .is_none_or(|error| !error.contains("unavailable in Sessions")),
+                "local request fell into Sessions: {request:?} -> {:?}",
+                app.state.control_plane.error
+            );
+            assert!(
+                app.pending_client_control_plane.is_none(),
+                "local request used client-owned path: {request:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_runtime_actions_bypass_sessions_executor() {
+        for request in local_runtime_requests() {
+            let (operations_tx, operations_rx) = mpsc::sync_channel(8);
+            let mut app = test_app();
+            app.client_owned_control_plane = false;
+            app.state.mode = Mode::ControlPlane;
+            app.state.control_plane.current_session = Some(SessionRef {
+                connection: "local".into(),
+                session: "default".into(),
+            });
+            app.control_plane_jobs = Some(ControlPlaneJobs::with_executor(RecordingExecutor {
+                operations: operations_tx,
+                gate: Arc::new((Mutex::new(true), Condvar::new())),
+                first: false,
+            }));
+            app.state.control_plane.request = Some(request.clone());
+            app.run_control_plane_request();
+            assert!(
+                app.state
+                    .control_plane
+                    .error
+                    .as_deref()
+                    .is_none_or(|error| !error.contains("unavailable in Sessions")),
+                "local request fell into Sessions executor: {request:?} -> {:?}",
+                app.state.control_plane.error
+            );
+            let ops: Vec<String> = operations_rx.try_iter().collect();
+            assert!(
+                ops.iter()
+                    .all(|op| matches!(op.as_str(), "close" | "open" | "poll" | "refresh")),
+                "local request reached Sessions executor: {request:?} ops={ops:?}"
+            );
+        }
+    }
+
     #[test]
-    fn stale_sessions_result_cannot_overwrite_new_finder_scope() {
+    fn connection_and_session_actions_stay_on_client_owned_path() {
+        let session = SessionRef {
+            connection: "local".into(),
+            session: "default".into(),
+        };
+        let cases = [
+            (
+                ControlPlaneRequest::Focus(ControlPlaneTarget::Connection("local".into())),
+                Some(ClientControlPlaneOperation::DefaultSession {
+                    connection: "local".into(),
+                }),
+            ),
+            (
+                ControlPlaneRequest::CreateSession {
+                    connection: "local".into(),
+                    session: "new".into(),
+                    root: None,
+                },
+                Some(ClientControlPlaneOperation::CreateSession {
+                    connection: "local".into(),
+                    session: "new".into(),
+                    root: None,
+                }),
+            ),
+            (
+                ControlPlaneRequest::Stop(ControlPlaneTarget::Session(session.clone())),
+                Some(ClientControlPlaneOperation::StopSession(session.clone())),
+            ),
+            (
+                ControlPlaneRequest::ResetSession(session.clone()),
+                Some(ClientControlPlaneOperation::ResetSession {
+                    session: session.clone(),
+                    reconnect: true,
+                }),
+            ),
+            (
+                ControlPlaneRequest::DeleteSession(session.clone()),
+                Some(ClientControlPlaneOperation::DeleteSession(session.clone())),
+            ),
+            (
+                ControlPlaneRequest::Refresh,
+                Some(ClientControlPlaneOperation::Refresh),
+            ),
+        ];
+        for (request, expected) in cases {
+            let mut app = test_app();
+            app.client_owned_control_plane = true;
+            app.state.mode = Mode::ControlPlane;
+            app.state.control_plane.current_session = Some(session.clone());
+            app.state.control_plane.request = Some(request.clone());
+            app.run_control_plane_request();
+            assert_eq!(
+                app.pending_client_control_plane, expected,
+                "session/connection request left client-owned path: {request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reopen_control_plane_drops_stale_catalog_result() {
         let mut stale_catalog = ControlPlaneCatalog::default();
         stale_catalog.disconnect("stale-host");
         let output = ControlPlaneJobResult {
@@ -1928,9 +2269,10 @@ mod tests {
             output: Some(output),
         }));
 
-        app.open_control_plane(ControlPlaneScope::Sessions);
+        app.open_control_plane();
         started_rx.recv().expect("job started");
-        app.open_control_plane(ControlPlaneScope::Finder);
+        app.close_control_plane();
+        app.open_control_plane();
         release(&gate);
         for _ in 0..100 {
             app.poll_control_plane_jobs();
@@ -1944,7 +2286,7 @@ mod tests {
             std::thread::yield_now();
         }
 
-        assert_eq!(app.state.control_plane.scope, ControlPlaneScope::Finder);
+        assert_eq!(app.state.mode, Mode::ControlPlane);
         assert!(app.state.control_plane.error.is_none());
         assert!(app
             .state
@@ -1953,5 +2295,258 @@ mod tests {
             .connections
             .iter()
             .all(|connection| connection.id != "stale-host"));
+    }
+
+    // Target-bearing finder requests whose target session does not match the
+    // currently attached session must not mutate the local runtime and must
+    // not fall through to the Sessions executor or client-owned path.
+    fn non_current_target_requests() -> Vec<ControlPlaneRequest> {
+        // Targets reference local:default while the current session will be set
+        // to a different session, so every request below is non-current.
+        let workspace = sample_workspace();
+        let agent = sample_agent();
+        vec![
+            ControlPlaneRequest::Focus(ControlPlaneTarget::Workspace(workspace.clone())),
+            ControlPlaneRequest::Focus(ControlPlaneTarget::Agent(agent.clone())),
+            ControlPlaneRequest::Focus(ControlPlaneTarget::Candidate {
+                session: SessionRef {
+                    connection: "local".into(),
+                    session: "default".into(),
+                },
+                candidate: crate::api::schema::WorkspaceCandidate {
+                    path: "/tmp/candidate".into(),
+                    suggested_name: "candidate".into(),
+                    source: crate::api::schema::WorkspaceCandidateSource::Directory,
+                    rank: None,
+                },
+            }),
+            ControlPlaneRequest::Stop(ControlPlaneTarget::Workspace(workspace.clone())),
+            ControlPlaneRequest::Stop(ControlPlaneTarget::Agent(agent)),
+            ControlPlaneRequest::DeleteWorkspace(workspace.clone()),
+            ControlPlaneRequest::Pin(workspace.clone(), true),
+            ControlPlaneRequest::Extend(workspace.clone()),
+            ControlPlaneRequest::Collect(workspace),
+        ]
+    }
+
+    #[test]
+    fn non_current_finder_target_is_rejected_in_executor_mode() {
+        for request in non_current_target_requests() {
+            let (operations_tx, operations_rx) = mpsc::sync_channel(8);
+            let mut app = test_app();
+            app.client_owned_control_plane = false;
+            app.state.mode = Mode::ControlPlane;
+            // Current session differs from every target (local:default).
+            app.state.control_plane.current_session = Some(SessionRef {
+                connection: "dev-prometheus".into(),
+                session: "default".into(),
+            });
+            app.control_plane_jobs = Some(ControlPlaneJobs::with_executor(RecordingExecutor {
+                operations: operations_tx,
+                gate: Arc::new((Mutex::new(true), Condvar::new())),
+                first: false,
+            }));
+            app.state.control_plane.request = Some(request.clone());
+            app.run_control_plane_request();
+
+            assert!(
+                app.state
+                    .control_plane
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("switch to that session")),
+                "non-current target must set a clear unavailable error: {request:?} -> {:?}",
+                app.state.control_plane.error
+            );
+            let ops: Vec<String> = operations_rx.try_iter().collect();
+            assert!(
+                ops.iter()
+                    .all(|op| matches!(op.as_str(), "close" | "open" | "poll" | "refresh")),
+                "non-current target reached Sessions executor: {request:?} ops={ops:?}"
+            );
+            assert_eq!(
+                app.state.mode,
+                Mode::ControlPlane,
+                "non-current target must not close the palette: {request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_current_finder_target_is_rejected_in_client_owned_mode() {
+        for request in non_current_target_requests() {
+            let mut app = test_app();
+            app.client_owned_control_plane = true;
+            app.state.mode = Mode::ControlPlane;
+            app.state.control_plane.current_session = Some(SessionRef {
+                connection: "dev-prometheus".into(),
+                session: "default".into(),
+            });
+            app.state.control_plane.request = Some(request.clone());
+            app.run_control_plane_request();
+
+            assert!(
+                app.state
+                    .control_plane
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("switch to that session")),
+                "non-current target must set a clear unavailable error: {request:?} -> {:?}",
+                app.state.control_plane.error
+            );
+            assert!(
+                app.pending_client_control_plane.is_none(),
+                "non-current target used client-owned path: {request:?}"
+            );
+            assert_eq!(
+                app.state.mode,
+                Mode::ControlPlane,
+                "non-current target must not close the palette: {request:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn current_remote_session_finder_target_runs_locally() {
+        // The currently attached session is remote; a target bearing the same
+        // remote session must still run against the local runtime projection.
+        let remote_session = SessionRef {
+            connection: "dev-prometheus".into(),
+            session: "default".into(),
+        };
+        let workspace = crate::control_plane::WorkspaceRef {
+            connection: remote_session.connection.clone(),
+            session: remote_session.session.clone(),
+            workspace_id: "ws".into(),
+        };
+        let agent = crate::control_plane::AgentRef {
+            connection: remote_session.connection.clone(),
+            session: remote_session.session.clone(),
+            workspace_id: "ws".into(),
+            tab_id: "tab".into(),
+            pane_id: "pane".into(),
+            agent_id: "agent".into(),
+        };
+        for request in [
+            ControlPlaneRequest::Focus(ControlPlaneTarget::Workspace(workspace.clone())),
+            ControlPlaneRequest::Stop(ControlPlaneTarget::Workspace(workspace.clone())),
+            ControlPlaneRequest::DeleteWorkspace(workspace.clone()),
+            ControlPlaneRequest::Pin(workspace.clone(), true),
+            ControlPlaneRequest::Extend(workspace.clone()),
+            ControlPlaneRequest::Collect(workspace),
+            ControlPlaneRequest::Focus(ControlPlaneTarget::Agent(agent.clone())),
+            ControlPlaneRequest::Stop(ControlPlaneTarget::Agent(agent)),
+        ] {
+            // Executor mode: must not reach the Sessions executor.
+            let (operations_tx, operations_rx) = mpsc::sync_channel(8);
+            let mut app = test_app();
+            app.client_owned_control_plane = false;
+            app.state.mode = Mode::ControlPlane;
+            app.state.control_plane.current_session = Some(remote_session.clone());
+            app.control_plane_jobs = Some(ControlPlaneJobs::with_executor(RecordingExecutor {
+                operations: operations_tx,
+                gate: Arc::new((Mutex::new(true), Condvar::new())),
+                first: false,
+            }));
+            app.state.control_plane.request = Some(request.clone());
+            app.run_control_plane_request();
+            assert!(
+                app.state
+                    .control_plane
+                    .error
+                    .as_deref()
+                    .is_none_or(|error| !error.contains("switch to that session")),
+                "current remote target rejected as non-current: {request:?} -> {:?}",
+                app.state.control_plane.error
+            );
+            let ops: Vec<String> = operations_rx.try_iter().collect();
+            assert!(
+                ops.iter()
+                    .all(|op| matches!(op.as_str(), "close" | "open" | "poll" | "refresh")),
+                "current remote target reached Sessions executor: {request:?} ops={ops:?}"
+            );
+
+            // Client-owned mode: must not use the client-owned path.
+            let mut app = test_app();
+            app.client_owned_control_plane = true;
+            app.state.mode = Mode::ControlPlane;
+            app.state.control_plane.current_session = Some(remote_session.clone());
+            app.state.control_plane.request = Some(request.clone());
+            app.run_control_plane_request();
+            assert!(
+                app.state
+                    .control_plane
+                    .error
+                    .as_deref()
+                    .is_none_or(|error| !error.contains("switch to that session")),
+                "current remote target rejected as non-current (client-owned): {request:?} -> {:?}",
+                app.state.control_plane.error
+            );
+            assert!(
+                app.pending_client_control_plane.is_none(),
+                "current remote target used client-owned path: {request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_catalog_apply_does_not_duplicate_runtime_rows() {
+        let mut app = test_app();
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("local-ws")];
+        app.state.active = Some(0);
+        app.state.control_plane.current_session = Some(SessionRef {
+            connection: "local".into(),
+            session: "default".into(),
+        });
+        app.seed_local_finder();
+        let local_workspace_ids: Vec<String> = app
+            .state
+            .control_plane
+            .catalog
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.id.workspace_id.clone())
+            .collect();
+        let local_count = app.state.control_plane.catalog.workspaces.len();
+        let agent_count = app.state.control_plane.catalog.agents.len();
+        assert!(local_count > 0);
+
+        let mut estate = ControlPlaneCatalog::default();
+        estate.disconnect("remote-host");
+        for _ in 0..3 {
+            app.apply_control_plane_catalog(estate.clone());
+        }
+
+        assert_eq!(
+            app.state.control_plane.catalog.workspaces.len(),
+            local_count,
+            "repeated apply must not duplicate runtime workspaces"
+        );
+        assert_eq!(
+            app.state.control_plane.catalog.agents.len(),
+            agent_count,
+            "repeated apply must not duplicate runtime agents"
+        );
+        let after_ids: Vec<String> = app
+            .state
+            .control_plane
+            .catalog
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.id.workspace_id.clone())
+            .collect();
+        assert_eq!(
+            after_ids, local_workspace_ids,
+            "repeated apply must not duplicate runtime workspace identities"
+        );
+        assert!(
+            app.state
+                .control_plane
+                .catalog
+                .connections
+                .iter()
+                .any(|connection| connection.id == "remote-host"),
+            "estate connections must survive repeated apply"
+        );
     }
 }
