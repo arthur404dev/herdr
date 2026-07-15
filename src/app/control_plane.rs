@@ -16,52 +16,21 @@ pub(crate) enum ControlPlaneSection {
     Activities,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum ControlPlaneScope {
-    Finder,
-    Palette,
-    #[default]
-    Sessions,
-}
+pub(crate) const CONTROL_PLANE_SECTIONS: [ControlPlaneSection; 6] = [
+    ControlPlaneSection::All,
+    ControlPlaneSection::Commands,
+    ControlPlaneSection::Connections,
+    ControlPlaneSection::Sessions,
+    ControlPlaneSection::Workspaces,
+    ControlPlaneSection::Activities,
+];
 
-impl ControlPlaneScope {
-    const FINDER_SECTIONS: [ControlPlaneSection; 4] = [
-        ControlPlaneSection::All,
-        ControlPlaneSection::Commands,
-        ControlPlaneSection::Workspaces,
-        ControlPlaneSection::Activities,
-    ];
-    const PALETTE_SECTIONS: [ControlPlaneSection; 6] = [
-        ControlPlaneSection::All,
-        ControlPlaneSection::Commands,
-        ControlPlaneSection::Connections,
-        ControlPlaneSection::Sessions,
-        ControlPlaneSection::Workspaces,
-        ControlPlaneSection::Activities,
-    ];
-    const SESSION_SECTIONS: [ControlPlaneSection; 4] = [
-        ControlPlaneSection::All,
-        ControlPlaneSection::Commands,
-        ControlPlaneSection::Connections,
-        ControlPlaneSection::Sessions,
-    ];
-
-    pub(crate) fn sections(self) -> &'static [ControlPlaneSection] {
-        match self {
-            Self::Finder => &Self::FINDER_SECTIONS,
-            Self::Palette => &Self::PALETTE_SECTIONS,
-            Self::Sessions => &Self::SESSION_SECTIONS,
-        }
-    }
-
-    pub(crate) fn title(self) -> &'static str {
-        match self {
-            Self::Finder => "Find",
-            Self::Palette => "Command Palette",
-            Self::Sessions => "Sessions",
-        }
-    }
-}
+/// Maximum quickstart discovery-candidate (Directory) rows rendered in the
+/// grouped `All` section's Workspaces group. Real workspace rows are never
+/// capped, and the dedicated `Workspaces` scope (`#`) shows every matching
+/// candidate with normal scrolling. The cap is applied after fuzzy filtering
+/// so any matching candidate in the catalog can still surface in `All`.
+const ALL_CANDIDATE_ROW_LIMIT: usize = 3;
 
 impl ControlPlaneSection {
     pub(crate) fn label(self) -> &'static str {
@@ -134,6 +103,17 @@ impl ControlPlaneCommand {
             Self::ToggleSound => "Toggle sound",
         }
     }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::CreateWorkspace => "from indexed dir or name",
+            Self::CreateSession => "in the focused connection",
+            Self::AddConnection => "remote ssh or netbird target",
+            Self::RefreshCatalog => "reload connections · sessions · workspaces",
+            Self::ResetSession => "stop and clear the focused session",
+            Self::ToggleSound => "mute or unmute alerts",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,6 +121,7 @@ pub(crate) struct ControlPlaneRow {
     pub kind: ControlPlaneRowKind,
     pub target: ControlPlaneTarget,
     pub label: String,
+    pub subtitle: String,
     pub status: String,
     pub current: bool,
     pub can_focus: bool,
@@ -182,7 +163,7 @@ pub(crate) enum ControlPlaneAction {
 impl ControlPlaneAction {
     pub(crate) fn key(self) -> &'static str {
         match self {
-            Self::Activate => "ent",
+            Self::Activate => "󰌑",
             Self::Create => "n",
             Self::Stop => "s",
             Self::Delete => "d",
@@ -288,7 +269,6 @@ impl Default for ConnectionInput {
 pub(crate) struct ControlPlaneState {
     pub catalog: ControlPlaneCatalog,
     pub candidates: Vec<WorkspaceCandidate>,
-    pub scope: ControlPlaneScope,
     pub section: ControlPlaneSection,
     pub query: String,
     pub selected: usize,
@@ -319,10 +299,13 @@ pub(crate) struct ControlPlaneState {
     pub request: Option<ControlPlaneRequest>,
     pub popup: Rect,
     pub search: Rect,
+    pub hint: Rect,
+    pub divider: Rect,
     pub tabs: [Rect; 6],
     pub body: Rect,
     pub footer: Rect,
     pub action_panel: Rect,
+    pub activate_button: Rect,
     pub create_button: Rect,
     pub session_button: Rect,
     pub stop_button: Rect,
@@ -330,6 +313,8 @@ pub(crate) struct ControlPlaneState {
     pub delete_button: Rect,
     pub retry_button: Rect,
     pub help_button: Rect,
+    pub panel_button: Rect,
+    pub close_button: Rect,
     pub connection_name_input: Rect,
     pub connection_target_input: Rect,
     pub connection_transport_button: Rect,
@@ -344,9 +329,12 @@ pub(crate) struct ControlPlaneState {
 }
 
 impl ControlPlaneState {
-    pub(crate) fn open(&mut self, scope: ControlPlaneScope) {
-        self.scope = scope;
-        self.section = scope.sections()[0];
+    pub(crate) fn sections(&self) -> &'static [ControlPlaneSection] {
+        &CONTROL_PLANE_SECTIONS
+    }
+
+    pub(crate) fn open(&mut self) {
+        self.section = CONTROL_PLANE_SECTIONS[0];
         self.query.clear();
         self.selected = 0;
         self.scroll = 0;
@@ -360,7 +348,7 @@ impl ControlPlaneState {
         self.connection_input = None;
         self.pending_connection_input = None;
         self.show_help = false;
-        self.loading = scope != ControlPlaneScope::Finder;
+        self.loading = true;
         self.client_epoch = self.client_epoch.wrapping_add(1);
         self.pending_client_request_id = None;
         self.queued_client_operation = None;
@@ -378,10 +366,27 @@ impl ControlPlaneState {
             .collect()
     }
 
+    /// Keep at most `limit` Directory (discovery-candidate) rows, preserving
+    /// order and every non-candidate row. Real workspace rows pass through.
+    fn cap_all_candidate_rows(rows: &mut Vec<ControlPlaneRow>, limit: usize) {
+        let mut kept = 0;
+        rows.retain(|row| {
+            if !matches!(row.kind, ControlPlaneRowKind::Directory) {
+                return true;
+            }
+            if kept < limit {
+                kept += 1;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     pub(crate) fn groups(&self) -> Vec<ControlPlaneGroup> {
         let query = self.query_term().to_lowercase();
         let sections: &[ControlPlaneSection] = match self.section {
-            ControlPlaneSection::All => &self.scope.sections()[1..],
+            ControlPlaneSection::All => &CONTROL_PLANE_SECTIONS[1..],
             ControlPlaneSection::Commands => std::slice::from_ref(&self.section),
             _ => {
                 return vec![ControlPlaneGroup {
@@ -393,7 +398,15 @@ impl ControlPlaneState {
         sections
             .iter()
             .filter_map(|section| {
-                let rows = self.rows_for_section(*section, &query);
+                let mut rows = self.rows_for_section(*section, &query);
+                // Cap quickstart discovery candidates in grouped `All` so they
+                // don't flood the Workspaces group; the dedicated `#` scope is
+                // uncapped and renders every matching candidate.
+                if matches!(self.section, ControlPlaneSection::All)
+                    && matches!(*section, ControlPlaneSection::Workspaces)
+                {
+                    Self::cap_all_candidate_rows(&mut rows, ALL_CANDIDATE_ROW_LIMIT);
+                }
                 (!rows.is_empty()).then_some(ControlPlaneGroup {
                     section: *section,
                     rows,
@@ -434,11 +447,14 @@ impl ControlPlaneState {
             ControlPlaneSection::All => unreachable!("All rows are composed from scoped sections"),
             ControlPlaneSection::Commands => ControlPlaneCommand::ALL
                 .into_iter()
-                .filter(|command| matches(command.label()))
+                // Commands match against the label plus the subtitle/description so a
+                // description-only query (e.g. "mute") still finds the right command.
+                .filter(|command| matches(command.label()) || matches(command.subtitle()))
                 .map(|command| ControlPlaneRow {
                     kind: ControlPlaneRowKind::Command,
                     target: ControlPlaneTarget::Command(command),
                     label: command.label().into(),
+                    subtitle: command.subtitle().into(),
                     status: String::new(),
                     current: false,
                     can_focus: true,
@@ -454,6 +470,7 @@ impl ControlPlaneState {
                     kind: ControlPlaneRowKind::Connection,
                     target: ControlPlaneTarget::Connection(v.id.clone()),
                     label: v.id.clone(),
+                    subtitle: String::new(),
                     status: freshness(v.health).into(),
                     current: self.current_connection.as_deref() == Some(&v.id),
                     // A failed status refresh must not disable attachment: preparing an
@@ -467,24 +484,27 @@ impl ControlPlaneState {
                     .catalog
                     .sessions
                     .iter()
-                    .filter(|v| matches(&format!("{} {}", v.id.connection, v.id.session)))
+                    .filter(|v| {
+                        matches(&format!(
+                            "{} {} {}",
+                            v.id.connection,
+                            v.id.session,
+                            v.root.as_deref().unwrap_or("")
+                        ))
+                    })
                     .map(|v| ControlPlaneRow {
                         kind: ControlPlaneRowKind::Session,
                         target: ControlPlaneTarget::Session(v.id.clone()),
                         label: format!("{} / {}", v.id.connection, v.id.session),
-                        status: {
-                            let state = if v.root_conflict {
-                                "root conflict"
-                            } else if v.running {
-                                freshness(v.freshness)
-                            } else if v.configured {
-                                "configured"
-                            } else {
-                                "stopped"
-                            };
-                            v.root
-                                .as_deref()
-                                .map_or_else(|| state.into(), |root| format!("{state} · {root}"))
+                        subtitle: v.root.clone().unwrap_or_default(),
+                        status: if v.root_conflict {
+                            "root conflict".into()
+                        } else if v.running {
+                            freshness(v.freshness).into()
+                        } else if v.configured {
+                            "configured".into()
+                        } else {
+                            "stopped".into()
                         },
                         current: self.current_session.as_ref() == Some(&v.id),
                         can_focus: v.actions.focus,
@@ -509,7 +529,8 @@ impl ControlPlaneState {
                                 root: candidate.root.clone(),
                             },
                             label: candidate.suggested_name.clone(),
-                            status: format!("candidate · {}", candidate.root),
+                            subtitle: candidate.root.clone(),
+                            status: "candidate".into(),
                             current: false,
                             can_focus: true,
                             can_stop: false,
@@ -534,7 +555,8 @@ impl ControlPlaneState {
                         kind: ControlPlaneRowKind::Workspace,
                         target: ControlPlaneTarget::Workspace(v.id.clone()),
                         label: v.label.clone(),
-                        status: format!("open · {:?} · {}", v.agent_status, freshness(v.freshness))
+                        subtitle: format!("{} / {}", v.id.connection, v.id.session),
+                        status: format!("{:?} · {}", v.agent_status, freshness(v.freshness))
                             .to_lowercase(),
                         current: true,
                         can_focus: v.actions.focus,
@@ -555,12 +577,10 @@ impl ControlPlaneState {
                                     candidate: candidate.clone(),
                                 },
                                 label: candidate.suggested_name.clone(),
+                                subtitle: candidate.path.clone(),
                                 status: candidate.rank.map_or_else(
-                                    || {
-                                        format!("{:?} · {}", candidate.source, candidate.path)
-                                            .to_lowercase()
-                                    },
-                                    |rank| format!("zoxide {rank:.1} · {}", candidate.path),
+                                    || format!("{:?}", candidate.source).to_lowercase(),
+                                    |rank| format!("zoxide {rank:.1}"),
                                 ),
                                 current: false,
                                 can_focus: true,
@@ -589,8 +609,8 @@ impl ControlPlaneState {
                     kind: ControlPlaneRowKind::Activity,
                     target: ControlPlaneTarget::Agent(v.id.clone()),
                     label: v.label.clone(),
-                    status: format!("{} · {:?} · {}", v.context, v.state, freshness(v.freshness))
-                        .to_lowercase(),
+                    subtitle: v.context.clone(),
+                    status: format!("{:?} · {}", v.state, freshness(v.freshness)).to_lowercase(),
                     current: false,
                     can_focus: v.actions.focus,
                     can_stop: v.actions.stop,
@@ -601,9 +621,7 @@ impl ControlPlaneState {
 
     fn query_term(&self) -> &str {
         let query = self.query.trim();
-        if self.scope == ControlPlaneScope::Palette
-            && matches!(query.chars().next(), Some('>' | ':' | '#' | '*' | ';'))
-        {
+        if matches!(query.chars().next(), Some('>' | ':' | '#' | '*' | ';')) {
             query[1..].trim_start()
         } else {
             query
@@ -611,9 +629,6 @@ impl ControlPlaneState {
     }
 
     pub(crate) fn update_query_scope(&mut self) {
-        if self.scope != ControlPlaneScope::Palette {
-            return;
-        }
         let section = match self.query.trim().chars().next() {
             Some('>') => ControlPlaneSection::Connections,
             Some(':') => ControlPlaneSection::Sessions,
@@ -843,6 +858,57 @@ impl ControlPlaneState {
         }
     }
 
+    /// Submit the active `create_input` form. Shared by keyboard Enter and the
+    /// mouse confirm hitbox so validation and request emission stay at parity.
+    pub(crate) fn submit_create(&mut self) {
+        let Some(input) = self.create_input.clone() else {
+            return;
+        };
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            self.error = Some(if self.create_workspace {
+                "workspace path cannot be empty".into()
+            } else {
+                "session name cannot be empty".into()
+            });
+            return;
+        }
+        if self.create_workspace {
+            self.request = Some(ControlPlaneRequest::CreateWorkspace {
+                root: trimmed.into(),
+            });
+            self.create_input = None;
+            return;
+        }
+        let session_connection = self
+            .selected_row()
+            .and_then(|row| match row.target {
+                ControlPlaneTarget::Connection(connection) => Some(connection),
+                ControlPlaneTarget::Session(session) => Some(session.connection),
+                ControlPlaneTarget::SessionDirectory { connection, .. } => Some(connection),
+                _ => None,
+            })
+            .or_else(|| self.current_connection.clone())
+            .or_else(|| self.catalog.connections.first().map(|item| item.id.clone()));
+        if let Some(connection) = session_connection {
+            self.request = Some(ControlPlaneRequest::CreateSession {
+                connection,
+                session: trimmed.into(),
+                root: self.pending_session_root.take(),
+            });
+            self.create_input = None;
+        } else {
+            self.error = Some("no connection is available for this session".into());
+            self.create_input = None;
+        }
+    }
+
+    /// Cancel the active `create_input` form. Matches the keyboard Esc path.
+    pub(crate) fn cancel_create(&mut self) {
+        self.create_input = None;
+        self.pending_session_root = None;
+    }
+
     fn selected_workspace_request(
         &self,
         request: impl FnOnce(WorkspaceRef) -> ControlPlaneRequest,
@@ -867,7 +933,7 @@ impl ControlPlaneState {
             self.popup.width.saturating_sub(2),
             self.popup.height.saturating_sub(2),
         );
-        let tab_count = self.scope.sections().len();
+        let tab_count = CONTROL_PLANE_SECTIONS.len();
         let tab_width = inner.width / tab_count as u16;
         self.tabs = std::array::from_fn(|i| {
             if i >= tab_count {
@@ -886,9 +952,21 @@ impl ControlPlaneState {
         });
         self.search = Rect::new(
             inner.x,
+            inner.y.saturating_add(1),
+            inner.width,
+            inner.height.saturating_sub(1).min(1),
+        );
+        self.hint = Rect::new(
+            inner.x,
             inner.y.saturating_add(2),
             inner.width,
             inner.height.saturating_sub(2).min(1),
+        );
+        self.divider = Rect::new(
+            inner.x,
+            inner.y.saturating_add(3),
+            inner.width,
+            inner.height.saturating_sub(3).min(1),
         );
         self.footer = Rect::new(
             inner.x,
@@ -899,98 +977,134 @@ impl ControlPlaneState {
         if self.footer.y <= self.search.y {
             self.search.height = 0;
         }
-        let button = |offset: u16, width: u16| {
-            let offset = offset.min(inner.width);
-            Rect::new(
-                inner.x.saturating_add(offset),
-                self.footer.y,
-                width.min(inner.width.saturating_sub(offset)),
-                self.footer.height,
-            )
+        if self.footer.y <= self.hint.y {
+            self.hint.height = 0;
+        }
+        if self.footer.y <= self.divider.y {
+            self.divider.height = 0;
+        }
+        // Two-row footer: governance is the contextual action row (row 1) placed
+        // directly above footer, the persistent controls row (row 2). On tiny
+        // terminals where both rows cannot fit, governance collapses so the
+        // persistent controls stay visible and the body keeps the remaining space.
+        let header_bottom = inner.y.saturating_add(4);
+        let governance_y = self.footer.y.saturating_sub(1);
+        if governance_y > header_bottom && governance_y < self.footer.y {
+            self.governance = Rect::new(inner.x, governance_y, inner.width, self.footer.height);
+        } else {
+            self.governance = Rect::default();
+        }
+        let body_top = header_bottom.min(self.footer.y);
+        let body_bottom = if self.governance.height > 0 {
+            self.governance.y
+        } else {
+            self.footer.y
         };
-        self.create_button = button(
-            0,
-            if self.section == ControlPlaneSection::Connections {
-                5
-            } else {
-                8
-            },
-        );
-        self.session_button = button(7, 10);
-        self.stop_button = button(
-            if self.section == ControlPlaneSection::Activities {
-                0
-            } else {
-                10
-            },
-            6,
-        );
-        self.reset_button = button(17, 7);
-        self.delete_button = button(25, 8);
-        self.retry_button = button(
-            match self.section {
-                ControlPlaneSection::Connections => 19,
-                ControlPlaneSection::Activities | ControlPlaneSection::Commands => 7,
-                ControlPlaneSection::All => 7,
-                _ => 26,
-            },
-            9,
-        );
-        self.help_button = button(
-            match (self.scope, self.section) {
-                (ControlPlaneScope::Sessions, ControlPlaneSection::All) => 28,
-                (ControlPlaneScope::Sessions, ControlPlaneSection::Connections) => 48,
-                (ControlPlaneScope::Sessions, _) => 55,
-                (ControlPlaneScope::Finder, ControlPlaneSection::All) => 28,
-                (ControlPlaneScope::Finder, ControlPlaneSection::Workspaces) => 47,
-                (ControlPlaneScope::Finder, ControlPlaneSection::Activities) => 28,
-                (_, ControlPlaneSection::Commands) => 28,
-                _ => inner.width,
-            },
-            9,
-        );
-        self.confirm_button = button(
-            0,
-            if self.connection_input.is_some() {
-                8
-            } else {
-                11
-            },
-        );
-        self.cancel_button = button(
-            if self.connection_input.is_some() {
-                9
-            } else {
-                12
-            },
-            10,
-        );
-        self.governance = Rect::new(
-            inner.x,
-            self.footer.y.saturating_sub(1).max(inner.y),
-            inner.width,
-            self.footer.height,
-        );
-        let governance_button = |offset: u16, width: u16| {
-            let offset = offset.min(inner.width);
-            Rect::new(
-                inner.x.saturating_add(offset),
-                self.governance.y,
-                width.min(inner.width.saturating_sub(offset)),
-                self.governance.height,
-            )
-        };
-        self.pin_button = governance_button(0, 7);
-        self.unpin_button = governance_button(8, 9);
-        self.extend_button = governance_button(18, 10);
-        self.collect_button = governance_button(29, 11);
-        let body_y = inner.y.saturating_add(4).min(self.footer.y);
         self.body = Rect::new(
             inner.x,
-            body_y,
+            body_top,
             inner.width,
-            self.footer.y.saturating_sub(body_y),
+            body_bottom.saturating_sub(body_top),
         );
+        // Reset every footer/governance hitbox; only the segments laid out below
+        // are live, so a click can never land on a label that isn't rendered.
+        let blank = Rect::default();
+        self.activate_button = blank;
+        self.create_button = blank;
+        self.session_button = blank;
+        self.stop_button = blank;
+        self.reset_button = blank;
+        self.delete_button = blank;
+        self.retry_button = blank;
+        self.help_button = blank;
+        self.panel_button = blank;
+        self.close_button = blank;
+        self.pin_button = blank;
+        self.unpin_button = blank;
+        self.extend_button = blank;
+        self.collect_button = blank;
+        self.confirm_button = blank;
+        self.cancel_button = blank;
+        let clamp_seg = |x: u16, w: u16, row: Rect| {
+            let max = row.width.saturating_sub(x);
+            Rect::new(row.x.saturating_add(x), row.y, w.min(max), row.height)
+        };
+        if self.connection_input.is_some() {
+            // enter Save · esc Cancel (isolated)
+            self.confirm_button = clamp_seg(0, 10, self.footer);
+            self.cancel_button = clamp_seg(13, 10, self.footer);
+        } else if self.create_input.is_some() {
+            // enter Create · esc Cancel (isolated; create kind already in state)
+            let verb = if self.create_workspace {
+                "Create workspace"
+            } else {
+                "Create session"
+            };
+            let confirm_w = 6u16.saturating_add(verb.chars().count() as u16);
+            self.confirm_button = clamp_seg(0, confirm_w, self.footer);
+            self.cancel_button = clamp_seg(confirm_w.saturating_add(3), 10, self.footer);
+        } else if self.pending_confirmation.is_some() {
+            // enter Confirm · esc Cancel
+            self.confirm_button = clamp_seg(0, 13, self.footer);
+            self.cancel_button = clamp_seg(16, 10, self.footer);
+        } else if let Some(error) = &self.error {
+            // Error footer is isolated. Retry errors keep retry + dismiss;
+            // plain errors get a real dismiss hitbox that clears the error.
+            let error_w = crate::ui::display_width_u16(error);
+            if self.reconnect_retry_target.is_some() {
+                // ↻ retry  {error}  ·  esc dismiss
+                self.retry_button = clamp_seg(0, 7, self.footer);
+                let dismiss_x = 7u16
+                    .saturating_add(2)
+                    .saturating_add(error_w)
+                    .saturating_add(3);
+                self.cancel_button = clamp_seg(dismiss_x, 11, self.footer);
+            } else {
+                // ! {error}  ·  esc dismiss
+                let dismiss_x = 2u16.saturating_add(error_w).saturating_add(3);
+                self.cancel_button = clamp_seg(dismiss_x, 11, self.footer);
+            }
+        } else {
+            // Normal state. Contextual actions live on the governance row only
+            // when it fits; on tiny terminals they collapse first. Persistent
+            // controls always lay out on the footer when it has any height, so
+            // `a panel · ? help · esc close` stays reachable even when the
+            // contextual row is omitted.
+            if self.governance.height > 0 {
+                let mut x = 0u16;
+                for (i, action) in self.selected_actions().iter().enumerate() {
+                    if i > 0 {
+                        x = x.saturating_add(3);
+                    }
+                    let w = (action.key().chars().count() as u16)
+                        .saturating_add(1)
+                        .saturating_add(self.action_label(*action).chars().count() as u16);
+                    let rect = clamp_seg(x, w, self.governance);
+                    match action {
+                        ControlPlaneAction::Activate => self.activate_button = rect,
+                        ControlPlaneAction::Create => self.create_button = rect,
+                        ControlPlaneAction::Stop => self.stop_button = rect,
+                        ControlPlaneAction::Delete => self.delete_button = rect,
+                        ControlPlaneAction::Reset => self.reset_button = rect,
+                        ControlPlaneAction::Pin => self.pin_button = rect,
+                        ControlPlaneAction::Unpin => self.unpin_button = rect,
+                        ControlPlaneAction::Extend => self.extend_button = rect,
+                        ControlPlaneAction::Collect => self.collect_button = rect,
+                        ControlPlaneAction::Refresh => self.retry_button = rect,
+                    }
+                    x = x.saturating_add(w);
+                }
+            }
+            if self.footer.height > 0 {
+                // a panel · ? help · esc close
+                let mut cx = 0u16;
+                self.panel_button = clamp_seg(cx, 7, self.footer);
+                cx = cx.saturating_add(7).saturating_add(3);
+                self.help_button = clamp_seg(cx, 6, self.footer);
+                cx = cx.saturating_add(6).saturating_add(3);
+                self.close_button = clamp_seg(cx, 9, self.footer);
+            }
+        }
         self.connection_name_input = Rect::new(
             self.body.x,
             self.body.y,
@@ -1132,56 +1246,20 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
         }
         return false;
     }
-    let session_connection = state
-        .selected_row()
-        .and_then(|row| match row.target {
-            ControlPlaneTarget::Connection(connection) => Some(connection),
-            ControlPlaneTarget::Session(session) => Some(session.connection),
-            ControlPlaneTarget::SessionDirectory { connection, .. } => Some(connection),
-            _ => None,
-        })
-        .or_else(|| state.current_connection.clone())
-        .or_else(|| {
-            state
-                .catalog
-                .connections
-                .first()
-                .map(|item| item.id.clone())
-        });
-    if let Some(input) = &mut state.create_input {
+    if state.create_input.is_some() {
         match key.code {
-            KeyCode::Enter => {
-                if input.trim().is_empty() {
-                    state.error = Some(if state.create_workspace {
-                        "workspace path cannot be empty".into()
-                    } else {
-                        "session name cannot be empty".into()
-                    });
-                } else if state.create_workspace {
-                    state.request = Some(ControlPlaneRequest::CreateWorkspace {
-                        root: input.trim().into(),
-                    });
-                    state.create_input = None;
-                } else if let Some(connection) = session_connection {
-                    state.request = Some(ControlPlaneRequest::CreateSession {
-                        connection,
-                        session: input.trim().into(),
-                        root: state.pending_session_root.take(),
-                    });
-                    state.create_input = None;
-                } else {
-                    state.error = Some("no connection is available for this session".into());
-                    state.create_input = None;
+            KeyCode::Enter => state.submit_create(),
+            KeyCode::Backspace => {
+                if let Some(input) = &mut state.create_input {
+                    input.pop();
                 }
             }
-            KeyCode::Backspace => {
-                input.pop();
+            KeyCode::Char(c) => {
+                if let Some(input) = &mut state.create_input {
+                    input.push(c);
+                }
             }
-            KeyCode::Char(c) => input.push(c),
-            KeyCode::Esc => {
-                state.create_input = None;
-                state.pending_session_root = None;
-            }
+            KeyCode::Esc => state.cancel_create(),
             _ => {}
         }
         return false;
@@ -1203,6 +1281,8 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
         return false;
     }
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let superr = key.modifiers.contains(KeyModifiers::SUPER);
     if state.action_panel_open {
         let action_count = state.selected_actions().len();
         match key.code {
@@ -1229,10 +1309,15 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
         return false;
     }
     match key.code {
-        KeyCode::Esc => return true,
-        KeyCode::Char('a')
-            if state.scope == ControlPlaneScope::Palette && !state.search_focused =>
-        {
+        KeyCode::Esc => {
+            if state.search_focused {
+                state.search_focused = false;
+                return false;
+            } else {
+                return true;
+            }
+        }
+        KeyCode::Char('a') if !state.search_focused && !control && !alt && !superr => {
             state.action_panel_open = true;
             state.action_panel_selected = 0;
         }
@@ -1243,26 +1328,23 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
         KeyCode::Char('a') if control && state.section == ControlPlaneSection::Connections => {
             state.connection_input = Some(ConnectionInput::default())
         }
-        KeyCode::Char('n')
-            if control
-                && matches!(
-                    state.section,
-                    ControlPlaneSection::All
-                        | ControlPlaneSection::Connections
-                        | ControlPlaneSection::Sessions
-                        | ControlPlaneSection::Workspaces
-                ) =>
-        {
-            state.create_input = Some(String::new());
-            state.create_workspace = state.scope == ControlPlaneScope::Finder;
-            state.pending_session_root = None;
+        // ponytail: ctrl+n/p keep search focus so typing continues filtering; arrows stay as designed.
+        KeyCode::Char('n') if control => {
+            state.move_selection(1);
+        }
+        KeyCode::Char('p') if control => {
+            state.move_selection(-1);
         }
         KeyCode::Char('x') if control => state.stop(),
-        KeyCode::Char('k') if control => state.reset(),
+        // ctrl+k opens the action panel only in command mode; while search is focused it is a no-op.
+        KeyCode::Char('k') if control && !state.search_focused => {
+            state.action_panel_open = true;
+            state.action_panel_selected = 0;
+        }
         KeyCode::Char('d') if control => state.delete(),
         KeyCode::Char('r') if control => state.request = Some(ControlPlaneRequest::Refresh),
         KeyCode::Tab | KeyCode::Right => {
-            let sections = state.scope.sections();
+            let sections = state.sections();
             let index = sections
                 .iter()
                 .position(|section| *section == state.section)
@@ -1270,7 +1352,7 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
             state.select_section(sections[(index + 1) % sections.len()]);
         }
         KeyCode::BackTab | KeyCode::Left => {
-            let sections = state.scope.sections();
+            let sections = state.sections();
             let index = sections
                 .iter()
                 .position(|section| *section == state.section)
@@ -1299,7 +1381,8 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
             state.update_query_scope();
             state.clamp();
         }
-        KeyCode::Char(c) if state.search_focused => {
+        // control combos are commands, never inserted text; keeps ctrl+k a no-op while searching.
+        KeyCode::Char(c) if state.search_focused && !control => {
             state.query.push(c);
             state.update_query_scope();
             state.clamp();
@@ -1352,7 +1435,6 @@ mod tests {
     #[test]
     fn palette_action_panel_handles_keyboard_and_small_geometry() {
         let mut state = ControlPlaneState {
-            scope: ControlPlaneScope::Palette,
             ..ControlPlaneState::default()
         };
         state.compute_geometry(Rect::new(0, 0, 12, 7));
@@ -1375,23 +1457,17 @@ mod tests {
         assert_eq!(state.create_input.as_deref(), Some(""));
 
         let mut focused = ControlPlaneState {
-            scope: ControlPlaneScope::Palette,
             search_focused: true,
             ..ControlPlaneState::default()
         };
         handle_key(&mut focused, key(KeyCode::Char('a')));
         assert!(!focused.action_panel_open);
         assert_eq!(focused.query, "a");
-
-        let mut sessions = ControlPlaneState::default();
-        handle_key(&mut sessions, key(KeyCode::Char('a')));
-        assert!(!sessions.action_panel_open);
     }
 
     #[test]
     fn action_panel_hit_area_maps_only_action_rows() {
         let mut state = ControlPlaneState {
-            scope: ControlPlaneScope::Palette,
             ..ControlPlaneState::default()
         };
         state.compute_geometry(Rect::new(0, 0, 80, 24));
@@ -1416,7 +1492,6 @@ mod tests {
         ];
         for (token, section) in cases {
             let mut state = ControlPlaneState {
-                scope: ControlPlaneScope::Palette,
                 search_focused: true,
                 ..ControlPlaneState::default()
             };
@@ -1428,7 +1503,6 @@ mod tests {
         }
 
         let mut state = ControlPlaneState {
-            scope: ControlPlaneScope::Palette,
             search_focused: true,
             ..ControlPlaneState::default()
         };
@@ -1445,15 +1519,6 @@ mod tests {
         assert_eq!(state.section, ControlPlaneSection::Sessions);
         handle_key(&mut state, key(KeyCode::Backspace));
         assert_eq!(state.section, ControlPlaneSection::All);
-
-        let mut finder = ControlPlaneState {
-            scope: ControlPlaneScope::Finder,
-            search_focused: true,
-            ..ControlPlaneState::default()
-        };
-        handle_key(&mut finder, key(KeyCode::Char(';')));
-        assert_eq!(finder.section, ControlPlaneSection::All);
-        assert_eq!(finder.query_term(), ";");
     }
 
     #[test]
@@ -1473,9 +1538,35 @@ mod tests {
     }
 
     #[test]
+    fn commands_fuzzy_match_subtitle_so_description_only_queries_find_the_command() {
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Commands,
+            ..Default::default()
+        };
+
+        // "mute" only appears in the ToggleSound subtitle/description, not the label.
+        state.query = "mute".into();
+        let rows = state.rows();
+        assert_eq!(rows.len(), 1, "description-only query matches one command");
+        assert_eq!(rows[0].label, "Toggle sound");
+
+        // "remote" only appears in the AddConnection subtitle.
+        state.query = "remote".into();
+        let rows = state.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "Add connection");
+
+        // Label matching still works unchanged.
+        state.query = "create".into();
+        let rows = state.rows();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.label == "Create workspace"));
+        assert!(rows.iter().any(|r| r.label == "Create session"));
+    }
+
+    #[test]
     fn palette_all_exposes_all_five_groups() {
         let mut state = ControlPlaneState {
-            scope: ControlPlaneScope::Palette,
             ..ControlPlaneState::default()
         };
         state.catalog.connections.push(ConnectionView {
@@ -1566,7 +1657,6 @@ mod tests {
     #[test]
     fn grouped_tiny_geometry_keeps_search_body_and_footer_disjoint() {
         let mut state = ControlPlaneState {
-            scope: ControlPlaneScope::Palette,
             ..ControlPlaneState::default()
         };
         state.compute_geometry(Rect::new(0, 0, 12, 7));
@@ -1691,7 +1781,7 @@ mod tests {
                 stop: false,
             },
         });
-        s.open(ControlPlaneScope::Sessions);
+        s.open();
         assert!(matches!(
             s.request.take(),
             Some(ControlPlaneRequest::Refresh)
@@ -1755,7 +1845,7 @@ mod tests {
                 root: "/work/project-x".into(),
             });
 
-        state.open(ControlPlaneScope::Sessions);
+        state.open();
         let rows = state.rows();
         assert_eq!(state.section, ControlPlaneSection::All);
         assert_eq!(rows.len(), 9);
@@ -1804,7 +1894,7 @@ mod tests {
                 });
         }
 
-        s.open(ControlPlaneScope::Finder);
+        s.open();
         assert_eq!(s.section, ControlPlaneSection::All);
         assert!(s.search_focused);
         assert_eq!(s.rows().len(), 7);
@@ -1815,9 +1905,13 @@ mod tests {
             .expect("workspace row");
         assert_eq!(workspace.label, "current");
         assert!(workspace.current);
-        assert!(workspace.status.starts_with("open ·"));
+        assert!(workspace.status.starts_with("idle ·"));
         handle_key(&mut s, key(KeyCode::Tab));
         assert_eq!(s.section, ControlPlaneSection::Commands);
+        handle_key(&mut s, key(KeyCode::Tab));
+        assert_eq!(s.section, ControlPlaneSection::Connections);
+        handle_key(&mut s, key(KeyCode::Tab));
+        assert_eq!(s.section, ControlPlaneSection::Sessions);
         handle_key(&mut s, key(KeyCode::Tab));
         assert_eq!(s.section, ControlPlaneSection::Workspaces);
         handle_key(&mut s, key(KeyCode::Tab));
@@ -1829,7 +1923,6 @@ mod tests {
     #[test]
     fn agent_rows_use_human_labels_and_workspace_tab_context() {
         let mut state = ControlPlaneState {
-            scope: ControlPlaneScope::Finder,
             section: ControlPlaneSection::Activities,
             current_session: Some(SessionRef {
                 connection: "local".into(),
@@ -1862,14 +1955,13 @@ mod tests {
 
         let row = state.rows().pop().expect("agent row");
         assert_eq!(row.label, "homelab · pi");
-        assert!(row.status.contains("tab 1"));
+        assert!(row.subtitle.contains("tab 1"));
         assert!(!row.label.contains("terminal-opaque-id"));
     }
 
     #[test]
     fn workspace_candidates_are_searchable_typed_rows_with_rank() {
         let mut s = ControlPlaneState {
-            scope: ControlPlaneScope::Finder,
             section: ControlPlaneSection::All,
             current_session: Some(SessionRef {
                 connection: "local".into(),
@@ -1888,36 +1980,63 @@ mod tests {
         assert_eq!(row.kind, ControlPlaneRowKind::Directory);
         assert!(matches!(row.target, ControlPlaneTarget::Candidate { .. }));
         assert!(row.status.contains("zoxide 42.0"));
+        assert!(row.subtitle.contains("/tmp/project"));
+        assert!(!row.status.contains("/tmp"));
     }
 
     #[test]
     fn footer_hit_areas_stay_bounded_on_tiny_terminals() {
         let mut s = ControlPlaneState::default();
         s.compute_geometry(Rect::new(4, 3, 12, 7));
-        for hit in [
+        // Contextual action hitboxes live on the governance row when it can fit,
+        // and collapse to blank rects when the terminal is too small for two rows.
+        let contextual = [
+            s.activate_button,
             s.create_button,
             s.stop_button,
             s.delete_button,
+            s.reset_button,
             s.retry_button,
-            s.confirm_button,
-            s.cancel_button,
-        ] {
-            assert!(hit.x >= s.footer.x);
-            assert!(hit.x.saturating_add(hit.width) <= s.footer.x.saturating_add(s.footer.width));
-            assert_eq!(hit.y, s.footer.y);
-        }
-        for hit in [
             s.pin_button,
             s.unpin_button,
             s.extend_button,
             s.collect_button,
+        ];
+        if s.governance.height > 0 {
+            for hit in contextual {
+                if hit.width == 0 {
+                    continue;
+                }
+                assert!(hit.x >= s.governance.x);
+                assert!(
+                    hit.x.saturating_add(hit.width)
+                        <= s.governance.x.saturating_add(s.governance.width)
+                );
+                assert_eq!(hit.y, s.governance.y);
+            }
+        } else {
+            for hit in contextual {
+                assert_eq!(
+                    hit,
+                    Rect::default(),
+                    "contextual hitbox collapsed on tiny terminal"
+                );
+            }
+        }
+        // Persistent controls and form/confirm hitboxes always live on the footer row.
+        for hit in [
+            s.confirm_button,
+            s.cancel_button,
+            s.panel_button,
+            s.help_button,
+            s.close_button,
         ] {
-            assert!(hit.x >= s.governance.x);
-            assert!(
-                hit.x.saturating_add(hit.width)
-                    <= s.governance.x.saturating_add(s.governance.width)
-            );
-            assert_eq!(hit.y, s.governance.y);
+            if hit.width == 0 {
+                continue;
+            }
+            assert!(hit.x >= s.footer.x);
+            assert!(hit.x.saturating_add(hit.width) <= s.footer.x.saturating_add(s.footer.width));
+            assert_eq!(hit.y, s.footer.y);
         }
     }
 
@@ -1929,9 +2048,170 @@ mod tests {
         };
         state.compute_geometry(Rect::new(0, 0, 80, 24));
         assert_eq!(state.confirm_button.x, state.footer.x);
-        assert_eq!(state.confirm_button.width, 8);
-        assert_eq!(state.cancel_button.x, state.footer.x + 9);
+        assert_eq!(state.confirm_button.width, 10);
+        assert_eq!(state.cancel_button.x, state.footer.x + 13);
         assert_eq!(state.cancel_button.width, 10);
+    }
+
+    #[test]
+    fn create_form_confirm_and_cancel_hitboxes_match_kind_specific_labels() {
+        // Workspace create: "enter Create workspace" = 22, then " · ", then "esc Cancel".
+        let mut state = ControlPlaneState {
+            create_input: Some(String::new()),
+            create_workspace: true,
+            ..ControlPlaneState::default()
+        };
+        state.compute_geometry(Rect::new(0, 0, 80, 24));
+        assert_eq!(state.confirm_button.x, state.footer.x);
+        assert_eq!(state.confirm_button.width, 22);
+        assert_eq!(state.cancel_button.x, state.footer.x + 25);
+        assert_eq!(state.cancel_button.width, 10);
+        // Contextual and persistent hits are blank in the create state.
+        assert_eq!(state.activate_button, Rect::default());
+        assert_eq!(state.create_button, Rect::default());
+        assert_eq!(state.panel_button, Rect::default());
+
+        // Session create: "enter Create session" = 20, then " · ", then "esc Cancel".
+        let mut state = ControlPlaneState {
+            create_input: Some(String::new()),
+            create_workspace: false,
+            ..ControlPlaneState::default()
+        };
+        state.compute_geometry(Rect::new(0, 0, 80, 24));
+        assert_eq!(state.confirm_button.width, 20);
+        assert_eq!(state.cancel_button.x, state.footer.x + 23);
+    }
+
+    #[test]
+    fn error_dismiss_hitbox_follows_error_text_and_retry_keeps_both() {
+        // Plain error: "! boom" (6) + " · " (3) => dismiss at x=9, width 11.
+        let mut state = ControlPlaneState {
+            error: Some("boom".into()),
+            ..ControlPlaneState::default()
+        };
+        state.compute_geometry(Rect::new(0, 0, 80, 24));
+        assert_eq!(
+            state.retry_button.width, 0,
+            "no retry hitbox for plain error"
+        );
+        assert_eq!(state.cancel_button.x, state.footer.x + 9);
+        assert_eq!(state.cancel_button.width, 11);
+
+        // Retry error: "↻ retry" (7) + "  boom" (6) + " · " (3) => dismiss at x=16.
+        let mut state = ControlPlaneState {
+            error: Some("boom".into()),
+            reconnect_retry_target: Some(SessionRef {
+                connection: "local".into(),
+                session: "main".into(),
+            }),
+            ..ControlPlaneState::default()
+        };
+        state.compute_geometry(Rect::new(0, 0, 80, 24));
+        assert_eq!(state.retry_button.x, state.footer.x);
+        assert_eq!(state.retry_button.width, 7);
+        assert_eq!(state.cancel_button.x, state.footer.x + 16);
+        assert_eq!(state.cancel_button.width, 11);
+    }
+
+    #[test]
+    fn error_footer_hitboxes_use_display_width_for_wide_and_combining_text() {
+        // Wide CJK and combining marks make chars().count() diverge from the
+        // rendered terminal width. Hitboxes must follow the rendered width so
+        // retry/dismiss stay aligned with the labels ratatui actually draws
+        // and remain bounded within the footer row.
+        let wide = "你好"; // 2 chars, display width 4
+        assert_eq!(wide.chars().count(), 2);
+        assert_eq!(crate::ui::display_width_u16(wide), 4);
+
+        // Plain wide error: "! 你好" (2+4) + " · " (3) => dismiss at footer.x + 9.
+        let mut state = ControlPlaneState {
+            error: Some(wide.into()),
+            ..ControlPlaneState::default()
+        };
+        state.compute_geometry(Rect::new(0, 0, 80, 24));
+        assert_eq!(state.retry_button.width, 0);
+        assert_eq!(state.cancel_button.x, state.footer.x + 9);
+        assert_eq!(state.cancel_button.width, 11);
+        let cb = state.cancel_button;
+        assert!(cb.x >= state.footer.x);
+        assert!(
+            cb.x.saturating_add(cb.width) <= state.footer.x.saturating_add(state.footer.width),
+            "plain wide dismiss must stay within footer: {cb:?} footer={:?}",
+            state.footer
+        );
+
+        // Retry wide error: "↻ retry" (7) + "  你好" (2+4) + " · " (3) => footer.x + 16.
+        let mut state = ControlPlaneState {
+            error: Some(wide.into()),
+            reconnect_retry_target: Some(SessionRef {
+                connection: "local".into(),
+                session: "main".into(),
+            }),
+            ..ControlPlaneState::default()
+        };
+        state.compute_geometry(Rect::new(0, 0, 80, 24));
+        assert_eq!(state.retry_button.x, state.footer.x);
+        assert_eq!(state.retry_button.width, 7);
+        assert_eq!(state.cancel_button.x, state.footer.x + 16);
+        assert_eq!(state.cancel_button.width, 11);
+        let cb = state.cancel_button;
+        assert!(cb.x >= state.footer.x);
+        assert!(
+            cb.x.saturating_add(cb.width) <= state.footer.x.saturating_add(state.footer.width),
+            "retry wide dismiss must stay within footer: {cb:?} footer={:?}",
+            state.footer
+        );
+
+        // Combining mark: "e\u{0301}" renders as one cell (é) but is two chars.
+        // chars().count() == 2 would wrongly push dismiss to footer.x + 7;
+        // display width 1 keeps it at footer.x + 6.
+        let combining = "e\u{0301}";
+        assert_eq!(combining.chars().count(), 2);
+        assert_eq!(crate::ui::display_width_u16(combining), 1);
+        let mut state = ControlPlaneState {
+            error: Some(combining.into()),
+            ..ControlPlaneState::default()
+        };
+        state.compute_geometry(Rect::new(0, 0, 80, 24));
+        assert_eq!(state.cancel_button.x, state.footer.x + 6);
+        assert_eq!(state.cancel_button.width, 11);
+        let cb = state.cancel_button;
+        assert!(cb.x >= state.footer.x);
+        assert!(
+            cb.x.saturating_add(cb.width) <= state.footer.x.saturating_add(state.footer.width),
+            "combining dismiss must stay within footer: {cb:?} footer={:?}",
+            state.footer
+        );
+    }
+
+    #[test]
+    fn persistent_controls_laid_out_independent_of_governance_fit() {
+        // Normal state, generous terminal: governance fits, persistent on footer.
+        let mut state = ControlPlaneState::default();
+        state.compute_geometry(Rect::new(0, 0, 80, 24));
+        assert!(state.governance.height > 0);
+        assert!(state.panel_button.width > 0);
+        assert!(state.help_button.width > 0);
+        assert!(state.close_button.width > 0);
+        // Short terminal: governance collapses, but the footer is wide enough
+        // for every persistent control, which must remain laid out.
+        let mut state = ControlPlaneState::default();
+        state.compute_geometry(Rect::new(0, 0, 40, 10));
+        assert_eq!(state.governance.height, 0);
+        assert!(state.footer.height > 0);
+        assert!(state.panel_button.width > 0);
+        assert!(state.help_button.width > 0);
+        assert!(state.close_button.width > 0);
+        // Contextual actions collapse on tiny.
+        for hit in [
+            state.activate_button,
+            state.create_button,
+            state.stop_button,
+            state.delete_button,
+            state.retry_button,
+        ] {
+            assert_eq!(hit, Rect::default());
+        }
     }
 
     #[test]
@@ -2054,64 +2334,289 @@ mod tests {
         );
     }
 
+    fn sessions_catalog(state: &mut ControlPlaneState, names: &[&str]) {
+        for name in names {
+            state
+                .catalog
+                .sessions
+                .push(crate::control_plane_read::SessionView {
+                    id: SessionRef {
+                        connection: "local".into(),
+                        session: (*name).into(),
+                    },
+                    running: true,
+                    configured: false,
+                    root: None,
+                    root_conflict: false,
+                    freshness: Freshness::Fresh,
+                    actions: Actions {
+                        inspect: true,
+                        focus: true,
+                        stop: true,
+                    },
+                });
+        }
+    }
+
     #[test]
-    fn action_shortcuts_work_without_leaving_search() {
+    fn ctrl_n_moves_selection_down_without_creating() {
         let mut state = ControlPlaneState {
             section: ControlPlaneSection::Sessions,
             search_focused: true,
             ..ControlPlaneState::default()
         };
+        sessions_catalog(&mut state, &["a", "b"]);
+        state.select_section(ControlPlaneSection::Sessions);
+        state.selected = 0;
+
         handle_key(
             &mut state,
             KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
         );
-        assert_eq!(state.create_input.as_deref(), Some(""));
-        state.create_input = None;
-        handle_key(&mut state, key(KeyCode::Char('?')));
-        assert!(state.show_help);
+
+        assert!(state.search_focused, "ctrl+n keeps search focus");
+        assert_eq!(state.selected, 1, "ctrl+n moves selection down");
+        assert!(
+            state.create_input.is_none(),
+            "ctrl+n does not trigger create"
+        );
+        assert!(state.query.is_empty(), "ctrl+n does not enter query text");
+
+        // subsequent typed characters continue filtering without leaving search mode.
+        handle_key(&mut state, key(KeyCode::Char('z')));
+        assert!(
+            state.search_focused,
+            "typing after ctrl+n stays in search mode"
+        );
+        assert_eq!(state.query, "z", "typing after ctrl+n filters");
     }
 
     #[test]
-    fn reset_session_requires_confirmation() {
-        let session = SessionRef {
-            connection: "local".into(),
-            session: "main".into(),
-        };
+    fn ctrl_p_moves_selection_up_while_search_focused() {
         let mut state = ControlPlaneState {
             section: ControlPlaneSection::Sessions,
+            search_focused: true,
             ..ControlPlaneState::default()
         };
-        state
-            .catalog
-            .sessions
-            .push(crate::control_plane_read::SessionView {
-                id: session.clone(),
-                running: true,
-                configured: false,
-                root: None,
-                root_conflict: false,
-                freshness: Freshness::Fresh,
-                actions: Actions {
-                    inspect: true,
-                    focus: true,
-                    stop: true,
-                },
-            });
+        sessions_catalog(&mut state, &["a", "b"]);
+        state.select_section(ControlPlaneSection::Sessions);
+        state.selected = 1;
+
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        );
+
+        assert!(state.search_focused, "ctrl+p keeps search focus");
+        assert_eq!(state.selected, 0, "ctrl+p moves selection up");
+        assert!(state.query.is_empty(), "ctrl+p does not enter query text");
+
+        // subsequent typed characters continue filtering without leaving search mode.
+        handle_key(&mut state, key(KeyCode::Char('z')));
+        assert!(
+            state.search_focused,
+            "typing after ctrl+p stays in search mode"
+        );
+        assert_eq!(state.query, "z", "typing after ctrl+p filters");
+    }
+
+    #[test]
+    fn esc_clears_search_focus_before_closing_palette() {
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::All,
+            search_focused: true,
+            ..ControlPlaneState::default()
+        };
+
+        assert!(
+            !handle_key(&mut state, key(KeyCode::Esc)),
+            "first esc keeps palette open"
+        );
+        assert!(!state.search_focused, "first esc clears search focus");
+        assert!(
+            handle_key(&mut state, key(KeyCode::Esc)),
+            "second esc closes palette"
+        );
+    }
+
+    #[test]
+    fn esc_closes_palette_when_search_unfocused() {
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::All,
+            search_focused: false,
+            ..ControlPlaneState::default()
+        };
+        assert!(handle_key(&mut state, key(KeyCode::Esc)));
+    }
+
+    #[test]
+    fn ctrl_k_opens_action_panel_and_selects_first() {
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Commands,
+            search_focused: false,
+            ..ControlPlaneState::default()
+        };
 
         handle_key(
             &mut state,
             KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
         );
 
+        assert!(
+            state.action_panel_open,
+            "ctrl+k opens action panel in command mode"
+        );
+        assert_eq!(
+            state.action_panel_selected, 0,
+            "ctrl+k selects first action"
+        );
+        assert!(state.query.is_empty(), "ctrl+k does not enter query text");
+    }
+
+    #[test]
+    fn ctrl_k_is_noop_while_search_focused() {
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Commands,
+            search_focused: true,
+            ..ControlPlaneState::default()
+        };
+        state.query = "foo".into();
+
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        );
+
+        assert!(
+            !state.action_panel_open,
+            "ctrl+k must not open actions while search focused"
+        );
+        assert!(state.search_focused, "ctrl+k must not leave search mode");
+        assert_eq!(state.query, "foo", "ctrl+k must not change the query");
+    }
+
+    #[test]
+    fn ctrl_k_does_not_reset_session_but_plain_k_does() {
+        let session = SessionRef {
+            connection: "local".into(),
+            session: "main".into(),
+        };
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Sessions,
+            search_focused: false,
+            ..ControlPlaneState::default()
+        };
+        sessions_catalog(&mut state, &["main"]);
+        state.selected = 0;
+
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        );
+        assert!(
+            state.pending_confirmation.is_none(),
+            "ctrl+k no longer resets"
+        );
+        assert!(state.action_panel_open, "ctrl+k opens action panel instead");
+
+        state.action_panel_open = false;
+        handle_key(&mut state, key(KeyCode::Char('k')));
         assert_eq!(
             state.pending_confirmation,
-            Some(ControlPlaneRequest::ResetSession(session.clone()))
+            Some(ControlPlaneRequest::ResetSession(session)),
+            "plain k remains the reset row action key"
         );
-        handle_key(&mut state, key(KeyCode::Enter));
-        assert_eq!(
-            state.request,
-            Some(ControlPlaneRequest::ResetSession(session))
+    }
+
+    #[test]
+    fn ctrl_k_toggles_keybindings_in_connection_form_not_actions() {
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Connections,
+            connection_input: Some(ConnectionInput::default()),
+            ..ControlPlaneState::default()
+        };
+
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
         );
+
+        assert!(
+            !state.action_panel_open,
+            "ctrl+k must not open actions during a form"
+        );
+        assert!(state.connection_input.is_some());
+        assert!(
+            !state
+                .connection_input
+                .as_ref()
+                .unwrap()
+                .propagate_keybindings
+        );
+    }
+
+    #[test]
+    fn plain_a_opens_action_panel_only_without_modifiers() {
+        // plain `a` with no modifiers opens the action panel.
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Sessions,
+            search_focused: false,
+            ..ControlPlaneState::default()
+        };
+        handle_key(&mut state, key(KeyCode::Char('a')));
+        assert!(state.action_panel_open, "plain a opens the action panel");
+
+        // ctrl+a / alt+a / super+a must NOT open the action panel.
+        for mods in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SUPER,
+        ] {
+            let mut state = ControlPlaneState {
+                section: ControlPlaneSection::Sessions,
+                search_focused: false,
+                ..ControlPlaneState::default()
+            };
+            handle_key(&mut state, KeyEvent::new(KeyCode::Char('a'), mods));
+            assert!(
+                !state.action_panel_open,
+                "a with {:?} must not open the action panel",
+                mods
+            );
+        }
+    }
+
+    #[test]
+    fn connections_ctrl_a_opens_add_connection_not_action_panel() {
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Connections,
+            search_focused: false,
+            ..ControlPlaneState::default()
+        };
+
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+        );
+
+        assert!(
+            state.connection_input.is_some(),
+            "ctrl+a in connections opens the add connection form"
+        );
+        assert!(
+            !state.action_panel_open,
+            "ctrl+a must not open the action panel"
+        );
+    }
+
+    #[test]
+    fn question_opens_help() {
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Sessions,
+            ..ControlPlaneState::default()
+        };
+        handle_key(&mut state, key(KeyCode::Char('?')));
+        assert!(state.show_help);
     }
 
     #[test]
@@ -2122,7 +2627,6 @@ mod tests {
             workspace_id: "axis".into(),
         };
         let mut state = ControlPlaneState {
-            scope: ControlPlaneScope::Palette,
             section: ControlPlaneSection::Workspaces,
             search_focused: false,
             ..ControlPlaneState::default()
@@ -2329,7 +2833,6 @@ mod tests {
     #[test]
     fn search_mode_letters_filter_instead_of_running_actions() {
         let mut state = ControlPlaneState {
-            scope: ControlPlaneScope::Palette,
             section: ControlPlaneSection::Sessions,
             search_focused: true,
             ..ControlPlaneState::default()
@@ -2373,5 +2876,331 @@ mod tests {
         assert!(s.request.is_none());
         handle_key(&mut s, key(KeyCode::Enter));
         assert!(matches!(s.request, Some(ControlPlaneRequest::Stop(_))));
+    }
+
+    fn connection_view(id: &str, health: Freshness, focus: bool) -> ConnectionView {
+        ConnectionView {
+            id: id.into(),
+            health,
+            actions: Actions {
+                inspect: true,
+                focus,
+                stop: false,
+            },
+        }
+    }
+
+    #[test]
+    fn subtitle_splits_metadata_from_semantic_status() {
+        let mut s = ControlPlaneState::default();
+        s.catalog
+            .connections
+            .push(connection_view("local", Freshness::Fresh, true));
+        s.catalog
+            .sessions
+            .push(crate::control_plane_read::SessionView {
+                id: SessionRef {
+                    connection: "local".into(),
+                    session: "main".into(),
+                },
+                running: true,
+                configured: true,
+                root: Some("/mnt/workspace/axis".into()),
+                root_conflict: false,
+                freshness: Freshness::Fresh,
+                actions: Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: true,
+                },
+            });
+        s.catalog
+            .workspaces
+            .push(crate::control_plane_read::WorkspaceView {
+                id: WorkspaceRef {
+                    connection: "local".into(),
+                    session: "main".into(),
+                    workspace_id: "axis".into(),
+                },
+                label: "axis".into(),
+                agent_status: crate::api::schema::AgentStatus::Working,
+                freshness: Freshness::Stale,
+                actions: Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: true,
+                },
+            });
+        s.catalog.agents.push(crate::control_plane_read::AgentView {
+            id: AgentRef {
+                connection: "local".into(),
+                session: "main".into(),
+                workspace_id: "axis".into(),
+                tab_id: "tab".into(),
+                pane_id: "pane".into(),
+                agent_id: "agent".into(),
+            },
+            label: "pi".into(),
+            context: "tab 1".into(),
+            state: crate::api::schema::AgentStatus::Working,
+            freshness: Freshness::Fresh,
+            actions: Actions {
+                inspect: true,
+                focus: true,
+                stop: true,
+            },
+        });
+        s.catalog
+            .session_candidates
+            .push(crate::control_plane_read::SessionCandidateView {
+                connection: "local".into(),
+                suggested_name: "proj".into(),
+                root: "/work/proj".into(),
+            });
+        s.current_session = Some(SessionRef {
+            connection: "local".into(),
+            session: "main".into(),
+        });
+        s.candidates.push(WorkspaceCandidate {
+            path: "/tmp/project".into(),
+            suggested_name: "project".into(),
+            source: crate::api::schema::WorkspaceCandidateSource::Zoxide,
+            rank: Some(42.0),
+        });
+
+        let rows = s.rows();
+        let command = rows
+            .iter()
+            .find(|r| r.label == "Create workspace")
+            .expect("command");
+        assert!(
+            !command.subtitle.is_empty(),
+            "command carries a description"
+        );
+        assert!(command.status.is_empty(), "command status stays empty");
+
+        let session = rows
+            .iter()
+            .find(|r| r.kind == ControlPlaneRowKind::Session)
+            .expect("session");
+        assert_eq!(session.subtitle, "/mnt/workspace/axis");
+        assert_eq!(session.status, "online");
+        assert!(!session.status.contains("/mnt"));
+
+        let workspace = rows
+            .iter()
+            .find(|r| r.kind == ControlPlaneRowKind::Workspace)
+            .expect("workspace");
+        assert_eq!(workspace.subtitle, "local / main");
+        assert_eq!(workspace.status, "working · stale");
+        assert!(!workspace.status.contains("local"));
+
+        let activity = rows
+            .iter()
+            .find(|r| r.kind == ControlPlaneRowKind::Activity)
+            .expect("activity");
+        assert_eq!(activity.subtitle, "tab 1");
+        assert_eq!(activity.status, "working · online");
+        assert!(!activity.status.contains("tab 1"));
+
+        let directory = rows
+            .iter()
+            .find(|r| r.label == "proj")
+            .expect("session candidate");
+        assert_eq!(directory.subtitle, "/work/proj");
+        assert_eq!(directory.status, "candidate");
+
+        let candidate = rows
+            .iter()
+            .find(|r| r.label == "project")
+            .expect("workspace candidate");
+        assert_eq!(candidate.subtitle, "/tmp/project");
+        assert!(candidate.status.contains("zoxide 42.0"));
+        assert!(!candidate.status.contains("/tmp"));
+    }
+
+    #[test]
+    fn fuzzy_search_finds_subtitle_root_and_candidate_path() {
+        let mut s = ControlPlaneState::default();
+        s.catalog
+            .sessions
+            .push(crate::control_plane_read::SessionView {
+                id: SessionRef {
+                    connection: "local".into(),
+                    session: "main".into(),
+                },
+                running: true,
+                configured: true,
+                root: Some("/mnt/workspace/axis".into()),
+                root_conflict: false,
+                freshness: Freshness::Fresh,
+                actions: Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: true,
+                },
+            });
+        s.current_session = Some(SessionRef {
+            connection: "local".into(),
+            session: "main".into(),
+        });
+        s.candidates.push(WorkspaceCandidate {
+            path: "/tmp/project".into(),
+            suggested_name: "project".into(),
+            source: crate::api::schema::WorkspaceCandidateSource::Directory,
+            rank: None,
+        });
+
+        s.query = "axis".into();
+        assert!(
+            s.rows()
+                .iter()
+                .any(|r| r.kind == ControlPlaneRowKind::Session),
+            "session root moved to subtitle stays searchable"
+        );
+
+        s.query = "project".into();
+        assert!(
+            s.rows().iter().any(|r| r.label == "project"),
+            "candidate path moved to subtitle stays searchable"
+        );
+    }
+
+    #[test]
+    fn all_caps_quickstart_candidates_but_workspaces_scope_is_uncapped() {
+        let session = SessionRef {
+            connection: "local".into(),
+            session: "main".into(),
+        };
+        let mut s = ControlPlaneState {
+            section: ControlPlaneSection::All,
+            current_session: Some(session.clone()),
+            ..ControlPlaneState::default()
+        };
+        // One real workspace for the current session.
+        s.catalog
+            .workspaces
+            .push(crate::control_plane_read::WorkspaceView {
+                id: WorkspaceRef {
+                    connection: "local".into(),
+                    session: "main".into(),
+                    workspace_id: "axis".into(),
+                },
+                label: "axis".into(),
+                agent_status: crate::api::schema::AgentStatus::Idle,
+                freshness: Freshness::Fresh,
+                actions: Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: true,
+                },
+            });
+        // Six matching discovery candidates (> ALL_CANDIDATE_ROW_LIMIT).
+        for i in 1..=6 {
+            s.candidates.push(WorkspaceCandidate {
+                path: format!("/tmp/proj{i}"),
+                suggested_name: format!("proj{i}"),
+                source: crate::api::schema::WorkspaceCandidateSource::Directory,
+                rank: None,
+            });
+        }
+        // An activity so the Activities group is present in grouped All.
+        s.catalog.agents.push(crate::control_plane_read::AgentView {
+            id: AgentRef {
+                connection: "local".into(),
+                session: "main".into(),
+                workspace_id: "axis".into(),
+                tab_id: "tab".into(),
+                pane_id: "pane".into(),
+                agent_id: "pi".into(),
+            },
+            label: "pi".into(),
+            context: String::new(),
+            state: crate::api::schema::AgentStatus::Working,
+            freshness: Freshness::Fresh,
+            actions: Actions {
+                inspect: false,
+                focus: false,
+                stop: false,
+            },
+        });
+
+        // Empty query: every candidate matches. All caps candidates to 3.
+        s.query = String::new();
+        let rows = s.rows();
+        let workspace_rows = rows
+            .iter()
+            .filter(|r| r.kind == ControlPlaneRowKind::Workspace)
+            .count();
+        let candidate_rows = rows
+            .iter()
+            .filter(|r| r.kind == ControlPlaneRowKind::Directory)
+            .count();
+        assert_eq!(workspace_rows, 1, "real workspace row is never capped");
+        assert_eq!(
+            candidate_rows, ALL_CANDIDATE_ROW_LIMIT,
+            "candidates capped in grouped All"
+        );
+        assert!(
+            rows.iter().any(|r| r.kind == ControlPlaneRowKind::Activity),
+            "Activities group remains present after cap"
+        );
+
+        // Group header count reflects actually rendered rows, not the hidden total.
+        let workspaces_group = s
+            .groups()
+            .into_iter()
+            .find(|g| g.section == ControlPlaneSection::Workspaces)
+            .expect("workspaces group");
+        assert_eq!(
+            workspaces_group
+                .rows
+                .iter()
+                .filter(|r| r.kind == ControlPlaneRowKind::Directory)
+                .count(),
+            ALL_CANDIDATE_ROW_LIMIT,
+        );
+
+        // Dedicated `#` scope is uncapped: all six matching candidates appear.
+        s.section = ControlPlaneSection::Workspaces;
+        let scope_rows = s.rows();
+        assert_eq!(
+            scope_rows
+                .iter()
+                .filter(|r| r.kind == ControlPlaneRowKind::Directory)
+                .count(),
+            6,
+            "Workspaces scope shows every matching candidate"
+        );
+
+        // A query targeting a late candidate surfaces it before the cap.
+        s.section = ControlPlaneSection::All;
+        s.query = "proj6".into();
+        assert!(
+            s.rows().iter().any(|r| r.label == "proj6"),
+            "late matching candidate reachable via targeted query before cap"
+        );
+
+        // Selection/action target the correct row across group boundary.
+        s.query = String::new();
+        s.section = ControlPlaneSection::All;
+        let ws_index = s
+            .rows()
+            .iter()
+            .position(|r| r.kind == ControlPlaneRowKind::Workspace)
+            .expect("workspace row");
+        s.selected = ws_index;
+        let row = s.selected_row().expect("selected");
+        assert_eq!(row.kind, ControlPlaneRowKind::Workspace);
+        assert!(
+            s.selected_actions()
+                .iter()
+                .any(|a| matches!(a, ControlPlaneAction::Delete)),
+            "workspace delete action present across group boundary"
+        );
+        // Clamping past the end lands on the last rendered row.
+        s.selected = usize::MAX;
+        s.clamp();
+        assert!(s.selected < s.rows().len());
     }
 }
