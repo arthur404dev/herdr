@@ -65,6 +65,14 @@ axis --remote ssh://dev-host:2222 --session review
 
 Use `--remote` for a one-off OpenSSH target. Use a named connection for validation, NetBird, repeatable session operations, and the control plane. Existing remote keybinding, handoff, and `--no-session` behavior is unchanged.
 
+## Command palette
+
+Press `prefix+p` (default prefix: `ctrl+b`) to open the command palette. Its **All** view groups commands, connections, sessions, workspaces, and live activities with counts; **Commands** shows the runnable command group by itself. Type to fuzzy-filter, use Tab to cycle sections, or start the query with a scope token: `>` connections, `:` sessions, `#` workspaces, `*` activities, and `;` commands. The token is not part of the filter, and deleting it returns to **All**.
+
+Press `a` while search is not focused to open the selected row's action panel. Up and Down select an available action, Enter runs it, and Esc closes the panel before closing the palette. The footer and panel show the same contextual actions and keys; mouse users can click an action directly.
+
+`prefix+p` previously selected the previous tab. That deliberate migration reserves it for the palette; previous tab is now `prefix+shift+left`. Existing `prefix+f` Finder and `prefix+s` Sessions entry points remain available.
+
 ## Discover and open workspaces
 
 Press `prefix+f` (default prefix: `ctrl+b`) to find workspaces, directories, and live activity in the current session. It opens on **All**: open workspaces stay first with a filled marker, directory candidates from the session's resolved workspace roots follow, then live activity. A session root is persisted independently of its workspaces; new workspaces inherit it by default. Nerd Font icons identify each entity type. Type to fuzzy-filter everything, then press Enter to focus an open workspace or activity, or create a workspace in the selected directory. The Workspaces and Live Activity tabs scope the same results. `[discovery.workspaces]` controls the default roots, depth, and optional zoxide ranking; a configured session can replace those defaults with `[sessions.<name>.workspaces]`. Zoxide only ranks paths inside the resolved roots, and bounded filesystem discovery remains the fallback. Activity results use their effective human label plus workspace and tab context rather than internal terminal IDs.

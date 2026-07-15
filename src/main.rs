@@ -208,6 +208,7 @@ const DEFAULT_CONFIG: &str = r##"# axis configuration
 # workspace_picker = "prefix+w"
 # goto = "prefix+g"
 # finder = "prefix+f"
+# palette = "prefix+p"
 # sessions = "prefix+s"
 # new_workspace = "prefix+shift+n"
 # new_worktree = "prefix+shift+g"
@@ -223,7 +224,7 @@ const DEFAULT_CONFIG: &str = r##"# axis configuration
 # remote_image_paste = "ctrl+v" # only active in axis --remote; empty disables raw-key image paste
 # new_tab = "prefix+c"
 # rename_tab = "prefix+shift+t"
-# previous_tab = "prefix+p"
+# previous_tab = "prefix+shift+left" # migrated from prefix+p, now reserved for palette
 # next_tab = "prefix+n"
 # switch_tab = "prefix+1..9"
 # switch_workspace = ""   # optional indexed binding, e.g. "prefix+shift+1..9"
@@ -950,6 +951,8 @@ mod tests {
         assert!(DEFAULT_CONFIG.contains("primary_max_percent = 50"));
         assert!(DEFAULT_CONFIG.contains("[ui.components.workspaces]"));
         assert!(DEFAULT_CONFIG.contains("[ui.components.attention]"));
+        assert!(DEFAULT_CONFIG.contains("# palette = \"prefix+p\""));
+        assert!(DEFAULT_CONFIG.contains("# previous_tab = \"prefix+shift+left\""));
         let default = config::Config::default();
         assert_eq!(parsed.ui.preset, config::UiPreset::Workbench);
         assert_eq!(parsed.ui.top_bar, default.ui.top_bar);

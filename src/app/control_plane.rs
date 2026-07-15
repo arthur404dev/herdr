@@ -9,6 +9,7 @@ use crate::control_plane_read::{ControlPlaneCatalog, Freshness};
 pub(crate) enum ControlPlaneSection {
     #[default]
     All,
+    Commands,
     Connections,
     Sessions,
     Workspaces,
@@ -18,25 +19,37 @@ pub(crate) enum ControlPlaneSection {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ControlPlaneScope {
     Finder,
+    Palette,
     #[default]
     Sessions,
 }
 
 impl ControlPlaneScope {
-    const FINDER_SECTIONS: [ControlPlaneSection; 3] = [
+    const FINDER_SECTIONS: [ControlPlaneSection; 4] = [
         ControlPlaneSection::All,
+        ControlPlaneSection::Commands,
         ControlPlaneSection::Workspaces,
         ControlPlaneSection::Activities,
     ];
-    const SESSION_SECTIONS: [ControlPlaneSection; 3] = [
+    const PALETTE_SECTIONS: [ControlPlaneSection; 6] = [
         ControlPlaneSection::All,
+        ControlPlaneSection::Commands,
+        ControlPlaneSection::Connections,
+        ControlPlaneSection::Sessions,
+        ControlPlaneSection::Workspaces,
+        ControlPlaneSection::Activities,
+    ];
+    const SESSION_SECTIONS: [ControlPlaneSection; 4] = [
+        ControlPlaneSection::All,
+        ControlPlaneSection::Commands,
         ControlPlaneSection::Connections,
         ControlPlaneSection::Sessions,
     ];
 
-    pub(crate) fn sections(self) -> &'static [ControlPlaneSection; 3] {
+    pub(crate) fn sections(self) -> &'static [ControlPlaneSection] {
         match self {
             Self::Finder => &Self::FINDER_SECTIONS,
+            Self::Palette => &Self::PALETTE_SECTIONS,
             Self::Sessions => &Self::SESSION_SECTIONS,
         }
     }
@@ -44,6 +57,7 @@ impl ControlPlaneScope {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Finder => "Find",
+            Self::Palette => "Command Palette",
             Self::Sessions => "Sessions",
         }
     }
@@ -53,6 +67,7 @@ impl ControlPlaneSection {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::All => "All",
+            Self::Commands => "Commands",
             Self::Connections => "Connections",
             Self::Sessions => "Sessions",
             Self::Workspaces => "Workspaces",
@@ -63,6 +78,7 @@ impl ControlPlaneSection {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ControlPlaneTarget {
+    Command(ControlPlaneCommand),
     Connection(String),
     Session(SessionRef),
     SessionDirectory {
@@ -80,11 +96,44 @@ pub(crate) enum ControlPlaneTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlPlaneRowKind {
+    Command,
     Connection,
     Session,
     Workspace,
     Directory,
     Activity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlPlaneCommand {
+    CreateWorkspace,
+    CreateSession,
+    AddConnection,
+    RefreshCatalog,
+    ResetSession,
+    ToggleSound,
+}
+
+impl ControlPlaneCommand {
+    const ALL: [Self; 6] = [
+        Self::CreateWorkspace,
+        Self::CreateSession,
+        Self::AddConnection,
+        Self::RefreshCatalog,
+        Self::ResetSession,
+        Self::ToggleSound,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::CreateWorkspace => "Create workspace",
+            Self::CreateSession => "Create session",
+            Self::AddConnection => "Add connection",
+            Self::RefreshCatalog => "Refresh catalog",
+            Self::ResetSession => "Reset session…",
+            Self::ToggleSound => "Toggle sound",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,10 +147,90 @@ pub(crate) struct ControlPlaneRow {
     pub can_stop: bool,
 }
 
+pub(crate) struct ControlPlaneGroup {
+    pub section: ControlPlaneSection,
+    pub rows: Vec<ControlPlaneRow>,
+}
+
+impl ControlPlaneGroup {
+    pub(crate) fn label(&self) -> &'static str {
+        match self.section {
+            ControlPlaneSection::All => "ALL",
+            ControlPlaneSection::Commands => "COMMANDS",
+            ControlPlaneSection::Connections => "CONNECTIONS",
+            ControlPlaneSection::Sessions => "SESSIONS",
+            ControlPlaneSection::Workspaces => "WORKSPACES",
+            ControlPlaneSection::Activities => "ACTIVITIES",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlPlaneAction {
+    Activate,
+    Create,
+    Stop,
+    Delete,
+    Reset,
+    Pin,
+    Unpin,
+    Extend,
+    Collect,
+    Refresh,
+}
+
+impl ControlPlaneAction {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Activate => "ent",
+            Self::Create => "n",
+            Self::Stop => "s",
+            Self::Delete => "d",
+            Self::Reset => "k",
+            Self::Pin => "p",
+            Self::Unpin => "u",
+            Self::Extend => "e",
+            Self::Collect => "g",
+            Self::Refresh => "r",
+        }
+    }
+
+    fn from_key(key: char) -> Option<Self> {
+        match key {
+            'n' => Some(Self::Create),
+            's' => Some(Self::Stop),
+            'd' => Some(Self::Delete),
+            'k' => Some(Self::Reset),
+            'p' => Some(Self::Pin),
+            'u' => Some(Self::Unpin),
+            'e' => Some(Self::Extend),
+            'g' => Some(Self::Collect),
+            'r' => Some(Self::Refresh),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Activate => "focus",
+            Self::Create => "create",
+            Self::Stop => "stop",
+            Self::Delete => "delete",
+            Self::Reset => "reset",
+            Self::Pin => "pin",
+            Self::Unpin => "unpin",
+            Self::Extend => "extend",
+            Self::Collect => "collect",
+            Self::Refresh => "refresh",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ControlPlaneRequest {
     Refresh,
     Retry,
+    ToggleSound,
     Focus(ControlPlaneTarget),
     CreateConnection {
         name: String,
@@ -119,6 +248,7 @@ pub(crate) enum ControlPlaneRequest {
     },
     Stop(ControlPlaneTarget),
     ResetSession(SessionRef),
+    DeleteConnection(String),
     DeleteSession(SessionRef),
     DeleteWorkspace(WorkspaceRef),
     Pin(WorkspaceRef, bool),
@@ -164,11 +294,15 @@ pub(crate) struct ControlPlaneState {
     pub selected: usize,
     pub scroll: usize,
     pub search_focused: bool,
+    pub action_panel_open: bool,
+    pub action_panel_selected: usize,
     pub current_connection: Option<String>,
     pub current_session: Option<SessionRef>,
+    pub pinned_workspaces: Vec<WorkspaceRef>,
     pub reconnect_retry_target: Option<SessionRef>,
     pub pending_confirmation: Option<ControlPlaneRequest>,
     pub create_input: Option<String>,
+    pub create_workspace: bool,
     pub pending_session_root: Option<String>,
     pub connection_input: Option<ConnectionInput>,
     pub pending_connection_input: Option<ConnectionInput>,
@@ -185,9 +319,10 @@ pub(crate) struct ControlPlaneState {
     pub request: Option<ControlPlaneRequest>,
     pub popup: Rect,
     pub search: Rect,
-    pub tabs: [Rect; 3],
+    pub tabs: [Rect; 6],
     pub body: Rect,
     pub footer: Rect,
+    pub action_panel: Rect,
     pub create_button: Rect,
     pub session_button: Rect,
     pub stop_button: Rect,
@@ -216,13 +351,16 @@ impl ControlPlaneState {
         self.selected = 0;
         self.scroll = 0;
         self.search_focused = true;
+        self.action_panel_open = false;
+        self.action_panel_selected = 0;
         self.pending_confirmation = None;
         self.create_input = None;
+        self.create_workspace = false;
         self.pending_session_root = None;
         self.connection_input = None;
         self.pending_connection_input = None;
         self.show_help = false;
-        self.loading = scope == ControlPlaneScope::Sessions;
+        self.loading = scope != ControlPlaneScope::Finder;
         self.client_epoch = self.client_epoch.wrapping_add(1);
         self.pending_client_request_id = None;
         self.queued_client_operation = None;
@@ -234,20 +372,79 @@ impl ControlPlaneState {
     }
 
     pub(crate) fn rows(&self) -> Vec<ControlPlaneRow> {
-        let query = self.query.trim().to_lowercase();
-        if self.section == ControlPlaneSection::All {
-            return self.scope.sections()[1..]
-                .iter()
-                .flat_map(|section| self.rows_for_section(*section, &query))
-                .collect();
+        self.groups()
+            .into_iter()
+            .flat_map(|group| group.rows)
+            .collect()
+    }
+
+    pub(crate) fn groups(&self) -> Vec<ControlPlaneGroup> {
+        let query = self.query_term().to_lowercase();
+        let sections: &[ControlPlaneSection] = match self.section {
+            ControlPlaneSection::All => &self.scope.sections()[1..],
+            ControlPlaneSection::Commands => std::slice::from_ref(&self.section),
+            _ => {
+                return vec![ControlPlaneGroup {
+                    section: self.section,
+                    rows: self.rows_for_section(self.section, &query),
+                }]
+            }
+        };
+        sections
+            .iter()
+            .filter_map(|section| {
+                let rows = self.rows_for_section(*section, &query);
+                (!rows.is_empty()).then_some(ControlPlaneGroup {
+                    section: *section,
+                    rows,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn grouped(&self) -> bool {
+        matches!(
+            self.section,
+            ControlPlaneSection::All | ControlPlaneSection::Commands
+        )
+    }
+
+    fn selected_display_line(&self) -> usize {
+        if !self.grouped() {
+            return self.selected;
         }
-        self.rows_for_section(self.section, &query)
+        let mut row_index = 0;
+        let mut line = 0;
+        for group in self.groups() {
+            line += 1;
+            for _ in group.rows {
+                if row_index == self.selected {
+                    return line;
+                }
+                row_index += 1;
+                line += 1;
+            }
+        }
+        0
     }
 
     fn rows_for_section(&self, section: ControlPlaneSection, query: &str) -> Vec<ControlPlaneRow> {
         let matches = |text: &str| fuzzy_matches(query, &text.to_lowercase());
         match section {
             ControlPlaneSection::All => unreachable!("All rows are composed from scoped sections"),
+            ControlPlaneSection::Commands => ControlPlaneCommand::ALL
+                .into_iter()
+                .filter(|command| matches(command.label()))
+                .map(|command| ControlPlaneRow {
+                    kind: ControlPlaneRowKind::Command,
+                    target: ControlPlaneTarget::Command(command),
+                    label: command.label().into(),
+                    status: String::new(),
+                    current: false,
+                    can_focus: true,
+                    can_stop: false,
+                })
+                .collect(),
             ControlPlaneSection::Connections => self
                 .catalog
                 .connections
@@ -402,11 +599,111 @@ impl ControlPlaneState {
         }
     }
 
+    fn query_term(&self) -> &str {
+        let query = self.query.trim();
+        if self.scope == ControlPlaneScope::Palette
+            && matches!(query.chars().next(), Some('>' | ':' | '#' | '*' | ';'))
+        {
+            query[1..].trim_start()
+        } else {
+            query
+        }
+    }
+
+    pub(crate) fn update_query_scope(&mut self) {
+        if self.scope != ControlPlaneScope::Palette {
+            return;
+        }
+        let section = match self.query.trim().chars().next() {
+            Some('>') => ControlPlaneSection::Connections,
+            Some(':') => ControlPlaneSection::Sessions,
+            Some('#') => ControlPlaneSection::Workspaces,
+            Some('*') => ControlPlaneSection::Activities,
+            Some(';') => ControlPlaneSection::Commands,
+            _ => ControlPlaneSection::All,
+        };
+        if self.section != section {
+            self.select_section(section);
+        }
+    }
+
     pub(crate) fn clamp(&mut self) {
         self.selected = self.selected.min(self.rows().len().saturating_sub(1));
     }
     pub(crate) fn selected_row(&self) -> Option<ControlPlaneRow> {
         self.rows().get(self.selected).cloned()
+    }
+    pub(crate) fn selected_actions(&self) -> Vec<ControlPlaneAction> {
+        use ControlPlaneAction::*;
+
+        let Some(row) = self.selected_row() else {
+            return if matches!(
+                self.section,
+                ControlPlaneSection::All
+                    | ControlPlaneSection::Connections
+                    | ControlPlaneSection::Sessions
+                    | ControlPlaneSection::Workspaces
+            ) {
+                vec![Create, Refresh]
+            } else {
+                vec![Refresh]
+            };
+        };
+        if matches!(row.target, ControlPlaneTarget::Command(_)) {
+            return vec![Activate];
+        }
+
+        let mut actions = Vec::new();
+        if row.can_focus {
+            actions.push(Activate);
+        }
+        if matches!(
+            self.section,
+            ControlPlaneSection::All
+                | ControlPlaneSection::Connections
+                | ControlPlaneSection::Sessions
+                | ControlPlaneSection::Workspaces
+        ) {
+            actions.push(Create);
+        }
+        if row.can_stop {
+            actions.push(Stop);
+        }
+        match &row.target {
+            ControlPlaneTarget::Connection(_) => actions.push(Delete),
+            ControlPlaneTarget::Session(_) => actions.extend([Reset, Delete]),
+            ControlPlaneTarget::Workspace(id) => {
+                actions.push(Delete);
+                actions.push(if self.pinned_workspaces.contains(id) {
+                    Unpin
+                } else {
+                    Pin
+                });
+                actions.extend([Extend, Collect]);
+            }
+            _ => {}
+        }
+        actions.push(Refresh);
+        actions
+    }
+    pub(crate) fn action_label(&self, action: ControlPlaneAction) -> &'static str {
+        if action != ControlPlaneAction::Activate {
+            return action.label();
+        }
+        match self.selected_row().map(|row| row.target) {
+            Some(ControlPlaneTarget::Command(_)) => "run",
+            Some(ControlPlaneTarget::Connection(_)) => "attach",
+            Some(ControlPlaneTarget::Session(id)) => {
+                if self.current_session.as_ref() == Some(&id) {
+                    "switch"
+                } else {
+                    "attach"
+                }
+            }
+            Some(ControlPlaneTarget::SessionDirectory { .. }) => "new session",
+            Some(ControlPlaneTarget::Candidate { .. }) => "new workspace",
+            _ => "focus",
+        }
     }
     pub(crate) fn select_section(&mut self, section: ControlPlaneSection) {
         self.section = section;
@@ -421,16 +718,49 @@ impl ControlPlaneState {
         }
         self.selected = self.selected.saturating_add_signed(delta).min(len - 1);
         let height = self.body.height as usize;
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if height > 0 && self.selected >= self.scroll + height {
-            self.scroll = self.selected + 1 - height;
+        let selected_line = self.selected_display_line();
+        if selected_line < self.scroll {
+            self.scroll = selected_line;
+        } else if height > 0 && selected_line >= self.scroll + height {
+            self.scroll = selected_line + 1 - height;
         }
     }
     pub(crate) fn activate(&mut self) {
         let Some(row) = self.selected_row().filter(|row| row.can_focus) else {
             return;
         };
+        if let ControlPlaneTarget::Command(command) = row.target {
+            match command {
+                ControlPlaneCommand::CreateWorkspace => {
+                    self.create_input = Some(String::new());
+                    self.create_workspace = true;
+                    self.pending_session_root = None;
+                    self.search_focused = false;
+                }
+                ControlPlaneCommand::CreateSession => {
+                    self.create_input = Some(String::new());
+                    self.create_workspace = false;
+                    self.pending_session_root = None;
+                    self.search_focused = false;
+                }
+                ControlPlaneCommand::AddConnection => {
+                    self.connection_input = Some(ConnectionInput::default())
+                }
+                ControlPlaneCommand::RefreshCatalog => {
+                    self.request = Some(ControlPlaneRequest::Refresh)
+                }
+                ControlPlaneCommand::ResetSession => {
+                    self.pending_confirmation = self
+                        .current_session
+                        .clone()
+                        .map(ControlPlaneRequest::ResetSession)
+                }
+                ControlPlaneCommand::ToggleSound => {
+                    self.request = Some(ControlPlaneRequest::ToggleSound)
+                }
+            }
+            return;
+        }
         if let ControlPlaneTarget::SessionDirectory {
             connection,
             suggested_name,
@@ -454,7 +784,18 @@ impl ControlPlaneState {
         }
     }
     pub(crate) fn pin(&mut self, pinned: bool) {
-        self.request = self.selected_workspace_request(|id| ControlPlaneRequest::Pin(id, pinned));
+        let Some(ControlPlaneTarget::Workspace(id)) = self.selected_row().map(|row| row.target)
+        else {
+            return;
+        };
+        if pinned {
+            if !self.pinned_workspaces.contains(&id) {
+                self.pinned_workspaces.push(id.clone());
+            }
+        } else {
+            self.pinned_workspaces.retain(|workspace| workspace != &id);
+        }
+        self.request = Some(ControlPlaneRequest::Pin(id, pinned));
     }
     pub(crate) fn extend(&mut self) {
         self.request = self.selected_workspace_request(ControlPlaneRequest::Extend);
@@ -470,10 +811,36 @@ impl ControlPlaneState {
     }
     pub(crate) fn delete(&mut self) {
         self.pending_confirmation = self.selected_row().and_then(|row| match row.target {
+            ControlPlaneTarget::Connection(id) => Some(ControlPlaneRequest::DeleteConnection(id)),
             ControlPlaneTarget::Session(id) => Some(ControlPlaneRequest::DeleteSession(id)),
             ControlPlaneTarget::Workspace(id) => Some(ControlPlaneRequest::DeleteWorkspace(id)),
             _ => None,
         });
+    }
+
+    pub(crate) fn run_action(&mut self, action: ControlPlaneAction) {
+        match action {
+            ControlPlaneAction::Activate => self.activate(),
+            ControlPlaneAction::Create => {
+                self.create_input = Some(String::new());
+                self.create_workspace = self.section == ControlPlaneSection::Workspaces
+                    || self.selected_row().is_some_and(|row| {
+                        matches!(
+                            row.target,
+                            ControlPlaneTarget::Workspace(_) | ControlPlaneTarget::Candidate { .. }
+                        )
+                    });
+                self.pending_session_root = None;
+            }
+            ControlPlaneAction::Stop => self.stop(),
+            ControlPlaneAction::Delete => self.delete(),
+            ControlPlaneAction::Reset => self.reset(),
+            ControlPlaneAction::Pin => self.pin(true),
+            ControlPlaneAction::Unpin => self.pin(false),
+            ControlPlaneAction::Extend => self.extend(),
+            ControlPlaneAction::Collect => self.collect(),
+            ControlPlaneAction::Refresh => self.request = Some(ControlPlaneRequest::Refresh),
+        }
     }
 
     fn selected_workspace_request(
@@ -500,13 +867,17 @@ impl ControlPlaneState {
             self.popup.width.saturating_sub(2),
             self.popup.height.saturating_sub(2),
         );
-        let tab_width = inner.width / 3;
+        let tab_count = self.scope.sections().len();
+        let tab_width = inner.width / tab_count as u16;
         self.tabs = std::array::from_fn(|i| {
+            if i >= tab_count {
+                return Rect::default();
+            }
             Rect::new(
                 inner.x + tab_width * i as u16,
                 inner.y,
-                if i == 2 {
-                    inner.width - tab_width * 2
+                if i == tab_count - 1 {
+                    inner.width - tab_width * (tab_count as u16 - 1)
                 } else {
                     tab_width
                 },
@@ -521,10 +892,13 @@ impl ControlPlaneState {
         );
         self.footer = Rect::new(
             inner.x,
-            inner.y + inner.height.saturating_sub(1),
+            inner.y.saturating_add(inner.height.saturating_sub(1)),
             inner.width,
             inner.height.min(1),
         );
+        if self.footer.y <= self.search.y {
+            self.search.height = 0;
+        }
         let button = |offset: u16, width: u16| {
             let offset = offset.min(inner.width);
             Rect::new(
@@ -556,7 +930,7 @@ impl ControlPlaneState {
         self.retry_button = button(
             match self.section {
                 ControlPlaneSection::Connections => 19,
-                ControlPlaneSection::Activities => 7,
+                ControlPlaneSection::Activities | ControlPlaneSection::Commands => 7,
                 ControlPlaneSection::All => 7,
                 _ => 26,
             },
@@ -570,6 +944,7 @@ impl ControlPlaneState {
                 (ControlPlaneScope::Finder, ControlPlaneSection::All) => 28,
                 (ControlPlaneScope::Finder, ControlPlaneSection::Workspaces) => 47,
                 (ControlPlaneScope::Finder, ControlPlaneSection::Activities) => 28,
+                (_, ControlPlaneSection::Commands) => 28,
                 _ => inner.width,
             },
             9,
@@ -609,11 +984,12 @@ impl ControlPlaneState {
         self.unpin_button = governance_button(8, 9);
         self.extend_button = governance_button(18, 10);
         self.collect_button = governance_button(29, 11);
+        let body_y = inner.y.saturating_add(4).min(self.footer.y);
         self.body = Rect::new(
             inner.x,
-            inner.y.saturating_add(4),
+            body_y,
             inner.width,
-            inner.height.saturating_sub(6),
+            self.footer.y.saturating_sub(body_y),
         );
         self.connection_name_input = Rect::new(
             self.body.x,
@@ -639,11 +1015,58 @@ impl ControlPlaneState {
             28.min(self.body.width),
             self.body.height.saturating_sub(4).min(1),
         );
+        let action_count = self.selected_actions().len() as u16;
+        let panel_width = self.body.width.min(32);
+        let panel_height = self.body.height.min(action_count.saturating_add(2));
+        self.action_panel = Rect::new(
+            self.body
+                .x
+                .saturating_add(self.body.width.saturating_sub(panel_width)),
+            self.body
+                .y
+                .saturating_add(self.body.height.saturating_sub(panel_height)),
+            panel_width,
+            panel_height,
+        );
+        self.action_panel_selected = self
+            .action_panel_selected
+            .min(action_count.saturating_sub(1) as usize);
+        self.move_selection(0);
     }
+    pub(crate) fn action_at(&self, col: u16, row: u16) -> Option<usize> {
+        let inner = Rect::new(
+            self.action_panel.x.saturating_add(1),
+            self.action_panel.y.saturating_add(1),
+            self.action_panel.width.saturating_sub(2),
+            self.action_panel.height.saturating_sub(2),
+        );
+        contains(inner, col, row)
+            .then(|| usize::from(row - inner.y))
+            .filter(|index| *index < self.selected_actions().len())
+    }
+
     pub(crate) fn row_at(&self, col: u16, row: u16) -> Option<usize> {
-        contains(self.body, col, row)
-            .then(|| self.scroll + usize::from(row - self.body.y))
-            .filter(|i| *i < self.rows().len())
+        let line =
+            contains(self.body, col, row).then(|| self.scroll + usize::from(row - self.body.y))?;
+        if !self.grouped() {
+            return (line < self.rows().len()).then_some(line);
+        }
+        let mut display_line = 0;
+        let mut row_index = 0;
+        for group in self.groups() {
+            if line == display_line {
+                return None;
+            }
+            display_line += 1;
+            for _ in group.rows {
+                if line == display_line {
+                    return Some(row_index);
+                }
+                display_line += 1;
+                row_index += 1;
+            }
+        }
+        None
     }
 }
 
@@ -729,12 +1152,12 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
         match key.code {
             KeyCode::Enter => {
                 if input.trim().is_empty() {
-                    state.error = Some(if state.scope == ControlPlaneScope::Finder {
+                    state.error = Some(if state.create_workspace {
                         "workspace path cannot be empty".into()
                     } else {
                         "session name cannot be empty".into()
                     });
-                } else if state.scope == ControlPlaneScope::Finder {
+                } else if state.create_workspace {
                     state.request = Some(ControlPlaneRequest::CreateWorkspace {
                         root: input.trim().into(),
                     });
@@ -780,8 +1203,39 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
         return false;
     }
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    if state.action_panel_open {
+        let action_count = state.selected_actions().len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('a') => state.action_panel_open = false,
+            KeyCode::Up => {
+                state.action_panel_selected = state.action_panel_selected.saturating_sub(1)
+            }
+            KeyCode::Down => {
+                state.action_panel_selected =
+                    (state.action_panel_selected + 1).min(action_count.saturating_sub(1))
+            }
+            KeyCode::Enter => {
+                if let Some(action) = state
+                    .selected_actions()
+                    .get(state.action_panel_selected)
+                    .copied()
+                {
+                    state.action_panel_open = false;
+                    state.run_action(action);
+                }
+            }
+            _ => {}
+        }
+        return false;
+    }
     match key.code {
         KeyCode::Esc => return true,
+        KeyCode::Char('a')
+            if state.scope == ControlPlaneScope::Palette && !state.search_focused =>
+        {
+            state.action_panel_open = true;
+            state.action_panel_selected = 0;
+        }
         KeyCode::Char('?') => state.show_help = true,
         KeyCode::Char('+') if state.section == ControlPlaneSection::Connections => {
             state.connection_input = Some(ConnectionInput::default())
@@ -800,6 +1254,7 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
                 ) =>
         {
             state.create_input = Some(String::new());
+            state.create_workspace = state.scope == ControlPlaneScope::Finder;
             state.pending_session_root = None;
         }
         KeyCode::Char('x') if control => state.stop(),
@@ -831,45 +1286,22 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
             state.move_selection(1)
         }
         KeyCode::Enter => state.activate(),
-        KeyCode::Char('r') if !state.search_focused => {
-            state.request = Some(if state.error.is_some() {
-                ControlPlaneRequest::Retry
-            } else {
-                ControlPlaneRequest::Refresh
-            })
+        KeyCode::Char(c) if !state.search_focused && ControlPlaneAction::from_key(c).is_some() => {
+            if let Some(action) = ControlPlaneAction::from_key(c) {
+                if state.selected_actions().contains(&action) {
+                    state.run_action(action);
+                }
+            }
         }
-        KeyCode::Char('c')
-            if !state.search_focused
-                && matches!(
-                    state.section,
-                    ControlPlaneSection::All
-                        | ControlPlaneSection::Connections
-                        | ControlPlaneSection::Sessions
-                        | ControlPlaneSection::Workspaces
-                ) =>
-        {
-            state.create_input = Some(String::new());
-            state.pending_session_root = None;
-        }
-        KeyCode::Char('s') if !state.search_focused => state.stop(),
-        KeyCode::Char('d') if !state.search_focused => state.delete(),
-        KeyCode::Char('p') if !state.search_focused => {
-            state.request =
-                state.selected_workspace_request(|id| ControlPlaneRequest::Pin(id, true))
-        }
-        KeyCode::Char('u') if !state.search_focused => {
-            state.request =
-                state.selected_workspace_request(|id| ControlPlaneRequest::Pin(id, false))
-        }
-        KeyCode::Char('e') if !state.search_focused => state.extend(),
-        KeyCode::Char('g') if !state.search_focused => state.collect(),
         KeyCode::Char('/') => state.search_focused = true,
         KeyCode::Backspace if state.search_focused => {
             state.query.pop();
+            state.update_query_scope();
             state.clamp();
         }
         KeyCode::Char(c) if state.search_focused => {
             state.query.push(c);
+            state.update_query_scope();
             state.clamp();
         }
         _ => {}
@@ -918,6 +1350,312 @@ mod tests {
     }
 
     #[test]
+    fn palette_action_panel_handles_keyboard_and_small_geometry() {
+        let mut state = ControlPlaneState {
+            scope: ControlPlaneScope::Palette,
+            ..ControlPlaneState::default()
+        };
+        state.compute_geometry(Rect::new(0, 0, 12, 7));
+        assert!(state.action_panel.x >= state.body.x);
+        assert!(state.action_panel.y >= state.body.y);
+        assert!(state.action_panel.right() <= state.body.right());
+        assert_eq!(state.action_panel.bottom(), state.body.bottom());
+        assert!(state.action_panel.bottom() <= state.footer.y);
+
+        state.search_focused = false;
+        assert!(!handle_key(&mut state, key(KeyCode::Char('a'))));
+        assert!(state.action_panel_open);
+        assert!(!handle_key(&mut state, key(KeyCode::Down)));
+        assert_eq!(state.action_panel_selected, 0);
+        assert!(!handle_key(&mut state, key(KeyCode::Esc)));
+        assert!(!state.action_panel_open);
+        assert!(!handle_key(&mut state, key(KeyCode::Char('a'))));
+        assert!(!handle_key(&mut state, key(KeyCode::Enter)));
+        assert!(!state.action_panel_open);
+        assert_eq!(state.create_input.as_deref(), Some(""));
+
+        let mut focused = ControlPlaneState {
+            scope: ControlPlaneScope::Palette,
+            search_focused: true,
+            ..ControlPlaneState::default()
+        };
+        handle_key(&mut focused, key(KeyCode::Char('a')));
+        assert!(!focused.action_panel_open);
+        assert_eq!(focused.query, "a");
+
+        let mut sessions = ControlPlaneState::default();
+        handle_key(&mut sessions, key(KeyCode::Char('a')));
+        assert!(!sessions.action_panel_open);
+    }
+
+    #[test]
+    fn action_panel_hit_area_maps_only_action_rows() {
+        let mut state = ControlPlaneState {
+            scope: ControlPlaneScope::Palette,
+            ..ControlPlaneState::default()
+        };
+        state.compute_geometry(Rect::new(0, 0, 80, 24));
+        assert_eq!(
+            state.action_at(state.action_panel.x + 1, state.action_panel.y + 1),
+            Some(0)
+        );
+        assert_eq!(
+            state.action_at(state.action_panel.x, state.action_panel.y),
+            None
+        );
+    }
+
+    #[test]
+    fn palette_leading_tokens_scope_and_filter_without_breaking_tab() {
+        let cases = [
+            ('>', ControlPlaneSection::Connections),
+            (':', ControlPlaneSection::Sessions),
+            ('#', ControlPlaneSection::Workspaces),
+            ('*', ControlPlaneSection::Activities),
+            (';', ControlPlaneSection::Commands),
+        ];
+        for (token, section) in cases {
+            let mut state = ControlPlaneState {
+                scope: ControlPlaneScope::Palette,
+                search_focused: true,
+                ..ControlPlaneState::default()
+            };
+            handle_key(&mut state, key(KeyCode::Char(token)));
+            handle_key(&mut state, key(KeyCode::Char(' ')));
+            handle_key(&mut state, key(KeyCode::Char('x')));
+            assert_eq!(state.section, section);
+            assert_eq!(state.query_term(), "x");
+        }
+
+        let mut state = ControlPlaneState {
+            scope: ControlPlaneScope::Palette,
+            search_focused: true,
+            ..ControlPlaneState::default()
+        };
+        handle_key(&mut state, key(KeyCode::Char(';')));
+        for c in " rfrsh".chars() {
+            handle_key(&mut state, key(KeyCode::Char(c)));
+        }
+        assert_eq!(state.rows().len(), 1);
+        assert_eq!(state.rows()[0].label, "Refresh catalog");
+
+        state.query = ">".into();
+        state.update_query_scope();
+        handle_key(&mut state, key(KeyCode::Tab));
+        assert_eq!(state.section, ControlPlaneSection::Sessions);
+        handle_key(&mut state, key(KeyCode::Backspace));
+        assert_eq!(state.section, ControlPlaneSection::All);
+
+        let mut finder = ControlPlaneState {
+            scope: ControlPlaneScope::Finder,
+            search_focused: true,
+            ..ControlPlaneState::default()
+        };
+        handle_key(&mut finder, key(KeyCode::Char(';')));
+        assert_eq!(finder.section, ControlPlaneSection::All);
+        assert_eq!(finder.query_term(), ";");
+    }
+
+    #[test]
+    fn command_catalog_composes_into_all_and_fuzzy_filters() {
+        let mut state = ControlPlaneState::default();
+        let rows = state.rows();
+        assert_eq!(rows.len(), 6);
+        assert!(rows
+            .iter()
+            .all(|row| row.kind == ControlPlaneRowKind::Command));
+
+        state.section = ControlPlaneSection::Commands;
+        state.query = "rfrsh".into();
+        let rows = state.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "Refresh catalog");
+    }
+
+    #[test]
+    fn palette_all_exposes_all_five_groups() {
+        let mut state = ControlPlaneState {
+            scope: ControlPlaneScope::Palette,
+            ..ControlPlaneState::default()
+        };
+        state.catalog.connections.push(ConnectionView {
+            id: "local".into(),
+            health: Freshness::Fresh,
+            actions: Actions {
+                inspect: false,
+                focus: false,
+                stop: false,
+            },
+        });
+        state
+            .catalog
+            .sessions
+            .push(crate::control_plane_read::SessionView {
+                id: SessionRef {
+                    connection: "local".into(),
+                    session: "main".into(),
+                },
+                running: true,
+                configured: true,
+                root: None,
+                root_conflict: false,
+                freshness: Freshness::Fresh,
+                actions: Actions {
+                    inspect: false,
+                    focus: false,
+                    stop: false,
+                },
+            });
+        state
+            .catalog
+            .workspaces
+            .push(crate::control_plane_read::WorkspaceView {
+                id: WorkspaceRef {
+                    connection: "local".into(),
+                    session: "main".into(),
+                    workspace_id: "axis".into(),
+                },
+                label: "axis".into(),
+                agent_status: crate::api::schema::AgentStatus::Idle,
+                freshness: Freshness::Fresh,
+                actions: Actions {
+                    inspect: false,
+                    focus: false,
+                    stop: false,
+                },
+            });
+        state
+            .catalog
+            .agents
+            .push(crate::control_plane_read::AgentView {
+                id: AgentRef {
+                    connection: "local".into(),
+                    session: "main".into(),
+                    workspace_id: "axis".into(),
+                    tab_id: "tab".into(),
+                    pane_id: "pane".into(),
+                    agent_id: "agent".into(),
+                },
+                label: "pi".into(),
+                context: String::new(),
+                state: crate::api::schema::AgentStatus::Working,
+                freshness: Freshness::Fresh,
+                actions: Actions {
+                    inspect: false,
+                    focus: false,
+                    stop: false,
+                },
+            });
+
+        let groups = state.groups();
+        assert_eq!(
+            groups
+                .iter()
+                .map(|group| (group.label(), group.rows.len()))
+                .collect::<Vec<_>>(),
+            [
+                ("COMMANDS", 6),
+                ("CONNECTIONS", 1),
+                ("SESSIONS", 1),
+                ("WORKSPACES", 1),
+                ("ACTIVITIES", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn grouped_tiny_geometry_keeps_search_body_and_footer_disjoint() {
+        let mut state = ControlPlaneState {
+            scope: ControlPlaneScope::Palette,
+            ..ControlPlaneState::default()
+        };
+        state.compute_geometry(Rect::new(0, 0, 12, 7));
+
+        assert!(state.search.height == 0 || state.search.y + state.search.height <= state.body.y);
+        assert!(state.body.height == 0 || state.body.y + state.body.height <= state.footer.y);
+        assert!(state.search.height == 0 || state.search.y + state.search.height <= state.footer.y);
+    }
+
+    #[test]
+    fn grouped_scroll_tracks_global_selection_and_headers() {
+        let mut state = ControlPlaneState::default();
+        state.catalog.connections.push(ConnectionView {
+            id: "local".into(),
+            health: Freshness::Fresh,
+            actions: Actions {
+                inspect: true,
+                focus: true,
+                stop: false,
+            },
+        });
+        state.body = Rect::new(2, 4, 40, 3);
+        state.selected = 6;
+        state.move_selection(0);
+
+        assert_eq!(state.scroll, 6);
+        assert_eq!(state.selected_row().expect("selected row").label, "local");
+        assert_eq!(state.row_at(2, 4), Some(5));
+        assert_eq!(state.row_at(2, 5), None);
+        assert_eq!(state.row_at(2, 6), Some(6));
+    }
+
+    #[test]
+    fn command_activation_reuses_existing_flows() {
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Commands,
+            ..ControlPlaneState::default()
+        };
+
+        state.selected = 0;
+        state.activate();
+        assert_eq!(state.create_input.as_deref(), Some(""));
+        assert!(state.create_workspace);
+        for c in "/tmp/project".chars() {
+            handle_key(&mut state, key(KeyCode::Char(c)));
+        }
+        handle_key(&mut state, key(KeyCode::Enter));
+        assert_eq!(
+            state.request.take(),
+            Some(ControlPlaneRequest::CreateWorkspace {
+                root: "/tmp/project".into()
+            })
+        );
+
+        state.create_input = None;
+        state.selected = 2;
+        state.activate();
+        assert!(state.connection_input.is_some());
+        state.connection_input = None;
+
+        state.selected = 3;
+        state.activate();
+        assert_eq!(state.request.take(), Some(ControlPlaneRequest::Refresh));
+
+        state.selected = 5;
+        state.activate();
+        assert_eq!(state.request, Some(ControlPlaneRequest::ToggleSound));
+    }
+
+    #[test]
+    fn reset_command_uses_current_session_confirmation() {
+        let session = SessionRef {
+            connection: "local".into(),
+            session: "main".into(),
+        };
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Commands,
+            current_session: Some(session.clone()),
+            selected: 4,
+            ..ControlPlaneState::default()
+        };
+        state.activate();
+        assert_eq!(
+            state.pending_confirmation,
+            Some(ControlPlaneRequest::ResetSession(session))
+        );
+    }
+
+    #[test]
     fn disconnected_configured_connection_remains_activatable() {
         let mut s = ControlPlaneState::default();
         s.catalog.connections.push(ConnectionView {
@@ -929,6 +1667,7 @@ mod tests {
                 stop: false,
             },
         });
+        s.section = ControlPlaneSection::Connections;
         s.search_focused = false;
         handle_key(&mut s, key(KeyCode::Enter));
         assert_eq!(
@@ -959,6 +1698,7 @@ mod tests {
         ));
         handle_key(&mut s, key(KeyCode::Char('l')));
         assert_eq!(s.query, "l");
+        s.select_section(ControlPlaneSection::Connections);
         handle_key(&mut s, key(KeyCode::Down));
         assert!(!s.search_focused);
         handle_key(&mut s, key(KeyCode::Enter));
@@ -969,7 +1709,7 @@ mod tests {
             )))
         ));
         handle_key(&mut s, key(KeyCode::Tab));
-        assert_eq!(s.section, ControlPlaneSection::Connections);
+        assert_eq!(s.section, ControlPlaneSection::Sessions);
         handle_key(&mut s, key(KeyCode::Char('r')));
         assert_eq!(s.request.take(), Some(ControlPlaneRequest::Refresh));
     }
@@ -1018,11 +1758,14 @@ mod tests {
         state.open(ControlPlaneScope::Sessions);
         let rows = state.rows();
         assert_eq!(state.section, ControlPlaneSection::All);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].kind, ControlPlaneRowKind::Connection);
-        assert_eq!(rows[1].kind, ControlPlaneRowKind::Session);
-        assert_eq!(rows[2].kind, ControlPlaneRowKind::Directory);
-        state.selected = 2;
+        assert_eq!(rows.len(), 9);
+        assert!(rows[..6]
+            .iter()
+            .all(|row| row.kind == ControlPlaneRowKind::Command));
+        assert_eq!(rows[6].kind, ControlPlaneRowKind::Connection);
+        assert_eq!(rows[7].kind, ControlPlaneRowKind::Session);
+        assert_eq!(rows[8].kind, ControlPlaneRowKind::Directory);
+        state.selected = 8;
         state.activate();
         assert!(matches!(
             state.request,
@@ -1064,10 +1807,17 @@ mod tests {
         s.open(ControlPlaneScope::Finder);
         assert_eq!(s.section, ControlPlaneSection::All);
         assert!(s.search_focused);
-        assert_eq!(s.rows().len(), 1);
-        assert_eq!(s.rows()[0].label, "current");
-        assert!(s.rows()[0].current);
-        assert!(s.rows()[0].status.starts_with("open ·"));
+        assert_eq!(s.rows().len(), 7);
+        let workspace = s
+            .rows()
+            .into_iter()
+            .find(|row| row.kind == ControlPlaneRowKind::Workspace)
+            .expect("workspace row");
+        assert_eq!(workspace.label, "current");
+        assert!(workspace.current);
+        assert!(workspace.status.starts_with("open ·"));
+        handle_key(&mut s, key(KeyCode::Tab));
+        assert_eq!(s.section, ControlPlaneSection::Commands);
         handle_key(&mut s, key(KeyCode::Tab));
         assert_eq!(s.section, ControlPlaneSection::Workspaces);
         handle_key(&mut s, key(KeyCode::Tab));
@@ -1229,7 +1979,7 @@ mod tests {
             search_focused: false,
             ..ControlPlaneState::default()
         };
-        handle_key(&mut s, key(KeyCode::Char('c')));
+        handle_key(&mut s, key(KeyCode::Char('n')));
         handle_key(&mut s, key(KeyCode::Char('d')));
         handle_key(&mut s, key(KeyCode::Enter));
         assert_eq!(
@@ -1362,6 +2112,235 @@ mod tests {
             state.request,
             Some(ControlPlaneRequest::ResetSession(session))
         );
+    }
+
+    #[test]
+    fn command_mode_hotkeys_share_contextual_action_gating() {
+        let workspace = WorkspaceRef {
+            connection: "local".into(),
+            session: "main".into(),
+            workspace_id: "axis".into(),
+        };
+        let mut state = ControlPlaneState {
+            scope: ControlPlaneScope::Palette,
+            section: ControlPlaneSection::Workspaces,
+            search_focused: false,
+            ..ControlPlaneState::default()
+        };
+        state
+            .catalog
+            .workspaces
+            .push(crate::control_plane_read::WorkspaceView {
+                id: workspace.clone(),
+                label: "axis".into(),
+                agent_status: crate::api::schema::AgentStatus::Idle,
+                freshness: Freshness::Fresh,
+                actions: Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: false,
+                },
+            });
+
+        assert_eq!(
+            state.selected_actions(),
+            [
+                ControlPlaneAction::Activate,
+                ControlPlaneAction::Create,
+                ControlPlaneAction::Delete,
+                ControlPlaneAction::Pin,
+                ControlPlaneAction::Extend,
+                ControlPlaneAction::Collect,
+                ControlPlaneAction::Refresh,
+            ]
+        );
+        handle_key(&mut state, key(KeyCode::Char('s')));
+        assert!(
+            state.pending_confirmation.is_none(),
+            "stop is gated by can_stop"
+        );
+        handle_key(&mut state, key(KeyCode::Char('n')));
+        assert!(state.create_workspace);
+        state.create_input = None;
+        handle_key(&mut state, key(KeyCode::Char('p')));
+        assert_eq!(
+            state.request.take(),
+            Some(ControlPlaneRequest::Pin(workspace.clone(), true))
+        );
+        assert!(state
+            .selected_actions()
+            .contains(&ControlPlaneAction::Unpin));
+        assert!(!state.selected_actions().contains(&ControlPlaneAction::Pin));
+        handle_key(&mut state, key(KeyCode::Char('u')));
+        assert_eq!(
+            state.request.take(),
+            Some(ControlPlaneRequest::Pin(workspace.clone(), false))
+        );
+        assert!(state.selected_actions().contains(&ControlPlaneAction::Pin));
+        handle_key(&mut state, key(KeyCode::Char('e')));
+        assert_eq!(
+            state.request.take(),
+            Some(ControlPlaneRequest::Extend(workspace.clone()))
+        );
+        handle_key(&mut state, key(KeyCode::Char('g')));
+        assert_eq!(
+            state.pending_confirmation.take(),
+            Some(ControlPlaneRequest::Collect(workspace.clone()))
+        );
+        handle_key(&mut state, key(KeyCode::Char('d')));
+        assert_eq!(
+            state.pending_confirmation,
+            Some(ControlPlaneRequest::DeleteWorkspace(workspace))
+        );
+    }
+
+    #[test]
+    fn command_rows_only_expose_and_run_their_command() {
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Commands,
+            search_focused: false,
+            ..ControlPlaneState::default()
+        };
+
+        assert_eq!(state.selected_actions(), [ControlPlaneAction::Activate]);
+        for c in ['n', 'r', 's'] {
+            handle_key(&mut state, key(KeyCode::Char(c)));
+        }
+        assert!(state.create_input.is_none());
+        assert!(state.request.is_none());
+        assert!(state.pending_confirmation.is_none());
+        handle_key(&mut state, key(KeyCode::Enter));
+        assert!(state.create_workspace);
+        assert_eq!(state.create_input.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn session_command_hotkeys_confirm_destructive_actions_and_refresh() {
+        let session = SessionRef {
+            connection: "local".into(),
+            session: "main".into(),
+        };
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Sessions,
+            search_focused: false,
+            ..ControlPlaneState::default()
+        };
+        state
+            .catalog
+            .sessions
+            .push(crate::control_plane_read::SessionView {
+                id: session.clone(),
+                running: true,
+                configured: true,
+                root: None,
+                root_conflict: false,
+                freshness: Freshness::Fresh,
+                actions: Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: true,
+                },
+            });
+
+        for (key_code, expected) in [
+            (
+                KeyCode::Char('k'),
+                ControlPlaneRequest::ResetSession(session.clone()),
+            ),
+            (
+                KeyCode::Char('s'),
+                ControlPlaneRequest::Stop(ControlPlaneTarget::Session(session.clone())),
+            ),
+            (
+                KeyCode::Char('d'),
+                ControlPlaneRequest::DeleteSession(session),
+            ),
+        ] {
+            handle_key(&mut state, key(key_code));
+            assert_eq!(state.pending_confirmation.take(), Some(expected));
+        }
+        handle_key(&mut state, key(KeyCode::Char('r')));
+        assert_eq!(state.request, Some(ControlPlaneRequest::Refresh));
+    }
+
+    #[test]
+    fn entity_actions_and_activate_labels_are_contextual() {
+        let mut state = ControlPlaneState {
+            section: ControlPlaneSection::Connections,
+            search_focused: false,
+            ..ControlPlaneState::default()
+        };
+        state.catalog.connections.push(ConnectionView {
+            id: "remote".into(),
+            health: Freshness::Fresh,
+            actions: Actions {
+                inspect: true,
+                focus: true,
+                stop: false,
+            },
+        });
+        assert_eq!(state.action_label(ControlPlaneAction::Activate), "attach");
+        assert_eq!(
+            state.selected_actions(),
+            [
+                ControlPlaneAction::Activate,
+                ControlPlaneAction::Create,
+                ControlPlaneAction::Delete,
+                ControlPlaneAction::Refresh
+            ]
+        );
+        state.delete();
+        assert_eq!(
+            state.pending_confirmation,
+            Some(ControlPlaneRequest::DeleteConnection("remote".into()))
+        );
+
+        state.section = ControlPlaneSection::Sessions;
+        state
+            .catalog
+            .session_candidates
+            .push(crate::control_plane_read::SessionCandidateView {
+                connection: "remote".into(),
+                suggested_name: "axis".into(),
+                root: "/tmp/axis".into(),
+            });
+        assert_eq!(
+            state.action_label(ControlPlaneAction::Activate),
+            "new session"
+        );
+
+        state.section = ControlPlaneSection::Workspaces;
+        state.current_session = Some(SessionRef {
+            connection: "remote".into(),
+            session: "axis".into(),
+        });
+        state.candidates.push(WorkspaceCandidate {
+            path: "/tmp/new".into(),
+            suggested_name: "new".into(),
+            source: crate::api::schema::WorkspaceCandidateSource::Directory,
+            rank: None,
+        });
+        assert_eq!(
+            state.action_label(ControlPlaneAction::Activate),
+            "new workspace"
+        );
+    }
+
+    #[test]
+    fn search_mode_letters_filter_instead_of_running_actions() {
+        let mut state = ControlPlaneState {
+            scope: ControlPlaneScope::Palette,
+            section: ControlPlaneSection::Sessions,
+            search_focused: true,
+            ..ControlPlaneState::default()
+        };
+        handle_key(&mut state, key(KeyCode::Char('s')));
+        handle_key(&mut state, key(KeyCode::Char('k')));
+        handle_key(&mut state, key(KeyCode::Char('r')));
+
+        assert_eq!(state.query, "skr");
+        assert!(state.request.is_none());
+        assert!(state.pending_confirmation.is_none());
     }
 
     #[test]

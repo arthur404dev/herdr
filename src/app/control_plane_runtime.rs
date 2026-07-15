@@ -593,10 +593,33 @@ impl App {
                 }
             }
         }
+        let workspaces = self.workspace_list_info();
+        self.state
+            .control_plane
+            .pinned_workspaces
+            .retain(|workspace| {
+                workspace.connection != target.connection || workspace.session != target.session
+            });
+        self.state.control_plane.pinned_workspaces.extend(
+            workspaces
+                .iter()
+                .filter(|workspace| {
+                    crate::workspace_lifecycle::state(
+                        &workspace.workspace_id,
+                        crate::workspace_lifecycle::unix_now(),
+                    )
+                    .pinned
+                })
+                .map(|workspace| crate::control_plane::WorkspaceRef {
+                    connection: target.connection.clone(),
+                    session: target.session.clone(),
+                    workspace_id: workspace.workspace_id.clone(),
+                }),
+        );
         self.state.control_plane.catalog.replace_runtime(
             &target.connection,
             &target.session,
-            self.workspace_list_info(),
+            workspaces,
             self.collect_agent_infos(),
             crate::control_plane_read::ControlPlaneCapabilities {
                 connection: crate::control_plane_read::Actions {
@@ -838,7 +861,30 @@ impl App {
         let Some(request) = self.state.control_plane.request.take() else {
             return;
         };
-        if self.state.control_plane.scope == ControlPlaneScope::Finder {
+        if request == ControlPlaneRequest::ToggleSound {
+            self.save_sound(!self.state.sound_enabled());
+            return;
+        }
+        if let ControlPlaneRequest::DeleteConnection(connection) = &request {
+            match crate::config::delete_remote_connection(connection) {
+                Ok(()) => {
+                    self.apply_config_from_disk(false);
+                    self.state.control_plane.error = None;
+                    self.state.control_plane.request = Some(ControlPlaneRequest::Refresh);
+                }
+                Err(error) => self.state.control_plane.error = Some(error),
+            }
+            return;
+        }
+        if matches!(request, ControlPlaneRequest::CreateWorkspace { .. })
+            || self.state.control_plane.scope == ControlPlaneScope::Finder
+                && !matches!(
+                    request,
+                    ControlPlaneRequest::CreateSession { .. }
+                        | ControlPlaneRequest::CreateConnection { .. }
+                        | ControlPlaneRequest::ResetSession(_)
+                )
+        {
             self.run_local_finder_request(request);
             self.seed_local_finder();
             return;
@@ -1765,6 +1811,80 @@ mod tests {
             .workspaces
             .iter()
             .all(|workspace| workspace.id.connection == "dev-prometheus"));
+    }
+
+    #[tokio::test]
+    async fn commands_have_runtime_paths_in_every_exposed_scope() {
+        for scope in [
+            ControlPlaneScope::Finder,
+            ControlPlaneScope::Palette,
+            ControlPlaneScope::Sessions,
+        ] {
+            for command in 0..6 {
+                let mut app = test_app();
+                app.client_owned_control_plane = true;
+                app.state.control_plane.scope = scope;
+                let session = SessionRef {
+                    connection: "local".into(),
+                    session: "default".into(),
+                };
+                app.state.control_plane.current_session = Some(session.clone());
+                app.state.control_plane.request = Some(match command {
+                    0 => ControlPlaneRequest::CreateWorkspace {
+                        root: "/tmp/project".into(),
+                    },
+                    1 => ControlPlaneRequest::CreateSession {
+                        connection: "local".into(),
+                        session: "new".into(),
+                        root: None,
+                    },
+                    2 => ControlPlaneRequest::CreateConnection {
+                        name: "remote".into(),
+                        transport: crate::control_plane::RemoteTransport::Openssh,
+                        target: "example.com".into(),
+                        propagate_keybindings: false,
+                    },
+                    3 => ControlPlaneRequest::Refresh,
+                    4 => ControlPlaneRequest::ResetSession(session.clone()),
+                    5 => ControlPlaneRequest::ToggleSound,
+                    _ => unreachable!(),
+                });
+
+                app.run_control_plane_request();
+
+                assert!(
+                    app.state
+                        .control_plane
+                        .error
+                        .as_deref()
+                        .is_none_or(|error| !error.contains("unavailable")),
+                    "command {command} unavailable in {scope:?}: {:?}",
+                    app.state.control_plane.error
+                );
+                match command {
+                    1 => assert!(matches!(
+                        app.pending_client_control_plane,
+                        Some(ClientControlPlaneOperation::CreateSession { .. })
+                    )),
+                    2 => assert!(matches!(
+                        app.pending_client_control_plane,
+                        Some(ClientControlPlaneOperation::AddConnection { .. })
+                    )),
+                    3 if scope == ControlPlaneScope::Sessions => assert_eq!(
+                        app.pending_client_control_plane,
+                        Some(ClientControlPlaneOperation::Refresh)
+                    ),
+                    4 => assert_eq!(
+                        app.pending_client_control_plane,
+                        Some(ClientControlPlaneOperation::ResetSession {
+                            session: session.clone(),
+                            reconnect: true,
+                        })
+                    ),
+                    _ => {}
+                }
+            }
+        }
     }
 
     #[test]

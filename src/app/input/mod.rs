@@ -161,6 +161,7 @@ impl App {
                     true
                 } else if self.state.control_plane.search_focused {
                     self.state.control_plane.query.push_str(text);
+                    self.state.control_plane.update_query_scope();
                     self.state.control_plane.clamp();
                     true
                 } else {

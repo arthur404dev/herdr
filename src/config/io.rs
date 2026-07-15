@@ -328,6 +328,59 @@ pub fn create_remote_connection(
     result
 }
 
+pub fn delete_remote_connection(name: &str) -> Result<(), String> {
+    if name == "local" {
+        return Err("the local connection cannot be deleted".into());
+    }
+    let path = config_path();
+    let _lock = acquire_config_write_lock(&path)?;
+    let content = std::fs::read_to_string(&path)
+        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+    let sections = [
+        format!("connections.{name}"),
+        format!("connections.{}", toml::Value::String(name.into())),
+    ];
+    let mut found = false;
+    let mut skipping = false;
+    let mut lines = Vec::new();
+    for line in content.lines() {
+        if let Some(table) = toml_table_header_name(line.trim()) {
+            skipping = sections
+                .iter()
+                .any(|section| table == section || table.starts_with(&format!("{section}.")));
+            found |= skipping;
+        }
+        if !skipping {
+            lines.push(line);
+        }
+    }
+    if !found {
+        return Err(format!("connection {name:?} does not exist"));
+    }
+    let mut updated = lines.join("\n");
+    if content.ends_with('\n') || !updated.is_empty() {
+        updated.push('\n');
+    }
+    load_live_config_from_str(&updated).map_err(|errors| errors.join("; "))?;
+    let temporary = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+    let result = (|| {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(&temporary).map_err(|error| error.to_string())?;
+        if let Ok(metadata) = std::fs::metadata(&path) {
+            file.set_permissions(metadata.permissions())
+                .map_err(|error| error.to_string())?;
+        }
+        file.write_all(updated.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|error| error.to_string())?;
+        crate::platform::replace_file(&temporary, &path).map_err(|error| error.to_string())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
+}
+
 pub fn config_diagnostic_summary(diagnostics: &[String]) -> Option<String> {
     const MAX_VISIBLE_DIAGNOSTICS: usize = 4;
 
@@ -911,6 +964,29 @@ target = "dev@example"
             );
             assert_eq!(startup.invalid_sections, live.invalid_sections);
         }
+        std::env::remove_var(CONFIG_PATH_ENV_VAR);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn delete_remote_connection_removes_only_selected_table() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "axis-delete-connection-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "[connections.keep]\ntype = \"remote\"\ntransport = \"openssh\"\ntarget = \"keep\"\n\n[connections.drop]\ntype = \"remote\"\ntransport = \"openssh\"\ntarget = \"drop\"\n",
+        )
+        .unwrap();
+        std::env::set_var(CONFIG_PATH_ENV_VAR, &path);
+
+        delete_remote_connection("drop").unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("[connections.keep]"));
+        assert!(!updated.contains("[connections.drop]"));
+
         std::env::remove_var(CONFIG_PATH_ENV_VAR);
         let _ = std::fs::remove_file(path);
     }

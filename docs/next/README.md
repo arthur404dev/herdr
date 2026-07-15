@@ -235,8 +235,9 @@ Press `ctrl+b` to enter prefix mode. Default actions are prefix-first and tmux-l
 | key | action |
 |-----|--------|
 | `prefix+c` | new tab |
-| `prefix+n` / `prefix+p` | next / previous tab |
+| `prefix+n` / `prefix+shift+left` | next / previous tab |
 | `prefix+1..9` | switch tab |
+| `prefix+p` | command palette |
 | `prefix+w` | workspace navigation |
 | `prefix+g` | session navigator |
 | `prefix+f` | find workspaces and agents |

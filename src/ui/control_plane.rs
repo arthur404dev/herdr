@@ -40,7 +40,7 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
     } else if let Some(input) = &state.create_input {
         format!(
             "new {}: {input}▏",
-            if state.scope == crate::app::control_plane::ControlPlaneScope::Finder {
+            if state.create_workspace {
                 "workspace"
             } else {
                 "session"
@@ -108,10 +108,16 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
                 crate::app::control_plane::ControlPlaneScope::Finder => {
                     "↵  focus / create directory\n/  fuzzy search everything\nTab filter results\n^R refresh\nEsc close actions"
                 }
+                crate::app::control_plane::ControlPlaneScope::Palette => {
+                    "↵  run / focus\n/  fuzzy search everything\nTab filter results\n^R refresh\nEsc close actions"
+                }
                 crate::app::control_plane::ControlPlaneScope::Sessions => {
                     "↵  attach / switch\n/  fuzzy search everything\nTab filter results\n^R refresh\nEsc close actions"
                 }
             },
+            ControlPlaneSection::Commands => {
+                "↵  run command\n/  fuzzy search commands\nEsc close actions"
+            }
             ControlPlaneSection::Connections => {
                 "↵  attach default session\n^N create session here\n^R refresh connections\n/  return to search\nEsc close actions"
             }
@@ -133,6 +139,7 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
         let message = if state.loading {
             match state.scope {
                 crate::app::control_plane::ControlPlaneScope::Finder => "Discovering directories…",
+                crate::app::control_plane::ControlPlaneScope::Palette => "Loading catalog…",
                 crate::app::control_plane::ControlPlaneScope::Sessions => {
                     "Loading connections and sessions…"
                 }
@@ -140,6 +147,7 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
         } else if state.query.is_empty() {
             match state.section {
                 ControlPlaneSection::All => "No results available",
+                ControlPlaneSection::Commands => "No commands available",
                 ControlPlaneSection::Connections => "No connections available",
                 ControlPlaneSection::Sessions => "No sessions available",
                 ControlPlaneSection::Workspaces => "No workspaces or directories available",
@@ -153,40 +161,61 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
             state.body,
         );
     }
-    for (line, (idx, row)) in rows
-        .iter()
-        .filter(|_| {
-            !state.show_help
-                && state.connection_input.is_none()
-                && state.pending_confirmation.is_none()
-        })
-        .enumerate()
-        .skip(state.scroll)
-        .take(state.body.height as usize)
-        .enumerate()
+    if !state.show_help && state.connection_input.is_none() && state.pending_confirmation.is_none()
     {
-        let marker = if idx == state.selected { "›" } else { " " };
-        let current = if row.current { "●" } else { " " };
-        let style = if idx == state.selected {
-            Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(p.text)
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    format!("{marker} {current} {} {}", row_icon(row.kind), row.label),
-                    style,
-                ),
-                Span::styled(format!("  {}", row.status), Style::default().fg(p.subtext0)),
-            ])),
-            ratatui::layout::Rect::new(
+        let groups = state.groups();
+        let mut row_index = 0;
+        let mut display = Vec::new();
+        for group in &groups {
+            if state.grouped() {
+                display.push((None, Some((group.label(), group.rows.len()))));
+            }
+            for row in &group.rows {
+                display.push((Some((row_index, row)), None));
+                row_index += 1;
+            }
+        }
+        for (line, (row, header)) in display
+            .into_iter()
+            .skip(state.scroll)
+            .take(state.body.height as usize)
+            .enumerate()
+        {
+            let area = ratatui::layout::Rect::new(
                 state.body.x,
                 state.body.y + line as u16,
                 state.body.width,
                 1,
-            ),
-        );
+            );
+            if let Some((label, count)) = header.filter(|_| state.grouped()) {
+                frame.render_widget(
+                    Paragraph::new(format!("{label} {count}"))
+                        .style(Style::default().fg(p.subtext0)),
+                    area,
+                );
+                continue;
+            }
+            let Some((idx, row)) = row else {
+                continue;
+            };
+            let marker = if idx == state.selected { "›" } else { " " };
+            let current = if row.current { "●" } else { " " };
+            let style = if idx == state.selected {
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.text)
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        format!("{marker} {current} {} {}", row_icon(row.kind), row.label),
+                        style,
+                    ),
+                    Span::styled(format!("  {}", row.status), Style::default().fg(p.subtext0)),
+                ])),
+                area,
+            );
+        }
     }
     if state.section == ControlPlaneSection::Workspaces {
         if let Some(row) = state.selected_row() {
@@ -213,52 +242,13 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
             format!("! {error} · esc dismiss")
         }
     } else {
-        let selected = state.selected_row();
-        let can_stop = selected.as_ref().is_some_and(|row| row.can_stop);
-        let can_reset = selected.as_ref().is_some_and(|row| {
-            matches!(
-                row.target,
-                crate::app::control_plane::ControlPlaneTarget::Session(_)
-            )
-        });
-        let can_delete = selected.as_ref().is_some_and(|row| {
-            matches!(
-                row.target,
-                crate::app::control_plane::ControlPlaneTarget::Session(_)
-                    | crate::app::control_plane::ControlPlaneTarget::Workspace(_)
-            )
-        });
-        let actions = match state.section {
-            ControlPlaneSection::All => "↻ refresh".into(),
-            ControlPlaneSection::Connections => "+ add  ^N session  ↻ refresh".into(),
-            ControlPlaneSection::Sessions => format!(
-                "+ create  {} {} {} ↻ refresh",
-                if can_stop { "■ stop" } else { "      " },
-                if can_reset { "↺ reset" } else { "       " },
-                if can_delete { "× delete" } else { "        " },
-            ),
-            ControlPlaneSection::Workspaces => format!(
-                "+ create  {} {} ↻ refresh",
-                if can_stop { "■ stop" } else { "      " },
-                if can_delete { "× delete" } else { "        " },
-            ),
-            ControlPlaneSection::Activities => {
-                format!("{} ↻ refresh", if can_stop { "■ stop" } else { "      " },)
-            }
-        };
-        format!(
-            "{actions}  ↵ {} · ? actions · esc close",
-            match selected.as_ref().map(|row| row.kind) {
-                Some(ControlPlaneRowKind::Directory) => match state.scope {
-                    crate::app::control_plane::ControlPlaneScope::Finder => "create workspace",
-                    crate::app::control_plane::ControlPlaneScope::Sessions => "create session",
-                },
-                Some(ControlPlaneRowKind::Connection | ControlPlaneRowKind::Session) => {
-                    "attach/switch"
-                }
-                _ => "focus",
-            }
-        )
+        state
+            .selected_actions()
+            .into_iter()
+            .map(|action| format!("{} {}", action.key(), state.action_label(action)))
+            .chain(["a panel".into(), "? help".into(), "esc close".into()])
+            .collect::<Vec<_>>()
+            .join(" · ")
     };
     frame.render_widget(
         Paragraph::new(footer).style(Style::default().fg(if state.error.is_some() {
@@ -268,10 +258,55 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
         })),
         state.footer,
     );
+    if state.action_panel_open && state.action_panel.width >= 2 && state.action_panel.height >= 2 {
+        frame.render_widget(Clear, state.action_panel);
+        let title = format!(
+            " actions · {} ",
+            state
+                .selected_row()
+                .map_or_else(String::new, |row| row.label)
+        );
+        frame.render_widget(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(p.accent)),
+            state.action_panel,
+        );
+        let inner = ratatui::layout::Rect::new(
+            state.action_panel.x + 1,
+            state.action_panel.y + 1,
+            state.action_panel.width.saturating_sub(2),
+            state.action_panel.height.saturating_sub(2),
+        );
+        for (index, action) in state
+            .selected_actions()
+            .into_iter()
+            .take(inner.height as usize)
+            .enumerate()
+        {
+            let selected = index == state.action_panel_selected;
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{} {}  {}",
+                    if selected { "›" } else { " " },
+                    state.action_label(action),
+                    action.key()
+                ))
+                .style(if selected {
+                    Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(p.text)
+                }),
+                ratatui::layout::Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
+            );
+        }
+    }
 }
 
 fn row_icon(kind: ControlPlaneRowKind) -> &'static str {
     match kind {
+        ControlPlaneRowKind::Command => "󰘳",
         ControlPlaneRowKind::Connection => "󰖟",
         ControlPlaneRowKind::Session => "",
         ControlPlaneRowKind::Workspace => "󰙅",
@@ -283,12 +318,19 @@ fn row_icon(kind: ControlPlaneRowKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control_plane_read::{Actions, ConnectionView, Freshness};
+    use crate::{
+        api::schema::AgentStatus,
+        control_plane::{AgentRef, SessionRef, WorkspaceRef},
+        control_plane_read::{
+            Actions, AgentView, ConnectionView, Freshness, SessionView, WorkspaceView,
+        },
+    };
     use ratatui::{backend::TestBackend, Terminal};
 
     #[test]
     fn entity_kinds_have_distinct_nerd_font_icons() {
         let icons = [
+            row_icon(ControlPlaneRowKind::Command),
             row_icon(ControlPlaneRowKind::Connection),
             row_icon(ControlPlaneRowKind::Session),
             row_icon(ControlPlaneRowKind::Workspace),
@@ -334,6 +376,228 @@ mod tests {
     }
 
     #[test]
+    fn grouped_all_renders_headers_counts_and_global_selection_without_mutation() {
+        let mut app = AppState::test_new();
+        app.control_plane.scope = crate::app::control_plane::ControlPlaneScope::Palette;
+        app.control_plane.catalog.connections.push(ConnectionView {
+            id: "local".into(),
+            health: Freshness::Fresh,
+            actions: Actions {
+                inspect: false,
+                focus: false,
+                stop: false,
+            },
+        });
+        app.control_plane.catalog.sessions.push(SessionView {
+            id: SessionRef {
+                connection: "local".into(),
+                session: "main".into(),
+            },
+            running: true,
+            configured: true,
+            root: None,
+            root_conflict: false,
+            freshness: Freshness::Fresh,
+            actions: Actions {
+                inspect: false,
+                focus: false,
+                stop: false,
+            },
+        });
+        app.control_plane.catalog.workspaces.push(WorkspaceView {
+            id: WorkspaceRef {
+                connection: "local".into(),
+                session: "main".into(),
+                workspace_id: "axis".into(),
+            },
+            label: "axis".into(),
+            agent_status: AgentStatus::Idle,
+            freshness: Freshness::Fresh,
+            actions: Actions {
+                inspect: false,
+                focus: false,
+                stop: false,
+            },
+        });
+        app.control_plane.catalog.agents.push(AgentView {
+            id: AgentRef {
+                connection: "local".into(),
+                session: "main".into(),
+                workspace_id: "axis".into(),
+                tab_id: "tab".into(),
+                pane_id: "pane".into(),
+                agent_id: "agent".into(),
+            },
+            label: "pi".into(),
+            context: String::new(),
+            state: AgentStatus::Working,
+            freshness: Freshness::Fresh,
+            actions: Actions {
+                inspect: false,
+                focus: false,
+                stop: false,
+            },
+        });
+        app.control_plane.selected = 6;
+        app.control_plane
+            .compute_geometry(ratatui::layout::Rect::new(0, 0, 72, 30));
+        let selected = app.control_plane.selected;
+        let scroll = app.control_plane.scroll;
+        let rows = app.control_plane.rows();
+        let mut terminal = Terminal::new(TestBackend::new(72, 30)).expect("backend");
+        terminal
+            .draw(|frame| render_control_plane_overlay(&app, frame))
+            .expect("draw");
+        let snapshot = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        for header in [
+            "COMMANDS 6",
+            "CONNECTIONS 1",
+            "SESSIONS 1",
+            "WORKSPACES 1",
+            "ACTIVITIES 1",
+        ] {
+            assert!(snapshot.contains(header), "missing {header:?}");
+        }
+        assert!(snapshot.contains("›   󰖟 local"));
+        assert_eq!(app.control_plane.selected, selected);
+        assert_eq!(app.control_plane.scroll, scroll);
+        assert_eq!(app.control_plane.rows(), rows);
+    }
+
+    #[test]
+    fn commands_are_grouped_but_entity_sections_are_flat() {
+        let mut app = AppState::test_new();
+        app.control_plane.scope = crate::app::control_plane::ControlPlaneScope::Palette;
+        app.control_plane.section = ControlPlaneSection::Commands;
+        app.control_plane
+            .compute_geometry(ratatui::layout::Rect::new(0, 0, 72, 16));
+        let mut terminal = Terminal::new(TestBackend::new(72, 16)).expect("backend");
+        terminal
+            .draw(|frame| render_control_plane_overlay(&app, frame))
+            .expect("draw");
+        let commands = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(commands.contains("COMMANDS 6"));
+
+        app.control_plane.section = ControlPlaneSection::Connections;
+        app.control_plane.catalog.connections.push(ConnectionView {
+            id: "local".into(),
+            health: Freshness::Fresh,
+            actions: Actions {
+                inspect: false,
+                focus: false,
+                stop: false,
+            },
+        });
+        terminal
+            .draw(|frame| render_control_plane_overlay(&app, frame))
+            .expect("draw");
+        let connections = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(connections.contains("local"));
+        assert!(!connections.contains("CONNECTIONS 1"));
+    }
+
+    #[test]
+    fn action_panel_renders_selected_actions_without_mutation() {
+        let mut app = AppState::test_new();
+        app.control_plane.scope = crate::app::control_plane::ControlPlaneScope::Palette;
+        app.control_plane.action_panel_open = true;
+        app.control_plane
+            .compute_geometry(ratatui::layout::Rect::new(0, 0, 72, 16));
+        let selected = app.control_plane.action_panel_selected;
+        let mut terminal = Terminal::new(TestBackend::new(72, 16)).expect("backend");
+        terminal
+            .draw(|frame| render_control_plane_overlay(&app, frame))
+            .expect("draw");
+        let snapshot = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        assert!(snapshot.contains("actions · Create workspace"));
+        assert!(snapshot.contains("› run"));
+        assert!(snapshot.contains("ent"));
+        assert_eq!(app.control_plane.action_panel_selected, selected);
+        assert!(app.control_plane.action_panel_open);
+    }
+
+    #[test]
+    fn footer_lists_every_valid_selected_row_action_and_key() {
+        let mut app = AppState::test_new();
+        app.control_plane.scope = crate::app::control_plane::ControlPlaneScope::Palette;
+        app.control_plane.section = ControlPlaneSection::Workspaces;
+        app.control_plane.catalog.workspaces.push(WorkspaceView {
+            id: WorkspaceRef {
+                connection: "local".into(),
+                session: "main".into(),
+                workspace_id: "axis".into(),
+            },
+            label: "axis".into(),
+            agent_status: AgentStatus::Idle,
+            freshness: Freshness::Fresh,
+            actions: Actions {
+                inspect: true,
+                focus: true,
+                stop: false,
+            },
+        });
+        app.control_plane
+            .compute_geometry(ratatui::layout::Rect::new(0, 0, 100, 16));
+        let mut terminal = Terminal::new(TestBackend::new(100, 16)).expect("backend");
+        terminal
+            .draw(|frame| render_control_plane_overlay(&app, frame))
+            .expect("draw");
+        let snapshot = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        for action in [
+            "ent focus",
+            "n create",
+            "d delete",
+            "p pin",
+            "e extend",
+            "g collect",
+            "r refresh",
+        ] {
+            assert!(
+                snapshot.contains(action),
+                "missing footer action {action:?}"
+            );
+        }
+        assert!(!snapshot.contains("s stop"));
+        assert!(!snapshot.contains("u unpin"));
+        assert!(snapshot.contains("a panel"));
+        assert!(snapshot.contains("? help"));
+        assert!(!snapshot.contains("? actions"));
+    }
+
+    #[test]
     fn control_plane_snapshot_shows_sections_status_and_current() {
         let mut app = AppState::test_new();
         app.control_plane.scope = crate::app::control_plane::ControlPlaneScope::Sessions;
@@ -347,6 +611,7 @@ mod tests {
             },
         });
         app.control_plane.current_connection = Some("local".into());
+        app.control_plane.section = ControlPlaneSection::Connections;
         app.control_plane
             .compute_geometry(ratatui::layout::Rect::new(0, 0, 72, 16));
         let mut terminal = Terminal::new(TestBackend::new(72, 16)).expect("backend");

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+- Added a unified command palette at `prefix+p` with grouped commands and runtime entities, leading scope tokens (`>`, `:`, `#`, `*`, `;`), and a contextual action panel.
+
+### Changed
+- Previous tab moved from `prefix+p` to `prefix+shift+left`, reserving `prefix+p` for the command palette. The existing `prefix+f` Finder and `prefix+s` Sessions bindings are unchanged.
+
 ### Fixed
 - `axis --remote` now installs remote helper binaries without routing the binary stream through a multiline `/bin/sh -c` command, fixing installs for non-POSIX login shells such as xonsh. (#1203, thanks @nhumrich)
 

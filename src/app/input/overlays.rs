@@ -126,11 +126,38 @@ impl App {
         if self.state.mode == Mode::ControlPlane {
             match mouse.kind {
                 MouseEventKind::Moved => {
-                    if let Some(idx) = self.state.control_plane.row_at(mouse.column, mouse.row) {
+                    if self.state.control_plane.action_panel_open {
+                        if let Some(idx) =
+                            self.state.control_plane.action_at(mouse.column, mouse.row)
+                        {
+                            self.state.control_plane.action_panel_selected = idx;
+                        }
+                    } else if let Some(idx) =
+                        self.state.control_plane.row_at(mouse.column, mouse.row)
+                    {
                         self.state.control_plane.selected = idx;
                     }
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
+                    if self.state.control_plane.action_panel_open {
+                        if let Some(idx) =
+                            self.state.control_plane.action_at(mouse.column, mouse.row)
+                        {
+                            if let Some(action) = self
+                                .state
+                                .control_plane
+                                .selected_actions()
+                                .get(idx)
+                                .copied()
+                            {
+                                self.state.control_plane.action_panel_selected = idx;
+                                self.state.control_plane.action_panel_open = false;
+                                self.state.control_plane.run_action(action);
+                                self.run_control_plane_request();
+                            }
+                        }
+                        return true;
+                    }
                     if self.state.control_plane.show_help {
                         if rect_contains(
                             self.state.control_plane.help_button,
@@ -957,6 +984,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn control_plane_action_panel_mouse_hover_and_click_runs_action() {
+        let mut app = app_for_mouse_test();
+        app.state.mode = Mode::ControlPlane;
+        app.state
+            .control_plane
+            .open(crate::app::control_plane::ControlPlaneScope::Palette);
+        app.state.control_plane.request = None;
+        app.state.control_plane.action_panel_open = true;
+        app.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let panel = app.state.control_plane.action_panel;
+
+        app.handle_overlay_mouse(mouse(MouseEventKind::Moved, panel.x + 1, panel.y + 1));
+        assert_eq!(app.state.control_plane.action_panel_selected, 0);
+        app.handle_overlay_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            panel.x + 1,
+            panel.y + 1,
+        ));
+        assert!(!app.state.control_plane.action_panel_open);
+        assert_eq!(app.state.control_plane.create_input.as_deref(), Some(""));
+    }
+
+    #[test]
     fn control_plane_mouse_create_stop_delete_retry_confirm_and_cancel() {
         let mut app = app_for_mouse_test();
         app.state.mode = Mode::ControlPlane;
@@ -1052,6 +1104,31 @@ mod tests {
     }
 
     #[test]
+    fn grouped_palette_rows_hover_and_click_through_overlay_handler() {
+        let mut app = app_for_mouse_test();
+        app.state.mode = Mode::ControlPlane;
+        app.state
+            .control_plane
+            .open(crate::app::control_plane::ControlPlaneScope::Palette);
+        app.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let body = app.state.control_plane.body;
+
+        app.handle_mouse(mouse(MouseEventKind::Moved, body.x, body.y + 2));
+        assert_eq!(app.state.control_plane.selected, 1);
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            body.x,
+            body.y + 1,
+        ));
+        assert_eq!(app.state.control_plane.selected, 0);
+        assert_eq!(app.state.control_plane.create_input.as_deref(), Some(""));
+        assert!(app.state.control_plane.create_workspace);
+    }
+
+    #[test]
     fn control_plane_mouse_tabs_follow_active_scope() {
         let mut app = app_for_mouse_test();
         app.state.mode = Mode::ControlPlane;
@@ -1061,7 +1138,7 @@ mod tests {
         app.state
             .control_plane
             .compute_geometry(Rect::new(0, 0, 80, 24));
-        let activities = app.state.control_plane.tabs[2];
+        let activities = app.state.control_plane.tabs[3];
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             activities.x,
@@ -1075,7 +1152,7 @@ mod tests {
         app.state
             .control_plane
             .open(crate::app::control_plane::ControlPlaneScope::Sessions);
-        let sessions = app.state.control_plane.tabs[2];
+        let sessions = app.state.control_plane.tabs[3];
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             sessions.x,
