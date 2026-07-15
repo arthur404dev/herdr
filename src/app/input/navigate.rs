@@ -417,15 +417,7 @@ impl App {
             NavigateAction::OpenNavigator => {
                 self.state.open_navigator_from(&self.terminal_runtimes)
             }
-            NavigateAction::OpenFinder => {
-                self.open_control_plane(crate::app::control_plane::ControlPlaneScope::Finder)
-            }
-            NavigateAction::OpenPalette => {
-                self.open_control_plane(crate::app::control_plane::ControlPlaneScope::Palette)
-            }
-            NavigateAction::OpenSessions => {
-                self.open_control_plane(crate::app::control_plane::ControlPlaneScope::Sessions)
-            }
+            NavigateAction::OpenPalette => self.open_control_plane(),
         }
 
         finish_action_context(&mut self.state, context, previous_mode);
@@ -1331,9 +1323,7 @@ pub(crate) enum NavigateAction {
     OpenNotificationTarget,
     Detach,
     OpenNavigator,
-    OpenFinder,
     OpenPalette,
-    OpenSessions,
 }
 
 fn copy_mode_survives_prefix_action(action: NavigateAction) -> bool {
@@ -1468,9 +1458,7 @@ fn non_indexed_action_for_key(
         ),
         (&kb.detach, NavigateAction::Detach),
         (&kb.goto, NavigateAction::OpenNavigator),
-        (&kb.finder, NavigateAction::OpenFinder),
-        (&kb.palette, NavigateAction::OpenPalette),
-        (&kb.sessions, NavigateAction::OpenSessions),
+        (&kb.finder, NavigateAction::OpenPalette),
     ] {
         if action_matches(bindings, key, dispatch) {
             return Some(action);
@@ -1728,8 +1716,7 @@ pub(super) fn execute_navigate_action_in_context(
         }
         NavigateAction::OpenNavigator => state.open_navigator_from(terminal_runtimes),
         // Runtime client ownership lives on App; pure-state dispatch cannot open these surfaces.
-        NavigateAction::OpenFinder | NavigateAction::OpenPalette | NavigateAction::OpenSessions => {
-        }
+        NavigateAction::OpenPalette => {}
     }
 
     finish_action_context(state, context, previous_mode);
@@ -2574,7 +2561,7 @@ command = "printf literal > '{}'"
     }
 
     #[tokio::test]
-    async fn default_prefix_p_opens_palette() {
+    async fn default_prefix_f_opens_palette() {
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(
             &Config::default(),
@@ -2590,14 +2577,10 @@ command = "printf literal > '{}'"
             app.state.prefix_mods,
         ))
         .await;
-        app.handle_key(TerminalKey::new(KeyCode::Char('p'), KeyModifiers::empty()))
+        app.handle_key(TerminalKey::new(KeyCode::Char('f'), KeyModifiers::empty()))
             .await;
 
         assert_eq!(app.state.mode, Mode::ControlPlane);
-        assert_eq!(
-            app.state.control_plane.scope,
-            crate::app::control_plane::ControlPlaneScope::Palette
-        );
     }
 
     #[tokio::test]

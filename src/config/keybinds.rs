@@ -311,8 +311,6 @@ pub struct Keybinds {
     pub workspace_picker: ActionKeybinds,
     pub goto: ActionKeybinds,
     pub finder: ActionKeybinds,
-    pub palette: ActionKeybinds,
-    pub sessions: ActionKeybinds,
     pub detach: ActionKeybinds,
     pub reload_config: ActionKeybinds,
     pub open_notification_target: ActionKeybinds,
@@ -476,8 +474,6 @@ impl Config {
             workspace_picker: empty_action!(),
             goto: empty_action!(),
             finder: empty_action!(),
-            palette: empty_action!(),
-            sessions: empty_action!(),
             detach: empty_action!(),
             reload_config: empty_action!(),
             open_notification_target: empty_action!(),
@@ -601,8 +597,6 @@ impl Config {
             apply_action!(keybinds.workspace_picker, workspace_picker, source);
             apply_action!(keybinds.goto, goto, source);
             apply_action!(keybinds.finder, finder, source);
-            apply_action!(keybinds.palette, palette, source);
-            apply_action!(keybinds.sessions, sessions, source);
             apply_action!(keybinds.detach, detach, source);
             apply_action!(keybinds.reload_config, reload_config, source);
             apply_action!(
@@ -1549,20 +1543,13 @@ next_tab = "prefix+n"
     }
 
     #[test]
-    fn finder_and_sessions_defaults_and_legacy_control_plane_alias_work() {
+    fn finder_defaults_and_legacy_control_plane_alias_work() {
         let config = Config::default();
         let kb = config.keybinds();
         assert_eq!(
             binding_triggers(&kb.finder),
             vec![BindingTrigger::Prefix((
                 KeyCode::Char('f'),
-                KeyModifiers::empty()
-            ))]
-        );
-        assert_eq!(
-            binding_triggers(&kb.sessions),
-            vec![BindingTrigger::Prefix((
-                KeyCode::Char('s'),
                 KeyModifiers::empty()
             ))]
         );
@@ -1602,12 +1589,20 @@ control_plane = "prefix+w"
     }
 
     #[test]
-    fn palette_defaults_to_prefix_p_and_user_override_displaces_default() {
-        let kb = Config::default().keybinds();
+    fn legacy_palette_and_sessions_keys_parse_but_do_not_bind() {
+        let config: Config = toml::from_str(
+            r#"
+[keys]
+palette = "prefix+p"
+sessions = "prefix+s"
+"#,
+        )
+        .unwrap();
+        let kb = config.keybinds();
         assert_eq!(
-            binding_triggers(&kb.palette),
+            binding_triggers(&kb.finder),
             vec![BindingTrigger::Prefix((
-                KeyCode::Char('p'),
+                KeyCode::Char('f'),
                 KeyModifiers::empty()
             ))]
         );
@@ -1615,35 +1610,10 @@ control_plane = "prefix+w"
             binding_triggers(&kb.previous_tab),
             vec![BindingTrigger::Prefix((KeyCode::Left, KeyModifiers::SHIFT))]
         );
-
-        let config: Config = toml::from_str("[keys]\npalette = \"prefix+o\"\n").unwrap();
-        let (_, _, diagnostics, kb) = config.validated_keybinds();
-        assert_eq!(
-            binding_triggers(&kb.palette),
-            vec![BindingTrigger::Prefix((
-                KeyCode::Char('o'),
-                KeyModifiers::empty()
-            ))]
-        );
-        assert!(kb.open_notification_target.bindings.is_empty());
-        assert!(diagnostics.is_empty());
     }
 
     #[test]
-    fn palette_conflict_reports_kept_binding() {
-        let config: Config =
-            toml::from_str("[keys]\nfinder = \"prefix+x\"\npalette = \"prefix+x\"\n").unwrap();
-        let (_, _, diagnostics, kb) = config.validated_keybinds();
-
-        assert!(!kb.finder.bindings.is_empty());
-        assert!(kb.palette.bindings.is_empty());
-        assert!(diagnostics
-            .iter()
-            .any(|diag| diag == "prefix+x: kept keys.finder, disabled keys.palette"));
-    }
-
-    #[test]
-    fn custom_prefix_preserves_default_finder_and_sessions_bindings() {
+    fn custom_prefix_preserves_default_finder_binding() {
         let config: Config = toml::from_str(
             r#"
 [keys]
@@ -1653,7 +1623,6 @@ prefix = "ctrl+a"
         .unwrap();
         let (_, _, _, kb) = config.validated_keybinds();
         assert!(!kb.finder.bindings.is_empty());
-        assert!(!kb.sessions.bindings.is_empty());
     }
 
     #[test]
@@ -2155,9 +2124,9 @@ switch_tab = "prefix+?"
             vec![BindingTrigger::Prefix((KeyCode::Left, KeyModifiers::SHIFT))]
         );
         assert_eq!(
-            binding_triggers(&kb.palette),
+            binding_triggers(&kb.finder),
             vec![BindingTrigger::Prefix((
-                KeyCode::Char('p'),
+                KeyCode::Char('f'),
                 KeyModifiers::empty()
             ))]
         );

@@ -3482,7 +3482,6 @@ density = "detailed"
     async fn held_arrow_scrolls_control_plane_rows() {
         let mut app = test_app();
         app.state.mode = Mode::ControlPlane;
-        app.state.control_plane.scope = control_plane::ControlPlaneScope::Finder;
         app.state.control_plane.section = control_plane::ControlPlaneSection::Workspaces;
         app.state.control_plane.current_session = Some(crate::control_plane::SessionRef {
             connection: "local".into(),
@@ -5034,7 +5033,6 @@ last_pane = "prefix+tab"
     fn headless_held_arrow_moves_control_plane_selection() {
         let mut app = test_app();
         app.state.mode = Mode::ControlPlane;
-        app.state.control_plane.scope = control_plane::ControlPlaneScope::Sessions;
         app.state.control_plane.section = control_plane::ControlPlaneSection::Connections;
         app.state.control_plane.catalog.connections = ["one", "two"]
             .into_iter()

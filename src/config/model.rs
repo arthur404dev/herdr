@@ -461,12 +461,8 @@ pub struct KeysConfig {
     pub workspace_picker: BindingConfig,
     /// Open the session navigator. Default: "prefix+g"
     pub goto: BindingConfig,
-    /// Find workspaces and agents in the current session. Default: "prefix+f"
+    /// Open the command palette. Default: "prefix+f"
     pub finder: BindingConfig,
-    /// Open the command palette. Default: "prefix+p"
-    pub palette: BindingConfig,
-    /// Manage connections and sessions. Default: "prefix+s"
-    pub sessions: BindingConfig,
     /// Move workspace selection up in navigate mode. Default: "up".
     pub navigate_workspace_up: BindingConfig,
     /// Move workspace selection down in navigate mode. Default: "down".
@@ -588,8 +584,12 @@ pub(crate) struct KeysConfigOverlay {
     goto: Option<BindingConfig>,
     #[serde(alias = "control_plane", skip_serializing_if = "Option::is_none")]
     finder: Option<BindingConfig>,
+    /// Legacy; silently ignored.
+    #[allow(dead_code)]
     #[serde(skip_serializing_if = "Option::is_none")]
     palette: Option<BindingConfig>,
+    /// Legacy; silently ignored.
+    #[allow(dead_code)]
     #[serde(skip_serializing_if = "Option::is_none")]
     sessions: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -711,8 +711,6 @@ impl<'de> Deserialize<'de> for KeysConfig {
         apply_field!(workspace_picker);
         apply_field!(goto);
         apply_field!(finder);
-        apply_field!(palette);
-        apply_field!(sessions);
         apply_field!(navigate_workspace_up);
         apply_field!(navigate_workspace_down);
         apply_field!(navigate_pane_left);
@@ -812,8 +810,6 @@ impl KeysConfig {
         copy_effective_action_field!(workspace_picker, keybinds.workspace_picker);
         copy_effective_action_field!(goto, keybinds.goto);
         copy_effective_action_field!(finder, keybinds.finder);
-        copy_effective_action_field!(palette, keybinds.palette);
-        copy_effective_action_field!(sessions, keybinds.sessions);
         copy_effective_action_field!(navigate_workspace_up, keybinds.navigate.workspace_up);
         copy_effective_action_field!(navigate_workspace_down, keybinds.navigate.workspace_down);
         copy_effective_action_field!(navigate_pane_left, keybinds.navigate.pane_left);
@@ -1287,8 +1283,6 @@ impl Default for KeysConfig {
             workspace_picker: BindingConfig::one("prefix+w"),
             goto: BindingConfig::one("prefix+g"),
             finder: BindingConfig::one("prefix+f"),
-            palette: BindingConfig::one("prefix+p"),
-            sessions: BindingConfig::one("prefix+s"),
             navigate_workspace_up: BindingConfig::one("up"),
             navigate_workspace_down: BindingConfig::one("down"),
             navigate_pane_left: BindingConfig::one("h"),
