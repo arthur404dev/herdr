@@ -1317,7 +1317,25 @@ mod tests {
             client_id: 9,
             epoch: 4,
             request_id: 12,
-            catalog: Some(ControlPlaneCatalog::default()),
+            catalog: Some(ControlPlaneCatalog {
+                sessions: vec![crate::control_plane_read::SessionView {
+                    id: crate::control_plane::SessionRef {
+                        connection: "dev".into(),
+                        session: "review".into(),
+                    },
+                    running: true,
+                    configured: false,
+                    root: None,
+                    root_conflict: false,
+                    freshness: crate::control_plane_read::Freshness::Fresh,
+                    actions: crate::control_plane_read::Actions {
+                        inspect: true,
+                        focus: true,
+                        stop: true,
+                    },
+                }],
+                ..ControlPlaneCatalog::default()
+            }),
             reconnect: None,
             error: None,
         };
