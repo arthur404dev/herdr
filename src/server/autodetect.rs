@@ -177,17 +177,11 @@ fn validate_running_server_compatibility() -> io::Result<()> {
 // Server spawning
 // ---------------------------------------------------------------------------
 
-/// Spawns the axis server as a background daemon process.
+/// Launches the axis server through the platform-owned durable daemon boundary.
 ///
-/// The server process is fully detached:
-/// - Runs in its own session (setsid) so it survives the client exiting
-/// - Stdin/stdout/stderr are redirected to /dev/null
-/// - Inherits relevant environment variables (`XDG_CONFIG_HOME`, `AXIS_SESSION`,
-///   socket overrides, etc.), except inherited socket overrides are cleared when
-///   this CLI invocation explicitly selected a session.
-///
-/// Returns the PID of the spawned server process.
-pub fn spawn_server_daemon() -> io::Result<u32> {
+/// Stdin/stdout/stderr are redirected to null. The child must attest its
+/// platform ownership before it can bind sockets or restore session state.
+pub fn spawn_server_daemon() -> io::Result<crate::platform::ManagedDaemonLaunch> {
     let exe = std::env::current_exe().map_err(|err| {
         io::Error::new(
             err.kind(),
@@ -197,27 +191,38 @@ pub fn spawn_server_daemon() -> io::Result<u32> {
 
     info!(exe = %exe.display(), "spawning server daemon");
 
-    let mut command = build_server_daemon_command(exe);
+    let command = build_server_daemon_command(exe);
+    let launched = crate::platform::launch_managed_server_daemon(command, &client_socket_path())
+        .map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("failed to launch managed axis server: {err}"),
+            )
+        })?;
 
-    let child = command.spawn().map_err(|err: io::Error| {
-        io::Error::new(err.kind(), format!("failed to spawn axis server: {err}"))
-    })?;
-
-    let pid = child.id();
-    info!(pid, "server daemon spawned");
-
-    Ok(pid)
+    info!(
+        pid = launched.pid,
+        owner = ?launched.owner,
+        disposition = ?launched.disposition,
+        "server daemon launch completed"
+    );
+    Ok(launched)
 }
 
 fn build_server_daemon_command(exe: PathBuf) -> Command {
     let mut command = Command::new(&exe);
+    if crate::session::explicit_session_requested() || crate::session::active_name().is_some() {
+        command.arg("--session").arg(
+            crate::session::active_name()
+                .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_owned()),
+        );
+    }
     command
         .arg("server")
         // Redirect stdio to /dev/null
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    crate::platform::detach_server_daemon_command(&mut command);
 
     match std::env::current_dir() {
         Ok(cwd) => {
@@ -357,6 +362,13 @@ mod tests {
         crate::session::configure_from_args(&args).unwrap();
 
         let command = build_server_daemon_command(PathBuf::from("/tmp/axis-test"));
+        assert_eq!(
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["--session", "work", "server"]
+        );
         let envs: Vec<_> = command.get_envs().collect();
 
         assert!(envs.iter().any(|(key, value)| {
@@ -372,6 +384,25 @@ mod tests {
     }
 
     #[test]
+    fn default_socket_override_does_not_gain_a_session_argument() {
+        let _guard = env_lock().lock().unwrap();
+        std::env::remove_var(crate::session::SESSION_ENV_VAR);
+        crate::session::clear_explicit_session_for_test();
+        std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, "/tmp/custom-axis.sock");
+
+        let command = build_server_daemon_command(PathBuf::from("/tmp/axis-test"));
+
+        assert_eq!(
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["server"]
+        );
+        std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
+    }
+
+    #[test]
     fn server_daemon_command_passes_current_dir_as_startup_cwd() {
         let expected = std::env::current_dir().unwrap();
         let command = build_server_daemon_command(PathBuf::from("/tmp/axis-test"));
@@ -384,19 +415,37 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn server_daemon_detach_creates_new_session() {
+    fn server_daemon_detach_changes_process_session_but_not_cgroup() {
+        let parent_cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
         let mut command = Command::new("sh");
         command.arg("-c").arg(
-            r#"sid=$(ps -o sid= -p $$ | tr -d ' ')
-test "$sid" = "$$"
+            r#"pid=$$
+sid=$(ps -o sid= -p $$ | tr -d ' ')
+pgid=$(ps -o pgid= -p $$ | tr -d ' ')
+printf '%s\n%s\n%s\n' "$pid" "$sid" "$pgid"
+cat /proc/self/cgroup
 "#,
         );
         crate::platform::detach_server_daemon_command(&mut command);
 
-        let status = command.status().unwrap();
-        assert!(
-            status.success(),
-            "detached server child should be its own session leader"
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let mut lines = stdout.lines();
+        let pid = lines.next().unwrap();
+        let sid = lines.next().unwrap();
+        let pgid = lines.next().unwrap();
+        let child_cgroup = lines.collect::<Vec<_>>().join("\n") + "\n";
+        eprintln!(
+            "detached child pid={pid} sid={sid} pgid={pgid} cgroup={}",
+            child_cgroup.trim()
+        );
+
+        assert_eq!(sid, pid, "detached child should be its own session leader");
+        assert_eq!(pgid, pid, "detached child should own its process group");
+        assert_eq!(
+            child_cgroup, parent_cgroup,
+            "setsid must not be mistaken for cgroup detachment"
         );
     }
 

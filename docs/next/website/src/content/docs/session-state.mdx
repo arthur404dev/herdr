@@ -28,6 +28,10 @@ axis
 
 This is the strongest persistence path because the original processes never stop.
 
+When a server does stop, its operator log records one `shutdown_request` event for the first accepted cause. The cause is `api` for `server.stop`, `signal` for graceful `SIGINT`, `SIGTERM`, or `SIGHUP`, `handoff` after a committed live handoff, or `internal` for an Axis-owned shutdown path. Signal number, name, and sender metadata appear only when the operating system supplies them; do not depend on sender fields being present on every platform.
+
+Cleanup telemetry from the Pi harness is a separate, non-Axis follow-up. Axis does not implement or guarantee Pi harness cleanup attribution; only shutdown requests that reach Axis through its API, supported signals, handoff, or an internal path appear in this event.
+
 ## Snapshot restore
 
 If the Axis server stops and starts again, the original pane processes are gone. Axis restores the saved session shape: workspaces, tabs, panes, cwd, layout, and focus.

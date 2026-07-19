@@ -11,6 +11,12 @@ For the local, SSH, and `axis --remote` workflows, see [How to work with Axis](/
 
 Detach the client with `ctrl+b q`; panes and agents keep running. Reattach by running `axis` again. Stop the session and its panes with `axis server stop`.
 
+Axis-managed session startup places the server under the platform's durable ownership boundary before it creates session sockets or panes. On systemd Linux, each session uses a dedicated transient user service. The user manager must be reachable and linger must be enabled (for example, with `loginctl enable-linger`); otherwise startup fails closed before creating sockets or PTYs.
+
+Direct `axis server` and `axis --session <name> server` commands remain foreground processes. Use them when a service manager or operator owns the server lifecycle.
+
+Durable server ownership does not reduce Axis's visibility or control. Pane process inspection, process attribution, resource reporting where supported, and explicit stop remain available; `axis server stop` and `axis session stop <name>` are still authoritative and stop the selected server and its pane processes.
+
 When Axis starts again after a full server stop, it restores the saved session shape. For what survives detach, server restart, screen history replay, native agent session restore, and live handoff, see [Session state and restore](/docs/session-state/).
 
 ## Named sessions

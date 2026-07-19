@@ -7,7 +7,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
-use std::process::{Child, Command};
+use std::process::Command;
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -58,7 +58,7 @@ pub(crate) fn spawn_handoff_import(
     import_exe: Option<&Path>,
     socket_path: &Path,
     token: &str,
-) -> io::Result<Child> {
+) -> io::Result<crate::platform::ManagedDaemonLaunch> {
     let fallback_exe;
     let exe = if let Some(import_exe) = import_exe {
         import_exe
@@ -71,52 +71,69 @@ pub(crate) fn spawn_handoff_import(
         })?;
         &fallback_exe
     };
+    let session = crate::session::active_name();
+    let session_arg = (crate::api::socket_path()
+        == crate::session::api_socket_path_for(session.as_deref())
+        && crate::server::socket_paths::client_socket_path()
+            == crate::session::client_socket_path_for(session.as_deref()))
+    .then(|| session.unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_owned()));
+    let ownership_identity = socket_path.with_extension("owner");
     let mut command = Command::new(exe);
+    if let Some(session) = session_arg {
+        command.arg("--session").arg(session);
+    }
     command
         .arg("server")
         .arg("--handoff-import")
         .arg(socket_path)
         .arg(token)
+        .arg(&ownership_identity)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    crate::platform::detach_server_daemon_command(&mut command);
-    command.spawn().map_err(|err| {
-        io::Error::new(
-            err.kind(),
-            format!(
-                "failed to spawn handoff import server at {}: {err}",
-                exe.display()
-            ),
-        )
-    })
+    crate::platform::launch_managed_handoff_import_daemon(command, &ownership_identity).map_err(
+        |err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to launch managed handoff import server at {}: {err}",
+                    exe.display()
+                ),
+            )
+        },
+    )
 }
 
 #[cfg(unix)]
-pub(crate) fn cleanup_failed_import_child(child: &mut Child) {
-    let pid = child.id();
-    match child.try_wait() {
-        Ok(Some(status)) => {
-            info!(pid, status = %status, "handoff import server exited during rollback");
-            return;
+pub(crate) fn cleanup_failed_import(launch: &crate::platform::ManagedDaemonLaunch) {
+    let pid = launch.pid;
+    if pid == 0 {
+        return;
+    }
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            warn!(pid, err = %err, "failed to kill handoff import server during rollback");
         }
-        Ok(None) => {}
-        Err(err) => {
-            warn!(pid, err = %err, "failed to inspect handoff import server before rollback");
-        }
+        return;
     }
 
-    if let Err(err) = child.kill() {
-        warn!(pid, err = %err, "failed to kill handoff import server during rollback");
-    }
-    match child.wait() {
-        Ok(status) => {
-            info!(pid, status = %status, "handoff import server reaped during rollback");
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while std::time::Instant::now() < deadline {
+        let waited =
+            unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+        if waited == pid as libc::pid_t
+            || (waited < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD))
+        {
+            info!(pid, "handoff import server stopped during rollback");
+            return;
         }
-        Err(err) => {
-            warn!(pid, err = %err, "failed to reap handoff import server during rollback");
-        }
+        std::thread::sleep(Duration::from_millis(10));
     }
+    warn!(
+        pid,
+        "handoff import server did not exit promptly during rollback"
+    );
 }
 
 #[cfg(unix)]

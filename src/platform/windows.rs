@@ -31,7 +31,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::c_void,
     mem::{size_of, MaybeUninit},
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::{copy_nonoverlapping, null_mut},
 };
 
@@ -55,8 +55,9 @@ use windows_sys::{
             Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
             Ole::CF_UNICODETEXT,
             Threading::{
-                GetExitCodeProcess, OpenProcess, TerminateProcess, PROCESS_BASIC_INFORMATION,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+                GetExitCodeProcess, OpenProcess, TerminateProcess, CREATE_NEW_PROCESS_GROUP,
+                DETACHED_PROCESS, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_VM_READ,
             },
         },
         UI::Shell::{CommandLineToArgvW, ShellExecuteW},
@@ -64,11 +65,28 @@ use windows_sys::{
 };
 
 use super::{
-    pane_process_snapshot, ClipboardImage, ForegroundJob, PaneProcessRequest, PaneProcessSnapshot,
-    PaneTcpListenerSnapshot, Signal,
+    already_running_managed_daemon, pane_process_snapshot, wait_for_managed_daemon_attestation,
+    wait_for_managed_daemon_socket, ClipboardImage, ForegroundJob, ManagedDaemonAttestation,
+    ManagedDaemonLaunch, ManagedDaemonLaunchDisposition, ManagedDaemonLaunchGuard,
+    ManagedDaemonOwner, PaneProcessRequest, PaneProcessSnapshot, PaneTcpListenerSnapshot,
+    ServerShutdownSignal, Signal,
 };
 
 const STILL_ACTIVE: u32 = 259;
+
+pub(crate) fn install_server_shutdown_handler(
+    handler: impl Fn(ServerShutdownSignal) + Send + 'static,
+) -> std::io::Result<()> {
+    ctrlc::set_handler(move || {
+        handler(ServerShutdownSignal {
+            number: None,
+            name: "CTRL_C",
+            sender_pid: None,
+            sender_uid: None,
+        });
+    })
+    .map_err(std::io::Error::other)
+}
 
 pub(crate) fn should_draw_host_cursor_by_default() -> bool {
     true
@@ -159,10 +177,62 @@ fn scrollback_editor_argv_with_env(
     Ok(argv)
 }
 
-pub fn detach_server_daemon_command(_command: &mut std::process::Command) {}
+pub(super) fn launch_managed_server_daemon_platform(
+    mut command: std::process::Command,
+    socket_path: &Path,
+    readiness: super::ManagedDaemonReadiness,
+) -> std::io::Result<ManagedDaemonLaunch> {
+    use std::os::windows::process::CommandExt as _;
+
+    let owner = ManagedDaemonOwner::WindowsDetached;
+    let Some(_guard) = ManagedDaemonLaunchGuard::acquire(socket_path)? else {
+        return Ok(already_running_managed_daemon(owner));
+    };
+    let attestation = ManagedDaemonAttestation::create()?;
+    attestation.configure(&mut command, &owner);
+    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    let mut child = command.spawn()?;
+    let ready =
+        wait_for_managed_daemon_attestation(&attestation, Some(&mut child)).and_then(|()| {
+            match readiness {
+                super::ManagedDaemonReadiness::Socket => {
+                    wait_for_managed_daemon_socket(socket_path)
+                }
+            }
+        });
+    if let Err(err) = ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
+    }
+    Ok(ManagedDaemonLaunch {
+        pid: child.id(),
+        owner,
+        disposition: ManagedDaemonLaunchDisposition::Started,
+    })
+}
+
+pub(super) fn attest_managed_server_child_platform(
+    owner: &ManagedDaemonOwner,
+    _socket_path: &Path,
+) -> std::io::Result<()> {
+    if owner != &ManagedDaemonOwner::WindowsDetached {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unsupported managed daemon ownership on Windows",
+        ));
+    }
+    if unsafe { GetConsoleWindow() }.is_null() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            "managed Windows daemon still has an attached console",
+        ))
+    }
+}
 
 pub fn current_process_is_detached_server_daemon() -> bool {
-    false
+    super::managed_daemon_child_attested()
 }
 
 pub fn foreground_job(child_pid: u32) -> Option<ForegroundJob> {

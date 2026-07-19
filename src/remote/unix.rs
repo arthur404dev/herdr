@@ -179,10 +179,11 @@ pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
     let SelectedTransportKind::OpenSsh(remote_ssh) = &transport.0 else {
         return Err(io::Error::other("--remote requires OpenSSH"));
     };
-    let prepared_remote = prepare_remote_axis(remote_ssh, remote.live_handoff)?;
+    let prepared_remote = prepare_remote_axis(remote_ssh, &session_name, remote.live_handoff)?;
     ensure_remote_server_ready(
         remote_ssh,
         &prepared_remote.remote_axis,
+        &session_name,
         prepared_remote.installed_or_replaced,
         prepared_remote.stop_after_install_approved,
         remote.live_handoff,
@@ -239,6 +240,8 @@ pub(crate) fn prepare_named_connection(
     session_name: &str,
     manage_ssh_config: bool,
 ) -> io::Result<PreparedNamedConnection> {
+    crate::session::parse_target_name(session_name)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let (target, auto_forward_ports) = match connection {
         crate::control_plane::ConnectionConfig::Remote {
             target,
@@ -264,10 +267,11 @@ pub(crate) fn prepare_named_connection(
     let transport = select_transport(connection, manage_ssh_config)?;
     let helper_axis = match &transport.0 {
         SelectedTransportKind::OpenSsh(ssh) => {
-            let prepared = prepare_remote_axis(ssh, true)?;
+            let prepared = prepare_remote_axis(ssh, session_name, true)?;
             ensure_remote_server_ready(
                 ssh,
                 &prepared.remote_axis,
+                session_name,
                 prepared.installed_or_replaced,
                 prepared.stop_after_install_approved,
                 true,
@@ -275,10 +279,11 @@ pub(crate) fn prepare_named_connection(
             prepared.remote_axis.shell_path
         }
         SelectedTransportKind::NetBird(netbird) => {
-            let prepared = prepare_remote_axis(netbird, true)?;
+            let prepared = prepare_remote_axis(netbird, session_name, true)?;
             ensure_remote_server_ready(
                 netbird,
                 &prepared.remote_axis,
+                session_name,
                 prepared.installed_or_replaced,
                 prepared.stop_after_install_approved,
                 true,
@@ -387,12 +392,23 @@ fn ensure_remote_server_running() -> io::Result<()> {
             Duration::from_millis(500),
         )?
         .ok_or_else(|| io::Error::other("remote server status API is unavailable"))?;
-        if status.protocol == Some(CURRENT_PROTOCOL) {
-            return Ok(());
+        if status.protocol != Some(CURRENT_PROTOCOL) {
+            return Err(io::Error::other(
+                "remote axis server must restart before this bridge can attach; rerun `axis --remote` from an interactive terminal to approve stopping it",
+            ));
         }
-        return Err(io::Error::other(
-            "remote axis server must restart before this bridge can attach; rerun `axis --remote` from an interactive terminal to approve stopping it",
-        ));
+        if !status
+            .capabilities
+            .as_ref()
+            .is_some_and(|capabilities| capabilities.detached_server_daemon)
+        {
+            let session = crate::session::active_name()
+                .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_owned());
+            return Err(io::Error::other(format!(
+                "refusing to attach to remote session {session} because its server does not advertise observed durable ownership; rerun `axis --remote` from an interactive terminal to approve handoff or restart"
+            )));
+        }
+        return Ok(());
     }
 
     crate::server::autodetect::spawn_server_daemon()?;
@@ -857,7 +873,7 @@ mod tests {
                 RemoteKeybindings::Local,
                 false,
             ),
-            "axis --remote 'host name'"
+            "axis --remote 'host name' --session default"
         );
         assert_eq!(
             reattach_command(
@@ -867,7 +883,7 @@ mod tests {
                 RemoteKeybindings::Server,
                 false,
             ),
-            "axis --remote host --remote-keybindings server"
+            "axis --remote host --remote-keybindings server --session default"
         );
         assert_eq!(
             reattach_command(
@@ -877,7 +893,7 @@ mod tests {
                 RemoteKeybindings::Local,
                 true,
             ),
-            "axis --remote host --handoff"
+            "axis --remote host --handoff --session default"
         );
     }
 
@@ -1416,12 +1432,54 @@ mod tests {
         });
         assert_eq!(
             remote_bridge_command(&remote_axis, crate::session::DEFAULT_SESSION_NAME),
-            "exec \"$HOME/.local/bin/axis\" remote-client-bridge"
+            "exec \"$HOME/.local/bin/axis\" --session default remote-client-bridge"
         );
         assert_eq!(
             remote_bridge_command(&remote_axis, "work"),
             "exec \"$HOME/.local/bin/axis\" --session work remote-client-bridge"
         );
+    }
+
+    #[test]
+    fn remote_lifecycle_commands_target_selected_session() {
+        let remote_axis = RemoteAxis::for_platform(RemotePlatform {
+            os: "linux",
+            arch: "x86_64",
+        });
+        let prefix = "\"$HOME/.local/bin/axis\" --session work";
+
+        assert_eq!(
+            remote_server_status_command(&remote_axis, "work"),
+            format!("{prefix} status server --json")
+        );
+        assert_eq!(
+            remote_stop_command(&remote_axis, "work"),
+            format!("{prefix} server stop")
+        );
+        assert_eq!(
+            remote_live_handoff_command(&remote_axis, "work"),
+            format!(
+                "{prefix} server live-handoff --import-exe \"$HOME/.local/bin/axis\" --expected-protocol {} --expected-version {}",
+                CURRENT_PROTOCOL,
+                current_version()
+            )
+        );
+    }
+
+    #[test]
+    fn named_connection_rejects_unvalidated_session_before_transport() {
+        let error = prepare_named_connection(
+            &crate::control_plane::ConnectionConfig::Local {
+                default_session: None,
+                keybindings: BTreeMap::new(),
+            },
+            "../wrong",
+            false,
+        )
+        .err()
+        .expect("invalid session must fail");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -1435,7 +1493,7 @@ mod tests {
 
         assert_eq!(
             remote_bridge_command(&remote_axis, crate::session::DEFAULT_SESSION_NAME),
-            "exec /usr/bin/axis remote-client-bridge"
+            "exec /usr/bin/axis --session default remote-client-bridge"
         );
     }
 
@@ -1450,7 +1508,7 @@ mod tests {
 
         assert_eq!(
             remote_bridge_command(&remote_axis, crate::session::DEFAULT_SESSION_NAME),
-            "exec '/opt/axis bin/axis' remote-client-bridge"
+            "exec '/opt/axis bin/axis' --session default remote-client-bridge"
         );
     }
 
@@ -1465,7 +1523,7 @@ mod tests {
 
         assert_eq!(
             remote_bridge_command(&remote_axis, crate::session::DEFAULT_SESSION_NAME),
-            "exec /opt/homebrew/bin/axis remote-client-bridge"
+            "exec /opt/homebrew/bin/axis --session default remote-client-bridge"
         );
         assert_eq!(remote_axis.platform.asset_key(), "macos-aarch64");
     }
@@ -1548,7 +1606,7 @@ mod tests {
 
         assert_eq!(
             remote_bridge_command(&remote_axis, crate::session::DEFAULT_SESSION_NAME),
-            "exec '/opt/axis'\\''s/bin/axis' remote-client-bridge"
+            "exec '/opt/axis'\\''s/bin/axis' --session default remote-client-bridge"
         );
     }
 
@@ -1790,6 +1848,48 @@ mod tests {
         assert_eq!(protocol, 11);
         assert_eq!(asset.url(), "https://example.com/old");
         assert_eq!(asset.sha256(), Some("old"));
+    }
+
+    #[test]
+    fn remote_named_attach_refuses_non_durable_server_for_supported_transports() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "axis-remote-durability-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("remote-shell");
+        fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{{\"running\":true,\"version\":\"{}\",\"protocol\":{},\"capabilities\":{{\"live_handoff\":false,\"detached_server_daemon\":false}}}}'\n",
+                current_version(),
+                CURRENT_PROTOCOL
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        let remote_axis = RemoteAxis::for_platform(RemotePlatform::local());
+
+        fn assert_refused(transport: &impl RemoteBootstrapTransport, remote_axis: &RemoteAxis) {
+            let error =
+                ensure_remote_server_ready(transport, remote_axis, "work", false, false, false)
+                    .unwrap_err();
+            assert!(error.to_string().contains(
+                "refusing to attach to remote session work because its server does not advertise observed durable ownership"
+            ));
+        }
+        assert_refused(
+            &OpenSshTransport::with_program("peer".into(), fake.clone()),
+            &remote_axis,
+        );
+        assert_refused(
+            &NetBirdTransport::with_program("peer".into(), fake),
+            &remote_axis,
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

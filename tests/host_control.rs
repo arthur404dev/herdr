@@ -50,6 +50,65 @@ fn host_control_errors_are_stdout_only() {
 }
 
 #[test]
+fn host_control_stop_targets_only_selected_named_session() {
+    let root = std::env::temp_dir().join(format!(
+        "axis-host-control-isolation-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+
+    for (id, session) in [("1", "first"), ("2", "second")] {
+        let created = exchange(
+            &root,
+            &request(
+                id,
+                "session.create",
+                serde_json::json!({"session": session}),
+            ),
+        );
+        assert_eq!(created["result"]["session"]["running"], true);
+    }
+
+    let stopped = exchange(
+        &root,
+        &request("3", "session.stop", serde_json::json!({"session": "first"})),
+    );
+    assert_eq!(stopped["result"]["session"]["session"], "first");
+    let first = exchange(
+        &root,
+        &request(
+            "4",
+            "session.inspect",
+            serde_json::json!({"session": "first"}),
+        ),
+    );
+    let second = exchange(
+        &root,
+        &request(
+            "5",
+            "session.inspect",
+            serde_json::json!({"session": "second"}),
+        ),
+    );
+    assert_eq!(first["result"]["session"]["running"], false);
+    assert_eq!(second["result"]["session"]["running"], true);
+
+    let _ = exchange(
+        &root,
+        &request(
+            "6",
+            "session.stop",
+            serde_json::json!({"session": "second"}),
+        ),
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn host_control_subprocess_covers_session_lifecycle_and_idempotency() {
     let root = std::env::temp_dir().join(format!(
         "axis-host-control-{}-{}",

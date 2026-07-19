@@ -659,6 +659,11 @@ fn detached_output_preserves_last_attached_pty_size() {
         .as_str()
         .expect("root pane id")
         .to_string();
+    assert!(
+        wait_for_message_variant(&mut stream, Duration::from_secs(2), 1)
+            .expect("wait for workspace frame"),
+        "client geometry should be applied before measuring the pane"
+    );
 
     let before = read_pane_tty_size_after_marker(
         &api_socket,

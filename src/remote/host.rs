@@ -1013,6 +1013,7 @@ impl InstallSource {
 
 pub(super) fn prepare_remote_axis(
     transport: &impl RemoteBootstrapTransport,
+    session_name: &str,
     live_handoff_enabled: bool,
 ) -> io::Result<PreparedRemoteAxis> {
     let platform = detect_remote_platform(transport)?;
@@ -1048,6 +1049,7 @@ pub(super) fn prepare_remote_axis(
         stop_after_install_approved = confirm_remote_install_with_running_server(
             transport,
             status_probe_axis,
+            session_name,
             live_handoff_enabled,
         )?;
     }
@@ -1383,11 +1385,12 @@ pub(super) enum RemoteInstallRunningServerPlan {
 pub(super) fn ensure_remote_server_ready(
     ssh: &impl RemoteBootstrapTransport,
     remote_axis: &RemoteAxis,
+    session_name: &str,
     remote_binary_changed: bool,
     stop_after_install_approved: bool,
     live_handoff_enabled: bool,
 ) -> io::Result<()> {
-    let status = remote_server_status(ssh, remote_axis)?;
+    let status = remote_server_status(ssh, remote_axis, session_name)?;
     let RemoteServerStatus::Running {
         version,
         protocol,
@@ -1408,8 +1411,11 @@ pub(super) fn ensure_remote_server_ready(
     };
 
     if live_handoff_enabled && live_handoff {
-        match live_handoff_remote_server(ssh, remote_axis) {
-            Ok(()) => return Ok(()),
+        match live_handoff_remote_server(ssh, remote_axis, session_name) {
+            Ok(()) => {
+                require_remote_server_durable(ssh, remote_axis, session_name)?;
+                return Ok(());
+            }
             Err(err) => {
                 eprintln!("remote live handoff failed: {err}");
                 eprintln!("falling back to remote server restart.");
@@ -1418,12 +1424,19 @@ pub(super) fn ensure_remote_server_ready(
     }
 
     if stop_after_install_approved {
-        stop_remote_server(ssh, remote_axis)?;
+        stop_remote_server(ssh, remote_axis, session_name)?;
         return Ok(());
     }
 
     if confirm_remote_server_stop(ssh.target(), version.as_deref(), protocol, reason)? {
-        stop_remote_server(ssh, remote_axis)?;
+        stop_remote_server(ssh, remote_axis, session_name)?;
+        return Ok(());
+    }
+    if reason == RemoteServerRestartReason::DaemonDetachMissing {
+        return Err(io::Error::other(format!(
+            "refusing to attach to remote session {} because its server does not advertise observed durable ownership; rerun from an interactive terminal to approve handoff or restart",
+            shell_quote(session_name)
+        )));
     }
     Ok(())
 }
@@ -1452,10 +1465,11 @@ pub(super) fn remote_server_restart_reason(
 pub(super) fn confirm_remote_install_with_running_server(
     ssh: &impl RemoteBootstrapTransport,
     remote_axis: &RemoteAxis,
+    session_name: &str,
     live_handoff_enabled: bool,
 ) -> io::Result<bool> {
     let target = ssh.target();
-    let status = match remote_server_status(ssh, remote_axis) {
+    let status = match remote_server_status(ssh, remote_axis, session_name) {
         Ok(status) => status,
         Err(err) => {
             if !io::stdin().is_terminal() {
@@ -1587,15 +1601,36 @@ pub(super) fn remote_install_running_server_plan(
 pub(super) fn remote_server_status(
     ssh: &impl RemoteBootstrapTransport,
     remote_axis: &RemoteAxis,
+    session_name: &str,
 ) -> io::Result<RemoteServerStatus> {
-    let command = format!("{} status server --json", remote_axis.shell_path);
-    let output = ssh.sh_output(&command)?;
+    let output = ssh.sh_output(&remote_server_status_command(remote_axis, session_name))?;
     if !output.status.success() {
         return Err(command_failed("remote server status failed", &output));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_remote_server_status_json(stdout.trim())
+}
+
+fn require_remote_server_durable(
+    ssh: &impl RemoteBootstrapTransport,
+    remote_axis: &RemoteAxis,
+    session_name: &str,
+) -> io::Result<()> {
+    match remote_server_status(ssh, remote_axis, session_name)? {
+        RemoteServerStatus::Running {
+            detached_server_daemon: true,
+            ..
+        } => Ok(()),
+        RemoteServerStatus::Running { .. } => Err(io::Error::other(format!(
+            "replacement server for remote session {} did not advertise observed durable ownership",
+            shell_quote(session_name)
+        ))),
+        RemoteServerStatus::NotRunning => Err(io::Error::other(format!(
+            "replacement server for remote session {} is not running",
+            shell_quote(session_name)
+        ))),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1723,15 +1758,9 @@ pub(super) fn confirm_remote_server_stop(
 pub(super) fn live_handoff_remote_server(
     ssh: &impl RemoteBootstrapTransport,
     remote_axis: &RemoteAxis,
+    session_name: &str,
 ) -> io::Result<()> {
-    let command = format!(
-        "{} server live-handoff --import-exe {} --expected-protocol {} --expected-version {}",
-        remote_axis.shell_path,
-        remote_axis.shell_path,
-        CURRENT_PROTOCOL,
-        current_version()
-    );
-    let output = ssh.sh_output(&command)?;
+    let output = ssh.sh_output(&remote_live_handoff_command(remote_axis, session_name))?;
     if !output.status.success() {
         return Err(command_failed("remote server live handoff failed", &output));
     }
@@ -1746,14 +1775,14 @@ pub(super) fn live_handoff_remote_server(
 pub(super) fn stop_remote_server(
     ssh: &impl RemoteBootstrapTransport,
     remote_axis: &RemoteAxis,
+    session_name: &str,
 ) -> io::Result<()> {
-    let command = format!("{} server stop", remote_axis.shell_path);
-    let output = ssh.sh_output(&command)?;
+    let output = ssh.sh_output(&remote_stop_command(remote_axis, session_name))?;
     if !output.status.success() {
         return Err(command_failed("remote server stop failed", &output));
     }
 
-    wait_for_remote_server_shutdown(ssh, remote_axis)?;
+    wait_for_remote_server_shutdown(ssh, remote_axis, session_name)?;
     eprintln!(
         "stopped the remote axis server on {}; it will restart when the remote client bridge attaches.",
         ssh.target()
@@ -1764,10 +1793,11 @@ pub(super) fn stop_remote_server(
 pub(super) fn wait_for_remote_server_shutdown(
     ssh: &impl RemoteBootstrapTransport,
     remote_axis: &RemoteAxis,
+    session_name: &str,
 ) -> io::Result<()> {
     let deadline = Instant::now() + REMOTE_SERVER_SHUTDOWN_CONFIRM_TIMEOUT;
     loop {
-        if remote_server_status(ssh, remote_axis)? == RemoteServerStatus::NotRunning {
+        if remote_server_status(ssh, remote_axis, session_name)? == RemoteServerStatus::NotRunning {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -1997,14 +2027,43 @@ pub(super) fn remote_bridge_command(remote_axis: &RemoteAxis, session_name: &str
     bridge_command(&remote_axis.shell_path, session_name)
 }
 
+pub(super) fn remote_session_command(remote_axis: &RemoteAxis, session_name: &str) -> String {
+    format!(
+        "{} --session {}",
+        remote_axis.shell_path,
+        shell_quote(session_name)
+    )
+}
+
+pub(super) fn remote_server_status_command(remote_axis: &RemoteAxis, session_name: &str) -> String {
+    format!(
+        "{} status server --json",
+        remote_session_command(remote_axis, session_name)
+    )
+}
+
+pub(super) fn remote_stop_command(remote_axis: &RemoteAxis, session_name: &str) -> String {
+    format!(
+        "{} server stop",
+        remote_session_command(remote_axis, session_name)
+    )
+}
+
+pub(super) fn remote_live_handoff_command(remote_axis: &RemoteAxis, session_name: &str) -> String {
+    format!(
+        "{} server live-handoff --import-exe {} --expected-protocol {} --expected-version {}",
+        remote_session_command(remote_axis, session_name),
+        remote_axis.shell_path,
+        CURRENT_PROTOCOL,
+        current_version()
+    )
+}
+
 pub(super) fn bridge_command(axis: &str, session_name: &str) -> String {
-    let mut command = format!("exec {axis}");
-    if session_name != crate::session::DEFAULT_SESSION_NAME {
-        command.push_str(" --session ");
-        command.push_str(&shell_quote(session_name));
-    }
-    command.push_str(" remote-client-bridge");
-    command
+    format!(
+        "exec {axis} --session {} remote-client-bridge",
+        shell_quote(session_name)
+    )
 }
 
 pub(super) fn reattach_command(
@@ -2023,10 +2082,8 @@ pub(super) fn reattach_command(
     if live_handoff {
         command.push_str(" --handoff");
     }
-    if session_name != crate::session::DEFAULT_SESSION_NAME {
-        command.push_str(" --session ");
-        command.push_str(&shell_quote(session_name));
-    }
+    command.push_str(" --session ");
+    command.push_str(&shell_quote(session_name));
     command
 }
 

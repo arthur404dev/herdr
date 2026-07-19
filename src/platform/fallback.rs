@@ -9,12 +9,47 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use super::{
-    ClipboardImage, ForegroundJob, PaneProcessRequest, PaneProcessSnapshot,
-    PaneTcpListenerSnapshot, Signal,
+    ClipboardImage, ForegroundJob, ManagedDaemonLaunch, ManagedDaemonOwner, PaneProcessRequest,
+    PaneProcessSnapshot, PaneTcpListenerSnapshot, ServerShutdownSignal, Signal,
 };
 
 /// Unsupported platform stub.
 pub fn raise_server_nofile_limit() {}
+
+pub(crate) fn install_server_shutdown_handler(
+    handler: impl Fn(ServerShutdownSignal) + Send + 'static,
+) -> std::io::Result<()> {
+    ctrlc::set_handler(move || {
+        handler(ServerShutdownSignal {
+            number: None,
+            name: "CTRL_C",
+            sender_pid: None,
+            sender_uid: None,
+        });
+    })
+    .map_err(std::io::Error::other)
+}
+
+pub(super) fn launch_managed_server_daemon_platform(
+    _command: Command,
+    _socket_path: &std::path::Path,
+    _readiness: super::ManagedDaemonReadiness,
+) -> std::io::Result<ManagedDaemonLaunch> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "managed server daemons are unsupported on this platform",
+    ))
+}
+
+pub(super) fn attest_managed_server_child_platform(
+    _owner: &ManagedDaemonOwner,
+    _socket_path: &std::path::Path,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "managed server daemons are unsupported on this platform",
+    ))
+}
 
 pub(crate) fn should_draw_host_cursor_by_default() -> bool {
     false

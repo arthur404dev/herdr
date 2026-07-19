@@ -284,6 +284,9 @@ pub fn create_session(
     name: Option<&str>,
     root: Option<&Path>,
 ) -> Result<SessionInfo, CreateSessionError> {
+    if let Some(name) = name {
+        validate_name(name).map_err(CreateSessionError::Unavailable)?;
+    }
     let dir = data_dir_for(name);
     let parent = dir.parent().ok_or_else(|| {
         CreateSessionError::Internal("session directory has no parent".to_string())
@@ -323,6 +326,8 @@ pub fn create_session(
             std::env::current_exe().map_err(|err| CreateSessionError::Internal(err.to_string()))?;
         let mut command = Command::new(exe);
         command
+            .arg("--session")
+            .arg(name.unwrap_or(DEFAULT_SESSION_NAME))
             .arg("server")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -334,9 +339,7 @@ pub fn create_session(
             Some(name) => command.env(SESSION_ENV_VAR, name),
             None => command.env_remove(SESSION_ENV_VAR),
         };
-        crate::platform::detach_server_daemon_command(&mut command);
-        command
-            .spawn()
+        crate::platform::launch_managed_server_daemon(command, &client_socket_path_for(name))
             .map_err(|err| CreateSessionError::Unavailable(err.to_string()))?;
 
         let socket = api_socket_path_for(name);

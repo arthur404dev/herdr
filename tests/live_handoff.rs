@@ -73,6 +73,7 @@ fn spawn_server_with_env(
     cmd.arg("server");
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
+    cmd.env_remove("AXIS_SESSION");
     cmd.env("AXIS_SOCKET_PATH", api_socket);
     cmd.env(
         "AXIS_CLIENT_SOCKET_PATH",
@@ -489,6 +490,16 @@ fn live_server_holds_one_pty_master_fd_per_pane() {
         wait_for_replacement_server_pid(&runtime_dir, server_pid, Duration::from_secs(10));
     wait_for_api(&api_socket, Duration::from_secs(10));
     wait_for_server_ptmx_fd_count(replacement_pid, 3, Duration::from_secs(5));
+    let log = wait_for_file_contains(
+        &config_home.join("axis-dev/axis-server.log"),
+        "event=\"shutdown_request\" cause=\"handoff\"",
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        log.matches("event=\"shutdown_request\" cause=\"handoff\"")
+            .count(),
+        1
+    );
 
     let _ = request(
         &api_socket,
@@ -511,6 +522,14 @@ fn live_handoff_preserves_named_session_socket_paths() {
     let spawned = spawn_named_session_server(&config_home, &runtime_dir, "work");
     wait_for_socket(&api_socket, Duration::from_secs(10));
     register_runtime_dir(&runtime_dir);
+    let before = request(
+        &api_socket,
+        serde_json::json!({"id":"test:status-before","method":"ping","params":{}}),
+    );
+    assert_eq!(
+        before["result"]["capabilities"]["detached_server_daemon"],
+        false
+    );
 
     assert_ok(request(
         &api_socket,
@@ -519,6 +538,14 @@ fn live_handoff_preserves_named_session_socket_paths() {
     drop(spawned);
     wait_for_api(&api_socket, Duration::from_secs(10));
     wait_for_socket(&client_socket, Duration::from_secs(5));
+    let after = request(
+        &api_socket,
+        serde_json::json!({"id":"test:status-after","method":"ping","params":{}}),
+    );
+    assert_eq!(
+        after["result"]["capabilities"]["detached_server_daemon"],
+        true
+    );
     assert!(
         !config_home.join("axis-dev/axis.sock").exists(),
         "named handoff unexpectedly bound the default session API socket"
@@ -655,6 +682,19 @@ fn live_handoff_preserves_pane_process_io() {
     thread::sleep(Duration::from_millis(300));
     wait_for_api(&api_socket, Duration::from_secs(10));
     wait_for_socket(&client_socket, Duration::from_secs(5));
+    assert!(api_socket.exists(), "handoff lost the custom API socket");
+    assert!(
+        client_socket.exists(),
+        "handoff lost the custom client socket"
+    );
+    assert!(
+        !config_home.join("axis-dev/axis.sock").exists(),
+        "custom-socket handoff created the config-default API socket"
+    );
+    assert!(
+        !config_home.join("axis-dev/axis-client.sock").exists(),
+        "custom-socket handoff created the config-default client socket"
+    );
     assert_eq!(unsafe { libc::kill(child_pid as libc::pid_t, 0) }, 0);
     assert_eq!(unsafe { libc::kill(second_child_pid as libc::pid_t, 0) }, 0);
     assert!(
@@ -1424,6 +1464,11 @@ fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {
         &received_marker,
         &format!("got:{failure_point}"),
         Duration::from_secs(5),
+    );
+    let log = fs::read_to_string(config_home.join("axis-dev/axis-server.log")).unwrap();
+    assert!(
+        !log.contains("event=\"shutdown_request\" cause=\"handoff\""),
+        "rolled-back handoff must not claim committed shutdown: {log}"
     );
 
     let _ = request(

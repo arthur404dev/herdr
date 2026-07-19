@@ -191,6 +191,22 @@ const SHUTDOWN_API_TIMEOUT: Duration = Duration::from_secs(5);
 /// avoid reintroducing the idle CPU spin.
 const CLIENT_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InternalShutdownReason {
+    AppState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShutdownCause {
+    Api {
+        request_id: String,
+    },
+    Signal(crate::platform::ServerShutdownSignal),
+    #[cfg(unix)]
+    Handoff,
+    Internal(InternalShutdownReason),
+}
+
 // ---------------------------------------------------------------------------
 // Headless server
 // ---------------------------------------------------------------------------
@@ -234,6 +250,8 @@ pub struct HeadlessServer {
     effective_size: (u16, u16),
     /// Flag set when shutdown is initiated.
     shutting_down: bool,
+    /// First accepted shutdown cause. Later competing requests are ignored.
+    shutdown_cause: Option<ShutdownCause>,
     /// Flag set while exporting live PTYs to a replacement server.
     handoff_in_progress: bool,
     /// Imported panes get one app-safe resize nudge after the first client attaches.
@@ -437,6 +455,7 @@ impl HeadlessServer {
             next_activity_stamp: 1,
             effective_size: (MIN_COLS, MIN_ROWS),
             shutting_down: false,
+            shutdown_cause: None,
             handoff_in_progress: false,
             #[cfg(unix)]
             pending_handoff_repaint_nudge: false,
@@ -459,10 +478,10 @@ impl HeadlessServer {
     pub async fn run(&mut self) -> io::Result<()> {
         crate::logging::startup("server");
 
-        // Register SIGINT handler for graceful shutdown.
-        let should_quit = self.should_quit.clone();
         let quit_notify = self.server_event_tx.clone();
-        ctrlc_handler(should_quit, quit_notify);
+        crate::platform::install_server_shutdown_handler(move |signal| {
+            let _ = quit_notify.blocking_send(ServerEvent::ShutdownSignal(signal));
+        })?;
 
         // No input_rx needed — server doesn't read stdin.
         // We use None for input_rx so the event loop doesn't try to read from stdin.
@@ -483,7 +502,7 @@ impl HeadlessServer {
 
             // Check if we should start shutting down.
             if self.app.state.should_quit || self.should_quit.load(Ordering::Acquire) {
-                self.initiate_shutdown();
+                self.request_shutdown(ShutdownCause::Internal(InternalShutdownReason::AppState));
                 continue;
             }
 
@@ -1223,19 +1242,23 @@ impl HeadlessServer {
             params.expected_protocol,
             params.expected_version,
         );
-        let mut import_child = match crate::server::handoff::spawn_handoff_import(
+        let import_launch = match crate::server::handoff::spawn_handoff_import(
             import_exe.as_deref(),
             &socket_path,
             &token,
         ) {
-            Ok(child) => child,
+            Ok(launch) => launch,
             Err(err) => {
                 self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
                 return Err(err);
             }
         };
-        let child_pid = import_child.id();
-        info!(pid = child_pid, socket = %socket_path.display(), "spawned handoff import server");
+        info!(
+            pid = import_launch.pid,
+            owner = ?import_launch.owner,
+            socket = %socket_path.display(),
+            "launched managed handoff import server"
+        );
 
         let mut fds = Vec::new();
         let duplicate_result = (|| {
@@ -1251,7 +1274,7 @@ impl HeadlessServer {
             for fd in fds {
                 let _ = unsafe { libc::close(fd) };
             }
-            crate::server::handoff::cleanup_failed_import_child(&mut import_child);
+            crate::server::handoff::cleanup_failed_import(&import_launch);
             self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
             return Err(err);
         }
@@ -1267,7 +1290,7 @@ impl HeadlessServer {
                 for fd in fds {
                     let _ = unsafe { libc::close(fd) };
                 }
-                crate::server::handoff::cleanup_failed_import_child(&mut import_child);
+                crate::server::handoff::cleanup_failed_import(&import_launch);
                 self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
                 return Err(err);
             }
@@ -1278,7 +1301,7 @@ impl HeadlessServer {
             let _ = unsafe { libc::close(fd) };
         }
         if let Err(err) = send_result {
-            crate::server::handoff::cleanup_failed_import_child(&mut import_child);
+            crate::server::handoff::cleanup_failed_import(&import_launch);
             self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
             return Err(err);
         }
@@ -1290,7 +1313,7 @@ impl HeadlessServer {
         }
         let _ = remove_socket_file_if_owned(&self.client_socket_path, &self.client_socket_identity);
         if let Err(err) = crate::server::handoff::wait_ready(&mut stream) {
-            crate::server::handoff::cleanup_failed_import_child(&mut import_child);
+            crate::server::handoff::cleanup_failed_import(&import_launch);
             match self.wait_then_restore_public_sockets_after_failed_handoff() {
                 Ok(()) => {
                     self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
@@ -1307,7 +1330,7 @@ impl HeadlessServer {
             )));
         }
         if let Err(err) = crate::server::handoff::report_committed(&mut stream) {
-            crate::server::handoff::cleanup_failed_import_child(&mut import_child);
+            crate::server::handoff::cleanup_failed_import(&import_launch);
             match self.wait_then_restore_public_sockets_after_failed_handoff() {
                 Ok(()) => {
                     self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
@@ -1331,8 +1354,7 @@ impl HeadlessServer {
         }
         crate::server::handoff::wait_owned_ack(&mut stream);
 
-        self.shutting_down = true;
-        self.app.state.should_quit = true;
+        self.request_shutdown(ShutdownCause::Handoff);
         self.app.no_session = true;
         info!("live handoff completed; old server exiting");
         Ok(())
@@ -3681,9 +3703,8 @@ impl HeadlessServer {
                     false
                 }
             }
-            ServerEvent::QuitSignal => {
-                // The quit check at the top of the loop handles this.
-                // No render needed — the next iteration will initiate shutdown.
+            ServerEvent::ShutdownSignal(signal) => {
+                self.request_shutdown(ShutdownCause::Signal(signal));
                 false
             }
         }
@@ -3698,7 +3719,7 @@ impl HeadlessServer {
                 | ServerEvent::ClientControlPlaneResult { .. }
                 | ServerEvent::ClientDisconnected { .. }
                 | ServerEvent::ClientWriterDrained { .. }
-                | ServerEvent::QuitSignal
+                | ServerEvent::ShutdownSignal(_)
         )
     }
 
@@ -3916,6 +3937,8 @@ impl HeadlessServer {
                 .handle_deferred_worktree_api_request(msg.request, msg.respond_to);
             return changed | deferred_changed;
         }
+        let shutdown_request_id = matches!(&msg.request.method, api::schema::Method::ServerStop(_))
+            .then(|| msg.request.id.clone());
         let response = if matches!(
             &msg.request.method,
             api::schema::Method::ServerReloadConfig(_)
@@ -4118,6 +4141,9 @@ impl HeadlessServer {
         }
         if changed {
             changed |= self.adopt_server_workspace_for_unclaimed_clients();
+        }
+        if let Some(request_id) = shutdown_request_id {
+            self.request_shutdown(ShutdownCause::Api { request_id });
         }
 
         changed
@@ -4881,12 +4907,50 @@ impl HeadlessServer {
         changed
     }
 
-    /// Initiates graceful shutdown.
+    fn request_shutdown(&mut self, cause: ShutdownCause) -> bool {
+        if self.shutdown_cause.is_some() {
+            return false;
+        }
+        match &cause {
+            ShutdownCause::Api { request_id } => info!(
+                event = "shutdown_request",
+                cause = "api",
+                method = "server.stop",
+                request_id,
+                "server shutdown requested"
+            ),
+            ShutdownCause::Signal(signal) => info!(
+                event = "shutdown_request",
+                cause = "signal",
+                signal_number = ?signal.number,
+                signal_name = signal.name,
+                sender_pid = ?signal.sender_pid,
+                sender_uid = ?signal.sender_uid,
+                "server shutdown requested"
+            ),
+            #[cfg(unix)]
+            ShutdownCause::Handoff => info!(
+                event = "shutdown_request",
+                cause = "handoff",
+                "server shutdown requested"
+            ),
+            ShutdownCause::Internal(InternalShutdownReason::AppState) => info!(
+                event = "shutdown_request",
+                cause = "internal",
+                reason = "app_state",
+                "server shutdown requested"
+            ),
+        }
+        self.shutdown_cause = Some(cause);
+        self.initiate_shutdown();
+        true
+    }
+
+    /// Initiates graceful shutdown after a cause has been accepted.
     fn initiate_shutdown(&mut self) {
         if self.shutting_down {
             return;
         }
-        info!("server shutdown initiated");
         self.shutting_down = true;
 
         // Clear client-local host graphics, then send ServerShutdown to all connected clients.
@@ -4973,16 +5037,6 @@ impl Drop for HeadlessServer {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Installs a Ctrl+C handler that sets the should_quit flag and wakes up
-/// the event loop by sending a QuitSignal on the server event channel.
-fn ctrlc_handler(should_quit: Arc<AtomicBool>, server_event_tx: mpsc::Sender<ServerEvent>) {
-    let _ = ctrlc::set_handler(move || {
-        should_quit.store(true, Ordering::Release);
-        // Wake up the event loop so the quit flag is checked promptly.
-        let _ = server_event_tx.try_send(ServerEvent::QuitSignal);
-    });
-}
-
 /// Sleep until a deadline, or return pending if none.
 async fn sleep_until_or_pending(deadline: Option<Instant>) {
     match deadline {
@@ -5057,18 +5111,35 @@ fn is_keybinding_config_diagnostic(diagnostic: &str) -> bool {
 /// Run the headless server. This is the entry point called from main.rs.
 pub fn run_server() -> io::Result<()> {
     init_logging();
+    #[cfg(debug_assertions)]
+    if std::env::var_os("AXIS_TEST_MANAGED_ATTESTATION_DELAY").is_some() {
+        std::thread::sleep(Duration::from_millis(1200));
+    }
     crate::platform::raise_server_nofile_limit();
 
     let args: Vec<String> = std::env::args().collect();
-    if args.get(2).map(String::as_str) == Some("--handoff-import") {
+    if let Some(index) = args.iter().position(|arg| arg == "--handoff-import") {
         let socket_path = args
-            .get(3)
+            .get(index + 1)
             .map(PathBuf::from)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing handoff socket"))?;
         let token = args
-            .get(4)
+            .get(index + 2)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing handoff token"))?;
+        let ownership_identity = args.get(index + 3).map(PathBuf::from).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing handoff ownership identity",
+            )
+        })?;
+        if let Some(owner) = crate::platform::attest_managed_server_child(&ownership_identity)? {
+            info!(pid = std::process::id(), owner = ?owner, "managed server ownership attested");
+        }
         return run_handoff_import_server(&socket_path, token);
+    }
+
+    if let Some(owner) = crate::platform::attest_managed_server_child(&client_socket_path())? {
+        info!(pid = std::process::id(), owner = ?owner, "managed server ownership attested");
     }
 
     let loaded_config = config::Config::load();
@@ -5385,6 +5456,7 @@ mod tests {
             next_activity_stamp: 1,
             effective_size: (MIN_COLS, MIN_ROWS),
             shutting_down: false,
+            shutdown_cause: None,
             handoff_in_progress: false,
             #[cfg(unix)]
             pending_handoff_repaint_nudge: false,
@@ -5401,6 +5473,28 @@ mod tests {
         for (_, runtime) in server.app.terminal_runtimes.drain() {
             runtime.shutdown();
         }
+    }
+
+    #[test]
+    fn first_shutdown_request_wins_over_later_competing_causes() {
+        let mut server = test_headless_server();
+        let signal = crate::platform::ServerShutdownSignal {
+            number: Some(2),
+            name: "SIGINT",
+            sender_pid: Some(41),
+            sender_uid: Some(42),
+        };
+
+        assert!(server.request_shutdown(ShutdownCause::Signal(signal.clone())));
+        assert!(!server.request_shutdown(ShutdownCause::Api {
+            request_id: "later-api".into(),
+        }));
+        assert!(!server.request_shutdown(ShutdownCause::Handoff));
+        assert!(
+            !server.request_shutdown(ShutdownCause::Internal(InternalShutdownReason::AppState,))
+        );
+        assert_eq!(server.shutdown_cause, Some(ShutdownCause::Signal(signal)));
+        shutdown_test_runtimes(&mut server);
     }
 
     fn read_server_message(bytes: Vec<u8>) -> ServerMessage {

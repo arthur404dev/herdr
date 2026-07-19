@@ -7,19 +7,133 @@ pub(crate) fn replace_file(
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::io::Write;
-use std::os::fd::RawFd;
+use std::io::{Read, Write};
+use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::NonNull;
-use std::sync::OnceLock;
+use std::sync::{
+    atomic::{AtomicI32, Ordering},
+    OnceLock,
+};
 
 use super::{
-    pane_process_snapshot, read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob,
-    ForegroundProcess, LimitedRead, PaneProcessRequest, PaneProcessSnapshot,
-    PaneTcpListenerSnapshot, Signal,
+    already_running_managed_daemon, pane_process_snapshot, read_limited_reader,
+    wait_for_managed_daemon_attestation, wait_for_managed_daemon_socket, ClipboardCommand,
+    ClipboardImage, ForegroundJob, ForegroundProcess, LimitedRead, ManagedDaemonAttestation,
+    ManagedDaemonLaunch, ManagedDaemonLaunchDisposition, ManagedDaemonLaunchGuard,
+    ManagedDaemonOwner, ManagedDaemonReadiness, PaneProcessRequest, PaneProcessSnapshot,
+    PaneTcpListenerSnapshot, ServerShutdownSignal, Signal,
 };
+
+static SERVER_SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn server_signal_handler(
+    signal: libc::c_int,
+    info: *mut libc::siginfo_t,
+    _context: *mut libc::c_void,
+) {
+    let errno = unsafe { libc::__error() };
+    let saved_errno = unsafe { *errno };
+    let fd = SERVER_SIGNAL_WRITE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let (pid, uid) = if info.is_null() {
+            (0, 0)
+        } else {
+            unsafe { ((*info).si_pid(), (*info).si_uid()) }
+        };
+        let record = [signal, pid, uid as libc::c_int];
+        unsafe {
+            libc::write(fd, record.as_ptr().cast(), std::mem::size_of_val(&record));
+        }
+    }
+    unsafe { *errno = saved_errno };
+}
+
+pub(crate) fn install_server_shutdown_handler(
+    handler: impl Fn(ServerShutdownSignal) + Send + 'static,
+) -> std::io::Result<()> {
+    let mut fds = [-1; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for fd in fds {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return Err(err);
+        }
+    }
+    let write_flags = unsafe { libc::fcntl(fds[1], libc::F_GETFL) };
+    if write_flags < 0
+        || unsafe { libc::fcntl(fds[1], libc::F_SETFL, write_flags | libc::O_NONBLOCK) } < 0
+    {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        return Err(err);
+    }
+    if SERVER_SIGNAL_WRITE_FD
+        .compare_exchange(-1, fds[1], Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "server shutdown signal handler already installed",
+        ));
+    }
+
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = server_signal_handler as *const () as usize;
+    action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+    unsafe { libc::sigemptyset(&mut action.sa_mask) };
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } < 0 {
+            SERVER_SIGNAL_WRITE_FD.store(-1, Ordering::Release);
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
+    std::thread::Builder::new()
+        .name("axis-server-signals".into())
+        .spawn(move || {
+            let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+            loop {
+                let mut bytes = [0_u8; std::mem::size_of::<[libc::c_int; 3]>()];
+                if reader.read_exact(&mut bytes).is_err() {
+                    break;
+                }
+                let record = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<[i32; 3]>()) };
+                let name = match record[0] {
+                    libc::SIGINT => "SIGINT",
+                    libc::SIGTERM => "SIGTERM",
+                    libc::SIGHUP => "SIGHUP",
+                    _ => continue,
+                };
+                handler(ServerShutdownSignal {
+                    number: Some(record[0]),
+                    name,
+                    sender_pid: u32::try_from(record[1]).ok().filter(|pid| *pid != 0),
+                    sender_uid: (record[1] != 0).then_some(record[2] as u32),
+                });
+            }
+        })?;
+    Ok(())
+}
 
 const PROC_PGRP_ONLY: u32 = 2;
 const SERVER_NOFILE_LIMIT_TARGET: libc::rlim_t = 8192;
@@ -276,6 +390,60 @@ unsafe fn cf_string_to_string(value: CfStringRef) -> Option<String> {
         .to_str()
         .ok()
         .map(str::to_owned)
+}
+
+pub(super) fn launch_managed_server_daemon_platform(
+    mut command: Command,
+    socket_path: &Path,
+    readiness: ManagedDaemonReadiness,
+) -> std::io::Result<ManagedDaemonLaunch> {
+    let owner = ManagedDaemonOwner::ProcessSession;
+    let Some(_guard) = ManagedDaemonLaunchGuard::acquire(socket_path)? else {
+        return Ok(already_running_managed_daemon(owner));
+    };
+    let attestation = ManagedDaemonAttestation::create()?;
+    attestation.configure(&mut command, &owner);
+    super::detach_server_daemon_command(&mut command);
+    let mut child = command.spawn()?;
+    let ready =
+        wait_for_managed_daemon_attestation(&attestation, Some(&mut child)).and_then(|()| {
+            match readiness {
+                ManagedDaemonReadiness::Socket => wait_for_managed_daemon_socket(socket_path),
+                ManagedDaemonReadiness::OwnershipOnly => Ok(()),
+            }
+        });
+    if let Err(err) = ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
+    }
+    Ok(ManagedDaemonLaunch {
+        pid: child.id(),
+        owner,
+        disposition: ManagedDaemonLaunchDisposition::Started,
+    })
+}
+
+pub(super) fn attest_managed_server_child_platform(
+    owner: &ManagedDaemonOwner,
+    _socket_path: &Path,
+) -> std::io::Result<()> {
+    if owner != &ManagedDaemonOwner::ProcessSession {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unsupported managed daemon ownership on macOS",
+        ));
+    }
+    let pid = unsafe { libc::getpid() };
+    let sid = unsafe { libc::getsid(0) };
+    let pgid = unsafe { libc::getpgid(0) };
+    if pid == sid && pid == pgid {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "managed daemon is not a process session leader (pid={pid} sid={sid} pgid={pgid})"
+        )))
+    }
 }
 
 pub fn raise_server_nofile_limit() {
@@ -1111,6 +1279,21 @@ pub fn process_exists(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_signal_handler_preserves_errno_when_write_returns_ebadf() {
+        let previous_fd = SERVER_SIGNAL_WRITE_FD.swap(libc::c_int::MAX, Ordering::SeqCst);
+        let errno = unsafe { libc::__error() };
+        let previous_errno = unsafe { *errno };
+        unsafe { *errno = libc::EINTR };
+
+        server_signal_handler(libc::SIGTERM, std::ptr::null_mut(), std::ptr::null_mut());
+
+        let actual_errno = unsafe { *errno };
+        unsafe { *errno = previous_errno };
+        SERVER_SIGNAL_WRITE_FD.store(previous_fd, Ordering::SeqCst);
+        assert_eq!(actual_errno, libc::EINTR);
+    }
 
     #[test]
     fn nofile_target_raises_low_soft_limit_to_cap_when_hard_is_unlimited() {

@@ -6,22 +6,34 @@ pub(crate) fn replace_file(
 }
 
 use std::{
-    collections::{BTreeSet, HashMap},
-    io::{BufRead, Write},
-    os::fd::RawFd,
-    path::PathBuf,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ffi::{OsStr, OsString},
+    io::{BufRead, Read, Write},
+    os::{
+        fd::{FromRawFd, RawFd},
+        unix::ffi::OsStrExt as _,
+    },
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicI32, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 
+use sha2::{Digest, Sha256};
+
 use super::{
-    pane_process_snapshot, read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob,
-    ForegroundProcess, LimitedRead, PaneProcessRequest, PaneProcessSnapshot, PaneTcpDialEndpoint,
-    PaneTcpListener, PaneTcpListenerResolveError, PaneTcpListenerSnapshot, Signal,
+    already_running_managed_daemon, normalized_socket_path, pane_process_snapshot,
+    read_limited_reader, wait_for_managed_daemon_attestation, wait_for_managed_daemon_socket,
+    ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess, LimitedRead,
+    ManagedDaemonAttestation, ManagedDaemonLaunch, ManagedDaemonLaunchDisposition,
+    ManagedDaemonLaunchGuard, ManagedDaemonOwner, ManagedDaemonReadiness, PaneProcessRequest,
+    PaneProcessSnapshot, PaneTcpDialEndpoint, PaneTcpListener, PaneTcpListenerResolveError,
+    PaneTcpListenerSnapshot, ServerShutdownSignal, Signal,
 };
 use crate::api::schema::{TcpListenerBind, TcpListenerFamily};
-use sha2::{Digest, Sha256};
 
 #[path = "linux_resources.rs"]
 mod resources;
@@ -34,8 +46,111 @@ pub use resources::{
     workspace_resources, ResourceOwnership,
 };
 
+static SERVER_SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn server_signal_handler(
+    signal: libc::c_int,
+    info: *mut libc::siginfo_t,
+    _context: *mut libc::c_void,
+) {
+    let errno = unsafe { libc::__errno_location() };
+    let saved_errno = unsafe { *errno };
+    let fd = SERVER_SIGNAL_WRITE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let (pid, uid) = if info.is_null() {
+            (0, 0)
+        } else {
+            // Reading siginfo and writing a small record to a pipe are async-signal-safe.
+            unsafe { ((*info).si_pid(), (*info).si_uid()) }
+        };
+        let record = [signal, pid, uid as libc::c_int];
+        unsafe {
+            libc::write(fd, record.as_ptr().cast(), std::mem::size_of_val(&record));
+        }
+    }
+    unsafe { *errno = saved_errno };
+}
+
+pub(crate) fn install_server_shutdown_handler(
+    handler: impl Fn(ServerShutdownSignal) + Send + 'static,
+) -> std::io::Result<()> {
+    let mut fds = [-1; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let write_flags = unsafe { libc::fcntl(fds[1], libc::F_GETFL) };
+    if write_flags < 0
+        || unsafe { libc::fcntl(fds[1], libc::F_SETFL, write_flags | libc::O_NONBLOCK) } < 0
+    {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        return Err(err);
+    }
+    if SERVER_SIGNAL_WRITE_FD
+        .compare_exchange(-1, fds[1], Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "server shutdown signal handler already installed",
+        ));
+    }
+
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = server_signal_handler as *const () as usize;
+    action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+    unsafe { libc::sigemptyset(&mut action.sa_mask) };
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } < 0 {
+            SERVER_SIGNAL_WRITE_FD.store(-1, Ordering::Release);
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
+    std::thread::Builder::new()
+        .name("axis-server-signals".into())
+        .spawn(move || {
+            let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+            loop {
+                let mut bytes = [0_u8; std::mem::size_of::<[libc::c_int; 3]>()];
+                if reader.read_exact(&mut bytes).is_err() {
+                    break;
+                }
+                let record = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<[i32; 3]>()) };
+                let name = match record[0] {
+                    libc::SIGINT => "SIGINT",
+                    libc::SIGTERM => "SIGTERM",
+                    libc::SIGHUP => "SIGHUP",
+                    _ => continue,
+                };
+                handler(ServerShutdownSignal {
+                    number: Some(record[0]),
+                    name,
+                    sender_pid: u32::try_from(record[1]).ok().filter(|pid| *pid != 0),
+                    sender_uid: (record[1] != 0).then_some(record[2] as u32),
+                });
+            }
+        })?;
+    Ok(())
+}
+
 const FOREGROUND_MEMBERS_CACHE_TTL: Duration = Duration::from_millis(250);
 const WSL_MARKER_ENV_VARS: &[&str] = &["WSL_DISTRO_NAME", "WSL_INTEROP"];
+const SYSTEMD_HOST_MARKER: &str = "/run/systemd/system";
+const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
+const SYSTEMCTL: &str = "/usr/bin/systemctl";
+const LOGINCTL: &str = "/usr/bin/loginctl";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProcGroupMember {
@@ -60,6 +175,390 @@ static FOREGROUND_MEMBERS_CACHE: Mutex<ForegroundMembersCache> =
     Mutex::new(ForegroundMembersCache { cached: None });
 
 pub fn raise_server_nofile_limit() {}
+
+pub(super) fn launch_managed_server_daemon_platform(
+    mut command: Command,
+    socket_path: &Path,
+    readiness: ManagedDaemonReadiness,
+) -> std::io::Result<ManagedDaemonLaunch> {
+    if Path::new(SYSTEMD_HOST_MARKER).is_dir() {
+        ensure_persistent_user_manager()?;
+        launch_systemd_user_service(&mut command, socket_path, readiness)
+    } else {
+        launch_process_session(command, socket_path, readiness)
+    }
+}
+
+fn launch_process_session(
+    mut command: Command,
+    socket_path: &Path,
+    readiness: ManagedDaemonReadiness,
+) -> std::io::Result<ManagedDaemonLaunch> {
+    let owner = ManagedDaemonOwner::ProcessSession;
+    let Some(_guard) = ManagedDaemonLaunchGuard::acquire(socket_path)? else {
+        return Ok(already_running_managed_daemon(owner));
+    };
+    let attestation = ManagedDaemonAttestation::create()?;
+    attestation.configure(&mut command, &owner);
+    super::detach_server_daemon_command(&mut command);
+    let mut child = command.spawn()?;
+    let ready =
+        wait_for_managed_daemon_attestation(&attestation, Some(&mut child)).and_then(|()| {
+            match readiness {
+                ManagedDaemonReadiness::Socket => wait_for_managed_daemon_socket(socket_path),
+                ManagedDaemonReadiness::OwnershipOnly => Ok(()),
+            }
+        });
+    if let Err(err) = ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
+    }
+    Ok(ManagedDaemonLaunch {
+        pid: child.id(),
+        owner,
+        disposition: ManagedDaemonLaunchDisposition::Started,
+    })
+}
+
+fn launch_systemd_user_service(
+    command: &mut Command,
+    socket_path: &Path,
+    readiness: ManagedDaemonReadiness,
+) -> std::io::Result<ManagedDaemonLaunch> {
+    let unit = managed_server_unit_name(socket_path)?;
+    let owner = ManagedDaemonOwner::SystemdUserService { unit: unit.clone() };
+    let attestation = ManagedDaemonAttestation::create()?;
+    attestation.configure(command, &owner);
+    let mut systemd_run = systemd_run_command(command, &unit)?;
+    let output = systemd_run.output().map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            format!("failed to start durable systemd user service {unit}: {err}"),
+        )
+    })?;
+
+    let created_unit = output.status.success();
+    if !created_unit {
+        if readiness == ManagedDaemonReadiness::Socket {
+            if let Ok(pid) = systemd_main_pid(&unit) {
+                if wait_for_managed_daemon_socket(socket_path).is_ok() {
+                    return Ok(ManagedDaemonLaunch {
+                        pid,
+                        owner,
+                        disposition: ManagedDaemonLaunchDisposition::AlreadyRunning,
+                    });
+                }
+            }
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(std::io::Error::other(format!(
+            "failed to start durable systemd user service {unit}: {}",
+            stderr.trim()
+        )));
+    }
+
+    if let Err(err) = wait_for_systemd_attestation(&attestation, &unit) {
+        cleanup_failed_systemd_unit(&unit, created_unit);
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!("systemd user service {unit} failed ownership attestation: {err}"),
+        ));
+    }
+
+    let pid = match systemd_main_pid(&unit) {
+        Ok(pid) => pid,
+        Err(err) => {
+            cleanup_failed_systemd_unit(&unit, created_unit);
+            return Err(err);
+        }
+    };
+    Ok(ManagedDaemonLaunch {
+        pid,
+        owner,
+        disposition: ManagedDaemonLaunchDisposition::Started,
+    })
+}
+
+fn managed_server_unit_name(socket_path: &Path) -> std::io::Result<String> {
+    let socket_path = normalized_socket_path(socket_path)?;
+    let digest = Sha256::digest(socket_path.as_os_str().as_bytes());
+    let hash = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok(format!("axis-server-{}-{hash}.service", unsafe {
+        libc::geteuid()
+    }))
+}
+
+fn systemd_run_command(command: &Command, unit: &str) -> std::io::Result<Command> {
+    let program = command.get_program().to_os_string();
+    let args = command
+        .get_args()
+        .map(OsStr::to_os_string)
+        .collect::<Vec<_>>();
+    let overrides = command
+        .get_envs()
+        .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)))
+        .collect::<Vec<_>>();
+    let mut environment = std::env::vars_os().collect::<BTreeMap<_, _>>();
+    for (key, value) in &overrides {
+        match value {
+            Some(value) => {
+                environment.insert(key.clone(), value.clone());
+            }
+            None => {
+                environment.remove(key);
+            }
+        }
+    }
+
+    let working_directory = command
+        .get_current_dir()
+        .map(Path::to_path_buf)
+        .map(Ok)
+        .unwrap_or_else(std::env::current_dir)?;
+    let mut systemd_run = user_manager_command("systemd-run");
+    systemd_run
+        .args(["--user", "--collect", "--quiet"])
+        .arg(format!("--unit={unit}"))
+        .args([
+            "--property=Type=exec",
+            "--property=Delegate=yes",
+            "--property=KillMode=control-group",
+            "--property=StandardInput=null",
+            "--property=StandardOutput=null",
+            "--property=StandardError=null",
+        ]);
+    let mut working_directory_arg = OsString::from("--working-directory=");
+    working_directory_arg.push(working_directory);
+    systemd_run.arg(working_directory_arg);
+
+    for (key, value) in &environment {
+        let mut argument = OsString::from("--setenv=");
+        argument.push(key);
+        if key == OsStr::new("XDG_RUNTIME_DIR") {
+            argument.push("=");
+            argument.push(value);
+        }
+        systemd_run.arg(argument);
+    }
+    for (key, value) in &overrides {
+        if value.is_none() {
+            let mut property = OsString::from("--property=UnsetEnvironment=");
+            property.push(key);
+            systemd_run.arg(property);
+        }
+    }
+    systemd_run.arg("--").arg(program).args(args);
+    for (key, value) in overrides {
+        match value {
+            Some(value) => systemd_run.env(key, value),
+            None => systemd_run.env_remove(key),
+        };
+    }
+    Ok(systemd_run)
+}
+
+fn wait_for_systemd_attestation(
+    attestation: &ManagedDaemonAttestation,
+    unit: &str,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if attestation.consume_ready()? {
+            return Ok(());
+        }
+        if systemd_main_pid(unit).is_err() {
+            return Err(std::io::Error::other(
+                "managed daemon exited before ownership attestation",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "managed daemon did not attest ownership within 5s",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn user_manager_command(program: &str) -> Command {
+    let program = match program {
+        "systemd-run" => SYSTEMD_RUN,
+        "systemctl" => SYSTEMCTL,
+        "loginctl" => LOGINCTL,
+        _ => program,
+    };
+    let mut command = Command::new(program);
+    command.env(
+        "XDG_RUNTIME_DIR",
+        format!("/run/user/{}", unsafe { libc::geteuid() }),
+    );
+    command
+}
+
+fn ensure_persistent_user_manager() -> std::io::Result<()> {
+    let output = user_manager_command("loginctl")
+        .args([
+            "show-user",
+            &unsafe { libc::geteuid() }.to_string(),
+            "--property=Linger",
+            "--value",
+        ])
+        .output()
+        .map_err(|_| persistent_user_manager_error())?;
+    parse_linger_status(output.status.success(), &output.stdout)
+}
+
+fn parse_linger_status(command_succeeded: bool, stdout: &[u8]) -> std::io::Result<()> {
+    if command_succeeded && String::from_utf8_lossy(stdout).trim() == "yes" {
+        Ok(())
+    } else {
+        Err(persistent_user_manager_error())
+    }
+}
+
+fn persistent_user_manager_error() -> std::io::Error {
+    std::io::Error::other(
+        "durable managed servers require a persistent systemd user manager; run `loginctl enable-linger` and retry",
+    )
+}
+
+fn systemd_main_pid(unit: &str) -> std::io::Result<u32> {
+    let output = user_manager_command("systemctl")
+        .args(["--user", "show", "--property=MainPID", "--value", unit])
+        .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "failed to inspect systemd user service {unit}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let pid = String::from_utf8(output.stdout)
+        .map_err(std::io::Error::other)?
+        .trim()
+        .parse::<u32>()
+        .map_err(std::io::Error::other)?;
+    (pid != 0).then_some(pid).ok_or_else(|| {
+        std::io::Error::other(format!("systemd user service {unit} has no main process"))
+    })
+}
+
+fn cleanup_failed_systemd_unit(unit: &str, created_unit: bool) {
+    if !created_unit {
+        return;
+    }
+    let _ = user_manager_command("systemctl")
+        .args(["--user", "stop", unit])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = user_manager_command("systemctl")
+        .args(["--user", "reset-failed", unit])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+pub(super) fn attest_managed_server_child_platform(
+    owner: &ManagedDaemonOwner,
+    socket_path: &Path,
+) -> std::io::Result<()> {
+    if Path::new(SYSTEMD_HOST_MARKER).is_dir() {
+        let expected_unit = managed_server_unit_name(socket_path)?;
+        let ManagedDaemonOwner::SystemdUserService { unit } = owner else {
+            return Err(std::io::Error::other(
+                "managed daemon on a systemd host requires dedicated systemd user-service ownership",
+            ));
+        };
+        validate_systemd_unit_name(unit)?;
+        if unit != &expected_unit {
+            return Err(std::io::Error::other(
+                "managed daemon systemd unit does not match its socket identity",
+            ));
+        }
+        ensure_process_session_leader()?;
+        let cgroup = std::fs::read_to_string("/proc/self/cgroup")?;
+        if !cgroup_attests_systemd_unit(&cgroup, unit) {
+            return Err(std::io::Error::other(format!(
+                "managed daemon is not owned by dedicated systemd user service {unit}"
+            )));
+        }
+        return Ok(());
+    }
+
+    match owner {
+        ManagedDaemonOwner::ProcessSession => validate_process_session_leader(),
+        ManagedDaemonOwner::SystemdUserService { .. } => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "systemd daemon ownership requested on a non-systemd Linux host",
+        )),
+        ManagedDaemonOwner::WindowsDetached => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Windows daemon ownership requested on Linux",
+        )),
+    }
+}
+
+fn cgroup_attests_systemd_unit(cgroup: &str, unit: &str) -> bool {
+    let user_manager = format!("user@{}.service", unsafe { libc::geteuid() });
+    cgroup.lines().any(|line| {
+        let Some((_, path)) = line.split_once("::") else {
+            return false;
+        };
+        let components = Path::new(path)
+            .components()
+            .filter_map(|component| component.as_os_str().to_str())
+            .collect::<Vec<_>>();
+        components.last() == Some(&unit)
+            && components
+                .iter()
+                .any(|component| *component == user_manager)
+            && !components
+                .iter()
+                .any(|component| component.starts_with("session-") && component.ends_with(".scope"))
+    })
+}
+
+fn validate_systemd_unit_name(unit: &str) -> std::io::Result<()> {
+    let valid = unit.starts_with("axis-server-")
+        && unit.ends_with(".service")
+        && unit.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'.'
+        });
+    valid.then_some(()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid managed daemon systemd unit name",
+        )
+    })
+}
+
+fn ensure_process_session_leader() -> std::io::Result<()> {
+    if validate_process_session_leader().is_ok() {
+        return Ok(());
+    }
+    if unsafe { libc::setsid() } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    validate_process_session_leader()
+}
+
+fn validate_process_session_leader() -> std::io::Result<()> {
+    let pid = unsafe { libc::getpid() };
+    let sid = unsafe { libc::getsid(0) };
+    let pgid = unsafe { libc::getpgid(0) };
+    if pid == sid && pid == pgid {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "managed daemon is not a process session leader (pid={pid} sid={sid} pgid={pgid})"
+        )))
+    }
+}
 
 pub(crate) fn should_draw_host_cursor_by_default() -> bool {
     running_inside_wsl()
@@ -1728,6 +2227,21 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
+    #[test]
+    fn server_signal_handler_preserves_errno_when_write_returns_ebadf() {
+        let previous_fd = SERVER_SIGNAL_WRITE_FD.swap(libc::c_int::MAX, Ordering::SeqCst);
+        let errno = unsafe { libc::__errno_location() };
+        let previous_errno = unsafe { *errno };
+        unsafe { *errno = libc::EINTR };
+
+        server_signal_handler(libc::SIGTERM, std::ptr::null_mut(), std::ptr::null_mut());
+
+        let actual_errno = unsafe { *errno };
+        unsafe { *errno = previous_errno };
+        SERVER_SIGNAL_WRITE_FD.store(previous_fd, Ordering::SeqCst);
+        assert_eq!(actual_errno, libc::EINTR);
+    }
+
     fn proc_entry(pid: u32, pgrp: i32, comm: &str) -> ProcStatEntry {
         ProcStatEntry {
             pid,
@@ -1767,6 +2281,117 @@ mod tests {
             .into_iter()
             .map(|member| member.comm)
             .collect()
+    }
+
+    #[test]
+    fn managed_server_units_are_deterministic_hashed_and_sanitized() {
+        let first = managed_server_unit_name(Path::new("/tmp/sessions/name with spaces/axis.sock"))
+            .unwrap();
+        let same = managed_server_unit_name(Path::new("/tmp/sessions/name with spaces/axis.sock"))
+            .unwrap();
+        let second = managed_server_unit_name(Path::new("/tmp/sessions/other/axis.sock")).unwrap();
+        let relative = Path::new("runtime/axis.sock");
+        let relative_first = managed_server_unit_name(
+            &crate::platform::normalized_socket_path_from(relative, Path::new("/tmp/first"))
+                .unwrap(),
+        )
+        .unwrap();
+        let relative_second = managed_server_unit_name(
+            &crate::platform::normalized_socket_path_from(relative, Path::new("/tmp/second"))
+                .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(first, same);
+        assert_ne!(first, second);
+        assert_ne!(relative_first, relative_second);
+        assert!(!first.contains("name with spaces"));
+        validate_systemd_unit_name(&first).unwrap();
+    }
+
+    #[test]
+    fn systemd_cgroup_attestation_requires_exact_user_unit_and_rejects_logind_scope() {
+        let uid = unsafe { libc::geteuid() };
+        let unit = format!("axis-server-{uid}-deadbeef.service");
+        assert!(cgroup_attests_systemd_unit(
+            &format!("0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}"),
+            &unit
+        ));
+        assert!(!cgroup_attests_systemd_unit(
+            &format!("0::/user.slice/user-{uid}.slice/session-c1.scope/{unit}"),
+            &unit
+        ));
+        assert!(!cgroup_attests_systemd_unit(
+            &format!("0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/other.service"),
+            &unit
+        ));
+        assert!(!cgroup_attests_systemd_unit(&format!("0::/{unit}"), &unit));
+    }
+
+    #[test]
+    fn linger_status_parser_requires_yes() {
+        assert!(parse_linger_status(true, b"yes\n").is_ok());
+        assert!(parse_linger_status(true, b"no\n").is_err());
+        assert!(parse_linger_status(true, b"unexpected\n").is_err());
+    }
+
+    #[test]
+    fn linger_command_failure_is_actionable() {
+        let error = parse_linger_status(false, b"yes\n").unwrap_err();
+        assert!(error.to_string().contains("loginctl enable-linger"));
+    }
+
+    #[test]
+    fn failed_managed_daemon_launch_creates_no_socket_and_collects_unit() {
+        let socket_path = std::env::temp_dir().join(format!(
+            "axis-failed-launch-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let unit = managed_server_unit_name(&socket_path).unwrap();
+
+        let result = launch_managed_server_daemon_platform(
+            Command::new("/bin/false"),
+            &socket_path,
+            ManagedDaemonReadiness::Socket,
+        );
+
+        assert!(result.is_err());
+        assert!(!socket_path.exists());
+        if Path::new(SYSTEMD_HOST_MARKER).is_dir()
+            && user_manager_command("systemctl")
+                .args(["--user", "is-system-running"])
+                .output()
+                .is_ok_and(|output| output.status.success())
+        {
+            let output = user_manager_command("systemctl")
+                .args(["--user", "show", "--property=LoadState", "--value", &unit])
+                .output()
+                .unwrap();
+            assert!(
+                !output.status.success()
+                    || String::from_utf8_lossy(&output.stdout).trim() == "not-found"
+            );
+        }
+    }
+
+    #[test]
+    fn systemd_run_copies_environment_by_name_without_argument_values() {
+        let mut command = Command::new("/tmp/axis");
+        command.arg("server").env("AXIS_TEST_SECRET", "not-in-argv");
+
+        let systemd_run =
+            systemd_run_command(&command, "axis-server-1000-deadbeef.service").unwrap();
+        let args = systemd_run
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+
+        assert!(args.iter().any(|arg| arg == "--setenv=AXIS_TEST_SECRET"));
+        assert!(!args.iter().any(|arg| arg.contains("not-in-argv")));
     }
 
     #[test]

@@ -384,7 +384,7 @@ pub(crate) enum ServerEvent {
         reply: std::sync::mpsc::SyncSender<Result<std::net::SocketAddr, ()>>,
     },
     /// Ctrl+C or external shutdown signal received.
-    QuitSignal,
+    ShutdownSignal(crate::platform::ServerShutdownSignal),
 }
 
 /// Clamp client-reported terminal dimensions to a minimum viable size.

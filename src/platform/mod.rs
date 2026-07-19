@@ -224,6 +224,14 @@ pub enum Signal {
     Kill,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServerShutdownSignal {
+    pub(crate) number: Option<i32>,
+    pub(crate) name: &'static str,
+    pub(crate) sender_pid: Option<u32>,
+    pub(crate) sender_uid: Option<u32>,
+}
+
 pub(crate) fn detached_custom_command_process(command: &str) -> std::process::Command {
     detached_custom_command_process_platform(command)
 }
@@ -247,6 +255,373 @@ pub(crate) const fn capabilities() -> PlatformCapabilities {
     }
 }
 
+const MANAGED_DAEMON_OWNER_ENV_VAR: &str = "AXIS_MANAGED_DAEMON_OWNER";
+const MANAGED_DAEMON_ATTESTATION_ENV_VAR: &str = "AXIS_MANAGED_DAEMON_ATTESTATION";
+const MANAGED_DAEMON_ATTESTATION_CONTENT: &[u8] = b"axis-managed-daemon-v1\n";
+const MANAGED_DAEMON_ATTESTATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+static MANAGED_DAEMON_ATTESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static NEXT_MANAGED_DAEMON_ATTESTATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagedDaemonOwner {
+    SystemdUserService { unit: String },
+    ProcessSession,
+    WindowsDetached,
+}
+
+impl ManagedDaemonOwner {
+    fn encode(&self) -> String {
+        match self {
+            Self::SystemdUserService { unit } => format!("systemd:{unit}"),
+            Self::ProcessSession => "process-session".into(),
+            Self::WindowsDetached => "windows-detached".into(),
+        }
+    }
+
+    fn decode(value: &str) -> std::io::Result<Self> {
+        if let Some(unit) = value.strip_prefix("systemd:") {
+            if !unit.is_empty() {
+                return Ok(Self::SystemdUserService {
+                    unit: unit.to_owned(),
+                });
+            }
+        }
+        match value {
+            "process-session" => Ok(Self::ProcessSession),
+            "windows-detached" => Ok(Self::WindowsDetached),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid managed daemon ownership attestation",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedDaemonLaunchDisposition {
+    Started,
+    AlreadyRunning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedDaemonLaunch {
+    pub pid: u32,
+    pub owner: ManagedDaemonOwner,
+    pub disposition: ManagedDaemonLaunchDisposition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ManagedDaemonReadiness {
+    Socket,
+    #[cfg(unix)]
+    OwnershipOnly,
+}
+
+pub fn launch_managed_server_daemon(
+    command: std::process::Command,
+    socket_path: &std::path::Path,
+) -> std::io::Result<ManagedDaemonLaunch> {
+    launch_managed_server_daemon_platform(command, socket_path, ManagedDaemonReadiness::Socket)
+}
+
+#[cfg(unix)]
+pub fn launch_managed_handoff_import_daemon(
+    command: std::process::Command,
+    ownership_identity: &std::path::Path,
+) -> std::io::Result<ManagedDaemonLaunch> {
+    launch_managed_server_daemon_platform(
+        command,
+        ownership_identity,
+        ManagedDaemonReadiness::OwnershipOnly,
+    )
+}
+
+pub fn attest_managed_server_child(
+    socket_path: &std::path::Path,
+) -> std::io::Result<Option<ManagedDaemonOwner>> {
+    let owner = std::env::var_os(MANAGED_DAEMON_OWNER_ENV_VAR);
+    let attestation = std::env::var_os(MANAGED_DAEMON_ATTESTATION_ENV_VAR);
+    std::env::remove_var(MANAGED_DAEMON_OWNER_ENV_VAR);
+    std::env::remove_var(MANAGED_DAEMON_ATTESTATION_ENV_VAR);
+
+    let (owner, attestation) = match (owner, attestation) {
+        (None, None) => return Ok(None),
+        (Some(owner), Some(attestation)) => (owner, attestation),
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "incomplete managed daemon ownership attestation",
+            ));
+        }
+    };
+    let owner = owner
+        .to_str()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "managed daemon ownership attestation is not UTF-8",
+            )
+        })
+        .and_then(ManagedDaemonOwner::decode)?;
+    attest_managed_server_child_platform(&owner, socket_path)?;
+
+    let attestation = std::path::PathBuf::from(attestation);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&attestation)?;
+    std::io::Write::write_all(&mut file, MANAGED_DAEMON_ATTESTATION_CONTENT)?;
+    let cleanup = attestation.clone();
+    let _ = std::thread::Builder::new()
+        .name("axis-launch-attestation-cleanup".into())
+        .spawn(move || {
+            std::thread::sleep(
+                MANAGED_DAEMON_ATTESTATION_TIMEOUT + std::time::Duration::from_secs(1),
+            );
+            let _ = std::fs::remove_file(&cleanup);
+            if let Some(parent) = cleanup.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        });
+    MANAGED_DAEMON_ATTESTED.store(true, std::sync::atomic::Ordering::Release);
+    Ok(Some(owner))
+}
+
+pub(super) struct ManagedDaemonAttestation {
+    directory: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+impl ManagedDaemonAttestation {
+    pub(super) fn create() -> std::io::Result<Self> {
+        let base = std::env::temp_dir();
+        for _ in 0..16 {
+            let sequence =
+                NEXT_MANAGED_DAEMON_ATTESTATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let directory = base.join(format!(
+                "axis-launch-{}-{sequence}-{nanos}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&directory) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        std::fs::set_permissions(
+                            &directory,
+                            std::fs::Permissions::from_mode(0o700),
+                        )?;
+                    }
+                    return Ok(Self {
+                        path: directory.join("ready"),
+                        directory,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate managed daemon attestation directory",
+        ))
+    }
+
+    pub(super) fn configure(
+        &self,
+        command: &mut std::process::Command,
+        owner: &ManagedDaemonOwner,
+    ) {
+        command
+            .env(MANAGED_DAEMON_OWNER_ENV_VAR, owner.encode())
+            .env(MANAGED_DAEMON_ATTESTATION_ENV_VAR, &self.path);
+    }
+
+    pub(super) fn consume_ready(&self) -> std::io::Result<bool> {
+        match std::fs::read(&self.path) {
+            Ok(content) if content == MANAGED_DAEMON_ATTESTATION_CONTENT => {
+                std::fs::remove_file(&self.path)?;
+                Ok(true)
+            }
+            Ok(_) => Ok(false),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl Drop for ManagedDaemonAttestation {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+pub(super) fn wait_for_managed_daemon_attestation(
+    attestation: &ManagedDaemonAttestation,
+    mut child: Option<&mut std::process::Child>,
+) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + MANAGED_DAEMON_ATTESTATION_TIMEOUT;
+    loop {
+        if attestation.consume_ready()? {
+            return Ok(());
+        }
+        if let Some(child) = child.as_deref_mut() {
+            if let Some(status) = child.try_wait()? {
+                return Err(std::io::Error::other(format!(
+                    "managed daemon exited before ownership attestation ({status})"
+                )));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "managed daemon did not attest ownership within 5s",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+pub(super) fn wait_for_managed_daemon_socket(socket_path: &std::path::Path) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + MANAGED_DAEMON_ATTESTATION_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        if crate::ipc::connect_local_stream(socket_path).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "existing managed daemon did not open {} within 5s",
+            socket_path.display()
+        ),
+    ))
+}
+
+pub(super) fn normalized_socket_path(
+    socket_path: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    normalized_socket_path_from(socket_path, &std::env::current_dir()?)
+}
+
+fn normalized_socket_path_from(
+    socket_path: &std::path::Path,
+    current_dir: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    let path = if socket_path.is_absolute() {
+        socket_path.to_path_buf()
+    } else {
+        current_dir.join(socket_path)
+    };
+    Ok(path
+        .components()
+        .fold(std::path::PathBuf::new(), |mut normalized, component| {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    normalized.pop();
+                }
+                _ => normalized.push(component.as_os_str()),
+            }
+            normalized
+        }))
+}
+
+pub(super) struct ManagedDaemonLaunchGuard {
+    // The OS releases this advisory lock even when the launcher crashes.
+    _file: std::fs::File,
+}
+
+impl ManagedDaemonLaunchGuard {
+    pub(super) fn acquire(socket_path: &std::path::Path) -> std::io::Result<Option<Self>> {
+        Self::acquire_with_timeout(socket_path, MANAGED_DAEMON_ATTESTATION_TIMEOUT)
+    }
+
+    fn acquire_with_timeout(
+        socket_path: &std::path::Path,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Option<Self>> {
+        if crate::ipc::connect_local_stream(socket_path).is_ok() {
+            return Ok(None);
+        }
+
+        let socket_path = normalized_socket_path(socket_path)?;
+        if let Some(parent) = socket_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut lock_name = socket_path.as_os_str().to_os_string();
+        lock_name.push(".launch");
+        let path = std::path::PathBuf::from(lock_name);
+        let deadline = std::time::Instant::now() + timeout;
+
+        loop {
+            if crate::ipc::connect_local_stream(&socket_path).is_ok() {
+                return Ok(None);
+            }
+
+            if std::fs::symlink_metadata(&path)
+                .is_ok_and(|metadata| !metadata.file_type().is_file())
+            {
+                return Err(std::io::Error::other(format!(
+                    "managed daemon launch lock {} is not a regular file; remove it manually after confirming no Axis launcher is using it",
+                    path.display()
+                )));
+            }
+
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
+
+            match file.try_lock() {
+                Ok(()) => {
+                    file.set_len(0)?;
+                    std::io::Write::write_all(
+                        &mut file,
+                        format!("{}\n", std::process::id()).as_bytes(),
+                    )?;
+                    return Ok(Some(Self { _file: file }));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(err)) => return Err(err),
+            }
+
+            if std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "managed daemon launcher still owns {} after 5s",
+                        path.display()
+                    ),
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+}
+
+pub(super) fn already_running_managed_daemon(owner: ManagedDaemonOwner) -> ManagedDaemonLaunch {
+    ManagedDaemonLaunch {
+        pid: 0,
+        owner,
+        disposition: ManagedDaemonLaunchDisposition::AlreadyRunning,
+    }
+}
+
+pub(super) fn managed_daemon_child_attested() -> bool {
+    MANAGED_DAEMON_ATTESTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn detach_server_daemon_command(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
@@ -263,7 +638,7 @@ pub fn detach_server_daemon_command(command: &mut std::process::Command) {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn current_process_is_detached_server_daemon() -> bool {
-    unsafe { libc::getsid(0) == libc::getpid() }
+    managed_daemon_child_attested()
 }
 
 #[cfg(unix)]
@@ -521,9 +896,232 @@ impl PrefixInputSource for RealPrefixInputSource {
     }
 }
 
+#[cfg(test)]
+mod launch_guard_tests {
+    use super::*;
+
+    const HELPER_MODE: &str = "AXIS_TEST_LAUNCH_GUARD_MODE";
+    const HELPER_SOCKET: &str = "AXIS_TEST_LAUNCH_GUARD_SOCKET";
+    const HELPER_READY: &str = "AXIS_TEST_LAUNCH_GUARD_READY";
+
+    fn unique_paths(label: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "axis-launch-guard-{label}-{}-{}",
+            std::process::id(),
+            NEXT_MANAGED_DAEMON_ATTESTATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&base).unwrap();
+        let socket = base.join("axis.sock");
+        let ready = base.join("ready");
+        (base, socket, ready)
+    }
+
+    fn lock_path(socket: &std::path::Path) -> std::path::PathBuf {
+        let mut path = socket.as_os_str().to_os_string();
+        path.push(".launch");
+        path.into()
+    }
+
+    fn spawn_helper(
+        test_name: &str,
+        mode: &str,
+        socket: &std::path::Path,
+        ready: &std::path::Path,
+    ) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(test_name)
+            .arg("--exact")
+            .env(HELPER_MODE, mode)
+            .env(HELPER_SOCKET, socket)
+            .env(HELPER_READY, ready)
+            .spawn()
+            .unwrap()
+    }
+
+    fn wait_for_ready(ready: &std::path::Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "helper did not acquire launch guard");
+    }
+
+    #[test]
+    fn managed_daemon_launch_guard_recovers_after_owner_crash() {
+        const TEST_NAME: &str =
+            "platform::launch_guard_tests::managed_daemon_launch_guard_recovers_after_owner_crash";
+        if std::env::var(HELPER_MODE).as_deref() == Ok("crash") {
+            let socket = std::path::PathBuf::from(std::env::var_os(HELPER_SOCKET).unwrap());
+            let _guard = ManagedDaemonLaunchGuard::acquire(&socket)
+                .unwrap()
+                .expect("helper owns launch guard");
+            std::fs::write(std::env::var_os(HELPER_READY).unwrap(), b"ready").unwrap();
+            std::process::exit(0);
+        }
+
+        let (base, socket, ready) = unique_paths("crash");
+        let mut child = spawn_helper(TEST_NAME, "crash", &socket, &ready);
+        wait_for_ready(&ready);
+        assert!(child.wait().unwrap().success());
+        assert!(lock_path(&socket).is_file());
+
+        let guard = ManagedDaemonLaunchGuard::acquire_with_timeout(
+            &socket,
+            std::time::Duration::from_millis(250),
+        )
+        .unwrap()
+        .expect("orphaned launch lock should be reclaimed");
+        assert_eq!(
+            std::fs::read_to_string(lock_path(&socket)).unwrap(),
+            format!("{}\n", std::process::id())
+        );
+        drop(guard);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn managed_daemon_launch_guard_does_not_reclaim_delayed_live_owner() {
+        const TEST_NAME: &str = "platform::launch_guard_tests::managed_daemon_launch_guard_does_not_reclaim_delayed_live_owner";
+        if std::env::var(HELPER_MODE).as_deref() == Ok("delay") {
+            let socket = std::path::PathBuf::from(std::env::var_os(HELPER_SOCKET).unwrap());
+            let _guard = ManagedDaemonLaunchGuard::acquire(&socket)
+                .unwrap()
+                .expect("helper owns launch guard");
+            std::fs::write(std::env::var_os(HELPER_READY).unwrap(), b"ready").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            return;
+        }
+
+        let (base, socket, ready) = unique_paths("live");
+        let mut child = spawn_helper(TEST_NAME, "delay", &socket, &ready);
+        wait_for_ready(&ready);
+        let owner = std::fs::read_to_string(lock_path(&socket)).unwrap();
+
+        let err = ManagedDaemonLaunchGuard::acquire_with_timeout(
+            &socket,
+            std::time::Duration::from_millis(100),
+        )
+        .err()
+        .expect("live owner should keep the launch lock");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(lock_path(&socket)).unwrap(), owner);
+        assert!(child.wait().unwrap().success());
+
+        let guard = ManagedDaemonLaunchGuard::acquire_with_timeout(
+            &socket,
+            std::time::Duration::from_millis(250),
+        )
+        .unwrap()
+        .expect("released owner lock should be reclaimable");
+        drop(guard);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn managed_daemon_launch_guard_preserves_directory_and_fails_closed() {
+        let (base, socket, _ready) = unique_paths("directory");
+        std::fs::create_dir(lock_path(&socket)).unwrap();
+
+        let err = ManagedDaemonLaunchGuard::acquire_with_timeout(
+            &socket,
+            std::time::Duration::from_millis(50),
+        )
+        .err()
+        .expect("directory lock path should fail closed");
+        assert!(err.to_string().contains("remove it manually"));
+        assert!(lock_path(&socket).is_dir());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn managed_daemon_launch_guard_rewrites_malformed_orphan_metadata() {
+        let (base, socket, _ready) = unique_paths("malformed");
+        std::fs::write(lock_path(&socket), b"partial").unwrap();
+
+        let guard = ManagedDaemonLaunchGuard::acquire_with_timeout(
+            &socket,
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap()
+        .expect("malformed orphan metadata should not block acquisition");
+        assert_eq!(
+            std::fs::read_to_string(lock_path(&socket)).unwrap(),
+            format!("{}\n", std::process::id())
+        );
+        drop(guard);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_socket_identity_is_anchored_to_the_launch_cwd() {
+        let relative = std::path::Path::new("runtime/axis.sock");
+        assert_ne!(
+            normalized_socket_path_from(relative, std::path::Path::new("/tmp/first")).unwrap(),
+            normalized_socket_path_from(relative, std::path::Path::new("/tmp/second")).unwrap()
+        );
+    }
+
+    #[test]
+    fn attestation_marker_survives_delayed_parent_observation() {
+        let attestation = ManagedDaemonAttestation::create().unwrap();
+        std::fs::write(&attestation.path, MANAGED_DAEMON_ATTESTATION_CONTENT).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        assert!(attestation.consume_ready().unwrap());
+        assert!(!attestation.path.exists());
+    }
+
+    #[test]
+    fn managed_daemon_launch_guard_waits_for_unix_process_socket() {
+        const HELPER_SOCKET: &str = "AXIS_TEST_MANAGED_GUARD_SOCKET";
+        const HELPER_READY: &str = "AXIS_TEST_MANAGED_GUARD_READY";
+        if let (Some(socket), Some(ready)) = (
+            std::env::var_os(HELPER_SOCKET),
+            std::env::var_os(HELPER_READY),
+        ) {
+            let socket = std::path::PathBuf::from(socket);
+            let _guard = ManagedDaemonLaunchGuard::acquire(&socket)
+                .unwrap()
+                .expect("helper owns launch guard");
+            std::fs::write(ready, b"ready").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "axis-launch-guard-{}-{}",
+            std::process::id(),
+            NEXT_MANAGED_DAEMON_ATTESTATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&base).unwrap();
+        let socket = base.join("axis.sock");
+        let ready = base.join("ready");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("managed_daemon_launch_guard_waits_for_unix_process_socket")
+            .arg("--nocapture")
+            .env(HELPER_SOCKET, &socket)
+            .env(HELPER_READY, &ready)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "helper did not acquire launch guard");
+        assert!(ManagedDaemonLaunchGuard::acquire(&socket)
+            .unwrap()
+            .is_none());
+        assert!(child.wait().unwrap().success());
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn pane_process_snapshot_is_bounded_deterministic_and_keeps_orphans() {

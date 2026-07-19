@@ -57,6 +57,8 @@ axis session delete dev/review --force
 
 Create reports a conflict if the session exists. Stop and delete are idempotent. Interactive delete asks for confirmation; unattended automation must opt in with `--force`. Plain local forms such as `axis session list` and `axis session stop default` use the same typed host-control path while preserving their established human and JSON output shapes for compatibility.
 
+Remote status, stop, handoff, and attach operations target the selected named session rather than an implicit default server. Before attaching to an existing remote server, Axis verifies that the server reports observed durable ownership. It refuses a non-durable target instead of silently attaching to a server that can disappear with the initiating login scope; run interactively to approve a safe handoff or restart.
+
 The legacy ephemeral attach remains supported:
 
 ```bash

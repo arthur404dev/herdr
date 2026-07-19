@@ -133,7 +133,7 @@ impl Drop for StdioBridge {
             signal_bridge_group(pgid, libc::SIGKILL);
         }
         if let Some(thread) = self.thread.take() {
-            let deadline = std::time::Instant::now() + BRIDGE_ACCEPT_POLL;
+            let deadline = std::time::Instant::now() + BRIDGE_TERMINATE_GRACE;
             while !thread.is_finished() && std::time::Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(1));
             }
@@ -446,27 +446,25 @@ fn spawn_bridge_child(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .process_group(0);
-    let child = command
-        .spawn()
-        .map_err(|err| io::Error::new(err.kind(), format!("failed to start ssh bridge: {err}")))?;
-    Ok(publish_bridge_child(child, bridge_state))
+    spawn_bridge_process(command, bridge_state)
 }
 
-fn publish_bridge_child(
-    child: std::process::Child,
+fn spawn_bridge_process(
+    mut command: Command,
     bridge_state: &Mutex<BridgeState>,
-) -> Option<std::process::Child> {
-    let pgid = child.id() as libc::pid_t;
+) -> io::Result<Option<std::process::Child>> {
+    // Serialize spawn and publication with Drop so every started child has one cleanup owner.
     let mut state = bridge_state
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if state.stopping {
-        drop(state);
-        terminate_child(child);
-        return None;
+        return Ok(None);
     }
-    state.active_pgid = Some(pgid);
-    Some(child)
+    let child = command
+        .spawn()
+        .map_err(|err| io::Error::new(err.kind(), format!("failed to start ssh bridge: {err}")))?;
+    state.active_pgid = Some(child.id() as libc::pid_t);
+    Ok(Some(child))
 }
 
 fn clear_bridge_child(bridge_state: &Mutex<BridgeState>, pgid: libc::pid_t) {
@@ -629,27 +627,13 @@ mod tests {
     use std::io::Read as _;
     use std::sync::mpsc;
 
-    fn stubborn_child() -> std::process::Child {
+    fn stubborn_command() -> Command {
         let mut command = Command::new("sh");
         command
             .arg("-c")
             .arg("trap '' TERM; while :; do :; done")
             .process_group(0);
-        command.spawn().unwrap()
-    }
-
-    #[test]
-    fn child_spawned_during_stop_is_reaped_without_publication() {
-        let state = Mutex::new(BridgeState {
-            stopping: true,
-            ..BridgeState::default()
-        });
-        let child = stubborn_child();
-        let pid = child.id() as libc::pid_t;
-
-        assert!(publish_bridge_child(child, &state).is_none());
-        assert_eq!(state.lock().unwrap().active_pgid, None);
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        command
     }
 
     #[test]
@@ -660,18 +644,21 @@ mod tests {
             active_socket: Some(bridge_socket),
             ..BridgeState::default()
         }));
-        let (publish_tx, publish_rx) = mpsc::sync_channel(1);
+        let (pid_tx, pid_rx) = mpsc::sync_channel(1);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
         let thread_state = Arc::clone(&state);
         let worker = thread::spawn(move || {
-            publish_rx.recv().unwrap();
-            assert!(publish_bridge_child(stubborn_child(), &thread_state).is_none());
-        });
-        let notifier_stop = Arc::clone(&should_stop);
-        let notifier = thread::spawn(move || {
-            while !notifier_stop.load(Ordering::Acquire) {
-                thread::yield_now();
-            }
-            publish_tx.send(()).unwrap();
+            let mut child = spawn_bridge_child(stubborn_command(), &thread_state)
+                .unwrap()
+                .unwrap();
+            let pid = child.id() as libc::pid_t;
+            pid_tx.send(pid).unwrap();
+            child.wait().unwrap();
+            clear_bridge_child(&thread_state, pid);
+            assert!(spawn_bridge_child(stubborn_command(), &thread_state)
+                .unwrap()
+                .is_none());
+            done_tx.send(()).unwrap();
         });
         let bridge = StdioBridge {
             local_socket: std::env::temp_dir().join("axis-late-bridge-test.sock"),
@@ -679,9 +666,14 @@ mod tests {
             state: Arc::clone(&state),
             thread: Some(worker),
         };
+        let pid = pid_rx.recv().unwrap();
 
         drop(bridge);
-        notifier.join().unwrap();
+
+        done_rx
+            .try_recv()
+            .expect("drop must wait for the bridge worker to reap its child");
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         peer_socket.set_nonblocking(true).unwrap();
         let mut byte = [0];
         assert!(matches!(peer_socket.read(&mut byte), Ok(0)));
@@ -879,7 +871,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         drop(bridge);
-        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(1));
         release.store(true, Ordering::Release);
     }
 }
