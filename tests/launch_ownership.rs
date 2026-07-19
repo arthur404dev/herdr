@@ -24,10 +24,11 @@
 mod support;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -59,6 +60,27 @@ fn process_identity(pid: u32) -> ProcessIdentity {
 
 fn process_exists(pid: u32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+fn peer_pid(stream: &UnixStream) -> u32 {
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut credentials as *mut libc::ucred as *mut libc::c_void,
+            &mut length,
+        )
+    };
+    assert_eq!(
+        result,
+        0,
+        "SO_PEERCRED failed: {}",
+        io::Error::last_os_error()
+    );
+    credentials.pid.try_into().unwrap()
 }
 
 fn logind_session_scope(cgroup: &str) -> Option<&str> {
@@ -205,6 +227,31 @@ struct PaneWorkload {
     pane_id: String,
     pid_marker: PathBuf,
     output_marker: String,
+}
+
+struct HandoffTestCleanup {
+    base: PathBuf,
+    runtime_dir: PathBuf,
+    child: Option<Child>,
+}
+
+impl Drop for HandoffTestCleanup {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Ok(pids) = support::axis_server_pids_for_runtime_dir(&self.runtime_dir) {
+            for pid in pids {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                }
+                let _ = wait_for_process_exit(pid, Duration::from_secs(2));
+            }
+        }
+        support::unregister_runtime_dir(&self.runtime_dir);
+        let _ = fs::remove_dir_all(&self.base);
+    }
 }
 
 impl Drop for PaneWorkload {
@@ -619,6 +666,154 @@ fn rejected_child_attestation_creates_no_public_socket() {
 
     support::unregister_runtime_dir(&runtime_dir);
     fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn legacy_handoff_import_bootstraps_managed_owner() {
+    let base = unique_base("legacy-handoff");
+    let (config_home, runtime_dir) = prepare_test_home(&base);
+    let session = "legacy-handoff";
+    let api_socket = named_socket(&config_home, session);
+    let client_socket = named_client_socket(&config_home, session);
+    let handoff_socket = base.join("handoff.sock");
+    let listener = UnixListener::bind(&handoff_socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let token = "legacy-private-token";
+
+    let bootstrap = Command::new(env!("CARGO_BIN_EXE_axis"))
+        .args(["--session", session, "server", "--handoff-import"])
+        .arg(&handoff_socket)
+        .arg(token)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env_remove("AXIS_SOCKET_PATH")
+        .env_remove("AXIS_CLIENT_SOCKET_PATH")
+        .env_remove("AXIS_MANAGED_DAEMON_OWNER")
+        .env_remove("AXIS_MANAGED_DAEMON_ATTESTATION")
+        .env_remove("AXIS_ENV")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut cleanup = HandoffTestCleanup {
+        base: base.clone(),
+        runtime_dir: runtime_dir.clone(),
+        child: Some(bootstrap),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => panic!("managed handoff importer did not connect: {err}"),
+        }
+    };
+    let importer_pid = peer_pid(&stream);
+    let importer = process_identity(importer_pid);
+    let mut token_line = String::new();
+    BufReader::new(&mut stream)
+        .read_line(&mut token_line)
+        .unwrap();
+    assert_eq!(token_line.trim_end(), token);
+    assert_eq!(importer.pid, importer.sid);
+    assert_eq!(importer.pid, importer.pgid);
+    assert!(
+        importer.cgroup.contains("/axis-server-"),
+        "legacy handoff importer was not durably managed: {importer:?}"
+    );
+    assert!(!api_socket.exists());
+    assert!(!client_socket.exists());
+
+    let output = cleanup.child.take().unwrap().wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "legacy bootstrap failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    drop(stream);
+    assert!(
+        wait_for_process_exit(importer_pid, Duration::from_secs(5)),
+        "managed importer survived the closed legacy exchange"
+    );
+
+    drop(listener);
+}
+
+#[test]
+fn handoff_import_identity_without_attestation_fails_before_connect() {
+    let base = unique_base("handoff-attestation-failure");
+    let (config_home, runtime_dir) = prepare_test_home(&base);
+    let session = "handoff-attestation-failure";
+    let api_socket = named_socket(&config_home, session);
+    let client_socket = named_client_socket(&config_home, session);
+    let handoff_socket = base.join("handoff.sock");
+    let listener = UnixListener::bind(&handoff_socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let child = Command::new(env!("CARGO_BIN_EXE_axis"))
+        .args(["--session", session, "server", "--handoff-import"])
+        .arg(&handoff_socket)
+        .arg("private-token")
+        .arg(base.join("handoff.owner"))
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env_remove("AXIS_SOCKET_PATH")
+        .env_remove("AXIS_CLIENT_SOCKET_PATH")
+        .env_remove("AXIS_MANAGED_DAEMON_OWNER")
+        .env_remove("AXIS_MANAGED_DAEMON_ATTESTATION")
+        .env_remove("AXIS_ENV")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut cleanup = HandoffTestCleanup {
+        base: base.clone(),
+        runtime_dir: runtime_dir.clone(),
+        child: Some(child),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = cleanup.child.as_mut().unwrap().try_wait().unwrap() {
+            break status;
+        }
+        match listener.accept() {
+            Ok(_) => panic!("unattested handoff importer connected to the private socket"),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            Err(err) => panic!("failed to inspect handoff listener: {err}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unattested handoff importer did not exit"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let mut stderr = String::new();
+    cleanup
+        .child
+        .as_mut()
+        .unwrap()
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    cleanup.child.take();
+
+    assert!(!status.success());
+    assert!(
+        stderr.contains("handoff import requires managed ownership attestation"),
+        "unexpected importer error: {stderr}"
+    );
+    assert!(!api_socket.exists());
+    assert!(!client_socket.exists());
+
+    drop(listener);
 }
 
 #[test]

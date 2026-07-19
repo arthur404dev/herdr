@@ -19,6 +19,7 @@ use crate::api::schema::{
 use crate::ipc::LocalStream;
 
 const DEFAULT_API_IO_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const HANDOFF_API_IO_TIMEOUT: Duration = Duration::from_secs(240);
 #[cfg(windows)]
 const WINDOWS_API_OPERATION_LIMIT: usize = 2;
 #[cfg(windows)]

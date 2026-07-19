@@ -37,8 +37,6 @@ const DEFAULT_FAKE_UPDATE_NOTES_VERSION: &str = "0.3.0";
 #[cfg(not(windows))]
 const SERVER_STOP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(not(windows))]
-const SERVER_HANDOFF_REQUEST_TIMEOUT: Duration = Duration::from_secs(240);
-#[cfg(not(windows))]
 const SERVER_HANDOFF_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(not(windows))]
 const SERVER_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -1486,7 +1484,7 @@ fn live_handoff_server_via_api_for_update_at(
 ) -> Result<(), String> {
     live_handoff_server_via_api_for_release_at(
         socket_path,
-        SERVER_HANDOFF_REQUEST_TIMEOUT,
+        crate::api::client::HANDOFF_API_IO_TIMEOUT,
         updated_exe,
         release,
     )

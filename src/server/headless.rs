@@ -5119,23 +5119,42 @@ pub fn run_server() -> io::Result<()> {
 
     let args: Vec<String> = std::env::args().collect();
     if let Some(index) = args.iter().position(|arg| arg == "--handoff-import") {
-        let socket_path = args
-            .get(index + 1)
-            .map(PathBuf::from)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing handoff socket"))?;
-        let token = args
-            .get(index + 2)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing handoff token"))?;
-        let ownership_identity = args.get(index + 3).map(PathBuf::from).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "missing handoff ownership identity",
-            )
-        })?;
-        if let Some(owner) = crate::platform::attest_managed_server_child(&ownership_identity)? {
-            info!(pid = std::process::id(), owner = ?owner, "managed server ownership attested");
+        match args.get(index + 1..) {
+            Some([socket_path, token]) => {
+                #[cfg(unix)]
+                {
+                    crate::server::handoff::spawn_handoff_import(
+                        None,
+                        Path::new(socket_path),
+                        token,
+                    )?;
+                    return Ok(());
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (socket_path, token);
+                    return Err(io::Error::other("live handoff is only supported on Unix"));
+                }
+            }
+            Some([socket_path, token, ownership_identity]) => {
+                let owner =
+                    crate::platform::attest_managed_server_child(Path::new(ownership_identity))?
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "handoff import requires managed ownership attestation",
+                            )
+                        })?;
+                info!(pid = std::process::id(), owner = ?owner, "managed server ownership attested");
+                return run_handoff_import_server(Path::new(socket_path), token);
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid handoff import arguments",
+                ));
+            }
         }
-        return run_handoff_import_server(&socket_path, token);
     }
 
     if let Some(owner) = crate::platform::attest_managed_server_child(&client_socket_path())? {

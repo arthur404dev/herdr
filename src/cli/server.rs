@@ -201,10 +201,15 @@ fn server_live_handoff(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     };
 
-    let response = super::send_request(&Request {
-        id: "cli:server:live-handoff".into(),
-        method: Method::ServerLiveHandoff(params),
-    })?;
+    let response = crate::api::client::ApiClient::local()
+        .request_value_with_timeout(
+            &Request {
+                id: "cli:server:live-handoff".into(),
+                method: Method::ServerLiveHandoff(params),
+            },
+            crate::api::client::HANDOFF_API_IO_TIMEOUT,
+        )
+        .map_err(super::api_client_error_to_io)?;
     if response.get("error").is_some() {
         let rendered = serde_json::to_string(&response).unwrap_or_else(|err| {
             format!(
