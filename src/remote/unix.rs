@@ -1152,7 +1152,7 @@ mod tests {
             .all(|line| line.starts_with("ssh peer;literal ")));
         assert!(!commands.contains("sh -c"));
 
-        fs::write(&fake, "#!/bin/sh\nexit 7\n").unwrap();
+        fs::write(&fake, "#!/bin/sh\ncat >/dev/null\nexit 7\n").unwrap();
         let error = transport
             .install_axis(&RemoteAxis::for_platform(RemotePlatform::local()), &source)
             .unwrap_err();
