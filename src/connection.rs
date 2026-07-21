@@ -15,6 +15,10 @@ use crate::control_plane::{
 
 const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConnectionRecord {
     pub name: String,
@@ -27,6 +31,8 @@ pub struct ConnectionRecord {
     pub default_session: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub propagate_keybindings: Option<bool>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub auto_forward_ports: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -112,6 +118,14 @@ impl ClientAttachment {
             AttachmentResource::Remote(remote) => Some(&remote.socket),
             #[cfg(test)]
             AttachmentResource::Fake { socket, .. } => Some(socket),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn gateway(&self) -> Option<std::net::SocketAddr> {
+        match self.resource.as_ref()? {
+            AttachmentResource::Remote(remote) => remote.gateway,
+            _ => None,
         }
     }
 
@@ -205,6 +219,7 @@ impl ClientAttachment {
         };
         #[cfg(unix)]
         {
+            let gateway = self.gateway();
             crate::remote::run_client_at(
                 socket,
                 if self.propagate_keybindings {
@@ -214,6 +229,7 @@ impl ClientAttachment {
                 },
                 connection,
                 session,
+                gateway,
             )
             .map_err(|error| ConnectionError {
                 code: "attach_failed",
@@ -506,6 +522,15 @@ impl ConnectionService {
         })
     }
 
+    pub fn auto_forward_ports(&self, name: &str) -> Result<bool, ConnectionError> {
+        Ok(match self.config(name)? {
+            ConnectionConfig::Remote {
+                auto_forward_ports, ..
+            } => *auto_forward_ports,
+            ConnectionConfig::Local { .. } => false,
+        })
+    }
+
     pub fn default_session(&self, name: &str) -> Result<String, ConnectionError> {
         let config = self.config(name)?;
         Ok(match config {
@@ -711,11 +736,13 @@ fn record(name: &str, config: &ConnectionConfig) -> ConnectionRecord {
             target: None,
             default_session: default_session.clone(),
             propagate_keybindings: None,
+            auto_forward_ports: false,
         },
         ConnectionConfig::Remote {
             transport,
             target,
             propagate_keybindings,
+            auto_forward_ports,
             default_session,
             ..
         } => ConnectionRecord {
@@ -725,6 +752,7 @@ fn record(name: &str, config: &ConnectionConfig) -> ConnectionRecord {
             target: Some(target.clone()),
             default_session: default_session.clone(),
             propagate_keybindings: Some(*propagate_keybindings),
+            auto_forward_ports: *auto_forward_ports,
         },
     }
 }
@@ -776,6 +804,7 @@ fn missing_record(name: &str) -> ConnectionRecord {
         target: None,
         default_session: None,
         propagate_keybindings: None,
+        auto_forward_ports: false,
     }
 }
 
@@ -887,6 +916,7 @@ mod tests {
                         transport: ConfigTransport::Netbird,
                         target: "dev.mesh".into(),
                         propagate_keybindings: true,
+                        auto_forward_ports: false,
                         default_session: None,
                         keybindings: BTreeMap::new(),
                     },
@@ -910,6 +940,7 @@ mod tests {
                 transport: ConfigTransport::Openssh,
                 target: "server.example".into(),
                 propagate_keybindings: false,
+                auto_forward_ports: false,
                 default_session: None,
                 keybindings: BTreeMap::new(),
             },
@@ -930,6 +961,7 @@ mod tests {
                 target: None,
                 default_session: None,
                 propagate_keybindings: None,
+                auto_forward_ports: false,
             }]
         );
         assert_eq!(

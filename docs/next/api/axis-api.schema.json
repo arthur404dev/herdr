@@ -774,6 +774,32 @@
             },
             {
               "properties": {
+                "generation": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane_tcp_listeners_changed",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id",
+                "generation"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "layout": {
                   "$ref": "#/schemas/event/$defs/PaneLayoutSnapshot"
                 },
@@ -865,6 +891,7 @@
             "pane_exited",
             "pane_agent_detected",
             "pane_agent_status_changed",
+            "pane_tcp_listeners_changed",
             "layout_updated",
             "attention_raised",
             "attention_updated",
@@ -3005,6 +3032,32 @@
           ],
           "type": "object"
         },
+        "PaneTcpListenerResolveParams": {
+          "properties": {
+            "listener_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "listener_id"
+          ],
+          "type": "object"
+        },
+        "PaneTcpListenersParams": {
+          "properties": {
+            "pane_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "PaneWaitForOutputParams": {
           "properties": {
             "lines": {
@@ -3843,6 +3896,18 @@
               "required": [
                 "type",
                 "pane_id"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "pane.tcp_listeners_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
               ],
               "type": "object"
             },
@@ -5081,6 +5146,38 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/PaneProcessInfoParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.tcp_listeners",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneTcpListenersParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.tcp_listener.resolve",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneTcpListenerResolveParams"
             }
           },
           "required": [
@@ -6840,6 +6937,32 @@
             },
             {
               "properties": {
+                "generation": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane_tcp_listeners_changed",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id",
+                "generation"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "layout": {
                   "$ref": "#/schemas/success_response/$defs/PaneLayoutSnapshot"
                 },
@@ -6946,6 +7069,7 @@
             "pane_exited",
             "pane_agent_detected",
             "pane_agent_status_changed",
+            "pane_tcp_listeners_changed",
             "layout_updated",
             "attention_raised",
             "attention_updated",
@@ -7928,6 +8052,92 @@
             "source_pane_id",
             "focused_pane_id",
             "layout"
+          ],
+          "type": "object"
+        },
+        "PaneTcpDialEndpoint": {
+          "properties": {
+            "address": {
+              "type": "string"
+            },
+            "port": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "address",
+            "port"
+          ],
+          "type": "object"
+        },
+        "PaneTcpListener": {
+          "properties": {
+            "bind": {
+              "$ref": "#/schemas/success_response/$defs/TcpListenerBind"
+            },
+            "family": {
+              "$ref": "#/schemas/success_response/$defs/TcpListenerFamily"
+            },
+            "id": {
+              "type": "string"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "port": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "port",
+            "family",
+            "bind",
+            "pid"
+          ],
+          "type": "object"
+        },
+        "PaneTcpListenerSnapshot": {
+          "properties": {
+            "authoritative": {
+              "type": "boolean"
+            },
+            "complete": {
+              "type": "boolean"
+            },
+            "generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "listeners": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/PaneTcpListener"
+              },
+              "type": "array"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "supported": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "pane_id",
+            "generation",
+            "supported",
+            "complete",
+            "authoritative",
+            "listeners"
           ],
           "type": "object"
         },
@@ -9005,6 +9215,38 @@
             },
             {
               "properties": {
+                "snapshot": {
+                  "$ref": "#/schemas/success_response/$defs/PaneTcpListenerSnapshot"
+                },
+                "type": {
+                  "const": "pane_tcp_listeners",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "snapshot"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "endpoint": {
+                  "$ref": "#/schemas/success_response/$defs/PaneTcpDialEndpoint"
+                },
+                "type": {
+                  "const": "pane_tcp_listener_resolved",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "endpoint"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "layout": {
                   "$ref": "#/schemas/success_response/$defs/LayoutDescription"
                 },
@@ -9777,6 +10019,21 @@
             "agent_status"
           ],
           "type": "object"
+        },
+        "TcpListenerBind": {
+          "enum": [
+            "loopback",
+            "wildcard",
+            "other"
+          ],
+          "type": "string"
+        },
+        "TcpListenerFamily": {
+          "enum": [
+            "ipv4",
+            "ipv6"
+          ],
+          "type": "string"
         },
         "WorkspaceCandidate": {
           "properties": {

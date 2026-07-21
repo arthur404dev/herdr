@@ -102,6 +102,10 @@ pub(super) struct ActiveEventSubscription {
 
 pub(super) enum ActiveSubscription {
     Event(ActiveEventSubscription),
+    TcpListenerEvent {
+        subscription: ActiveEventSubscription,
+        _demand: crate::api::event_hub::TcpListenerDemand,
+    },
     OutputMatched(ActiveOutputMatchedSubscription),
     AgentStatusChanged(Box<ActiveAgentStatusChangedSubscription>),
     ScrollChanged(ActiveScrollChangedSubscription),
@@ -212,6 +216,13 @@ impl ActiveSubscription {
                 event_kind: crate::api::schema::EventKind::PaneAgentDetected,
                 last_sequence: 0,
             })),
+            Subscription::PaneTcpListenersChanged { .. } => Ok(Self::TcpListenerEvent {
+                subscription: ActiveEventSubscription {
+                    event_kind: crate::api::schema::EventKind::PaneTcpListenersChanged,
+                    last_sequence: 0,
+                },
+                _demand: event_hub.acquire_tcp_listener_demand(),
+            }),
             Subscription::LayoutUpdated {} => Ok(Self::Event(ActiveEventSubscription {
                 event_kind: crate::api::schema::EventKind::LayoutUpdated,
                 last_sequence: 0,
@@ -323,7 +334,9 @@ impl ActiveSubscription {
         event_hub: &EventHub,
     ) -> Option<serde_json::Value> {
         match self {
-            Self::Event(subscription) => subscription.poll(event_hub),
+            Self::Event(subscription) | Self::TcpListenerEvent { subscription, .. } => {
+                subscription.poll(event_hub)
+            }
             Self::OutputMatched(subscription) => {
                 serde_json::to_value(subscription.poll(api_tx)?).ok()
             }
@@ -677,6 +690,38 @@ mod tests {
             scroll,
             revision: 0,
         }
+    }
+
+    #[test]
+    fn tcp_listener_subscription_wakes_app_without_creating_query_lease() {
+        let event_hub = EventHub::default();
+        let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::app::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            event_hub.clone(),
+        );
+        let subscription = ActiveSubscription::new(
+            Subscription::PaneTcpListenersChanged {},
+            "listener-subscription",
+            0,
+            &api_tx,
+            &event_hub,
+        )
+        .unwrap();
+
+        assert!(app.drain_internal_events());
+        assert!(event_hub.tcp_listener_demanded());
+        assert!(app.listener_snapshot_query_demand_until.is_none());
+        assert!(app.api_rx.try_recv().is_err());
+
+        drop(subscription);
+        assert!(!event_hub.tcp_listener_demanded());
+        assert!(app.drain_internal_events());
+        assert!(!app.listener_snapshot_demanded_at(std::time::Instant::now()));
+        assert!(app.listener_snapshot_query_demand_until.is_none());
     }
 
     #[test]

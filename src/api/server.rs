@@ -374,6 +374,8 @@ fn api_method_name(method: &Method) -> &'static str {
         Method::PaneZoom(_) => "pane.zoom",
         Method::PaneLayout(_) => "pane.layout",
         Method::PaneProcessInfo(_) => "pane.process_info",
+        Method::PaneTcpListeners(_) => "pane.tcp_listeners",
+        Method::PaneTcpListenerResolve(_) => "pane.tcp_listener.resolve",
         Method::LayoutExport(_) => "layout.export",
         Method::LayoutApply(_) => "layout.apply",
         Method::LayoutSetSplitRatio(_) => "layout.set_split_ratio",
@@ -1017,6 +1019,55 @@ mod tests {
         let result = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(result.is_ok());
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn tcp_listener_subscription_demand_ends_after_client_disconnect() {
+        let event_hub = EventHub::default();
+        let (api_tx, api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let mut app = crate::app::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            event_hub.clone(),
+        );
+        let (mut client, server, _path) = local_stream_pair("api-listener-sub-disconnect");
+        client
+            .write_all(
+                br#"{"id":"listener_sub","method":"events.subscribe","params":{"subscriptions":[{"type":"pane.tcp_listeners_changed"}]}}"#,
+            )
+            .unwrap();
+        client.write_all(b"\n").unwrap();
+        client.flush().unwrap();
+
+        let running = Arc::new(AtomicBool::new(true));
+        let server_running = Arc::clone(&running);
+        let server_event_hub = event_hub.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server_thread = std::thread::spawn(move || {
+            let result =
+                handle_connection(server, &api_tx, &server_event_hub, &server_running, None);
+            done_tx.send(result).unwrap();
+        });
+
+        let ack: serde_json::Value = serde_json::from_str(&read_line(&mut client)).unwrap();
+        assert_eq!(ack["result"]["type"], "subscription_started");
+        assert!(app.drain_internal_events());
+        assert!(event_hub.tcp_listener_demanded());
+        assert!(app.listener_snapshot_query_demand_until.is_none());
+
+        drop(client);
+        assert!(done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_ok());
+        server_thread.join().unwrap();
+
+        assert!(!event_hub.tcp_listener_demanded());
+        assert!(app.drain_internal_events());
+        assert!(app.listener_snapshot_query_demand_until.is_none());
+        assert!(!app.listener_snapshot_demanded_at(Instant::now()));
     }
 
     #[test]

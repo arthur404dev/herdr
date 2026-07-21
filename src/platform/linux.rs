@@ -17,8 +17,11 @@ use std::{
 
 use super::{
     pane_process_snapshot, read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob,
-    ForegroundProcess, LimitedRead, PaneProcessRequest, PaneProcessSnapshot, Signal,
+    ForegroundProcess, LimitedRead, PaneProcessRequest, PaneProcessSnapshot, PaneTcpDialEndpoint,
+    PaneTcpListener, PaneTcpListenerResolveError, PaneTcpListenerSnapshot, Signal,
 };
+use crate::api::schema::{TcpListenerBind, TcpListenerFamily};
+use sha2::{Digest, Sha256};
 
 #[path = "linux_resources.rs"]
 mod resources;
@@ -346,6 +349,535 @@ fn parse_agent_env_hint(environ: &[u8]) -> Option<crate::detect::Agent> {
         return crate::detect::parse_agent_label(value);
     }
     None
+}
+
+pub const fn tcp_listener_discovery_supported() -> bool {
+    true
+}
+
+pub fn pane_tcp_listeners_batch(
+    requests: &[PaneProcessRequest<'_>],
+    listener_limit: usize,
+) -> Vec<PaneTcpListenerSnapshot> {
+    let server_netns = std::fs::read_link("/proc/self/ns/net").ok();
+    requests
+        .iter()
+        .map(|request| pane_tcp_listener_snapshot(request, listener_limit, server_netns.as_deref()))
+        .collect()
+}
+
+pub fn resolve_pane_tcp_listener(
+    request: &PaneProcessRequest<'_>,
+    listener_id: &str,
+    listener_limit: usize,
+) -> Result<PaneTcpDialEndpoint, PaneTcpListenerResolveError> {
+    if !tcp_listener_discovery_supported() {
+        return Err(PaneTcpListenerResolveError::Unsupported);
+    }
+    #[cfg(test)]
+    if let Some(snapshot) = TEST_TCP_LISTENER_OBSERVER.with(|observer| {
+        observer
+            .borrow()
+            .as_ref()
+            .map(|observe| observe(request, listener_limit))
+    }) {
+        return resolve_listener_from_snapshot(snapshot, listener_id);
+    }
+    let server_netns = std::fs::read_link("/proc/self/ns/net")
+        .map_err(|_| PaneTcpListenerResolveError::Incomplete)?;
+    let snapshot = pane_tcp_listener_snapshot(request, listener_limit, Some(&server_netns));
+    resolve_listener_from_snapshot(snapshot, listener_id)
+}
+
+#[cfg(test)]
+type TestTcpListenerObserverFn =
+    Box<dyn for<'a> Fn(&PaneProcessRequest<'a>, usize) -> PaneTcpListenerSnapshot>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TCP_LISTENER_OBSERVER: std::cell::RefCell<Option<TestTcpListenerObserverFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) struct TestTcpListenerObserver;
+
+#[cfg(test)]
+impl Drop for TestTcpListenerObserver {
+    fn drop(&mut self) {
+        TEST_TCP_LISTENER_OBSERVER.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_tcp_listener_observer(
+    observer: impl for<'a> Fn(&PaneProcessRequest<'a>, usize) -> PaneTcpListenerSnapshot + 'static,
+) -> TestTcpListenerObserver {
+    TEST_TCP_LISTENER_OBSERVER.with(|slot| *slot.borrow_mut() = Some(Box::new(observer)));
+    TestTcpListenerObserver
+}
+
+fn resolve_listener_from_snapshot(
+    snapshot: PaneTcpListenerSnapshot,
+    listener_id: &str,
+) -> Result<PaneTcpDialEndpoint, PaneTcpListenerResolveError> {
+    if !snapshot.complete || !snapshot.authoritative {
+        return Err(PaneTcpListenerResolveError::Incomplete);
+    }
+    snapshot
+        .listeners
+        .into_iter()
+        .find(|listener| listener.id == listener_id)
+        .map(|listener| PaneTcpDialEndpoint {
+            address: dial_address(listener.address),
+            port: listener.port,
+        })
+        .ok_or(PaneTcpListenerResolveError::NotFound)
+}
+
+fn dial_address(address: std::net::IpAddr) -> std::net::IpAddr {
+    if address.is_unspecified() {
+        match address {
+            std::net::IpAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+            std::net::IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+        }
+    } else {
+        address
+    }
+}
+
+fn pane_tcp_listener_snapshot(
+    request: &PaneProcessRequest<'_>,
+    listener_limit: usize,
+    server_netns: Option<&std::path::Path>,
+) -> PaneTcpListenerSnapshot {
+    let Some(processes) = authoritative_pane_process_snapshot(request) else {
+        return PaneTcpListenerSnapshot {
+            generation: 0,
+            supported: true,
+            complete: false,
+            authoritative: false,
+            listeners: Vec::new(),
+        };
+    };
+    if !processes.complete || !processes.authoritative {
+        return PaneTcpListenerSnapshot {
+            generation: 0,
+            supported: true,
+            complete: false,
+            authoritative: false,
+            listeners: Vec::new(),
+        };
+    }
+
+    const MAX_FDS: usize = 16_384;
+    let Some(server_netns) = server_netns else {
+        return PaneTcpListenerSnapshot {
+            generation: 0,
+            supported: true,
+            complete: false,
+            authoritative: false,
+            listeners: Vec::new(),
+        };
+    };
+    let mut owned_inodes = Vec::new();
+    let mut process_identities = Vec::new();
+    let mut scanned_fds = 0;
+    for process in &processes.processes {
+        let Some(start_time) = process_start_time(process.pid) else {
+            return PaneTcpListenerSnapshot {
+                generation: 0,
+                supported: true,
+                complete: false,
+                authoritative: false,
+                listeners: Vec::new(),
+            };
+        };
+        process_identities.push((process.pid, start_time));
+        if std::fs::read_link(format!("/proc/{}/ns/net", process.pid))
+            .ok()
+            .as_deref()
+            != Some(server_netns)
+        {
+            return PaneTcpListenerSnapshot {
+                generation: 0,
+                supported: true,
+                complete: false,
+                authoritative: false,
+                listeners: Vec::new(),
+            };
+        }
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{}/fd", process.pid)) else {
+            return PaneTcpListenerSnapshot {
+                generation: 0,
+                supported: true,
+                complete: false,
+                authoritative: false,
+                listeners: Vec::new(),
+            };
+        };
+        for fd in fds {
+            scanned_fds += 1;
+            if scanned_fds > MAX_FDS {
+                return PaneTcpListenerSnapshot {
+                    generation: 0,
+                    supported: true,
+                    complete: false,
+                    authoritative: false,
+                    listeners: Vec::new(),
+                };
+            }
+            let Ok(fd) = fd else {
+                return PaneTcpListenerSnapshot {
+                    generation: 0,
+                    supported: true,
+                    complete: false,
+                    authoritative: false,
+                    listeners: Vec::new(),
+                };
+            };
+            let Ok(target) = std::fs::read_link(fd.path()) else {
+                return PaneTcpListenerSnapshot {
+                    generation: 0,
+                    supported: true,
+                    complete: false,
+                    authoritative: false,
+                    listeners: Vec::new(),
+                };
+            };
+            let Some(inode) = socket_inode(&target) else {
+                continue;
+            };
+            owned_inodes.push((process.pid, inode));
+        }
+    }
+    owned_inodes.sort_unstable();
+    let Some(initial_listeners) = proc_tcp_listeners() else {
+        return incomplete_tcp_listener_snapshot();
+    };
+    let Some(cgroup_path) = resources::owned_pane_path(request.workspace_id, request.pane_id)
+    else {
+        return incomplete_tcp_listener_snapshot();
+    };
+    let initial_pids = processes
+        .processes
+        .iter()
+        .map(|process| process.pid)
+        .collect::<Vec<_>>();
+    let Some(listeners) = revalidate_listener_authorization(
+        &initial_pids,
+        &process_identities,
+        &owned_inodes,
+        &initial_listeners,
+        server_netns,
+        request.workspace_id,
+        request.pane_id,
+        request.shell_pid,
+        listener_limit,
+        process_start_time,
+        |pid| std::fs::read_link(format!("/proc/{pid}/ns/net")).ok(),
+        || read_owned_socket_inodes(&initial_pids, MAX_FDS),
+        proc_tcp_listeners,
+        || cgroup_pid_sample(&cgroup_path, request.shell_pid, request.limit).ok(),
+    ) else {
+        return incomplete_tcp_listener_snapshot();
+    };
+
+    PaneTcpListenerSnapshot {
+        generation: 0,
+        supported: true,
+        complete: true,
+        authoritative: true,
+        listeners,
+    }
+}
+
+fn incomplete_tcp_listener_snapshot() -> PaneTcpListenerSnapshot {
+    PaneTcpListenerSnapshot {
+        generation: 0,
+        supported: true,
+        complete: false,
+        authoritative: false,
+        listeners: Vec::new(),
+    }
+}
+
+fn read_owned_socket_inodes(pids: &[u32], fd_limit: usize) -> Option<Vec<(u32, u64)>> {
+    let mut owned = Vec::new();
+    let mut scanned = 0;
+    for pid in pids {
+        for fd in std::fs::read_dir(format!("/proc/{pid}/fd")).ok()? {
+            scanned += 1;
+            if scanned > fd_limit {
+                return None;
+            }
+            let target = std::fs::read_link(fd.ok()?.path()).ok()?;
+            if let Some(inode) = socket_inode(&target) {
+                owned.push((*pid, inode));
+            }
+        }
+    }
+    owned.sort_unstable();
+    Some(owned)
+}
+
+// Kept explicit so every trust-boundary sample is visible and independently testable.
+#[allow(clippy::too_many_arguments)]
+fn revalidate_listener_authorization<Identity, Netns, Fds, Listeners, Cgroup>(
+    initial_pids: &[u32],
+    identities: &[(u32, u64)],
+    initial_owned: &[(u32, u64)],
+    initial_listeners: &HashMap<u64, TcpListenerObservation>,
+    server_netns: &std::path::Path,
+    workspace_id: &str,
+    pane_id: &str,
+    shell_pid: u32,
+    listener_limit: usize,
+    mut read_identity: Identity,
+    mut read_netns: Netns,
+    read_fds: Fds,
+    read_listeners: Listeners,
+    read_cgroup: Cgroup,
+) -> Option<Vec<PaneTcpListener>>
+where
+    Identity: FnMut(u32) -> Option<u64>,
+    Netns: FnMut(u32) -> Option<std::path::PathBuf>,
+    Fds: FnOnce() -> Option<Vec<(u32, u64)>>,
+    Listeners: FnOnce() -> Option<HashMap<u64, TcpListenerObservation>>,
+    Cgroup: FnOnce() -> Option<(Vec<u32>, bool, bool)>,
+{
+    for (pid, identity) in identities {
+        if read_identity(*pid) != Some(*identity)
+            || read_netns(*pid).as_deref() != Some(server_netns)
+        {
+            return None;
+        }
+    }
+    let final_owned = read_fds()?;
+    let final_listeners = read_listeners()?;
+    let (final_pids, shell_is_member, cgroup_complete) = read_cgroup()?;
+    if !shell_is_member
+        || !cgroup_complete
+        || !final_pids.contains(&shell_pid)
+        || !listener_authorization_unchanged(
+            initial_pids,
+            &final_pids,
+            initial_owned,
+            &final_owned,
+            initial_listeners,
+            &final_listeners,
+        )
+    {
+        return None;
+    }
+    listeners_for_owned_inodes(
+        &final_owned,
+        &final_listeners,
+        identities,
+        server_netns,
+        workspace_id,
+        pane_id,
+        listener_limit,
+    )
+}
+
+fn listener_authorization_unchanged(
+    initial_pids: &[u32],
+    final_pids: &[u32],
+    initial_owned: &[(u32, u64)],
+    final_owned: &[(u32, u64)],
+    initial_listeners: &HashMap<u64, TcpListenerObservation>,
+    final_listeners: &HashMap<u64, TcpListenerObservation>,
+) -> bool {
+    if initial_pids != final_pids || initial_owned != final_owned {
+        return false;
+    }
+    initial_owned
+        .iter()
+        .all(|(_, inode)| initial_listeners.get(inode) == final_listeners.get(inode))
+}
+
+fn listeners_for_owned_inodes(
+    owned_inodes: &[(u32, u64)],
+    by_inode: &HashMap<u64, TcpListenerObservation>,
+    identities: &[(u32, u64)],
+    netns: &std::path::Path,
+    workspace_id: &str,
+    pane_id: &str,
+    limit: usize,
+) -> Option<Vec<PaneTcpListener>> {
+    let mut listeners = BTreeSet::new();
+    for (pid, inode) in owned_inodes {
+        let Some(observation) = by_inode.get(inode) else {
+            continue;
+        };
+        let start_time = identities.iter().find_map(|(identity_pid, start_time)| {
+            (*identity_pid == *pid).then_some(*start_time)
+        })?;
+        listeners.insert(PaneTcpListener {
+            id: listener_id(
+                workspace_id,
+                pane_id,
+                *pid,
+                start_time,
+                netns,
+                *inode,
+                observation,
+            ),
+            port: observation.port,
+            family: observation.family,
+            bind: observation.bind,
+            pid: *pid,
+            address: observation.address,
+        });
+        if listeners.len() > limit {
+            return None;
+        }
+    }
+    Some(listeners.into_iter().collect())
+}
+
+fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    stat.get(close + 2..)?
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+fn socket_inode(path: &std::path::Path) -> Option<u64> {
+    let value = path.to_str()?;
+    value
+        .strip_prefix("socket:[")?
+        .strip_suffix(']')?
+        .parse()
+        .ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TcpListenerObservation {
+    address: std::net::IpAddr,
+    port: u16,
+    family: TcpListenerFamily,
+    bind: TcpListenerBind,
+}
+
+fn listener_id(
+    workspace_id: &str,
+    pane_id: &str,
+    pid: u32,
+    start_time: u64,
+    netns: &std::path::Path,
+    inode: u64,
+    observation: &TcpListenerObservation,
+) -> String {
+    let mut digest = Sha256::new();
+    for part in [
+        workspace_id.as_bytes(),
+        pane_id.as_bytes(),
+        netns.as_os_str().as_encoded_bytes(),
+    ] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part);
+    }
+    digest.update(pid.to_be_bytes());
+    digest.update(start_time.to_be_bytes());
+    digest.update(inode.to_be_bytes());
+    digest.update(observation.port.to_be_bytes());
+    digest.update([match observation.family {
+        TcpListenerFamily::Ipv4 => 4,
+        TcpListenerFamily::Ipv6 => 6,
+    }]);
+    match observation.address {
+        std::net::IpAddr::V4(address) => digest.update(address.octets()),
+        std::net::IpAddr::V6(address) => digest.update(address.octets()),
+    }
+    format!("l_{:x}", digest.finalize())
+}
+
+fn proc_tcp_listeners() -> Option<HashMap<u64, TcpListenerObservation>> {
+    const MAX_ROWS: usize = 65_536;
+    let mut listeners = HashMap::new();
+    let mut rows = 0;
+    for (path, family) in [
+        ("/proc/net/tcp", TcpListenerFamily::Ipv4),
+        ("/proc/net/tcp6", TcpListenerFamily::Ipv6),
+    ] {
+        let file = std::fs::File::open(path).ok()?;
+        for line in std::io::BufReader::new(file).lines().skip(1) {
+            rows += 1;
+            if rows > MAX_ROWS {
+                return None;
+            }
+            let line = line.ok()?;
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            if fields.len() < 10 {
+                return None;
+            }
+            if fields[3] != "0A" {
+                continue;
+            }
+            let (address, port) = fields[1].split_once(':')?;
+            let port = u16::from_str_radix(port, 16).ok()?;
+            let inode = fields[9].parse().ok()?;
+            let bind = tcp_bind_class(address, family)?;
+            listeners.insert(
+                inode,
+                TcpListenerObservation {
+                    address: parse_proc_tcp_address(address, family)?,
+                    port,
+                    family,
+                    bind,
+                },
+            );
+        }
+    }
+    Some(listeners)
+}
+
+fn parse_proc_tcp_address(address: &str, family: TcpListenerFamily) -> Option<std::net::IpAddr> {
+    match family {
+        TcpListenerFamily::Ipv4 => {
+            let value = u32::from_str_radix(address, 16).ok()?;
+            Some(std::net::Ipv4Addr::from(value.to_le_bytes()).into())
+        }
+        TcpListenerFamily::Ipv6 => {
+            if address.len() != 32 {
+                return None;
+            }
+            let mut octets = [0; 16];
+            for (index, chunk) in address.as_bytes().chunks_exact(8).enumerate() {
+                let chunk = std::str::from_utf8(chunk).ok()?;
+                let value = u32::from_str_radix(chunk, 16).ok()?;
+                octets[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            Some(std::net::Ipv6Addr::from(octets).into())
+        }
+    }
+}
+
+fn tcp_bind_class(address: &str, family: TcpListenerFamily) -> Option<TcpListenerBind> {
+    let expected_len = match family {
+        TcpListenerFamily::Ipv4 => 8,
+        TcpListenerFamily::Ipv6 => 32,
+    };
+    if address.len() != expected_len || !address.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    if address.bytes().all(|byte| byte == b'0') {
+        return Some(TcpListenerBind::Wildcard);
+    }
+    let loopback = match family {
+        TcpListenerFamily::Ipv4 => address.eq_ignore_ascii_case("0100007F"),
+        TcpListenerFamily::Ipv6 => address.eq_ignore_ascii_case("00000000000000000000000001000000"),
+    };
+    Some(if loopback {
+        TcpListenerBind::Loopback
+    } else {
+        TcpListenerBind::Other
+    })
 }
 
 pub fn pane_processes_batch(requests: &[PaneProcessRequest<'_>]) -> Vec<PaneProcessSnapshot> {
@@ -868,6 +1400,327 @@ fn process_session_id(pid: u32) -> Option<i32> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn tcp_bind_classes_cover_ipv4_ipv6_and_wildcards() {
+        assert_eq!(
+            tcp_bind_class("0100007F", TcpListenerFamily::Ipv4),
+            Some(TcpListenerBind::Loopback)
+        );
+        assert_eq!(
+            tcp_bind_class("00000000", TcpListenerFamily::Ipv4),
+            Some(TcpListenerBind::Wildcard)
+        );
+        assert_eq!(
+            tcp_bind_class("00000000000000000000000001000000", TcpListenerFamily::Ipv6),
+            Some(TcpListenerBind::Loopback)
+        );
+        assert_eq!(
+            tcp_bind_class("00000000000000000000000000000000", TcpListenerFamily::Ipv6),
+            Some(TcpListenerBind::Wildcard)
+        );
+        assert_eq!(
+            tcp_bind_class("0200007F", TcpListenerFamily::Ipv4),
+            Some(TcpListenerBind::Other)
+        );
+        assert_eq!(
+            tcp_bind_class("not-an-address", TcpListenerFamily::Ipv4),
+            None
+        );
+        assert_eq!(
+            parse_proc_tcp_address("0100007F", TcpListenerFamily::Ipv4),
+            Some(std::net::Ipv4Addr::LOCALHOST.into())
+        );
+        assert_eq!(
+            parse_proc_tcp_address("00000000000000000000000001000000", TcpListenerFamily::Ipv6,),
+            Some(std::net::Ipv6Addr::LOCALHOST.into())
+        );
+    }
+
+    fn observation(port: u16) -> TcpListenerObservation {
+        TcpListenerObservation {
+            address: std::net::Ipv4Addr::LOCALHOST.into(),
+            port,
+            family: TcpListenerFamily::Ipv4,
+            bind: TcpListenerBind::Loopback,
+        }
+    }
+
+    #[test]
+    fn listener_ownership_excludes_unrelated_inodes_and_fails_closed_at_limit() {
+        let by_inode = HashMap::from([(10, observation(8080)), (20, observation(9090))]);
+        let args = (
+            &[(42, 7)][..],
+            std::path::Path::new("net:[1]"),
+            "ws",
+            "pane",
+        );
+        let listeners =
+            listeners_for_owned_inodes(&[(42, 10)], &by_inode, args.0, args.1, args.2, args.3, 1)
+                .unwrap();
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].port, 8080);
+        assert_eq!(listeners[0].pid, 42);
+        assert!(listeners_for_owned_inodes(
+            &[(42, 10), (42, 20)],
+            &by_inode,
+            args.0,
+            args.1,
+            args.2,
+            args.3,
+            1,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn listener_id_changes_with_every_authorization_identity_component() {
+        let base = observation(8080);
+        let id = listener_id(
+            "ws",
+            "pane",
+            42,
+            7,
+            std::path::Path::new("net:[1]"),
+            10,
+            &base,
+        );
+        let variants = [
+            listener_id(
+                "other",
+                "pane",
+                42,
+                7,
+                std::path::Path::new("net:[1]"),
+                10,
+                &base,
+            ),
+            listener_id(
+                "ws",
+                "other",
+                42,
+                7,
+                std::path::Path::new("net:[1]"),
+                10,
+                &base,
+            ),
+            listener_id(
+                "ws",
+                "pane",
+                43,
+                7,
+                std::path::Path::new("net:[1]"),
+                10,
+                &base,
+            ),
+            listener_id(
+                "ws",
+                "pane",
+                42,
+                8,
+                std::path::Path::new("net:[1]"),
+                10,
+                &base,
+            ),
+            listener_id(
+                "ws",
+                "pane",
+                42,
+                7,
+                std::path::Path::new("net:[2]"),
+                10,
+                &base,
+            ),
+            listener_id(
+                "ws",
+                "pane",
+                42,
+                7,
+                std::path::Path::new("net:[1]"),
+                11,
+                &base,
+            ),
+            listener_id(
+                "ws",
+                "pane",
+                42,
+                7,
+                std::path::Path::new("net:[1]"),
+                10,
+                &observation(8081),
+            ),
+        ];
+        let different_address = TcpListenerObservation {
+            address: std::net::Ipv4Addr::new(127, 0, 0, 2).into(),
+            ..base
+        };
+        let different_family = TcpListenerObservation {
+            address: std::net::Ipv6Addr::LOCALHOST.into(),
+            family: TcpListenerFamily::Ipv6,
+            ..base
+        };
+        assert_eq!(id.len(), 66);
+        assert!(variants.iter().all(|variant| variant != &id));
+        assert_ne!(
+            listener_id(
+                "ws",
+                "pane",
+                42,
+                7,
+                std::path::Path::new("net:[1]"),
+                10,
+                &different_address
+            ),
+            id
+        );
+        assert_ne!(
+            listener_id(
+                "ws",
+                "pane",
+                42,
+                7,
+                std::path::Path::new("net:[1]"),
+                10,
+                &different_family
+            ),
+            id
+        );
+    }
+
+    #[test]
+    fn fresh_resolve_accepts_only_the_exact_complete_observed_listener() {
+        let listener = listeners_for_owned_inodes(
+            &[(42, 10)],
+            &HashMap::from([(10, observation(8080))]),
+            &[(42, 7)],
+            std::path::Path::new("net:[1]"),
+            "ws",
+            "pane",
+            1,
+        )
+        .unwrap()
+        .remove(0);
+        let id = listener.id.clone();
+        let snapshot = PaneTcpListenerSnapshot {
+            generation: 1,
+            supported: true,
+            complete: true,
+            authoritative: true,
+            listeners: vec![listener],
+        };
+        assert_eq!(
+            resolve_listener_from_snapshot(snapshot.clone(), &id).unwrap(),
+            PaneTcpDialEndpoint {
+                address: std::net::Ipv4Addr::LOCALHOST.into(),
+                port: 8080,
+            }
+        );
+        assert_eq!(
+            resolve_listener_from_snapshot(snapshot.clone(), "l_stale"),
+            Err(PaneTcpListenerResolveError::NotFound)
+        );
+        assert_eq!(
+            resolve_listener_from_snapshot(
+                PaneTcpListenerSnapshot {
+                    complete: false,
+                    authoritative: false,
+                    ..snapshot
+                },
+                &id,
+            ),
+            Err(PaneTcpListenerResolveError::Incomplete)
+        );
+    }
+
+    #[test]
+    fn staged_listener_authorization_fails_closed_when_any_final_sample_changes() {
+        #[derive(Clone)]
+        struct Stage {
+            identity: u64,
+            netns: std::path::PathBuf,
+            pids: Vec<u32>,
+            cgroup_complete: bool,
+            owned: Vec<(u32, u64)>,
+            listeners: HashMap<u64, TcpListenerObservation>,
+        }
+
+        let netns = std::path::PathBuf::from("net:[1]");
+        let listener = observation(8080);
+        let initial_listeners = HashMap::from([(10, listener)]);
+        let valid = Stage {
+            identity: 7,
+            netns: netns.clone(),
+            pids: vec![42],
+            cgroup_complete: true,
+            owned: vec![(42, 10)],
+            listeners: initial_listeners.clone(),
+        };
+        let authorize = |stage: Stage| {
+            let identity = stage.identity;
+            let final_netns = stage.netns;
+            let owned = stage.owned;
+            let listeners = stage.listeners;
+            let pids = stage.pids;
+            let complete = stage.cgroup_complete;
+            revalidate_listener_authorization(
+                &[42],
+                &[(42, 7)],
+                &[(42, 10)],
+                &initial_listeners,
+                &netns,
+                "ws",
+                "pane",
+                42,
+                1,
+                move |_| Some(identity),
+                move |_| Some(final_netns.clone()),
+                move || Some(owned),
+                move || Some(listeners),
+                move || Some((pids, true, complete)),
+            )
+        };
+
+        assert_eq!(authorize(valid.clone()).unwrap()[0].port, 8080);
+        assert!(authorize(Stage {
+            identity: 8,
+            ..valid.clone()
+        })
+        .is_none());
+        assert!(authorize(Stage {
+            netns: std::path::PathBuf::from("net:[2]"),
+            ..valid.clone()
+        })
+        .is_none());
+        assert!(authorize(Stage {
+            cgroup_complete: false,
+            ..valid.clone()
+        })
+        .is_none());
+        assert!(authorize(Stage {
+            pids: vec![42, 43],
+            ..valid.clone()
+        })
+        .is_none());
+        assert!(authorize(Stage {
+            owned: vec![(42, 11)],
+            ..valid.clone()
+        })
+        .is_none());
+        assert!(authorize(Stage {
+            listeners: HashMap::from([(10, observation(8081))]),
+            ..valid
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn socket_inode_only_accepts_proc_socket_links() {
+        assert_eq!(socket_inode(std::path::Path::new("socket:[42]")), Some(42));
+        assert_eq!(
+            socket_inode(std::path::Path::new("anon_inode:[eventfd]")),
+            None
+        );
+    }
     use std::sync::{Mutex, OnceLock};
 
     fn env_lock() -> &'static Mutex<()> {

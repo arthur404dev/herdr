@@ -10,7 +10,7 @@ use super::integrations::{
 use super::panes::{
     LayoutDescription, PaneEdgesResult, PaneFocusDirectionResult, PaneInfo, PaneLayoutSnapshot,
     PaneMoveResult, PaneNeighborResult, PaneProcessInfo, PaneReadResult, PaneResizeResult,
-    PaneSwapResult, PaneZoomResult,
+    PaneSwapResult, PaneTcpDialEndpoint, PaneTcpListenerSnapshot, PaneZoomResult,
 };
 use super::plugins::{
     InstalledPluginInfo, PluginActionInfo, PluginCommandLogInfo, PluginInvocationContext,
@@ -134,6 +134,12 @@ pub enum ResponseResult {
     },
     PaneProcessInfo {
         process_info: PaneProcessInfo,
+    },
+    PaneTcpListeners {
+        snapshot: PaneTcpListenerSnapshot,
+    },
+    PaneTcpListenerResolved {
+        endpoint: PaneTcpDialEndpoint,
     },
     LayoutExport {
         layout: LayoutDescription,

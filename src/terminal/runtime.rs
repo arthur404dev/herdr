@@ -446,6 +446,10 @@ impl TerminalRuntime {
         ))
     }
 
+    pub(crate) fn set_child_pid_for_test(&self, pid: u32) {
+        self.0.set_child_pid_for_test(pid);
+    }
+
     pub(crate) fn test_process_pty_bytes(&self, bytes: &[u8]) {
         self.0.test_process_pty_bytes(bytes);
     }

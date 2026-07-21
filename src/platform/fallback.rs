@@ -8,7 +8,10 @@ pub(crate) fn replace_file(
 use std::path::PathBuf;
 use std::process::Command;
 
-use super::{ClipboardImage, ForegroundJob, PaneProcessRequest, PaneProcessSnapshot, Signal};
+use super::{
+    ClipboardImage, ForegroundJob, PaneProcessRequest, PaneProcessSnapshot,
+    PaneTcpListenerSnapshot, Signal,
+};
 
 /// Unsupported platform stub.
 pub fn raise_server_nofile_limit() {}
@@ -68,6 +71,18 @@ pub fn foreground_process_group_id(_child_pid: u32) -> Option<u32> {
 /// Unsupported platform stub.
 pub fn process_cwd(_pid: u32) -> Option<PathBuf> {
     None
+}
+
+/// Unsupported platform stub.
+pub const fn tcp_listener_discovery_supported() -> bool {
+    false
+}
+
+pub fn pane_tcp_listeners_batch(
+    requests: &[PaneProcessRequest<'_>],
+    _listener_limit: usize,
+) -> Vec<PaneTcpListenerSnapshot> {
+    super::unsupported_pane_tcp_listener_snapshots(requests.len())
 }
 
 /// Unsupported platform stub.

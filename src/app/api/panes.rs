@@ -10,8 +10,9 @@ use crate::api::schema::{
     PaneReleaseAgentParams, PaneRenameParams, PaneReportAgentParams, PaneReportAgentSessionParams,
     PaneReportMetadataParams, PaneResizeParams, PaneResizeReason, PaneResizeResult,
     PaneSendInputParams, PaneSendKeysParams, PaneSendTextParams, PaneSplitParams, PaneSwapParams,
-    PaneSwapReason, PaneSwapResult, PaneTarget, PaneZoomMode, PaneZoomParams, PaneZoomReason,
-    PaneZoomResult, ReadFormat, ReadSource, ResponseResult,
+    PaneSwapReason, PaneSwapResult, PaneTarget, PaneTcpListenerResolveParams,
+    PaneTcpListenersParams, PaneZoomMode, PaneZoomParams, PaneZoomReason, PaneZoomResult,
+    ReadFormat, ReadSource, ResponseResult,
 };
 use crate::app::actions::{PaneZoomCommand, PaneZoomNoopReason};
 use crate::app::App;
@@ -271,6 +272,124 @@ impl App {
                 },
             },
         )
+    }
+
+    pub(super) fn handle_pane_tcp_listeners(
+        &mut self,
+        id: String,
+        params: PaneTcpListenersParams,
+    ) -> String {
+        let Some((ws_idx, pane_id)) = self.resolve_optional_pane(params.pane_id.as_deref()) else {
+            return encode_error(id, "pane_not_found", "pane not found");
+        };
+        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+            return encode_error(id, "pane_not_found", "pane not found");
+        };
+        self.demand_listener_snapshot_for_query(pane_id, std::time::Instant::now());
+        let snapshot = self
+            .state
+            .pane_tcp_listener_snapshots
+            .get(&pane_id)
+            .cloned()
+            .unwrap_or(crate::platform::PaneTcpListenerSnapshot {
+                generation: 0,
+                supported: crate::platform::tcp_listener_discovery_supported(),
+                complete: false,
+                authoritative: false,
+                listeners: Vec::new(),
+            });
+        let listeners = snapshot
+            .listeners
+            .into_iter()
+            .map(|listener| crate::api::schema::PaneTcpListener {
+                id: listener.id,
+                port: listener.port,
+                family: listener.family,
+                bind: listener.bind,
+                pid: listener.pid,
+            })
+            .collect();
+        encode_success(
+            id,
+            ResponseResult::PaneTcpListeners {
+                snapshot: crate::api::schema::PaneTcpListenerSnapshot {
+                    pane_id: public_pane_id,
+                    generation: snapshot.generation,
+                    supported: snapshot.supported,
+                    complete: snapshot.complete,
+                    authoritative: snapshot.authoritative,
+                    listeners,
+                },
+            },
+        )
+    }
+
+    pub(crate) fn resolve_pane_tcp_listener_fresh(
+        &self,
+        pane: &str,
+        listener_id: &str,
+    ) -> Result<crate::platform::PaneTcpDialEndpoint, crate::platform::PaneTcpListenerResolveError>
+    {
+        if listener_id.len() != 66 || !listener_id.starts_with("l_") {
+            return Err(crate::platform::PaneTcpListenerResolveError::NotFound);
+        }
+        let Some((ws_idx, pane_id)) = self.resolve_optional_pane(Some(pane)) else {
+            return Err(crate::platform::PaneTcpListenerResolveError::NotFound);
+        };
+        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+            return Err(crate::platform::PaneTcpListenerResolveError::NotFound);
+        };
+        let Some(shell_pid) = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|workspace| workspace.pane_state(pane_id))
+            .and_then(|pane| self.terminal_runtimes.get(&pane.attached_terminal_id))
+            .and_then(|runtime| runtime.child_pid())
+        else {
+            return Err(crate::platform::PaneTcpListenerResolveError::Incomplete);
+        };
+        crate::platform::resolve_pane_tcp_listener(
+            &crate::platform::PaneProcessRequest {
+                workspace_id: &self.state.workspaces[ws_idx].id,
+                pane_id: &public_pane_id,
+                shell_pid,
+                limit: crate::app::runtime::MAX_PROCESSES_PER_PANE,
+            },
+            listener_id,
+            crate::app::runtime::MAX_LISTENERS_PER_PANE,
+        )
+    }
+
+    pub(super) fn handle_pane_tcp_listener_resolve(
+        &mut self,
+        id: String,
+        params: PaneTcpListenerResolveParams,
+    ) -> String {
+        match self.resolve_pane_tcp_listener_fresh(&params.pane_id, &params.listener_id) {
+            Ok(endpoint) => encode_success(
+                id,
+                ResponseResult::PaneTcpListenerResolved {
+                    endpoint: crate::api::schema::PaneTcpDialEndpoint {
+                        address: endpoint.address.to_string(),
+                        port: endpoint.port,
+                    },
+                },
+            ),
+            Err(crate::platform::PaneTcpListenerResolveError::Unsupported) => encode_error(
+                id,
+                "listener_discovery_unsupported",
+                "listener discovery unsupported",
+            ),
+            Err(crate::platform::PaneTcpListenerResolveError::Incomplete) => encode_error(
+                id,
+                "listener_observation_incomplete",
+                "listener observation incomplete",
+            ),
+            Err(crate::platform::PaneTcpListenerResolveError::NotFound) => {
+                encode_error(id, "listener_not_found", "listener not found")
+            }
+        }
     }
 
     pub(super) fn handle_pane_neighbor(

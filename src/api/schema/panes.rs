@@ -108,6 +108,18 @@ pub struct PaneProcessInfoParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+pub struct PaneTcpListenersParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneTcpListenerResolveParams {
+    pub pane_id: String,
+    pub listener_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 pub struct LayoutExportParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_id: Option<String>,
@@ -405,6 +417,50 @@ pub struct PaneProcess {
     pub executable: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneTcpListenerSnapshot {
+    pub pane_id: String,
+    pub generation: u64,
+    pub supported: bool,
+    pub complete: bool,
+    pub authoritative: bool,
+    pub listeners: Vec<PaneTcpListener>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneTcpListener {
+    pub id: String,
+    pub port: u16,
+    pub family: TcpListenerFamily,
+    pub bind: TcpListenerBind,
+    pub pid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneTcpDialEndpoint {
+    pub address: String,
+    pub port: u16,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpListenerFamily {
+    Ipv4,
+    Ipv6,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpListenerBind {
+    Loopback,
+    Wildcard,
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

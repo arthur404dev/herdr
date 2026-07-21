@@ -699,6 +699,21 @@ fn requested_keybindings(propagate: Option<bool>) -> ClientKeybindings {
     }
 }
 
+fn requested_auto_forward_ports(config: &crate::config::Config) -> bool {
+    std::env::var(crate::remote::CONNECTION_CONTEXT_ENV_VAR)
+        .ok()
+        .and_then(|connection| config.connections.get(&connection))
+        .is_some_and(|connection| {
+            matches!(
+                connection,
+                crate::control_plane::ConnectionConfig::Remote {
+                    auto_forward_ports: true,
+                    ..
+                }
+            )
+        })
+}
+
 fn requested_session_context() -> Option<crate::control_plane::SessionRef> {
     let context = crate::control_plane::SessionRef {
         connection: std::env::var(crate::remote::CONNECTION_CONTEXT_ENV_VAR).ok()?,
@@ -789,7 +804,8 @@ fn do_handshake(
     requested_encoding: RenderEncoding,
     direct_attach_requested: bool,
     propagate_keybindings: Option<bool>,
-) -> Result<RenderEncoding, ClientError> {
+    auto_forward_ports: bool,
+) -> Result<(RenderEncoding, Option<crate::protocol::PortForwardLease>), ClientError> {
     stream
         .set_nonblocking(false)
         .map_err(ClientError::ConnectionFailed)?;
@@ -808,6 +824,7 @@ fn do_handshake(
         } else {
             ClientLaunchMode::App
         },
+        auto_forward_ports,
     };
     protocol::write_message(stream, &hello)
         .map_err(|e| ClientError::ConnectionFailed(io::Error::other(e.to_string())))?;
@@ -821,12 +838,13 @@ fn do_handshake(
             version,
             encoding,
             error,
+            port_forward,
         } => {
             if let Some(error) = error {
                 return Err(ClientError::HandshakeRejected { version, error });
             }
             info!(version, ?encoding, "handshake succeeded");
-            Ok(encoding)
+            Ok((encoding, port_forward))
         }
         _ => Err(ClientError::Protocol(protocol::FramingError::Io(
             io::Error::new(io::ErrorKind::InvalidData, "expected Welcome message"),
@@ -939,6 +957,7 @@ type ReconnectPreparation = Result<
         crate::connection::ClientAttachment,
         LocalStream,
         Vec<ServerMessage>,
+        Option<Box<crate::remote::port_forward::PortForwardRuntime>>,
     ),
     String,
 >;
@@ -955,6 +974,7 @@ fn execute_control_plane_operation(
         transport,
         target,
         propagate_keybindings,
+        auto_forward_ports,
     } = operation
     {
         if let Err(error) = crate::config::create_remote_connection(
@@ -962,6 +982,7 @@ fn execute_control_plane_operation(
             transport,
             &target,
             propagate_keybindings,
+            auto_forward_ports,
         ) {
             return (None, None, Some(error));
         }
@@ -1135,7 +1156,7 @@ fn prepare_reconnect_attachment(
         .ok_or_else(|| "new attachment has no client socket".to_string())?;
     let mut next_stream =
         crate::ipc::connect_local_stream(socket).map_err(|error| error.to_string())?;
-    do_handshake(
+    let (_, port_forward_lease) = do_handshake(
         &mut next_stream,
         cols,
         rows,
@@ -1144,8 +1165,13 @@ fn prepare_reconnect_attachment(
         negotiated_encoding,
         false,
         Some(propagate_keybindings),
+        service
+            .auto_forward_ports(&connection)
+            .map_err(|error| error.message)?,
     )
     .map_err(|error| error.to_string())?;
+    #[cfg(not(unix))]
+    let _ = port_forward_lease;
     write_to_server(
         &mut next_stream,
         &ClientMessage::ReconnectArrived {
@@ -1155,7 +1181,18 @@ fn prepare_reconnect_attachment(
     )
     .map_err(|error| error.to_string())?;
     let pending = await_reconnect_accepted(&mut next_stream, max_frame_size)?;
-    Ok((next_attachment, next_stream, pending))
+    #[cfg(unix)]
+    let port_forward_runtime = port_forward_lease.and_then(|lease| {
+        next_attachment.gateway().map(|gateway| {
+            Box::new(crate::remote::port_forward::PortForwardRuntime::new(
+                gateway,
+                lease.capability,
+            ))
+        })
+    });
+    #[cfg(not(unix))]
+    let port_forward_runtime = None;
+    Ok((next_attachment, next_stream, pending, port_forward_runtime))
 }
 
 fn spawn_reconnect_preparation(
@@ -1334,9 +1371,10 @@ fn connect_terminal_session_stream(
         RenderEncoding::TerminalAnsi,
         true,
         None,
+        false,
     ) {
-        Ok(RenderEncoding::TerminalAnsi) => {}
-        Ok(encoding) => {
+        Ok((RenderEncoding::TerminalAnsi, _)) => {}
+        Ok((encoding, _)) => {
             eprintln!(
                 "axis: terminal session observe negotiated unsupported encoding {encoding:?}"
             );
@@ -1517,6 +1555,7 @@ fn run_client_with_mode(
     init_logging();
 
     let loaded_config = crate::config::Config::load();
+    let auto_forward_ports = requested_auto_forward_ports(&loaded_config.config);
     crate::terminal_modes::clear_host_mouse_reporting(&mut io::stdout())?;
     let mouse_capture = loaded_config.config.ui.mouse_capture;
     let mouse_scroll_lines = loaded_config.config.ui.mouse_scroll_lines();
@@ -1558,7 +1597,7 @@ fn run_client_with_mode(
         current_terminal_geometry(kitty_graphics_enabled);
 
     // Perform handshake while the stream is still in blocking mode.
-    let negotiated_encoding = match do_handshake(
+    let (negotiated_encoding, port_forward_lease) = match do_handshake(
         &mut stream,
         cols,
         rows,
@@ -1567,13 +1606,26 @@ fn run_client_with_mode(
         requested_encoding,
         direct_attach_requested,
         None,
+        auto_forward_ports,
     ) {
-        Ok(encoding) => encoding,
+        Ok(result) => result,
         Err(err) => {
             eprintln!("axis: {err}");
             std::process::exit(1);
         }
     };
+
+    #[cfg(not(unix))]
+    let _ = port_forward_lease;
+    #[cfg(unix)]
+    let port_forward_runtime = port_forward_lease.and_then(|lease| {
+        std::env::var(crate::remote::PORT_GATEWAY_ENV_VAR)
+            .ok()
+            .and_then(|address| address.parse().ok())
+            .map(|gateway| {
+                crate::remote::port_forward::PortForwardRuntime::new(gateway, lease.capability)
+            })
+    });
 
     let initial_pending = if let Some(context) = requested_session_context() {
         write_to_server(
@@ -1658,6 +1710,8 @@ fn run_client_with_mode(
             negotiated_encoding,
             attach_escape,
             initial_pending,
+            #[cfg(unix)]
+            port_forward_runtime,
         )
         .await
     });
@@ -1703,6 +1757,7 @@ async fn run_client_loop(
     negotiated_encoding: RenderEncoding,
     attach_escape: Option<AttachEscapeState>,
     initial_pending: Vec<ServerMessage>,
+    #[cfg(unix)] mut port_forward_runtime: Option<crate::remote::port_forward::PortForwardRuntime>,
 ) -> Result<(), ClientError> {
     #[cfg(windows)]
     let _ = config.mouse_scroll_lines;
@@ -2046,6 +2101,10 @@ async fn run_client_loop(
                         connection,
                         session,
                     } => {
+                        #[cfg(unix)]
+                        {
+                            port_forward_runtime = None;
+                        }
                         if reconnect_in_progress {
                             write_to_server(
                                 &mut write_stream,
@@ -2123,6 +2182,14 @@ async fn run_client_loop(
                             .map_err(ClientError::ConnectionLost)?;
                         }
                     }
+                    ServerMessage::PaneTcpListeners { snapshots } => {
+                        #[cfg(not(unix))]
+                        let _ = snapshots;
+                        #[cfg(unix)]
+                        if let Some(runtime) = port_forward_runtime.as_mut() {
+                            runtime.reconcile(snapshots);
+                        }
+                    }
                     ServerMessage::Welcome { .. } | ServerMessage::ReconnectAccepted { .. } => {
                         debug!("received unexpected handshake message in main loop");
                     }
@@ -2143,7 +2210,9 @@ async fn run_client_loop(
                 }
                 let resetting = self_reset_reconnect;
                 match result {
-                    Ok((next_attachment, next_stream, pending)) => {
+                    Ok((next_attachment, next_stream, pending, next_port_forward_runtime)) => {
+                        #[cfg(not(unix))]
+                        let _ = next_port_forward_runtime;
                         let next_generation = transport_generation + 1;
                         let mut next_reader = match spawn_server_reader(
                             &next_stream,
@@ -2198,6 +2267,11 @@ async fn run_client_loop(
                         self_reset_in_progress = false;
                         self_reset_reconnect = false;
                         state.blit_encoder = render_ansi::BlitEncoder::new();
+                        #[cfg(unix)]
+                        {
+                            port_forward_runtime =
+                                next_port_forward_runtime.map(|runtime| *runtime);
+                        }
                         pending_events.extend(pending.into_iter().map(|message| {
                             ClientLoopEvent::ServerMessage(next_generation, message)
                         }));
@@ -3208,6 +3282,7 @@ mod tests {
                 transport: crate::control_plane::RemoteTransport::Openssh,
                 target: "dev@example.test".into(),
                 propagate_keybindings: true,
+                auto_forward_ports: false,
             });
 
         assert!(error.is_none(), "{error:?}");

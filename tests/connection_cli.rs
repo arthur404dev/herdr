@@ -135,6 +135,7 @@ fn connection_add_preserves_config_and_is_immediately_listable() {
             "netbird",
             "--target",
             "dev@example.mesh",
+            "--auto-forward-ports",
             "--json",
         ],
     );
@@ -148,6 +149,7 @@ fn connection_add_preserves_config_and_is_immediately_listable() {
     assert!(config.contains("[connections.\"build.host\"]"));
     assert!(config.contains("target = \"dev@example.mesh\""));
     assert!(config.contains("propagate_keybindings = true"));
+    assert!(config.contains("auto_forward_ports = true"));
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&added.stdout).unwrap()["type"],
         "connection_added"
@@ -160,7 +162,9 @@ fn connection_add_preserves_config_and_is_immediately_listable() {
         .unwrap()
         .iter()
         .any(|connection| {
-            connection["name"] == "build.host" && connection["propagate_keybindings"] == true
+            connection["name"] == "build.host"
+                && connection["propagate_keybindings"] == true
+                && connection["auto_forward_ports"] == true
         }));
 
     let server_keys = run(

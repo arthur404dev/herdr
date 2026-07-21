@@ -114,6 +114,12 @@ pub struct App {
     pub(crate) process_snapshot_in_flight: bool,
     pub(crate) process_snapshot_cursor: usize,
     pub(crate) next_process_snapshot_refresh: Instant,
+    pub(crate) listener_snapshot_query_demand_until: Option<Instant>,
+    pub(crate) listener_snapshot_query_target: Option<crate::layout::PaneId>,
+    pub(crate) listener_snapshot_in_flight: bool,
+    pub(crate) listener_snapshot_due_after_in_flight: bool,
+    pub(crate) listener_snapshot_cursor: usize,
+    pub(crate) next_listener_snapshot_refresh: Instant,
     pub(crate) git_status_cache: HashMap<std::path::PathBuf, crate::workspace::GitStatusCacheEntry>,
     pub(crate) workspace_collections_in_flight:
         HashMap<String, std::sync::Arc<crate::workspace_lifecycle::CollectionPermit>>,
@@ -414,6 +420,7 @@ impl App {
         let (prefix_code, prefix_mods) = config.prefix_key();
         crate::kitty_graphics::set_enabled(config.experimental.kitty_graphics);
         let (event_tx, event_rx) = mpsc::channel::<AppEvent>(APP_EVENT_CHANNEL_CAPACITY);
+        event_hub.set_app_event_sender(event_tx.clone());
         let render_notify = Arc::new(Notify::new());
         let render_dirty = Arc::new(AtomicBool::new(false));
 
@@ -593,6 +600,7 @@ impl App {
             public_pane_id_aliases: std::collections::HashMap::new(),
             attention: crate::attention::AttentionRegistry::default(),
             pane_process_snapshots: std::collections::HashMap::new(),
+            pane_tcp_listener_snapshots: std::collections::HashMap::new(),
             workspaces,
             session_root,
             active,
@@ -823,6 +831,12 @@ impl App {
             process_snapshot_in_flight: false,
             process_snapshot_cursor: 0,
             next_process_snapshot_refresh: Instant::now(),
+            listener_snapshot_query_demand_until: None,
+            listener_snapshot_query_target: None,
+            listener_snapshot_in_flight: false,
+            listener_snapshot_due_after_in_flight: false,
+            listener_snapshot_cursor: 0,
+            next_listener_snapshot_refresh: Instant::now(),
             git_status_cache: HashMap::new(),
             workspace_collections_in_flight: HashMap::new(),
             pending_api_worktree_creates: HashMap::new(),

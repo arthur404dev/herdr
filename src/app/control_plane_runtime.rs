@@ -990,7 +990,14 @@ impl App {
                 transport,
                 target,
                 propagate_keybindings,
-            } => self.create_connection(name, transport, target, propagate_keybindings),
+                auto_forward_ports,
+            } => self.create_connection(
+                name,
+                transport,
+                target,
+                propagate_keybindings,
+                auto_forward_ports,
+            ),
             ControlPlaneRequest::Retry => {
                 if let Some(target) = self.state.control_plane.reconnect_retry_target.clone() {
                     self.pending_client_reconnect = Some(target);
@@ -1028,6 +1035,7 @@ impl App {
                 transport,
                 target,
                 propagate_keybindings,
+                auto_forward_ports,
             } => {
                 self.state.control_plane.pending_connection_input =
                     Some(crate::app::control_plane::ConnectionInput {
@@ -1035,6 +1043,7 @@ impl App {
                         transport,
                         target: target.clone(),
                         propagate_keybindings,
+                        auto_forward_ports,
                         field: crate::app::control_plane::ConnectionInputField::Target,
                     });
                 ClientControlPlaneOperation::AddConnection {
@@ -1042,6 +1051,7 @@ impl App {
                     transport,
                     target,
                     propagate_keybindings,
+                    auto_forward_ports,
                 }
             }
             ControlPlaneRequest::CreateSession {
@@ -1087,12 +1097,14 @@ impl App {
         transport: crate::control_plane::RemoteTransport,
         target: String,
         propagate_keybindings: bool,
+        auto_forward_ports: bool,
     ) {
         match crate::config::create_remote_connection(
             &name,
             transport,
             &target,
             propagate_keybindings,
+            auto_forward_ports,
         ) {
             Ok(()) => {
                 self.apply_config_from_disk(false);
@@ -1108,6 +1120,7 @@ impl App {
                         target,
                         transport,
                         propagate_keybindings,
+                        auto_forward_ports,
                         field: crate::app::control_plane::ConnectionInputField::Target,
                     });
                 self.state.control_plane.error = Some(error);
@@ -2013,6 +2026,7 @@ mod tests {
                     transport: crate::control_plane::RemoteTransport::Openssh,
                     target: "example.com".into(),
                     propagate_keybindings: false,
+                    auto_forward_ports: false,
                 },
                 3 => ControlPlaneRequest::Refresh,
                 4 => ControlPlaneRequest::ResetSession(session.clone()),

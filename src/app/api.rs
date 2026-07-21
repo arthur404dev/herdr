@@ -117,6 +117,60 @@ impl App {
             return;
         }
 
+        if let AppEvent::PaneTcpListenerDemandChanged = ev {
+            if self.event_hub.tcp_listener_demanded() {
+                self.mark_listener_snapshot_refresh_due(Instant::now());
+            }
+            return;
+        }
+
+        if let AppEvent::PaneTcpListenerSnapshotsRefreshed { snapshots } = ev {
+            self.listener_snapshot_in_flight = false;
+            let now = Instant::now();
+            if self.listener_snapshot_due_after_in_flight {
+                self.listener_snapshot_due_after_in_flight = false;
+                self.next_listener_snapshot_refresh = now;
+            }
+            for (pane_id, mut snapshot) in snapshots {
+                let previous = self.state.pane_tcp_listener_snapshots.get(&pane_id);
+                let changed = previous.is_none_or(|previous| {
+                    previous.supported != snapshot.supported
+                        || previous.complete != snapshot.complete
+                        || previous.authoritative != snapshot.authoritative
+                        || previous.listeners != snapshot.listeners
+                });
+                if !changed {
+                    continue;
+                }
+                snapshot.generation =
+                    previous.map_or(1, |previous| previous.generation.saturating_add(1));
+                let generation = snapshot.generation;
+                self.state
+                    .pane_tcp_listener_snapshots
+                    .insert(pane_id, snapshot);
+                let Some(ws_idx) = self
+                    .state
+                    .workspaces
+                    .iter()
+                    .position(|workspace| workspace.find_tab_index_for_pane(pane_id).is_some())
+                else {
+                    continue;
+                };
+                let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+                    continue;
+                };
+                self.emit_event(crate::api::schema::EventEnvelope {
+                    event: crate::api::schema::EventKind::PaneTcpListenersChanged,
+                    data: crate::api::schema::EventData::PaneTcpListenersChanged {
+                        pane_id: public_pane_id,
+                        workspace_id: self.public_workspace_id(ws_idx),
+                        generation,
+                    },
+                });
+            }
+            return;
+        }
+
         if let AppEvent::PluginCommandFinished {
             log_id,
             finished_unix_ms,
@@ -785,6 +839,7 @@ impl App {
             }
         }
 
+        let output_changed = !changed.is_empty();
         for (ws_idx, pane_id, terminal_id, revision) in changed {
             if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
                 terminal.revision = revision;
@@ -801,6 +856,9 @@ impl App {
                     revision,
                 },
             });
+        }
+        if output_changed {
+            self.mark_listener_snapshot_refresh_due(Instant::now());
         }
     }
 
@@ -1058,6 +1116,12 @@ impl App {
             Method::PaneLayout(params) => return self.handle_pane_layout(request.id, params),
             Method::PaneProcessInfo(params) => {
                 return self.handle_pane_process_info(request.id, params);
+            }
+            Method::PaneTcpListeners(params) => {
+                return self.handle_pane_tcp_listeners(request.id, params);
+            }
+            Method::PaneTcpListenerResolve(params) => {
+                return self.handle_pane_tcp_listener_resolve(request.id, params);
             }
             Method::LayoutExport(params) => return self.handle_layout_export(request.id, params),
             Method::LayoutApply(params) => return self.handle_layout_apply(request.id, params),
@@ -1394,6 +1458,68 @@ mod tests {
         );
     }
 
+    #[test]
+    fn listener_snapshots_advance_generation_only_when_facts_change() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("listeners")];
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let snapshot = crate::platform::PaneTcpListenerSnapshot {
+            generation: 0,
+            supported: true,
+            complete: true,
+            authoritative: true,
+            listeners: vec![crate::platform::PaneTcpListener {
+                id: "l_0000000000000000000000000000000000000000000000000000000000000000".into(),
+                port: 8080,
+                family: crate::api::schema::TcpListenerFamily::Ipv4,
+                bind: crate::api::schema::TcpListenerBind::Loopback,
+                pid: 42,
+                address: std::net::Ipv4Addr::LOCALHOST.into(),
+            }],
+        };
+
+        for snapshot in [snapshot.clone(), snapshot.clone()] {
+            app.listener_snapshot_in_flight = true;
+            app.handle_internal_event(AppEvent::PaneTcpListenerSnapshotsRefreshed {
+                snapshots: vec![(pane_id, snapshot)],
+            });
+        }
+        assert_eq!(
+            app.state.pane_tcp_listener_snapshots[&pane_id].generation,
+            1
+        );
+
+        let mut changed = snapshot;
+        changed.listeners.clear();
+        app.handle_internal_event(AppEvent::PaneTcpListenerSnapshotsRefreshed {
+            snapshots: vec![(pane_id, changed)],
+        });
+        assert_eq!(
+            app.state.pane_tcp_listener_snapshots[&pane_id].generation,
+            2
+        );
+        assert!(app.state.pane_tcp_listener_snapshots[&pane_id]
+            .listeners
+            .is_empty());
+        assert_eq!(
+            app.event_hub
+                .events_after(0)
+                .into_iter()
+                .filter(|(_, event)| {
+                    event.event == crate::api::schema::EventKind::PaneTcpListenersChanged
+                })
+                .count(),
+            2
+        );
+    }
+
     #[tokio::test]
     async fn manifest_update_event_resets_matching_agent_detection_runtime() {
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1649,6 +1775,52 @@ mod tests {
 
         assert_eq!(response["result"]["type"], "pane_process_info");
         assert_eq!(response["result"]["process_info"]["pane_id"], target);
+    }
+
+    #[test]
+    fn pane_tcp_listener_api_returns_cached_generation_and_starts_reconciliation() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("listeners")];
+        app.state.ensure_test_terminals();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let target = app.public_pane_id(0, pane_id).unwrap();
+        app.state.pane_tcp_listener_snapshots.insert(
+            pane_id,
+            crate::platform::PaneTcpListenerSnapshot {
+                generation: 4,
+                supported: true,
+                complete: true,
+                authoritative: true,
+                listeners: Vec::new(),
+            },
+        );
+
+        let response = app.handle_api_request(crate::api::schema::Request {
+            id: "listeners".into(),
+            method: crate::api::schema::Method::PaneTcpListeners(
+                crate::api::schema::PaneTcpListenersParams {
+                    pane_id: Some(target),
+                },
+            ),
+        });
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["result"]["snapshot"]["generation"], 4);
+        assert_eq!(response["result"]["snapshot"]["authoritative"], true);
+        assert!(app.listener_snapshot_demanded_at(Instant::now()));
+        assert_eq!(app.listener_snapshot_query_target, Some(pane_id));
+        assert_eq!(
+            app.listener_snapshot_deadline(),
+            Some(app.next_listener_snapshot_refresh)
+        );
+        app.listener_snapshot_query_demand_until = Some(Instant::now() - Duration::from_secs(1));
+        assert!(!app.listener_snapshot_demanded_at(Instant::now()));
     }
 
     #[test]

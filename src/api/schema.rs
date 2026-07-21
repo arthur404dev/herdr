@@ -149,6 +149,10 @@ pub enum Method {
     PaneLayout(PaneLayoutParams),
     #[serde(rename = "pane.process_info")]
     PaneProcessInfo(PaneProcessInfoParams),
+    #[serde(rename = "pane.tcp_listeners")]
+    PaneTcpListeners(PaneTcpListenersParams),
+    #[serde(rename = "pane.tcp_listener.resolve")]
+    PaneTcpListenerResolve(PaneTcpListenerResolveParams),
     #[serde(rename = "layout.export")]
     LayoutExport(LayoutExportParams),
     #[serde(rename = "layout.apply")]

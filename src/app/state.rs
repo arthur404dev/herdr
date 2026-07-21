@@ -1364,6 +1364,9 @@ pub struct AppState {
     /// Ephemeral server-owned process observations used by API and Attention rendering.
     pub(crate) pane_process_snapshots:
         std::collections::HashMap<PaneId, crate::platform::PaneProcessSnapshot>,
+    /// Ephemeral authoritative TCP listener facts owned by the server runtime.
+    pub(crate) pane_tcp_listener_snapshots:
+        std::collections::HashMap<PaneId, crate::platform::PaneTcpListenerSnapshot>,
     pub workspaces: Vec<Workspace>,
     /// Directory where this named session was first opened; workspace discovery is scoped here.
     pub session_root: std::path::PathBuf,
@@ -1741,6 +1744,7 @@ impl AppState {
             public_pane_id_aliases: std::collections::HashMap::new(),
             attention: crate::attention::AttentionRegistry::default(),
             pane_process_snapshots: std::collections::HashMap::new(),
+            pane_tcp_listener_snapshots: std::collections::HashMap::new(),
             workspaces: Vec::new(),
             session_root: crate::worktree::expand_tilde_absolute_path("~"),
             active: None,

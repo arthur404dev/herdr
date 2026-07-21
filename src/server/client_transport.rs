@@ -369,6 +369,20 @@ pub(crate) enum ServerEvent {
     ClientDisconnected { client_id: u64 },
     /// A client writer drained its render slot and can accept another render.
     ClientWriterDrained { client_id: u64 },
+    /// Grant a memory-only capability to this attachment.
+    #[cfg(unix)]
+    GatewayGrant {
+        client_id: u64,
+        lease: crate::protocol::PortForwardLease,
+        reply: std::sync::mpsc::SyncSender<bool>,
+    },
+    /// A validated gateway handshake needs a fresh authoritative listener resolve.
+    #[cfg(unix)]
+    GatewayResolve {
+        pane_id: String,
+        listener_id: String,
+        reply: std::sync::mpsc::SyncSender<Result<std::net::SocketAddr, ()>>,
+    },
     /// Ctrl+C or external shutdown signal received.
     QuitSignal,
 }
@@ -442,6 +456,16 @@ fn set_client_recv_timeout(
     stream.set_recv_timeout(timeout)
 }
 
+#[cfg(unix)]
+fn random_gateway_capability() -> Option<String> {
+    use std::io::Read as _;
+    let mut bytes = [0_u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .ok()?;
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 /// Handles the client handshake on a blocking thread.
 ///
 /// Reads the `Hello` message, validates the version, sends `Welcome`,
@@ -488,6 +512,7 @@ pub(crate) fn handle_client_handshake(
         render_encoding,
         keybindings,
         direct_attach_requested,
+        auto_forward_ports,
     ) = match hello {
         ClientMessage::Hello {
             version,
@@ -498,6 +523,7 @@ pub(crate) fn handle_client_handshake(
             requested_encoding,
             keybindings,
             launch_mode,
+            auto_forward_ports,
         } => {
             // Version check.
             match protocol::check_client_version(version) {
@@ -508,6 +534,7 @@ pub(crate) fn handle_client_handshake(
                         version: PROTOCOL_VERSION,
                         encoding: RenderEncoding::SemanticFrame,
                         error: Some(reason),
+                        port_forward: None,
                     };
                     let _ = protocol::write_message(&mut stream, &welcome);
                     return Ok(());
@@ -521,6 +548,7 @@ pub(crate) fn handle_client_handshake(
                         version: PROTOCOL_VERSION,
                         encoding: RenderEncoding::SemanticFrame,
                         error: Some(error),
+                        port_forward: None,
                     };
                     let _ = protocol::write_message(&mut stream, &welcome);
                     return Ok(());
@@ -537,6 +565,7 @@ pub(crate) fn handle_client_handshake(
                 requested_encoding,
                 keybindings,
                 launch_mode == ClientLaunchMode::TerminalAttach,
+                auto_forward_ports,
             )
         }
         _ => {
@@ -546,17 +575,42 @@ pub(crate) fn handle_client_handshake(
                 version: PROTOCOL_VERSION,
                 encoding: RenderEncoding::SemanticFrame,
                 error: Some("expected Hello as first message".to_owned()),
+                port_forward: None,
             };
             let _ = protocol::write_message(&mut stream, &welcome);
             return Ok(());
         }
     };
 
+    #[cfg(not(unix))]
+    let _ = auto_forward_ports;
+    #[cfg(unix)]
+    let port_forward_lease = if !direct_attach_requested && auto_forward_ports {
+        random_gateway_capability().and_then(|capability| {
+            let lease = crate::protocol::PortForwardLease { capability };
+            let (reply, accepted) = std::sync::mpsc::sync_channel(1);
+            server_event_tx
+                .try_send(ServerEvent::GatewayGrant {
+                    client_id,
+                    lease: lease.clone(),
+                    reply,
+                })
+                .ok()
+                .and_then(|()| accepted.recv_timeout(HANDSHAKE_TIMEOUT).ok())
+                .filter(|accepted| *accepted)
+                .map(|_| lease)
+        })
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let port_forward_lease = None;
     // Send Welcome.
     let welcome = ServerMessage::Welcome {
         version: PROTOCOL_VERSION,
         encoding: render_encoding,
         error: None,
+        port_forward: port_forward_lease.clone(),
     };
     protocol::write_message(&mut stream, &welcome).map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -1120,6 +1174,7 @@ new_tab = "ctrl+notakey"
                 requested_encoding: RenderEncoding::TerminalAnsi,
                 keybindings: ClientKeybindings::Server,
                 launch_mode: ClientLaunchMode::App,
+                auto_forward_ports: false,
             },
         )
         .expect("write hello");
@@ -1131,6 +1186,7 @@ new_tab = "ctrl+notakey"
                 version,
                 encoding,
                 error,
+                ..
             } => {
                 assert_eq!(version, PROTOCOL_VERSION);
                 assert_eq!(encoding, RenderEncoding::TerminalAnsi);
@@ -1173,6 +1229,162 @@ new_tab = "ctrl+notakey"
             .expect("handshake thread result");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn handshake_grants_redacted_attachment_capability_when_requested() {
+        let (mut client_stream, server_stream, _path) =
+            local_stream_pair("client-handshake-port-forward");
+        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
+        let should_quit = Arc::new(AtomicBool::new(false));
+        let handshake_quit = should_quit.clone();
+        let handle = std::thread::spawn(move || {
+            handle_client_handshake(server_stream, 42, &server_event_tx, &handshake_quit)
+        });
+        protocol::write_message(
+            &mut client_stream,
+            &ClientMessage::Hello {
+                version: PROTOCOL_VERSION,
+                cols: 100,
+                rows: 30,
+                cell_width_px: 8,
+                cell_height_px: 16,
+                requested_encoding: RenderEncoding::TerminalAnsi,
+                keybindings: ClientKeybindings::Server,
+                launch_mode: ClientLaunchMode::App,
+                auto_forward_ports: true,
+            },
+        )
+        .unwrap();
+        let granted = match server_event_rx.blocking_recv().unwrap() {
+            ServerEvent::GatewayGrant {
+                client_id,
+                lease,
+                reply,
+            } => {
+                assert_eq!(client_id, 42);
+                reply.send(true).unwrap();
+                lease
+            }
+            event => panic!("expected gateway grant, got {event:?}"),
+        };
+        let welcome: ServerMessage =
+            protocol::read_message(&mut client_stream, MAX_FRAME_SIZE).unwrap();
+        let lease = match welcome {
+            ServerMessage::Welcome {
+                port_forward: Some(lease),
+                error: None,
+                ..
+            } => lease,
+            other => panic!("expected port-forward lease, got {other:?}"),
+        };
+        assert_eq!(lease.capability.len(), 64);
+        assert_eq!(granted.capability, lease.capability);
+        assert!(!format!("{lease:?}").contains(&lease.capability));
+        assert!(matches!(
+            server_event_rx.blocking_recv().unwrap(),
+            ServerEvent::ClientConnected { client_id: 42, .. }
+        ));
+        drop(client_stream);
+        should_quit.store(true, Ordering::Release);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_gateway_grant_disables_forwarding_without_rejecting_attachment() {
+        let (mut client_stream, server_stream, _path) =
+            local_stream_pair("client-handshake-port-forward-rejected");
+        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
+        let should_quit = Arc::new(AtomicBool::new(false));
+        let handshake_quit = should_quit.clone();
+        let handle = std::thread::spawn(move || {
+            handle_client_handshake(server_stream, 43, &server_event_tx, &handshake_quit)
+        });
+        protocol::write_message(
+            &mut client_stream,
+            &ClientMessage::Hello {
+                version: PROTOCOL_VERSION,
+                cols: 100,
+                rows: 30,
+                cell_width_px: 8,
+                cell_height_px: 16,
+                requested_encoding: RenderEncoding::TerminalAnsi,
+                keybindings: ClientKeybindings::Server,
+                launch_mode: ClientLaunchMode::App,
+                auto_forward_ports: true,
+            },
+        )
+        .unwrap();
+        let ServerEvent::GatewayGrant { reply, .. } = server_event_rx.blocking_recv().unwrap()
+        else {
+            panic!("expected gateway grant");
+        };
+        reply.send(false).unwrap();
+        assert!(matches!(
+            protocol::read_message::<_, ServerMessage>(&mut client_stream, MAX_FRAME_SIZE).unwrap(),
+            ServerMessage::Welcome {
+                error: None,
+                port_forward: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            server_event_rx.blocking_recv().unwrap(),
+            ServerEvent::ClientConnected { client_id: 43, .. }
+        ));
+        drop(client_stream);
+        should_quit.store(true, Ordering::Release);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saturated_server_queue_disables_forwarding_without_rejecting_attachment() {
+        let (mut client_stream, server_stream, _path) =
+            local_stream_pair("client-handshake-port-forward-full");
+        let (server_event_tx, mut server_event_rx) = mpsc::channel(1);
+        server_event_tx
+            .try_send(ServerEvent::QuitSignal)
+            .expect("fill server queue");
+        let should_quit = Arc::new(AtomicBool::new(false));
+        let handle = std::thread::spawn(move || {
+            handle_client_handshake(server_stream, 42, &server_event_tx, &should_quit)
+        });
+        protocol::write_message(
+            &mut client_stream,
+            &ClientMessage::Hello {
+                version: PROTOCOL_VERSION,
+                cols: 100,
+                rows: 30,
+                cell_width_px: 8,
+                cell_height_px: 16,
+                requested_encoding: RenderEncoding::TerminalAnsi,
+                keybindings: ClientKeybindings::Server,
+                launch_mode: ClientLaunchMode::App,
+                auto_forward_ports: true,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            protocol::read_message::<_, ServerMessage>(&mut client_stream, MAX_FRAME_SIZE).unwrap(),
+            ServerMessage::Welcome {
+                error: None,
+                port_forward: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            server_event_rx.blocking_recv().unwrap(),
+            ServerEvent::QuitSignal
+        ));
+        assert!(matches!(
+            server_event_rx.blocking_recv().unwrap(),
+            ServerEvent::ClientConnected { client_id: 42, .. }
+        ));
+        drop(client_stream);
+        handle.join().unwrap().unwrap();
+    }
+
     #[test]
     fn handshake_marks_terminal_attach_launch_mode() {
         let (mut client_stream, server_stream, _path) =
@@ -1195,6 +1407,7 @@ new_tab = "ctrl+notakey"
                 requested_encoding: RenderEncoding::TerminalAnsi,
                 keybindings: ClientKeybindings::Server,
                 launch_mode: ClientLaunchMode::TerminalAttach,
+                auto_forward_ports: false,
             },
         )
         .expect("write hello");
@@ -1206,6 +1419,7 @@ new_tab = "ctrl+notakey"
                 version,
                 encoding,
                 error,
+                ..
             } => {
                 assert_eq!(version, PROTOCOL_VERSION);
                 assert_eq!(encoding, RenderEncoding::TerminalAnsi);

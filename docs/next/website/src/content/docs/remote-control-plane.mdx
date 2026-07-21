@@ -20,6 +20,7 @@ transport = "openssh"
 target = "dev-host"
 default_session = "main"
 propagate_keybindings = true
+auto_forward_ports = true
 
 [connections.mesh]
 type = "remote"
@@ -28,7 +29,7 @@ target = "mesh-host"
 default_session = "main"
 ```
 
-`openssh` resolves `target` through your OpenSSH configuration. `netbird` expects a reachable NetBird peer name and uses NetBird's native SSH transport. Named remote connections propagate the source client's keybindings by default, preserving muscle memory when switching sessions. Set `propagate_keybindings = false` (or use `axis connection add ... --keybindings server`) to use the destination server's bindings instead. Both transports probe the remote platform, install or update the current signed Axis release when needed, validate host-control protocol compatibility, and open the client bridge. NetBird commands are fixed Axis operations rather than configurable command templates. Compatible running servers are handed off during an update; if a transport cannot safely hand off, Axis reports the capability as unsupported instead of stopping processes implicitly. Check records before attaching:
+`openssh` resolves `target` through your OpenSSH configuration. `netbird` expects a reachable NetBird peer name and uses NetBird's native SSH transport. Named remote connections propagate the source client's keybindings by default, preserving muscle memory when switching sessions. Set `propagate_keybindings = false` (or use `axis connection add ... --keybindings server`) to use the destination server's bindings instead. `auto_forward_ports = true` opt-in mirrors authoritative pane listeners onto the same local loopback port for the lifetime of the remote attachment. Authoritative pane listener discovery currently requires a Linux remote Axis host; on unsupported remote platforms, automatic forwarding is safely unavailable and nonfatal. Local bind conflicts are also nonfatal. The equivalent CLI flag is `axis connection add ... --auto-forward-ports`. Both transports probe the remote platform, install or update the current signed Axis release when needed, validate host-control protocol compatibility, and open the client bridge. NetBird commands are fixed Axis operations rather than configurable command templates. Compatible running servers are handed off during an update; if a transport cannot safely hand off, Axis reports the capability as unsupported instead of stopping processes implicitly. Check records before attaching:
 
 ```bash
 axis connection list

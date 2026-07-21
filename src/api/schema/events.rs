@@ -81,6 +81,8 @@ pub enum Subscription {
     },
     #[serde(rename = "pane.scroll_changed")]
     PaneScrollChanged { pane_id: String },
+    #[serde(rename = "pane.tcp_listeners_changed")]
+    PaneTcpListenersChanged {},
     #[serde(rename = "layout.updated")]
     LayoutUpdated {},
     #[serde(rename = "attention.raised")]
@@ -224,6 +226,7 @@ pub enum EventKind {
     PaneExited,
     PaneAgentDetected,
     PaneAgentStatusChanged,
+    PaneTcpListenersChanged,
     LayoutUpdated,
     AttentionRaised,
     AttentionUpdated,
@@ -258,6 +261,7 @@ impl EventKind {
             EventKind::PaneExited => "pane.exited",
             EventKind::PaneAgentDetected => "pane.agent_detected",
             EventKind::PaneAgentStatusChanged => "pane.agent_status_changed",
+            EventKind::PaneTcpListenersChanged => "pane.tcp_listeners_changed",
             EventKind::LayoutUpdated => "layout.updated",
             EventKind::AttentionRaised => "attention.raised",
             EventKind::AttentionUpdated => "attention.updated",
@@ -293,6 +297,7 @@ pub const KNOWN_EVENT_KINDS: &[EventKind] = &[
     EventKind::PaneExited,
     EventKind::PaneAgentDetected,
     EventKind::PaneAgentStatusChanged,
+    EventKind::PaneTcpListenersChanged,
     EventKind::LayoutUpdated,
     EventKind::AttentionRaised,
     EventKind::AttentionUpdated,
@@ -573,6 +578,11 @@ pub enum EventData {
         custom_status: Option<String>,
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         state_labels: HashMap<String, String>,
+    },
+    PaneTcpListenersChanged {
+        pane_id: String,
+        workspace_id: String,
+        generation: u64,
     },
     LayoutUpdated {
         layout: super::panes::PaneLayoutSnapshot,

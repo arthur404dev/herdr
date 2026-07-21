@@ -208,6 +208,10 @@ pub struct HeadlessServer {
     client_socket_path: PathBuf,
     client_socket_identity: SocketFileIdentity,
     clients: HashMap<u64, ClientConnection>,
+    #[cfg(unix)]
+    tcp_gateway: Option<crate::server::tcp_gateway::TcpGateway>,
+    listener_projection_demand: Option<crate::api::TcpListenerDemand>,
+    port_forward_clients: std::collections::HashSet<u64>,
     finder_discovery_jobs: HashMap<u64, crate::app::control_plane_runtime::FinderDiscoveryJob>,
     #[cfg(unix)]
     next_client_id: u64,
@@ -391,6 +395,14 @@ impl HeadlessServer {
 
         // Channel for server events from client threads.
         let (server_event_tx, server_event_rx) = mpsc::channel(64);
+        #[cfg(unix)]
+        let tcp_gateway = crate::server::tcp_gateway::TcpGateway::start(
+            &crate::session::active_name()
+                .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.into()),
+            server_event_tx.clone(),
+        )
+        .inspect_err(|error| debug!(%error, "automatic port forwarding unavailable"))
+        .ok();
         #[cfg(windows)]
         spawn_windows_client_accept_thread(listener, should_quit.clone(), server_event_tx.clone());
 
@@ -409,6 +421,10 @@ impl HeadlessServer {
             client_socket_path: client_path,
             client_socket_identity,
             clients: HashMap::new(),
+            #[cfg(unix)]
+            tcp_gateway,
+            listener_projection_demand: None,
+            port_forward_clients: std::collections::HashSet::new(),
             finder_discovery_jobs: HashMap::new(),
             #[cfg(unix)]
             next_client_id: 1,
@@ -1483,9 +1499,86 @@ impl HeadlessServer {
         self.app_client_count() > 0
     }
 
+    fn reconcile_listener_projection_demand(&mut self) {
+        if self.clients.iter().any(|(client_id, client)| {
+            client.is_full_app_client() && self.port_forward_clients.contains(client_id)
+        }) {
+            if self.listener_projection_demand.is_none() {
+                self.listener_projection_demand =
+                    Some(self.app.event_hub.acquire_tcp_listener_demand());
+            }
+        } else {
+            self.listener_projection_demand = None;
+        }
+    }
+
+    fn listener_snapshot_projections(&self) -> Vec<crate::api::schema::PaneTcpListenerSnapshot> {
+        let mut projections = Vec::new();
+        for (ws_idx, workspace) in self.app.state.workspaces.iter().enumerate() {
+            for tab in &workspace.tabs {
+                for pane_id in tab.panes.keys() {
+                    let Some(snapshot) = self.app.state.pane_tcp_listener_snapshots.get(pane_id)
+                    else {
+                        continue;
+                    };
+                    let Some(public_pane_id) = self.app.public_pane_id(ws_idx, *pane_id) else {
+                        continue;
+                    };
+                    projections.push(crate::api::schema::PaneTcpListenerSnapshot {
+                        pane_id: public_pane_id,
+                        generation: snapshot.generation,
+                        supported: snapshot.supported,
+                        complete: snapshot.complete,
+                        authoritative: snapshot.authoritative,
+                        listeners: snapshot
+                            .listeners
+                            .iter()
+                            .map(|listener| crate::api::schema::PaneTcpListener {
+                                id: listener.id.clone(),
+                                port: listener.port,
+                                family: listener.family,
+                                bind: listener.bind,
+                                pid: listener.pid,
+                            })
+                            .collect(),
+                    });
+                }
+            }
+        }
+        projections
+    }
+
+    fn send_listener_snapshot_projection(&mut self, client_id: u64) {
+        self.send_to_client(
+            client_id,
+            ServerMessage::PaneTcpListeners {
+                snapshots: self.listener_snapshot_projections(),
+            },
+        );
+    }
+
+    fn broadcast_listener_snapshot_projection(&mut self) {
+        let client_ids = self
+            .clients
+            .iter()
+            .filter_map(|(client_id, client)| {
+                (client.is_full_app_client() && self.port_forward_clients.contains(client_id))
+                    .then_some(*client_id)
+            })
+            .collect::<Vec<_>>();
+        for client_id in client_ids {
+            self.send_listener_snapshot_projection(client_id);
+        }
+    }
+
     fn remove_client(&mut self, client_id: u64) -> bool {
         let was_foreground = self.foreground_client_id == Some(client_id);
         self.send_client_graphics_cleanup(client_id);
+        #[cfg(unix)]
+        if let Some(gateway) = &self.tcp_gateway {
+            gateway.revoke_client(client_id);
+        }
+        self.port_forward_clients.remove(&client_id);
         let removed = self.clients.remove(&client_id);
         self.notify_workspace_geometry_owner_disconnect(client_id);
         if let Some(removed) = removed {
@@ -1517,6 +1610,7 @@ impl HeadlessServer {
                 }
             }
         }
+        self.reconcile_listener_projection_demand();
         if was_foreground {
             self.promote_latest_remaining_client()
         } else {
@@ -2429,6 +2523,11 @@ impl HeadlessServer {
 
                 true
             }
+            AppEvent::PaneTcpListenerSnapshotsRefreshed { .. } => {
+                self.app.handle_internal_event(ev);
+                self.broadcast_listener_snapshot_projection();
+                true
+            }
             AppEvent::PaneDied { pane_id } => {
                 let pane_id_val = *pane_id;
                 let terminal_id = self.app.state.workspaces.iter().find_map(|ws| {
@@ -2456,6 +2555,7 @@ impl HeadlessServer {
                             format!("terminal {terminal_id} exited"),
                         );
                     }
+                    self.broadcast_listener_snapshot_projection();
                 }
 
                 true
@@ -3217,7 +3317,19 @@ impl HeadlessServer {
                     connection.surface = Some(ClientSurfaceState::new(&self.app.state));
                 }
                 self.clients.insert(client_id, connection);
+                #[cfg(unix)]
+                if self
+                    .tcp_gateway
+                    .as_ref()
+                    .is_some_and(|gateway| gateway.activate_client(client_id))
+                {
+                    self.port_forward_clients.insert(client_id);
+                }
                 if !direct_attach_requested {
+                    self.reconcile_listener_projection_demand();
+                    if self.port_forward_clients.contains(&client_id) {
+                        self.send_listener_snapshot_projection(client_id);
+                    }
                     if let Some(workspace_id) = self
                         .app
                         .state
@@ -3526,7 +3638,37 @@ impl HeadlessServer {
             ServerEvent::ClientDisconnected { client_id } => {
                 info!(client_id, "client disconnected");
                 self.remove_client_and_resize_if_needed(client_id);
+                self.reconcile_listener_projection_demand();
                 true
+            }
+            #[cfg(unix)]
+            ServerEvent::GatewayGrant {
+                client_id,
+                lease,
+                reply,
+            } => {
+                let accepted = self
+                    .tcp_gateway
+                    .as_ref()
+                    .is_some_and(|gateway| gateway.grant(lease.capability, client_id).is_ok());
+                let _ = reply.send(accepted);
+                false
+            }
+            #[cfg(unix)]
+            ServerEvent::GatewayResolve {
+                pane_id,
+                listener_id,
+                reply,
+            } => {
+                let result = self
+                    .app
+                    .resolve_pane_tcp_listener_fresh(&pane_id, &listener_id)
+                    .map(|endpoint| {
+                        crate::server::tcp_gateway::endpoint(endpoint.address, endpoint.port)
+                    })
+                    .map_err(|_| ());
+                let _ = reply.send(result);
+                false
             }
             ServerEvent::ClientWriterDrained { client_id } => {
                 let Some(client) = self.clients.get_mut(&client_id) else {
@@ -5227,6 +5369,10 @@ mod tests {
             client_socket_path: socket_path,
             client_socket_identity,
             clients: HashMap::new(),
+            #[cfg(unix)]
+            tcp_gateway: None,
+            listener_projection_demand: None,
+            port_forward_clients: std::collections::HashSet::new(),
             finder_discovery_jobs: HashMap::new(),
             #[cfg(unix)]
             next_client_id: 1,
@@ -5753,6 +5899,249 @@ mod tests {
         assert_eq!(other.connection, "local");
         assert_eq!(other.session, crate::session::DEFAULT_SESSION_NAME);
         shutdown_test_runtimes(&mut server);
+    }
+
+    #[test]
+    fn attached_client_receives_initial_and_changed_listener_projections() {
+        let mut server = workspace_test_server(&["listeners"]);
+        let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
+        let snapshot = crate::platform::PaneTcpListenerSnapshot {
+            generation: 4,
+            supported: true,
+            complete: true,
+            authoritative: true,
+            listeners: vec![crate::platform::PaneTcpListener {
+                id: "l_0000000000000000000000000000000000000000000000000000000000000000".into(),
+                port: 8080,
+                family: crate::api::schema::TcpListenerFamily::Ipv4,
+                bind: crate::api::schema::TcpListenerBind::Loopback,
+                pid: 42,
+                address: std::net::Ipv4Addr::LOCALHOST.into(),
+            }],
+        };
+        server
+            .app
+            .state
+            .pane_tcp_listener_snapshots
+            .insert(pane_id, snapshot.clone());
+        server.port_forward_clients.insert(1);
+        let (control, _) = connect_test_app_client(&mut server, 1, 80, 24);
+        let initial = control.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            protocol::read_message::<_, ServerMessage>(
+                &mut std::io::Cursor::new(initial),
+                MAX_FRAME_SIZE,
+            )
+            .unwrap(),
+            ServerMessage::PaneTcpListeners { snapshots }
+                if snapshots[0].generation == 4 && snapshots[0].listeners[0].port == 8080
+        ));
+
+        let mut changed = snapshot;
+        changed.listeners.clear();
+        server.handle_internal_event_with_forwarding(AppEvent::PaneTcpListenerSnapshotsRefreshed {
+            snapshots: vec![(pane_id, changed)],
+        });
+        let update = control.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            protocol::read_message::<_, ServerMessage>(
+                &mut std::io::Cursor::new(update),
+                MAX_FRAME_SIZE,
+            )
+            .unwrap(),
+            ServerMessage::PaneTcpListeners { snapshots }
+                if snapshots[0].generation == 5 && snapshots[0].listeners.is_empty()
+        ));
+
+        server.app.state.workspaces[0].tabs[0]
+            .panes
+            .remove(&pane_id);
+        server
+            .app
+            .state
+            .pane_tcp_listener_snapshots
+            .remove(&pane_id);
+        server.broadcast_listener_snapshot_projection();
+        let removed = control.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            protocol::read_message::<_, ServerMessage>(
+                &mut std::io::Cursor::new(removed),
+                MAX_FRAME_SIZE,
+            )
+            .unwrap(),
+            ServerMessage::PaneTcpListeners { snapshots } if snapshots.is_empty()
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn production_gateway_path_resolves_through_headless_app_and_fails_closed() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime_guard = runtime.enter();
+        let mut server = workspace_test_server(&["gateway"]);
+        let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
+        let public_pane_id = server.app.public_pane_id(0, pane_id).unwrap();
+        let listener_id = format!("l_{}", "7".repeat(64));
+        let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target_address = target.local_addr().unwrap();
+        let echo = std::thread::spawn(move || {
+            let (mut stream, _) = target.accept().unwrap();
+            let mut bytes = [0; 4];
+            stream.read_exact(&mut bytes).unwrap();
+            stream.write_all(&bytes).unwrap();
+        });
+        let terminal_id = server.app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b"");
+        runtime.set_child_pid_for_test(std::process::id());
+        server.app.terminal_runtimes.insert(terminal_id, runtime);
+        let expected_pane = public_pane_id.clone();
+        let expected_listener = listener_id.clone();
+        let _observer = crate::platform::set_test_tcp_listener_observer(move |request, _| {
+            assert_eq!(request.pane_id, expected_pane);
+            assert_eq!(request.shell_pid, std::process::id());
+            crate::platform::PaneTcpListenerSnapshot {
+                generation: 1,
+                supported: true,
+                complete: true,
+                authoritative: true,
+                listeners: vec![crate::platform::PaneTcpListener {
+                    id: expected_listener.clone(),
+                    port: target_address.port(),
+                    family: crate::api::schema::TcpListenerFamily::Ipv4,
+                    bind: crate::api::schema::TcpListenerBind::Loopback,
+                    pid: std::process::id(),
+                    address: target_address.ip(),
+                }],
+            }
+        });
+
+        let mut gateway = None;
+        for attempt in 0..1000 {
+            let session = format!("headless-gateway-path-{}-{attempt}", std::process::id());
+            if let Ok(started) = crate::server::tcp_gateway::TcpGateway::start(
+                &session,
+                server.server_event_tx.clone(),
+            ) {
+                gateway = Some((
+                    started,
+                    SocketAddr::from((
+                        Ipv4Addr::LOCALHOST,
+                        crate::server::tcp_gateway::port_for_session(&session),
+                    )),
+                ));
+                break;
+            }
+        }
+        let (gateway, gateway_address) = gateway.expect("gateway port");
+        server.tcp_gateway = Some(gateway);
+        let capability = "8".repeat(64);
+        let (grant_reply, granted) = std::sync::mpsc::sync_channel(1);
+        server.handle_server_event(ServerEvent::GatewayGrant {
+            client_id: 77,
+            lease: crate::protocol::PortForwardLease {
+                capability: capability.clone(),
+            },
+            reply: grant_reply,
+        });
+        assert!(granted.recv().unwrap());
+        let _client = connect_test_app_client(&mut server, 77, 80, 24);
+
+        let local_port = (0..100)
+            .find_map(|_| {
+                let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+                let port = ipv4.local_addr().ok()?.port();
+                let ipv6 = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).ok()?;
+                drop((ipv4, ipv6));
+                Some(port)
+            })
+            .expect("dual-stack port");
+        server.app.state.pane_tcp_listener_snapshots.insert(
+            pane_id,
+            crate::platform::PaneTcpListenerSnapshot {
+                generation: 1,
+                supported: true,
+                complete: true,
+                authoritative: true,
+                listeners: vec![crate::platform::PaneTcpListener {
+                    id: listener_id,
+                    port: local_port,
+                    family: crate::api::schema::TcpListenerFamily::Ipv4,
+                    bind: crate::api::schema::TcpListenerBind::Loopback,
+                    pid: std::process::id(),
+                    address: Ipv4Addr::LOCALHOST.into(),
+                }],
+            },
+        );
+        let projected = server.listener_snapshot_projections();
+        let mut runtime =
+            crate::remote::port_forward::PortForwardRuntime::new(gateway_address, capability);
+        runtime.reconcile(projected.clone());
+        let relay = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, local_port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream.write_all(b"ping").unwrap();
+            let mut bytes = [0; 4];
+            stream.read_exact(&mut bytes).unwrap();
+            bytes
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !relay.is_finished() && Instant::now() < deadline {
+            server.drain_server_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(relay.join().unwrap(), *b"ping");
+        echo.join().unwrap();
+
+        let mut stale = projected[0].clone();
+        stale.generation = 0;
+        stale.listeners.clear();
+        runtime.reconcile(vec![stale]);
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, local_port)).is_ok());
+
+        let mut conflict = projected[0].clone();
+        conflict.pane_id = "p_conflict".into();
+        runtime.reconcile(vec![projected[0].clone(), conflict]);
+        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, local_port)).is_ok());
+        assert!(TcpListener::bind((Ipv6Addr::LOCALHOST, local_port)).is_ok());
+
+        runtime.reconcile(Vec::new());
+        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, local_port)).is_ok());
+        drop(runtime);
+        server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 77 });
+        assert!(!server.port_forward_clients.contains(&77));
+    }
+
+    #[test]
+    fn app_client_attachment_owns_listener_projection_demand_until_last_disconnect() {
+        let event_hub = api::EventHub::default();
+        let mut server = test_headless_server_with_event_hub(event_hub.clone());
+        server.port_forward_clients.extend([1, 2]);
+        let _first = connect_test_app_client(&mut server, 1, 80, 24);
+        let _second = connect_test_app_client(&mut server, 2, 80, 24);
+        assert!(event_hub.tcp_listener_demanded());
+        assert!(server.listener_projection_demand.is_some());
+        assert!(server.app.listener_snapshot_query_demand_until.is_none());
+
+        server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 1 });
+        assert!(event_hub.tcp_listener_demanded());
+        server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 2 });
+        assert!(!event_hub.tcp_listener_demanded());
+        assert!(server.listener_projection_demand.is_none());
+        server.drain_internal_events_with_forwarding();
+        assert!(!server.app.listener_snapshot_demanded_at(Instant::now()));
+        assert!(server.app.listener_snapshot_query_demand_until.is_none());
     }
 
     fn connect_test_app_client(

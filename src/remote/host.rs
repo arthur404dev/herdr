@@ -628,10 +628,13 @@ impl RemoteTransport for OpenSshTransport {
             BridgeTransport::OpenSsh {
                 target: self.target.clone(),
                 options: self.options().cloned(),
+                #[cfg(test)]
+                program: std::path::PathBuf::from("ssh"),
             },
             request.axis,
             request.local_socket,
             request.session,
+            request.gateway,
         )
         .map(|bridge| Box::new(bridge) as Box<dyn Bridge>)
         .map_err(|err| TransportError::new(TransportErrorKind::Unavailable, err.to_string()))
@@ -750,6 +753,7 @@ impl RemoteTransport for NetBirdTransport {
             request.axis,
             request.local_socket,
             request.session,
+            request.gateway,
         )
         .map(|bridge| Box::new(bridge) as Box<dyn Bridge>)
         .map_err(|err| TransportError::new(TransportErrorKind::Unavailable, err.to_string()))

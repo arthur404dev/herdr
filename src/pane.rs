@@ -2668,6 +2668,10 @@ impl PaneRuntime {
         let _ = self.terminal.process_pty_bytes(self.pane_id, 0, bytes, &tx);
     }
 
+    pub(crate) fn set_child_pid_for_test(&self, pid: u32) {
+        self.child_pid.store(pid, Ordering::Release);
+    }
+
     pub(crate) fn test_with_scrollback_bytes(
         cols: u16,
         rows: u16,

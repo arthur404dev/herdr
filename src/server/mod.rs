@@ -11,4 +11,6 @@ pub(crate) mod keybindings;
 pub(crate) mod notifications;
 pub(crate) mod render_stream;
 pub mod socket_paths;
+#[cfg(unix)]
+pub(crate) mod tcp_gateway;
 pub(crate) mod terminal_attach;

@@ -91,6 +91,8 @@ pub enum ConnectionConfig {
         target: String,
         #[serde(default = "default_propagate_keybindings")]
         propagate_keybindings: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        auto_forward_ports: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_session: Option<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -107,6 +109,10 @@ pub enum RemoteTransport {
 
 const fn default_propagate_keybindings() -> bool {
     true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub type ConnectionConfigs = BTreeMap<String, ConnectionConfig>;
@@ -907,6 +913,7 @@ mod tests {
                         transport,
                         target: target.into(),
                         propagate_keybindings: true,
+                        auto_forward_ports: false,
                         default_session: None,
                         keybindings: BTreeMap::new(),
                     },
@@ -940,6 +947,24 @@ target = "dev.mesh"
         )
         .unwrap();
         assert_eq!(validate_connections(&configs), Ok(()));
+        let office = configs.get("office").unwrap();
+        assert!(matches!(
+            office,
+            ConnectionConfig::Remote {
+                auto_forward_ports: false,
+                ..
+            }
+        ));
+        assert!(!toml::to_string(office)
+            .unwrap()
+            .contains("auto_forward_ports"));
+        let enabled: ConnectionConfig = toml::from_str(
+            "type='remote'\ntransport='openssh'\ntarget='dev'\nauto_forward_ports=true\n",
+        )
+        .unwrap();
+        assert!(toml::to_string(&enabled)
+            .unwrap()
+            .contains("auto_forward_ports = true"));
         fn schema_has_property(value: &serde_json::Value, name: &str) -> bool {
             value.as_object().is_some_and(|object| {
                 object
@@ -958,6 +983,7 @@ target = "dev.mesh"
             "type",
             "transport",
             "target",
+            "auto_forward_ports",
             "default_session",
             "keybindings",
         ] {

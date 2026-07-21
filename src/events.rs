@@ -168,6 +168,12 @@ pub enum AppEvent {
     PaneProcessSnapshotsRefreshed {
         snapshots: Vec<(PaneId, crate::platform::PaneProcessSnapshot)>,
     },
+    /// TCP listener subscription demand changed; wake the runtime reconciler.
+    PaneTcpListenerDemandChanged,
+    /// Bounded authoritative pane TCP listener observations.
+    PaneTcpListenerSnapshotsRefreshed {
+        snapshots: Vec<(PaneId, crate::platform::PaneTcpListenerSnapshot)>,
+    },
     /// A plugin action or event command finished.
     PluginCommandFinished {
         log_id: String,

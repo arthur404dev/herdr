@@ -17,7 +17,8 @@ use std::sync::OnceLock;
 
 use super::{
     pane_process_snapshot, read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob,
-    ForegroundProcess, LimitedRead, PaneProcessRequest, PaneProcessSnapshot, Signal,
+    ForegroundProcess, LimitedRead, PaneProcessRequest, PaneProcessSnapshot,
+    PaneTcpListenerSnapshot, Signal,
 };
 
 const PROC_PGRP_ONLY: u32 = 2;
@@ -931,6 +932,18 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(OsStr::from_bytes(&vip_path[..nul])))
+}
+
+pub const fn tcp_listener_discovery_supported() -> bool {
+    false
+}
+
+pub fn pane_tcp_listeners_batch(
+    requests: &[PaneProcessRequest<'_>],
+    _listener_limit: usize,
+) -> Vec<PaneTcpListenerSnapshot> {
+    // macOS has no safe procfs equivalent; do not guess or shell out to lsof.
+    super::unsupported_pane_tcp_listener_snapshots(requests.len())
 }
 
 pub fn pane_processes_batch(requests: &[PaneProcessRequest<'_>]) -> Vec<PaneProcessSnapshot> {

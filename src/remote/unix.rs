@@ -5,7 +5,9 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
-use super::transport::{Bridge, BridgeRequest, HelperCommand, HelperControl, RemoteTransport};
+use super::transport::{
+    Bridge, BridgeRequest, GatewayForward, HelperCommand, HelperControl, RemoteTransport,
+};
 use std::thread;
 use std::time::Duration;
 
@@ -169,6 +171,7 @@ pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
         transport: crate::control_plane::RemoteTransport::Openssh,
         target: remote.target,
         propagate_keybindings: matches!(remote.keybindings, RemoteKeybindings::Local),
+        auto_forward_ports: false,
         default_session: None,
         keybindings: BTreeMap::new(),
     };
@@ -191,6 +194,7 @@ pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
             axis: prepared_remote.remote_axis.shell_path,
             session: session_name.clone(),
             local_socket: local_socket.clone(),
+            gateway: None,
         })
         .map_err(io::Error::from)?;
 
@@ -199,11 +203,34 @@ pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
         &reattach_command,
         remote.keybindings,
         Some(("remote", &session_name)),
+        None,
     )
+}
+
+fn reserve_gateway_forward(session_name: &str) -> io::Result<Option<GatewayForward>> {
+    let listener = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)) {
+        Ok(listener) => listener,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
+    };
+    let local_port = listener.local_addr()?.port();
+    drop(listener);
+    Ok(Some(GatewayForward {
+        local_port,
+        remote_port: crate::server::tcp_gateway::port_for_session(session_name),
+    }))
 }
 
 pub(crate) struct PreparedNamedConnection {
     pub(crate) socket: PathBuf,
+    pub(crate) gateway: Option<std::net::SocketAddr>,
     _bridge: Box<dyn Bridge>,
 }
 
@@ -212,14 +239,26 @@ pub(crate) fn prepare_named_connection(
     session_name: &str,
     manage_ssh_config: bool,
 ) -> io::Result<PreparedNamedConnection> {
-    let target = match connection {
-        crate::control_plane::ConnectionConfig::Remote { target, .. } => target,
+    let (target, auto_forward_ports) = match connection {
+        crate::control_plane::ConnectionConfig::Remote {
+            target,
+            auto_forward_ports,
+            ..
+        } => (target, *auto_forward_ports),
         crate::control_plane::ConnectionConfig::Local { .. } => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "local connection has no remote transport",
             ));
         }
+    };
+    let gateway = if auto_forward_ports {
+        reserve_gateway_forward(session_name).unwrap_or_else(|error| {
+            tracing::warn!(%error, "automatic port gateway unavailable; attaching without it");
+            None
+        })
+    } else {
+        None
     };
     let local_socket = local_forward_socket_path(target, session_name);
     let transport = select_transport(connection, manage_ssh_config)?;
@@ -267,10 +306,14 @@ pub(crate) fn prepare_named_connection(
             axis: shell_quote(&remote_axis),
             session: session_name.into(),
             local_socket: local_socket.clone(),
+            gateway,
         })
         .map_err(io::Error::from)?;
     Ok(PreparedNamedConnection {
         socket: local_socket,
+        gateway: gateway.map(|forward| {
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, forward.local_port))
+        }),
         _bridge: bridge,
     })
 }
@@ -391,10 +434,13 @@ mod tests {
             BridgeTransport::OpenSsh {
                 target: "example".to_string(),
                 options: None,
+                #[cfg(test)]
+                program: std::path::PathBuf::from("ssh"),
             },
             remote_axis.shell_path,
             socket.clone(),
             "default".to_string(),
+            None,
         )
         .expect("start bridge listener");
 
@@ -432,6 +478,7 @@ mod tests {
             "axis".into(),
             socket.clone(),
             "default".into(),
+            None,
         )
         .unwrap();
         let mut client = UnixStream::connect(&socket).unwrap();
@@ -855,6 +902,7 @@ mod tests {
             transport,
             target: "peer".to_string(),
             propagate_keybindings: true,
+            auto_forward_ports: false,
             default_session: None,
             keybindings: BTreeMap::new(),
         }
@@ -956,6 +1004,63 @@ mod tests {
     }
 
     #[test]
+    fn gateway_forward_args_are_typed_and_transport_ordered() {
+        let gateway = Some(GatewayForward {
+            local_port: 41_001,
+            remote_port: 42_002,
+        });
+        let openssh = bridge_command_process(
+            &BridgeTransport::OpenSsh {
+                target: "peer".into(),
+                options: None,
+                program: std::path::PathBuf::from("ssh"),
+            },
+            "axis",
+            "work",
+            gateway,
+        );
+        assert_eq!(
+            openssh
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec![
+                "-o",
+                "ExitOnForwardFailure=no",
+                "-L",
+                "127.0.0.1:41001:127.0.0.1:42002",
+                "-T",
+                "peer",
+                "exec axis --session work remote-client-bridge",
+            ]
+        );
+
+        let netbird = NetBirdTransport::new("peer".into());
+        let netbird = bridge_command_process(
+            &BridgeTransport::NetBird {
+                target: netbird.target,
+                program: netbird.program,
+            },
+            "axis",
+            "work",
+            gateway,
+        );
+        assert_eq!(
+            netbird
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec![
+                "ssh",
+                "-L",
+                "127.0.0.1:41001:127.0.0.1:42002",
+                "peer",
+                "exec axis --session work remote-client-bridge",
+            ]
+        );
+    }
+
+    #[test]
     fn netbird_bridge_uses_native_stdio_command() {
         let transport = NetBirdTransport::new("peer".into());
         let command = bridge_command_process(
@@ -965,6 +1070,7 @@ mod tests {
             },
             "axis",
             "work",
+            None,
         );
         assert_eq!(
             command

@@ -227,6 +227,7 @@ pub fn create_remote_connection(
     transport: crate::control_plane::RemoteTransport,
     target: &str,
     propagate_keybindings: bool,
+    auto_forward_ports: bool,
 ) -> Result<(), String> {
     let path = config_path();
     let parent = path
@@ -257,6 +258,7 @@ pub fn create_remote_connection(
             transport,
             target: target.into(),
             propagate_keybindings,
+            auto_forward_ports,
             default_session: None,
             keybindings: Default::default(),
         },
@@ -288,6 +290,11 @@ pub fn create_remote_connection(
         "propagate_keybindings",
         propagate_keybindings,
     );
+    let content = if auto_forward_ports {
+        upsert_section_bool(&content, &section, "auto_forward_ports", true)
+    } else {
+        content
+    };
     let temporary = parent.join(format!(
         ".config.toml.{}.{}.tmp",
         std::process::id(),

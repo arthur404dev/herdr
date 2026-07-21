@@ -27,6 +27,62 @@ pub struct PaneProcessRequest<'a> {
     pub limit: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PaneTcpListener {
+    pub id: String,
+    pub port: u16,
+    pub family: crate::api::schema::TcpListenerFamily,
+    pub bind: crate::api::schema::TcpListenerBind,
+    pub pid: u32,
+    pub(crate) address: std::net::IpAddr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneTcpDialEndpoint {
+    pub address: std::net::IpAddr,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneTcpListenerResolveError {
+    Unsupported,
+    Incomplete,
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneTcpListenerSnapshot {
+    pub generation: u64,
+    pub supported: bool,
+    pub complete: bool,
+    pub authoritative: bool,
+    pub listeners: Vec<PaneTcpListener>,
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn resolve_pane_tcp_listener(
+    _request: &PaneProcessRequest<'_>,
+    _listener_id: &str,
+    _listener_limit: usize,
+) -> Result<PaneTcpDialEndpoint, PaneTcpListenerResolveError> {
+    Err(PaneTcpListenerResolveError::Unsupported)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn unsupported_pane_tcp_listener_snapshots(
+    count: usize,
+) -> Vec<PaneTcpListenerSnapshot> {
+    (0..count)
+        .map(|_| PaneTcpListenerSnapshot {
+            generation: 0,
+            supported: false,
+            complete: false,
+            authoritative: false,
+            listeners: Vec::new(),
+        })
+        .collect()
+}
+
 pub(crate) fn pane_process_snapshot(
     records: impl IntoIterator<Item = (u32, Option<u32>, String)>,
     shell_pid: u32,

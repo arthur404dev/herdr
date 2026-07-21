@@ -218,6 +218,7 @@ pub(crate) enum ControlPlaneRequest {
         transport: RemoteTransport,
         target: String,
         propagate_keybindings: bool,
+        auto_forward_ports: bool,
     },
     CreateSession {
         connection: String,
@@ -250,6 +251,7 @@ pub(crate) struct ConnectionInput {
     pub target: String,
     pub transport: RemoteTransport,
     pub propagate_keybindings: bool,
+    pub auto_forward_ports: bool,
     pub field: ConnectionInputField,
 }
 
@@ -260,6 +262,7 @@ impl Default for ConnectionInput {
             target: String::new(),
             transport: RemoteTransport::Netbird,
             propagate_keybindings: true,
+            auto_forward_ports: false,
             field: ConnectionInputField::Name,
         }
     }
@@ -319,6 +322,7 @@ pub(crate) struct ControlPlaneState {
     pub connection_target_input: Rect,
     pub connection_transport_button: Rect,
     pub connection_keybindings_button: Rect,
+    pub connection_port_forward_button: Rect,
     pub governance: Rect,
     pub pin_button: Rect,
     pub unpin_button: Rect,
@@ -1129,6 +1133,12 @@ impl ControlPlaneState {
             28.min(self.body.width),
             self.body.height.saturating_sub(4).min(1),
         );
+        self.connection_port_forward_button = Rect::new(
+            self.body.x,
+            self.body.y.saturating_add(5),
+            28.min(self.body.width),
+            self.body.height.saturating_sub(5).min(1),
+        );
         let action_count = self.selected_actions().len() as u16;
         let panel_width = self.body.width.min(32);
         let panel_height = self.body.height.min(action_count.saturating_add(2));
@@ -1214,6 +1224,9 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
             KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 input.propagate_keybindings = !input.propagate_keybindings;
             }
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                input.auto_forward_ports = !input.auto_forward_ports;
+            }
             KeyCode::Enter if input.field == ConnectionInputField::Name => {
                 input.field = ConnectionInputField::Target;
             }
@@ -1226,6 +1239,7 @@ pub(crate) fn handle_key(state: &mut ControlPlaneState, key: KeyEvent) -> bool {
                         transport: input.transport,
                         target: input.target.trim().into(),
                         propagate_keybindings: input.propagate_keybindings,
+                        auto_forward_ports: input.auto_forward_ports,
                     });
                     state.connection_input = None;
                 }
@@ -2330,6 +2344,7 @@ mod tests {
                 transport: RemoteTransport::Netbird,
                 target: "dev@example.mesh".into(),
                 propagate_keybindings: true,
+                auto_forward_ports: false,
             })
         );
     }
@@ -2553,6 +2568,11 @@ mod tests {
                 .unwrap()
                 .propagate_keybindings
         );
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+        );
+        assert!(state.connection_input.as_ref().unwrap().auto_forward_ports);
     }
 
     #[test]

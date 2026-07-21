@@ -65,7 +65,7 @@ use windows_sys::{
 
 use super::{
     pane_process_snapshot, ClipboardImage, ForegroundJob, PaneProcessRequest, PaneProcessSnapshot,
-    Signal,
+    PaneTcpListenerSnapshot, Signal,
 };
 
 const STILL_ACTIVE: u32 = 259;
@@ -360,6 +360,17 @@ fn snapshot_processes_with_details(
         ok = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
     }
     Some(output)
+}
+
+pub const fn tcp_listener_discovery_supported() -> bool {
+    false
+}
+
+pub fn pane_tcp_listeners_batch(
+    requests: &[PaneProcessRequest<'_>],
+    _listener_limit: usize,
+) -> Vec<PaneTcpListenerSnapshot> {
+    super::unsupported_pane_tcp_listener_snapshots(requests.len())
 }
 
 pub fn pane_processes_batch(requests: &[PaneProcessRequest<'_>]) -> Vec<PaneProcessSnapshot> {

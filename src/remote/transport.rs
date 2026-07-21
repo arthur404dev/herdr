@@ -38,6 +38,22 @@ pub(crate) struct BridgeRequest {
     pub(crate) axis: String,
     pub(crate) session: String,
     pub(crate) local_socket: PathBuf,
+    pub(crate) gateway: Option<GatewayForward>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GatewayForward {
+    pub(crate) local_port: u16,
+    pub(crate) remote_port: u16,
+}
+
+impl GatewayForward {
+    pub(crate) fn descriptor(self) -> String {
+        format!(
+            "127.0.0.1:{}:127.0.0.1:{}",
+            self.local_port, self.remote_port
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

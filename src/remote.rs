@@ -1,10 +1,18 @@
 pub(crate) const CONNECTION_CONTEXT_ENV_VAR: &str = "AXIS_CONNECTION_CONTEXT";
 pub(crate) const SESSION_CONTEXT_ENV_VAR: &str = "AXIS_SESSION_CONTEXT";
+#[cfg(unix)]
+pub(crate) const PORT_GATEWAY_ENV_VAR: &str = "AXIS_PORT_GATEWAY";
 
 #[cfg(unix)]
 mod bridge;
 #[cfg(unix)]
 mod host;
+#[cfg(unix)]
+pub(crate) mod port_forward;
+#[cfg(not(unix))]
+pub(crate) mod port_forward {
+    pub(crate) struct PortForwardRuntime;
+}
 #[cfg(unix)]
 mod transport;
 #[cfg(unix)]

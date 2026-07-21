@@ -24,9 +24,22 @@ use crate::workspace::{GitStatusCacheEntry, Workspace, WorkspaceGitStatus};
 use std::collections::HashMap;
 
 const PROCESS_SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+const LISTENER_SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const LISTENER_SNAPSHOT_QUERY_DEMAND_TTL: Duration = Duration::from_secs(15);
 const MAX_TRACKED_PROCESS_PANES: usize = 4096;
 const MAX_PROCESS_SNAPSHOT_PANES: usize = 256;
-const MAX_PROCESSES_PER_PANE: usize = 128;
+pub(super) const MAX_PROCESSES_PER_PANE: usize = 128;
+pub(super) const MAX_LISTENERS_PER_PANE: usize = 128;
+
+fn prioritize_listener_query_target(
+    panes: &mut [(crate::layout::PaneId, String, String, u32)],
+    target: Option<crate::layout::PaneId>,
+) {
+    if let Some(position) = target.and_then(|target| panes.iter().position(|pane| pane.0 == target))
+    {
+        panes.swap(0, position);
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceGitRefreshItem {
@@ -295,6 +308,7 @@ impl App {
 
         self.start_git_status_refresh_if_due(now);
         self.start_process_snapshot_refresh_if_due(now);
+        self.start_listener_snapshot_refresh_if_due(now);
         if crate::workspace_lifecycle::next_deadline()
             .is_some_and(|deadline| unix_now() >= deadline)
         {
@@ -632,6 +646,146 @@ impl App {
         });
     }
 
+    pub(crate) fn listener_snapshot_demanded_at(&self, now: Instant) -> bool {
+        self.event_hub.tcp_listener_demanded()
+            || self
+                .listener_snapshot_query_demand_until
+                .is_some_and(|deadline| deadline > now)
+    }
+
+    pub(crate) fn demand_listener_snapshot_for_query(
+        &mut self,
+        pane_id: crate::layout::PaneId,
+        now: Instant,
+    ) {
+        self.listener_snapshot_query_demand_until = Some(now + LISTENER_SNAPSHOT_QUERY_DEMAND_TTL);
+        self.listener_snapshot_query_target = Some(pane_id);
+        self.mark_listener_snapshot_refresh_due(now);
+    }
+
+    pub(crate) fn listener_snapshot_deadline(&self) -> Option<Instant> {
+        (self.listener_snapshot_demanded_at(Instant::now())
+            && !self.listener_snapshot_in_flight
+            && !self.state.workspaces.is_empty())
+        .then_some(self.next_listener_snapshot_refresh)
+    }
+
+    pub(crate) fn mark_listener_snapshot_refresh_due(&mut self, now: Instant) {
+        if self.listener_snapshot_in_flight {
+            self.listener_snapshot_due_after_in_flight = true;
+        } else {
+            self.next_listener_snapshot_refresh = now;
+        }
+    }
+
+    pub(crate) fn start_listener_snapshot_refresh_if_due(&mut self, now: Instant) {
+        if !self.listener_snapshot_demanded_at(now)
+            || self.listener_snapshot_in_flight
+            || now < self.next_listener_snapshot_refresh
+        {
+            return;
+        }
+        let mut panes = Vec::new();
+        if let Some(target) = self.listener_snapshot_query_target {
+            'target: for (ws_idx, workspace) in self.state.workspaces.iter().enumerate() {
+                for tab in &workspace.tabs {
+                    let Some(pane) = tab.panes.get(&target) else {
+                        continue;
+                    };
+                    let Some(shell_pid) = self
+                        .terminal_runtimes
+                        .get(&pane.attached_terminal_id)
+                        .and_then(|runtime| runtime.child_pid())
+                    else {
+                        break 'target;
+                    };
+                    if let Some(public_pane_id) = self.public_pane_id(ws_idx, target) {
+                        panes.push((target, workspace.id.clone(), public_pane_id, shell_pid));
+                    }
+                    break 'target;
+                }
+            }
+        }
+        'workspaces: for (ws_idx, workspace) in self.state.workspaces.iter().enumerate() {
+            for tab in &workspace.tabs {
+                for (pane_id, pane) in &tab.panes {
+                    if panes.first().is_some_and(|first| first.0 == *pane_id) {
+                        continue;
+                    }
+                    let Some(shell_pid) = self
+                        .terminal_runtimes
+                        .get(&pane.attached_terminal_id)
+                        .and_then(|runtime| runtime.child_pid())
+                    else {
+                        continue;
+                    };
+                    let Some(public_pane_id) = self.public_pane_id(ws_idx, *pane_id) else {
+                        continue;
+                    };
+                    panes.push((*pane_id, workspace.id.clone(), public_pane_id, shell_pid));
+                    if panes.len() >= MAX_TRACKED_PROCESS_PANES {
+                        break 'workspaces;
+                    }
+                }
+            }
+        }
+        let live = panes
+            .iter()
+            .map(|pane| pane.0)
+            .collect::<std::collections::HashSet<_>>();
+        self.state
+            .pane_tcp_listener_snapshots
+            .retain(|pane_id, _| live.contains(pane_id));
+        if panes.is_empty() {
+            self.listener_snapshot_cursor = 0;
+            self.next_listener_snapshot_refresh = now + LISTENER_SNAPSHOT_REFRESH_INTERVAL;
+            return;
+        }
+        if panes.len() > MAX_PROCESS_SNAPSHOT_PANES {
+            let start = self.listener_snapshot_cursor % panes.len();
+            panes.rotate_left(start);
+            self.listener_snapshot_cursor =
+                (start + MAX_PROCESS_SNAPSHOT_PANES).rem_euclid(panes.len());
+            prioritize_listener_query_target(&mut panes, self.listener_snapshot_query_target);
+            panes.truncate(MAX_PROCESS_SNAPSHOT_PANES);
+        } else {
+            self.listener_snapshot_cursor = 0;
+        }
+        if self
+            .listener_snapshot_query_target
+            .is_some_and(|target| panes.iter().any(|pane| pane.0 == target))
+        {
+            self.listener_snapshot_query_target = None;
+        }
+
+        self.listener_snapshot_in_flight = true;
+        self.next_listener_snapshot_refresh = now + LISTENER_SNAPSHOT_REFRESH_INTERVAL;
+        let event_tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let requests = panes
+                .iter()
+                .map(|(_, workspace_id, public_pane_id, shell_pid)| {
+                    crate::platform::PaneProcessRequest {
+                        workspace_id,
+                        pane_id: public_pane_id,
+                        shell_pid: *shell_pid,
+                        limit: MAX_PROCESSES_PER_PANE,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let snapshots = panes
+                .iter()
+                .map(|pane| pane.0)
+                .zip(crate::platform::pane_tcp_listeners_batch(
+                    &requests,
+                    MAX_LISTENERS_PER_PANE,
+                ))
+                .collect();
+            let _ =
+                event_tx.blocking_send(AppEvent::PaneTcpListenerSnapshotsRefreshed { snapshots });
+        });
+    }
+
     pub(crate) fn next_loop_deadline(&self, now: Instant, needs_render: bool) -> Option<Instant> {
         self.next_loop_deadline_with_resize_poll(now, needs_render, true, true)
     }
@@ -672,6 +826,9 @@ impl App {
                 .flatten(),
             include_git_refresh
                 .then(|| self.process_snapshot_deadline())
+                .flatten(),
+            include_git_refresh
+                .then(|| self.listener_snapshot_deadline())
                 .flatten(),
             self.next_auto_update_check,
             self.next_agent_manifest_update_check,
@@ -888,6 +1045,26 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].cache_key, cwd);
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn one_shot_listener_query_target_is_selected_before_bounded_batch_truncation() {
+        let target = crate::layout::PaneId::from_raw(299);
+        let mut panes = (0..300)
+            .map(|id| {
+                (
+                    crate::layout::PaneId::from_raw(id),
+                    "workspace".into(),
+                    format!("pane-{id}"),
+                    id,
+                )
+            })
+            .collect::<Vec<_>>();
+        prioritize_listener_query_target(&mut panes, Some(target));
+        panes.truncate(MAX_PROCESS_SNAPSHOT_PANES);
+
+        assert_eq!(panes[0].0, target);
+        assert!(panes.iter().any(|pane| pane.0 == target));
     }
 
     #[test]

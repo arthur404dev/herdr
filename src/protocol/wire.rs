@@ -327,6 +327,8 @@ pub enum ClientMessage {
         keybindings: ClientKeybindings,
         /// Whether this connection will render the full app or attach directly to a pane terminal.
         launch_mode: ClientLaunchMode,
+        /// Request an attachment-scoped port-forward gateway lease.
+        auto_forward_ports: bool,
     },
 
     /// Raw input bytes read from the client's stdin.
@@ -444,6 +446,7 @@ pub enum ClientControlPlaneOperation {
         transport: RemoteTransport,
         target: String,
         propagate_keybindings: bool,
+        auto_forward_ports: bool,
     },
 }
 
@@ -644,6 +647,17 @@ pub enum NotifyKind {
     SystemToast,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortForwardLease {
+    pub capability: String,
+}
+
+impl std::fmt::Debug for PortForwardLease {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PortForwardLease { capability: [redacted] }")
+    }
+}
+
 /// Messages sent from the server to the client over the client protocol socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerMessage {
@@ -656,6 +670,8 @@ pub enum ServerMessage {
         /// If present, the handshake failed and this describes why.
         /// The client should exit with a clear error message.
         error: Option<String>,
+        /// Memory-only lease for the server-owned loopback gateway.
+        port_forward: Option<PortForwardLease>,
     },
 
     /// A rendered frame to be displayed by a semantic-frame client.
@@ -729,6 +745,11 @@ pub enum ServerMessage {
         epoch: u64,
         request_id: u64,
         operation: ClientControlPlaneOperation,
+    },
+
+    /// Authoritative listener facts projected from the public runtime model.
+    PaneTcpListeners {
+        snapshots: Vec<crate::api::schema::PaneTcpListenerSnapshot>,
     },
 
     /// Confirm whether a reconnect destination applied the arriving context.
@@ -1022,6 +1043,7 @@ mod tests {
             requested_encoding: RenderEncoding::SemanticFrame,
             keybindings: ClientKeybindings::Server,
             launch_mode: ClientLaunchMode::App,
+            auto_forward_ports: false,
         };
         let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
         let (decoded, _): (ClientMessage, _) =
@@ -1059,6 +1081,7 @@ mod tests {
                 requested_encoding: RenderEncoding::SemanticFrame,
                 keybindings: ClientKeybindings::Server,
                 launch_mode: ClientLaunchMode::App,
+                auto_forward_ports: false,
             }),
             0
         );
@@ -1369,7 +1392,11 @@ mod tests {
             version: PROTOCOL_VERSION,
             encoding: RenderEncoding::SemanticFrame,
             error: None,
+            port_forward: Some(PortForwardLease {
+                capability: "secret-capability".into(),
+            }),
         };
+        assert!(!format!("{msg:?}").contains("secret-capability"));
         let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
         let (decoded, _): (ServerMessage, _) =
             bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
@@ -1382,6 +1409,31 @@ mod tests {
             version: PROTOCOL_VERSION,
             encoding: RenderEncoding::SemanticFrame,
             error: Some("incompatible version".to_owned()),
+            port_forward: None,
+        };
+        let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
+        let (decoded, _): (ServerMessage, _) =
+            bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
+        assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn server_listener_projection_roundtrip() {
+        let msg = ServerMessage::PaneTcpListeners {
+            snapshots: vec![crate::api::schema::PaneTcpListenerSnapshot {
+                pane_id: "p_1".into(),
+                generation: 3,
+                supported: true,
+                complete: true,
+                authoritative: true,
+                listeners: vec![crate::api::schema::PaneTcpListener {
+                    id: "l_example".into(),
+                    port: 8080,
+                    family: crate::api::schema::TcpListenerFamily::Ipv4,
+                    bind: crate::api::schema::TcpListenerBind::Loopback,
+                    pid: 42,
+                }],
+            }],
         };
         let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
         let (decoded, _): (ServerMessage, _) =
@@ -1588,6 +1640,7 @@ mod tests {
             requested_encoding: RenderEncoding::SemanticFrame,
             keybindings: ClientKeybindings::Server,
             launch_mode: ClientLaunchMode::App,
+            auto_forward_ports: false,
         };
         let mut buf = Vec::new();
         write_message(&mut buf, &msg).unwrap();
@@ -1662,6 +1715,7 @@ mod tests {
                     requested_encoding: RenderEncoding::SemanticFrame,
                     keybindings: ClientKeybindings::Server,
                     launch_mode: ClientLaunchMode::App,
+                    auto_forward_ports: false,
                 },
                 1 => ClientMessage::Input {
                     data: vec![(i % 256) as u8; (i as usize % 50) + 1],
@@ -1826,11 +1880,13 @@ mod tests {
                 version: PROTOCOL_VERSION,
                 encoding: RenderEncoding::SemanticFrame,
                 error: None,
+                port_forward: None,
             },
             VersionCheck::Incompatible(reason) => ServerMessage::Welcome {
                 version: PROTOCOL_VERSION,
                 encoding: RenderEncoding::SemanticFrame,
                 error: Some(reason),
+                port_forward: None,
             },
         };
 
@@ -2098,6 +2154,7 @@ mod tests {
             requested_encoding: RenderEncoding::SemanticFrame,
             keybindings: ClientKeybindings::Server,
             launch_mode: ClientLaunchMode::App,
+            auto_forward_ports: false,
         };
         let mut buf = Vec::new();
         write_message(&mut buf, &msg).unwrap();
@@ -2134,6 +2191,7 @@ mod tests {
                 requested_encoding: RenderEncoding::SemanticFrame,
                 keybindings: ClientKeybindings::Server,
                 launch_mode: ClientLaunchMode::App,
+                auto_forward_ports: false,
             },
             ClientMessage::Input {
                 data: b"hello world".to_vec(),

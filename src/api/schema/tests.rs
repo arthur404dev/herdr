@@ -448,6 +448,71 @@ fn pane_process_info_request_round_trips() {
 }
 
 #[test]
+fn pane_tcp_listener_snapshot_serializes_reconciliation_authority() {
+    let response = SuccessResponse {
+        id: "listeners".into(),
+        result: ResponseResult::PaneTcpListeners {
+            snapshot: PaneTcpListenerSnapshot {
+                pane_id: "w1-1".into(),
+                generation: 7,
+                supported: true,
+                complete: true,
+                authoritative: true,
+                listeners: vec![PaneTcpListener {
+                    id: "l_example".into(),
+                    port: 8080,
+                    family: TcpListenerFamily::Ipv6,
+                    bind: TcpListenerBind::Wildcard,
+                    pid: 42,
+                }],
+            },
+        },
+    };
+    let json = serde_json::to_value(&response).unwrap();
+    assert_eq!(json["result"]["snapshot"]["generation"], 7);
+    assert_eq!(json["result"]["snapshot"]["listeners"][0]["family"], "ipv6");
+    assert_eq!(
+        json["result"]["snapshot"]["listeners"][0]["bind"],
+        "wildcard"
+    );
+    assert_eq!(
+        serde_json::from_value::<SuccessResponse>(json).unwrap(),
+        response
+    );
+}
+
+#[test]
+fn pane_tcp_listener_resolve_round_trips_without_destination_input() {
+    let request = Request {
+        id: "resolve".into(),
+        method: Method::PaneTcpListenerResolve(PaneTcpListenerResolveParams {
+            pane_id: "w1-1".into(),
+            listener_id: "l_example".into(),
+        }),
+    };
+    let json = serde_json::to_value(&request).unwrap();
+    assert_eq!(json["method"], "pane.tcp_listener.resolve");
+    assert!(json["params"].get("host").is_none());
+    assert!(json["params"].get("port").is_none());
+    assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+
+    let response = SuccessResponse {
+        id: "resolve".into(),
+        result: ResponseResult::PaneTcpListenerResolved {
+            endpoint: PaneTcpDialEndpoint {
+                address: "127.0.0.1".into(),
+                port: 8080,
+            },
+        },
+    };
+    let json = serde_json::to_value(&response).unwrap();
+    assert_eq!(
+        serde_json::from_value::<SuccessResponse>(json).unwrap(),
+        response
+    );
+}
+
+#[test]
 fn event_envelope_round_trips() {
     let events = [
         EventEnvelope {
@@ -456,6 +521,14 @@ fn event_envelope_round_trips() {
                 pane_id: "p_1".into(),
                 workspace_id: "w_1".into(),
                 revision: 42,
+            },
+        },
+        EventEnvelope {
+            event: EventKind::PaneTcpListenersChanged,
+            data: EventData::PaneTcpListenersChanged {
+                pane_id: "p_1".into(),
+                workspace_id: "w_1".into(),
+                generation: 3,
             },
         },
         EventEnvelope {

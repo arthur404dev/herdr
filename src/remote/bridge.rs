@@ -1,5 +1,5 @@
 use super::host::*;
-use super::transport::Bridge;
+use super::transport::{Bridge, GatewayForward};
 use super::unix::*;
 use std::fs;
 use std::io::{self, Write as _};
@@ -19,6 +19,8 @@ pub(super) enum BridgeTransport {
     OpenSsh {
         target: String,
         options: Option<ManagedSshOptions>,
+        #[cfg(test)]
+        program: PathBuf,
     },
     NetBird {
         target: String,
@@ -49,6 +51,7 @@ impl StdioBridge {
         remote_axis: String,
         local_socket: PathBuf,
         session_name: String,
+        gateway: Option<GatewayForward>,
     ) -> io::Result<Self> {
         let _ = std::fs::remove_file(&local_socket);
         let listener = UnixListener::bind(&local_socket)?;
@@ -79,6 +82,7 @@ impl StdioBridge {
                             &transport,
                             &remote_axis,
                             &session_name,
+                            gateway,
                             &thread_state,
                         ) {
                             if !thread_stop.load(Ordering::Acquire) {
@@ -254,11 +258,27 @@ pub(super) fn bridge_command_process(
     transport: &BridgeTransport,
     remote_axis: &str,
     session_name: &str,
+    gateway: Option<GatewayForward>,
 ) -> Command {
     let mut command = match transport {
-        BridgeTransport::OpenSsh { target, options } => {
+        BridgeTransport::OpenSsh {
+            target,
+            options,
+            #[cfg(test)]
+            program,
+        } => {
+            #[cfg(not(test))]
             let mut command = Command::new("ssh");
+            #[cfg(test)]
+            let mut command = Command::new(program);
             apply_managed_ssh_options(&mut command, options.as_ref());
+            if let Some(gateway) = gateway {
+                command
+                    .arg("-o")
+                    .arg("ExitOnForwardFailure=no")
+                    .arg("-L")
+                    .arg(gateway.descriptor());
+            }
             command.arg("-T").arg(target);
             command
         }
@@ -271,7 +291,11 @@ pub(super) fn bridge_command_process(
             let mut command = Command::new("netbird");
             #[cfg(test)]
             let mut command = Command::new(program);
-            command.arg("ssh").arg(target);
+            command.arg("ssh");
+            if let Some(gateway) = gateway {
+                command.arg("-L").arg(gateway.descriptor());
+            }
+            command.arg(target);
             command
         }
     };
@@ -284,69 +308,148 @@ fn bridge_connection(
     transport: &BridgeTransport,
     remote_axis: &str,
     session_name: &str,
+    gateway: Option<GatewayForward>,
     bridge_state: &Mutex<BridgeState>,
 ) -> io::Result<()> {
-    let mut command = bridge_command_process(transport, remote_axis, session_name);
+    let mut child_gateway = gateway;
+    loop {
+        let Some(mut child) = spawn_bridge_child(
+            transport,
+            remote_axis,
+            session_name,
+            child_gateway,
+            bridge_state,
+        )?
+        else {
+            return Ok(());
+        };
+        let pipes = (child.stdin.take(), child.stdout.take());
+        let (Some(mut child_stdin), Some(mut child_stdout)) = pipes else {
+            clear_bridge_child(bridge_state, child.id() as libc::pid_t);
+            terminate_child(child);
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ssh bridge pipe missing",
+            ));
+        };
+        let (mut stream_to_child, mut child_to_stream) = (stream.try_clone()?, stream.try_clone()?);
+        stream_to_child.set_read_timeout(Some(BRIDGE_ACCEPT_POLL))?;
+        let exchanged = Arc::new(AtomicU64::new(0));
+        let upload_exchanged = Arc::clone(&exchanged);
+        let download_exchanged = Arc::clone(&exchanged);
+        let child_exited = Arc::new(AtomicBool::new(false));
+        let upload_exited = Arc::clone(&child_exited);
+        let upload = thread::spawn(move || {
+            let _ = copy_flush_until_exit(
+                &mut stream_to_child,
+                &mut child_stdin,
+                &upload_exited,
+                &upload_exchanged,
+            );
+        });
+        let download = thread::spawn(move || {
+            let _ =
+                copy_flush_counted(&mut child_stdout, &mut child_to_stream, &download_exchanged);
+        });
+
+        let status = child.wait();
+        child_exited.store(true, Ordering::Release);
+        let pgid = child.id() as libc::pid_t;
+        signal_bridge_group(pgid, libc::SIGKILL);
+        let _ = upload.join();
+        let _ = download.join();
+        clear_bridge_child(bridge_state, pgid);
+        let status = status?;
+
+        if child_gateway.is_some() && !status.success() && exchanged.load(Ordering::Acquire) == 0 {
+            child_gateway = None;
+            continue;
+        }
+
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                format!("ssh bridge exited with {status}"),
+            ))
+        };
+    }
+}
+
+fn copy_flush_until_exit<R: io::Read, W: io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+    exited: &AtomicBool,
+    exchanged: &AtomicU64,
+) -> io::Result<u64> {
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut total = 0;
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(total),
+            Ok(bytes) => {
+                exchanged.fetch_add(bytes as u64, Ordering::AcqRel);
+                writer.write_all(&buffer[..bytes])?;
+                writer.flush()?;
+                total += bytes as u64;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) && !exited.load(Ordering::Acquire) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(total)
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn copy_flush_counted<R: io::Read, W: io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+    exchanged: &AtomicU64,
+) -> io::Result<u64> {
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut total = 0;
+    loop {
+        let bytes = reader.read(&mut buffer)?;
+        if bytes == 0 {
+            return Ok(total);
+        }
+        exchanged.fetch_add(bytes as u64, Ordering::AcqRel);
+        writer.write_all(&buffer[..bytes])?;
+        writer.flush()?;
+        total += bytes as u64;
+    }
+}
+
+fn spawn_bridge_child(
+    transport: &BridgeTransport,
+    remote_axis: &str,
+    session_name: &str,
+    gateway: Option<GatewayForward>,
+    bridge_state: &Mutex<BridgeState>,
+) -> io::Result<Option<std::process::Child>> {
+    let mut command = bridge_command_process(transport, remote_axis, session_name, gateway);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .process_group(0);
-
     let child = command
         .spawn()
         .map_err(|err| io::Error::new(err.kind(), format!("failed to start ssh bridge: {err}")))?;
-    let Some(mut child) = publish_bridge_child(child, bridge_state) else {
-        return Ok(());
-    };
-    let pipes = (child.stdin.take(), child.stdout.take());
-    let (Some(mut child_stdin), Some(mut child_stdout)) = pipes else {
-        clear_bridge_child(bridge_state, child.id() as libc::pid_t);
-        terminate_child(child);
-        return Err(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "ssh bridge pipe missing",
-        ));
-    };
-    let stream_clones = (stream.try_clone(), stream.try_clone());
-    let (Ok(shutdown_stream), Ok(mut stream_to_child)) = stream_clones else {
-        clear_bridge_child(bridge_state, child.id() as libc::pid_t);
-        terminate_child(child);
-        return Err(io::Error::other("failed to clone ssh bridge socket"));
-    };
-    let mut child_to_stream = stream;
-
-    let upload = thread::spawn(move || {
-        let _ = copy_flush(&mut stream_to_child, &mut child_stdin);
-    });
-    let download = thread::spawn(move || {
-        let _ = copy_flush(&mut child_stdout, &mut child_to_stream);
-        let _ = child_to_stream.shutdown(std::net::Shutdown::Write);
-    });
-
-    let status = child.wait();
-    let pgid = child.id() as libc::pid_t;
-    signal_bridge_group(pgid, libc::SIGKILL);
-    let _ = shutdown_stream.shutdown(std::net::Shutdown::Both);
-    let _ = upload.join();
-    let _ = download.join();
-    clear_bridge_child(bridge_state, pgid);
-    let status = match status {
-        Ok(status) => status,
-        Err(error) => {
-            let _ = child.wait();
-            return Err(error);
-        }
-    };
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            format!("ssh bridge exited with {status}"),
-        ))
-    }
+    Ok(publish_bridge_child(child, bridge_state))
 }
 
 fn publish_bridge_child(
@@ -401,8 +504,15 @@ pub(crate) fn run_client_at(
     keybindings: RemoteKeybindings,
     connection: &str,
     session: &str,
+    gateway: Option<std::net::SocketAddr>,
 ) -> io::Result<()> {
-    run_client_process(local_socket, "", keybindings, Some((connection, session)))
+    run_client_process(
+        local_socket,
+        "",
+        keybindings,
+        Some((connection, session)),
+        gateway,
+    )
 }
 
 pub(super) fn run_client_process(
@@ -410,6 +520,7 @@ pub(super) fn run_client_process(
     reattach_command: &str,
     keybindings: RemoteKeybindings,
     context: Option<(&str, &str)>,
+    gateway: Option<std::net::SocketAddr>,
 ) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
@@ -430,6 +541,11 @@ pub(super) fn run_client_process(
         command
             .env(crate::remote::CONNECTION_CONTEXT_ENV_VAR, connection)
             .env(crate::remote::SESSION_CONTEXT_ENV_VAR, session);
+    }
+    if let Some(gateway) = gateway {
+        command.env(crate::remote::PORT_GATEWAY_ENV_VAR, gateway.to_string());
+    } else {
+        command.env_remove(crate::remote::PORT_GATEWAY_ENV_VAR);
     }
     let status = command.status()?;
 
@@ -573,6 +689,175 @@ mod tests {
         assert!(state.stopping);
         assert_eq!(state.active_pgid, None);
         assert!(state.active_socket.is_none());
+    }
+
+    #[test]
+    fn netbird_forward_rejection_retries_the_same_bridge_without_forwarding() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "axis-netbird-forward-fallback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("netbird");
+        let log = dir.join("calls");
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \" $* \" in *' -L '*) sleep 0.2; exit 7;; esac\ncat\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let transport = BridgeTransport::NetBird {
+            target: "peer".into(),
+            program,
+        };
+        let state = Arc::new(Mutex::new(BridgeState::default()));
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let worker_state = Arc::clone(&state);
+        let worker = thread::spawn(move || {
+            bridge_connection(
+                stream,
+                &transport,
+                "axis",
+                "work",
+                Some(GatewayForward {
+                    local_port: 41_001,
+                    remote_port: 42_002,
+                }),
+                &worker_state,
+            )
+        });
+        thread::sleep(Duration::from_millis(300));
+        peer.write_all(b"ping").unwrap();
+        let mut bytes = [0; 4];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"ping");
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
+        worker.join().unwrap().unwrap();
+
+        let calls = fs::read_to_string(&log).unwrap();
+        let calls = calls.lines().collect::<Vec<_>>();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains(" -L "));
+        assert!(!calls[1].contains(" -L "));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn openssh_forward_rejection_retries_without_forwarding_before_protocol_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "axis-openssh-forward-fallback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("ssh");
+        let log = dir.join("calls");
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \" $* \" in *' -L '*) sleep 0.2; exit 7;; esac\ncat\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let transport = BridgeTransport::OpenSsh {
+            target: "peer".into(),
+            options: None,
+            program,
+        };
+        let unbound = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let local_port = unbound.local_addr().unwrap().port();
+        drop(unbound);
+        let state = Arc::new(Mutex::new(BridgeState::default()));
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let worker_state = Arc::clone(&state);
+        let worker = thread::spawn(move || {
+            bridge_connection(
+                stream,
+                &transport,
+                "axis",
+                "work",
+                Some(GatewayForward {
+                    local_port,
+                    remote_port: 42_002,
+                }),
+                &worker_state,
+            )
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert!(std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, local_port)).is_err());
+        peer.write_all(b"ping").unwrap();
+        let mut bytes = [0; 4];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"ping");
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
+        worker.join().unwrap().unwrap();
+
+        let calls = fs::read_to_string(&log).unwrap();
+        let calls = calls.lines().collect::<Vec<_>>();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains(" -L "));
+        assert!(!calls[1].contains(" -L "));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn netbird_forward_rejection_does_not_retry_after_protocol_data() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "axis-netbird-forward-no-retry-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("netbird");
+        let log = dir.join("calls");
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nread line\nexit 7\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let transport = BridgeTransport::NetBird {
+            target: "peer".into(),
+            program,
+        };
+        let state = Arc::new(Mutex::new(BridgeState::default()));
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let worker_state = Arc::clone(&state);
+        let worker = thread::spawn(move || {
+            bridge_connection(
+                stream,
+                &transport,
+                "axis",
+                "work",
+                Some(GatewayForward {
+                    local_port: 41_001,
+                    remote_port: 42_002,
+                }),
+                &worker_state,
+            )
+        });
+        peer.write_all(b"hello\n").unwrap();
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

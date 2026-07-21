@@ -99,6 +99,7 @@ mod remote_boundary_tests {
             axis: "axis".into(),
             session: "default".into(),
             local_socket: "axis.sock".into(),
+            gateway: None,
         };
         let capabilities = TransportCapabilities {
             long_lived_bridge: true,
@@ -450,6 +451,7 @@ zoxide = false
 # type = "remote"
 # transport = "openssh" # or "netbird"
 # target = "user@example-host"
+# auto_forward_ports = false
 # default_session = "default"
 
 # Optional aggregate limits for each Axis-owned workspace process group.
