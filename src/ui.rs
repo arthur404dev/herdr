@@ -278,13 +278,34 @@ fn compute_view_internal(
     let (tab_bar_rect, terminal_area) =
         desktop_tab_bar_and_terminal_area(main_area, top_bar_enabled);
 
-    let (workspace_list_rect, attention_rect, sidebar_section_divider_rect) =
+    let explorer_enabled = section_component_enabled(&app.left_sidebar, UiComponentId::Explorer);
+    let (workspace_list_rect, attention_rect, sidebar_section_divider_rect, explorer_rect) =
         if sidebar_area.width == 0 {
-            (Rect::default(), Rect::default(), Rect::default())
-        } else if app.sidebar_collapsed {
-            collapsed_sidebar_sections(app, sidebar_area)
+            (
+                Rect::default(),
+                Rect::default(),
+                Rect::default(),
+                Rect::default(),
+            )
+        } else if explorer_enabled {
+            (
+                Rect::default(),
+                Rect::default(),
+                Rect::default(),
+                Rect::new(
+                    sidebar_area.x,
+                    sidebar_area.y,
+                    sidebar_area.width.saturating_sub(1),
+                    sidebar_area.height,
+                ),
+            )
         } else {
-            computed_expanded_sidebar_sections(app, sidebar_area)
+            let (workspaces, attention, divider) = if app.sidebar_collapsed {
+                collapsed_sidebar_sections(app, sidebar_area)
+            } else {
+                computed_expanded_sidebar_sections(app, sidebar_area)
+            };
+            (workspaces, attention, divider, Rect::default())
         };
 
     if sidebar_area.width > 0 && !app.sidebar_collapsed {
@@ -300,11 +321,21 @@ fn compute_view_internal(
         app.agent_panel_scroll = 0;
     }
 
+    if explorer_rect != Rect::default() {
+        let max = components::explorer::scroll_metrics(app, explorer_rect, app.sidebar_collapsed)
+            .max_offset_from_bottom;
+        app.explorer_scroll = app.explorer_scroll.min(max);
+    } else {
+        app.explorer_scroll = 0;
+    }
+
     let workspace_card_areas = if app.sidebar_collapsed || workspace_list_rect == Rect::default() {
         Vec::new()
     } else {
         compute_workspace_card_areas(app, workspace_list_rect)
     };
+    let explorer_workspace_areas =
+        components::explorer::workspace_areas(app, explorer_rect, app.sidebar_collapsed);
 
     let session_context_width = status::session_context_width(app)
         .saturating_add(2)
@@ -401,8 +432,10 @@ fn compute_view_internal(
         right_sidebar_rect: right_sidebar_area,
         workspace_list_rect,
         attention_rect,
+        explorer_rect,
         sidebar_section_divider_rect,
         workspace_card_areas,
+        explorer_workspace_areas,
         tab_bar_rect,
         tab_content_rect,
         session_context_rect,
@@ -478,8 +511,10 @@ fn compute_mobile_view(
         right_sidebar_rect: Rect::default(),
         workspace_list_rect: Rect::default(),
         attention_rect: Rect::default(),
+        explorer_rect: Rect::default(),
         sidebar_section_divider_rect: Rect::default(),
         workspace_card_areas: Vec::new(),
+        explorer_workspace_areas: Vec::new(),
         tab_bar_rect: Rect::default(),
         tab_content_rect: Rect::default(),
         session_context_rect: Rect::default(),
@@ -681,6 +716,30 @@ mod tests {
     use crate::{app::state::ViewLayout, layout::PaneInfo, workspace::Workspace};
     use ratatui::style::Color;
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn explorer_owns_full_sidebar_geometry_only_when_enabled() {
+        let mut explorer = crate::app::state::AppState::test_new();
+        explorer.mobile_width_threshold = 1;
+        explorer.left_sidebar =
+            crate::config::UiSectionConfig::new(true, vec![crate::config::UiComponentId::Explorer]);
+        explorer.workspaces = vec![Workspace::test_new("one"), Workspace::test_new("two")];
+        explorer.active = Some(0);
+        compute_view(&mut explorer, Rect::new(0, 0, 80, 20));
+        assert_ne!(explorer.view.explorer_rect, Rect::default());
+        assert_eq!(explorer.view.workspace_list_rect, Rect::default());
+        assert_eq!(explorer.view.attention_rect, Rect::default());
+        assert_eq!(explorer.view.sidebar_section_divider_rect, Rect::default());
+        assert_eq!(explorer.view.explorer_workspace_areas.len(), 4);
+
+        let mut legacy = crate::app::state::AppState::test_new();
+        legacy.mobile_width_threshold = 1;
+        legacy.workspaces = vec![Workspace::test_new("one")];
+        compute_view(&mut legacy, Rect::new(0, 0, 80, 20));
+        assert_eq!(legacy.view.explorer_rect, Rect::default());
+        assert_ne!(legacy.view.workspace_list_rect, Rect::default());
+        assert_ne!(legacy.view.attention_rect, Rect::default());
+    }
 
     #[test]
     fn copy_feedback_offset_only_increases_when_toast_rect_overlaps() {
@@ -1128,6 +1187,30 @@ mod tests {
         assert!(footer_text.contains("menu"), "{footer_text:?}");
         assert_ne!(app.sidebar_new_button_rect(), Rect::default());
         assert_ne!(app.global_launcher_rect(), Rect::default());
+    }
+
+    #[test]
+    fn explorer_renders_existing_sidebar_footer() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.left_sidebar =
+            crate::config::UiSectionConfig::new(true, vec![crate::config::UiComponentId::Explorer]);
+        app.workspaces = vec![Workspace::test_new("one")];
+        app.active = Some(0);
+        app.mouse_capture = true;
+        compute_view(&mut app, Rect::new(0, 0, 80, 20));
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal.draw(|frame| render(&app, frame)).unwrap();
+        let footer = app.sidebar_footer_rect();
+        let text = buffer_row_text(terminal.backend().buffer(), footer, footer.y);
+
+        assert!(text.contains("new"), "{text:?}");
+        assert!(text.contains("menu"), "{text:?}");
+        assert!(app
+            .view
+            .explorer_workspace_areas
+            .iter()
+            .all(|area| area.rect.y < footer.y));
     }
 
     #[test]

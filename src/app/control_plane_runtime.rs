@@ -1718,7 +1718,11 @@ mod tests {
         app.state.mode = Mode::Terminal;
         started_rx.recv().expect("job started");
         release(&gate);
-        while !app.poll_control_plane_jobs() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while app.state.control_plane.error.as_deref() != Some("probe failed")
+            && Instant::now() < deadline
+        {
+            app.poll_control_plane_jobs();
             std::thread::yield_now();
         }
 

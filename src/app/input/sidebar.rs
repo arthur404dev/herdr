@@ -5,6 +5,75 @@ use crate::app::state::{AppState, ViewLayout};
 use super::ScrollbarClickTarget;
 
 impl AppState {
+    pub(super) fn explorer_target_at(
+        &self,
+        col: u16,
+        row: u16,
+    ) -> Option<crate::ui::components::explorer::ExplorerRowTarget> {
+        self.view.explorer_workspace_areas.iter().find_map(|area| {
+            (col >= area.rect.x && col < area.rect.x + area.rect.width && row == area.rect.y)
+                .then_some(area.target)
+        })
+    }
+
+    pub(super) fn explorer_scrollbar_target_at(
+        &self,
+        col: u16,
+        row: u16,
+    ) -> Option<ScrollbarClickTarget> {
+        let area = self.view.explorer_rect;
+        let collapsed = self.sidebar_collapsed;
+        let metrics = crate::ui::components::explorer::scroll_metrics(self, area, collapsed);
+        let track = crate::ui::components::explorer::scrollbar_rect(self, area, collapsed)?;
+        if col != track.x || row < track.y || row >= track.y + track.height {
+            return None;
+        }
+        crate::ui::scrollbar_thumb_grab_offset(metrics, track, row)
+            .map(|grab_row_offset| ScrollbarClickTarget::Thumb { grab_row_offset })
+            .or_else(|| {
+                Some(ScrollbarClickTarget::Track {
+                    offset_from_bottom: crate::ui::scrollbar_offset_from_row(metrics, track, row),
+                })
+            })
+    }
+
+    pub(super) fn set_explorer_offset_from_bottom(&mut self, offset: usize) {
+        let metrics = crate::ui::components::explorer::scroll_metrics(
+            self,
+            self.view.explorer_rect,
+            self.sidebar_collapsed,
+        );
+        self.explorer_scroll = metrics
+            .max_offset_from_bottom
+            .saturating_sub(offset.min(metrics.max_offset_from_bottom));
+    }
+
+    pub(super) fn scroll_explorer(&mut self, delta: i16) {
+        let max = crate::ui::components::explorer::scroll_metrics(
+            self,
+            self.view.explorer_rect,
+            self.sidebar_collapsed,
+        )
+        .max_offset_from_bottom;
+        self.explorer_scroll = if delta.is_negative() {
+            self.explorer_scroll
+                .saturating_sub(delta.unsigned_abs() as usize)
+        } else {
+            self.explorer_scroll.saturating_add(delta as usize).min(max)
+        };
+    }
+
+    pub(super) fn explorer_offset_for_drag_row(&self, row: u16, grab: u16) -> Option<usize> {
+        let area = self.view.explorer_rect;
+        let metrics =
+            crate::ui::components::explorer::scroll_metrics(self, area, self.sidebar_collapsed);
+        let track =
+            crate::ui::components::explorer::scrollbar_rect(self, area, self.sidebar_collapsed)?;
+        Some(crate::ui::scrollbar_offset_from_drag_row(
+            metrics, track, row, grab,
+        ))
+    }
+
     pub(super) fn workspace_list_rect(&self) -> Rect {
         if self.sidebar_collapsed {
             Rect::default()
@@ -365,6 +434,43 @@ impl AppState {
         Some(attention_target(
             crate::ui::attention_panel_entries(self).get(detail_idx)?,
         ))
+    }
+
+    pub(super) fn explorer_workspace_drop_index_at_row(&self, row: u16) -> Option<usize> {
+        let area = self.view.explorer_rect;
+        let footer = self.sidebar_footer_rect();
+        if area == Rect::default() || row < area.y || row >= footer.y {
+            return None;
+        }
+        let nodes = self
+            .view
+            .explorer_workspace_areas
+            .iter()
+            .filter(|area| {
+                matches!(
+                    area.target,
+                    crate::ui::components::explorer::ExplorerRowTarget::Workspace { .. }
+                )
+            })
+            .collect::<Vec<_>>();
+        if nodes.is_empty() {
+            return Some(0);
+        }
+        nodes
+            .iter()
+            .find(|node| row <= node.rect.y)
+            .map(|node| match node.target {
+                crate::ui::components::explorer::ExplorerRowTarget::Workspace { ws_idx } => ws_idx,
+                _ => unreachable!(),
+            })
+            .or_else(|| {
+                nodes.last().and_then(|node| match node.target {
+                    crate::ui::components::explorer::ExplorerRowTarget::Workspace { ws_idx } => {
+                        Some(ws_idx + 1)
+                    }
+                    _ => None,
+                })
+            })
     }
 
     pub(super) fn workspace_drop_index_at_row(&self, row: u16) -> Option<usize> {
@@ -2033,6 +2139,262 @@ mod tests {
         assert_eq!(app.state.sidebar_section_split, None);
         assert!(app.state.drag.is_none());
         assert_eq!(capture_snapshot(&app.state).sidebar_section_split, None);
+    }
+
+    fn enable_explorer(app: &mut crate::app::App) {
+        app.state.left_sidebar =
+            crate::config::UiSectionConfig::new(true, vec![crate::config::UiComponentId::Explorer]);
+    }
+
+    #[test]
+    fn explorer_new_footer_requests_workspace() {
+        let mut app = app_for_mouse_test();
+        enable_explorer(&mut app);
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let button = app.state.sidebar_new_button_rect();
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            button.x,
+            button.y,
+        ));
+
+        assert!(app.state.request_new_workspace);
+    }
+
+    #[test]
+    fn explorer_workspace_row_focuses_on_mouse_up_across_full_row() {
+        let mut app = app_for_mouse_test();
+        enable_explorer(&mut app);
+        app.state.workspaces = vec![Workspace::test_new("one"), Workspace::test_new("two")];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let row = app
+            .state
+            .view
+            .explorer_workspace_areas
+            .iter()
+            .find(|area| {
+                matches!(
+                    area.target,
+                    crate::ui::components::explorer::ExplorerRowTarget::Workspace { ws_idx: 1 }
+                )
+            })
+            .unwrap()
+            .rect;
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            row.x + row.width - 1,
+            row.y,
+        ));
+        assert_eq!(app.state.active, Some(0));
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), row.x, row.y));
+        assert_eq!(app.state.active, Some(1));
+    }
+
+    #[test]
+    fn explorer_pane_row_focuses_exact_computed_pane_and_detail_cannot_reorder() {
+        let mut app = app_for_mouse_test();
+        enable_explorer(&mut app);
+        let mut workspace = Workspace::test_new("one");
+        let original = workspace.tabs[0].root_pane;
+        let other = workspace.test_split(ratatui::layout::Direction::Horizontal);
+        workspace.tabs[0].layout.focus_pane(original);
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let pane_row = app
+            .state
+            .view
+            .explorer_workspace_areas
+            .iter()
+            .find(|area| {
+                matches!(
+                    area.target,
+                    crate::ui::components::explorer::ExplorerRowTarget::Pane { .. }
+                )
+            })
+            .unwrap()
+            .rect;
+        let detail_row = app
+            .state
+            .view
+            .explorer_workspace_areas
+            .iter()
+            .find(|area| {
+                matches!(
+                    area.target,
+                    crate::ui::components::explorer::ExplorerRowTarget::Detail { .. }
+                )
+            })
+            .unwrap()
+            .rect;
+        app.state.workspaces[0].tabs[0].layout.focus_pane(other);
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            pane_row.x + 2,
+            pane_row.y,
+        ));
+        assert_eq!(app.state.workspaces[0].focused_pane_id(), Some(original));
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            detail_row.x + 2,
+            detail_row.y,
+        ));
+        app.handle_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            detail_row.x + 8,
+            detail_row.y + 2,
+        ));
+        assert!(app.state.drag.is_none());
+    }
+
+    #[test]
+    fn explorer_wheel_and_scrollbar_do_not_focus_rows() {
+        let mut app = app_for_mouse_test();
+        enable_explorer(&mut app);
+        app.state.workspaces = (0..12)
+            .map(|idx| Workspace::test_new(&format!("ws-{idx}")))
+            .collect();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 8));
+        let explorer = app.state.view.explorer_rect;
+        app.handle_mouse(mouse(
+            MouseEventKind::ScrollDown,
+            explorer.x + 1,
+            explorer.y + 3,
+        ));
+        assert_eq!(app.state.explorer_scroll, 1);
+        assert_eq!(app.state.active, Some(0));
+        let track =
+            crate::ui::components::explorer::scrollbar_rect(&app.state, explorer, false).unwrap();
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            track.x,
+            track.y + track.height - 1,
+        ));
+        assert_eq!(app.state.active, Some(0));
+        assert!(app.state.workspace_press.is_none());
+    }
+
+    #[test]
+    fn explorer_workspace_drag_reorders_using_workspace_nodes() {
+        let mut app = app_for_mouse_test();
+        enable_explorer(&mut app);
+        app.state.workspaces = vec![
+            Workspace::test_new("one"),
+            Workspace::test_new("two"),
+            Workspace::test_new("three"),
+        ];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let nodes = app
+            .state
+            .view
+            .explorer_workspace_areas
+            .iter()
+            .filter(|area| {
+                matches!(
+                    area.target,
+                    crate::ui::components::explorer::ExplorerRowTarget::Workspace { .. }
+                )
+            })
+            .map(|area| area.rect)
+            .collect::<Vec<_>>();
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            nodes[0].x,
+            nodes[0].y,
+        ));
+        app.handle_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            nodes[2].x,
+            nodes[2].y,
+        ));
+        app.handle_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            nodes[2].x,
+            nodes[2].y,
+        ));
+
+        assert_eq!(
+            app.state
+                .workspaces
+                .iter()
+                .map(Workspace::display_name)
+                .collect::<Vec<_>>(),
+            vec!["two", "one", "three"]
+        );
+    }
+
+    #[test]
+    fn explorer_right_click_uses_git_workspace_menu() {
+        let mut app = app_for_mouse_test();
+        enable_explorer(&mut app);
+        app.state.workspaces = vec![workspace_with_space("main", "repo")];
+        app.state.active = Some(0);
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let row = app.state.view.explorer_workspace_areas[0].rect;
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            row.x,
+            row.y,
+        ));
+
+        assert!(matches!(
+            app.state.context_menu.as_ref().map(|menu| &menu.kind),
+            Some(crate::app::state::ContextMenuKind::GitWorkspace { ws_idx: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn explorer_footer_is_clickable_and_outside_scroll_targets() {
+        let mut app = app_for_mouse_test();
+        enable_explorer(&mut app);
+        app.state.workspaces = (0..12)
+            .map(|idx| Workspace::test_new(&format!("ws-{idx}")))
+            .collect();
+        app.state.active = Some(0);
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 8));
+        let footer = app.state.sidebar_footer_rect();
+        let track = crate::ui::components::explorer::scrollbar_rect(
+            &app.state,
+            app.state.view.explorer_rect,
+            false,
+        )
+        .unwrap();
+        assert!(track.y + track.height <= footer.y);
+        assert_eq!(app.state.explorer_target_at(footer.x, footer.y), None);
+        assert_eq!(
+            app.state.explorer_scrollbar_target_at(track.x, footer.y),
+            None
+        );
+
+        let launcher = app.state.global_launcher_rect();
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            launcher.x,
+            launcher.y,
+        ));
+        assert_eq!(app.state.mode, Mode::GlobalMenu);
+    }
+
+    #[test]
+    fn explorer_mobile_view_produces_no_targets() {
+        let mut app = app_for_mouse_test();
+        enable_explorer(&mut app);
+        app.state.workspaces = vec![Workspace::test_new("one")];
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 44, 20));
+        assert!(app.state.view.explorer_workspace_areas.is_empty());
+        assert_eq!(app.state.explorer_target_at(0, 0), None);
     }
 
     #[test]

@@ -652,6 +652,7 @@ impl App {
             finder_zoxide,
             copy_mode: None,
             workspace_scroll: 0,
+            explorer_scroll: 0,
             agent_panel_scroll: 0,
             tab_scroll: 0,
             tab_scroll_follow_active: true,
@@ -662,8 +663,10 @@ impl App {
                 right_sidebar_rect: Rect::default(),
                 workspace_list_rect: Rect::default(),
                 attention_rect: Rect::default(),
+                explorer_rect: Rect::default(),
                 sidebar_section_divider_rect: Rect::default(),
                 workspace_card_areas: Vec::new(),
+                explorer_workspace_areas: Vec::new(),
                 tab_bar_rect: Rect::default(),
                 tab_content_rect: Rect::default(),
                 session_context_rect: Rect::default(),
@@ -710,6 +713,7 @@ impl App {
             right_sidebar: config.ui.right_sidebar.clone(),
             workspaces_component: config.ui.components.workspaces.clone(),
             attention_component: config.ui.resolved_attention_component(),
+            explorer_component: config.ui.components.explorer.clone(),
             sidebar_section_split,
             agent_panel_sort,
             next_agent_state_change_seq: 0,
@@ -1530,6 +1534,7 @@ impl App {
                 self.state.right_sidebar = config.ui.right_sidebar.clone();
                 self.state.workspaces_component = config.ui.components.workspaces.clone();
                 self.state.attention_component = config.ui.resolved_attention_component();
+                self.state.explorer_component = config.ui.components.explorer.clone();
                 self.state.mobile_width_threshold = config.ui.mobile_width_threshold;
                 // Re-clamp the live width to the new bounds. No source guard — bounds
                 // always apply, including to widths owned by Persisted or Manual.

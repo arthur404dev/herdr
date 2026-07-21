@@ -116,6 +116,44 @@ impl AppState {
         }
     }
 
+    fn workspace_context_menu_kind(
+        &self,
+        terminal_runtimes: &TerminalRuntimeRegistry,
+        idx: usize,
+    ) -> ContextMenuKind {
+        self.workspaces
+            .get(idx)
+            .and_then(|ws| {
+                let group_state = crate::ui::workspace_parent_group_state(self, idx);
+                let git_space = ws.git_space().cloned().or_else(|| {
+                    ws.resolved_identity_cwd_from(&self.terminals, terminal_runtimes)
+                        .as_deref()
+                        .and_then(crate::workspace::git_space_metadata)
+                });
+                let is_linked_worktree = ws.worktree_space().map_or_else(
+                    || {
+                        git_space
+                            .as_ref()
+                            .is_some_and(|space| space.is_linked_worktree)
+                    },
+                    |space| space.is_linked_worktree,
+                );
+                let show_git_menu = ws.worktree_space().is_some()
+                    || git_space
+                        .as_ref()
+                        .is_some_and(|space| !space.is_linked_worktree);
+                show_git_menu.then_some(ContextMenuKind::GitWorkspace {
+                    ws_idx: idx,
+                    is_linked_worktree,
+                    has_worktree_children: group_state.is_some(),
+                    collapsed: group_state
+                        .as_ref()
+                        .is_some_and(|(_, collapsed)| *collapsed),
+                })
+            })
+            .unwrap_or(ContextMenuKind::Workspace { ws_idx: idx })
+    }
+
     pub(super) fn handle_mouse(
         &mut self,
         terminal_runtimes: &mut TerminalRuntimeRegistry,
@@ -536,6 +574,61 @@ impl AppState {
                         return None;
                     }
 
+                    if crate::ui::components::explorer::enabled(self) {
+                        let new_button = self.sidebar_new_button_rect();
+                        if mouse.row >= new_button.y
+                            && mouse.row < new_button.y + new_button.height
+                            && mouse.column >= new_button.x
+                            && mouse.column < new_button.x + new_button.width
+                        {
+                            self.request_new_workspace = true;
+                            return None;
+                        }
+                        if let Some(target) =
+                            self.explorer_scrollbar_target_at(mouse.column, mouse.row)
+                        {
+                            match target {
+                                ScrollbarClickTarget::Thumb { grab_row_offset } => {
+                                    self.drag = Some(DragState {
+                                        target: DragTarget::ExplorerScrollbar { grab_row_offset },
+                                    })
+                                }
+                                ScrollbarClickTarget::Track { offset_from_bottom } => {
+                                    self.set_explorer_offset_from_bottom(offset_from_bottom)
+                                }
+                            }
+                            return None;
+                        }
+                        match self.explorer_target_at(mouse.column, mouse.row) {
+                            Some(
+                                crate::ui::components::explorer::ExplorerRowTarget::Workspace {
+                                    ws_idx,
+                                },
+                            ) => {
+                                self.workspace_press = Some(WorkspacePressState {
+                                    ws_idx,
+                                    start_col: mouse.column,
+                                    start_row: mouse.row,
+                                });
+                            }
+                            Some(crate::ui::components::explorer::ExplorerRowTarget::Detail {
+                                ws_idx,
+                            }) => {
+                                self.mode = Mode::Terminal;
+                                return Some(MouseAction::FocusWorkspace { ws_idx });
+                            }
+                            Some(crate::ui::components::explorer::ExplorerRowTarget::Pane {
+                                ws_idx,
+                                pane_id,
+                            }) => {
+                                self.mode = Mode::Terminal;
+                                return Some(MouseAction::FocusPane { ws_idx, pane_id });
+                            }
+                            None => {}
+                        }
+                        return None;
+                    }
+
                     if self.sidebar_collapsed {
                         if let Some(idx) = self.collapsed_workspace_at_row(mouse.row) {
                             self.mode = Mode::Terminal;
@@ -705,7 +798,11 @@ impl AppState {
                     }
                 }
 
-                let workspace_drop_index = self.workspace_drop_index_at_row(mouse.row);
+                let workspace_drop_index = if crate::ui::components::explorer::enabled(self) {
+                    self.explorer_workspace_drop_index_at_row(mouse.row)
+                } else {
+                    self.workspace_drop_index_at_row(mouse.row)
+                };
                 let tab_drop_index = self.tab_drop_index_at(mouse.column, mouse.row);
                 if self.drag.is_none() {
                     if let Some(press) = &self.workspace_press {
@@ -756,6 +853,13 @@ impl AppState {
                 } else if let Some(drag) = &self.drag {
                     match &drag.target {
                         DragTarget::WorkspaceReorder { .. } | DragTarget::TabReorder { .. } => {}
+                        DragTarget::ExplorerScrollbar { grab_row_offset } => {
+                            if let Some(offset) =
+                                self.explorer_offset_for_drag_row(mouse.row, *grab_row_offset)
+                            {
+                                self.set_explorer_offset_from_bottom(offset);
+                            }
+                        }
                         DragTarget::WorkspaceListScrollbar { grab_row_offset } => {
                             if let Some(offset_from_bottom) =
                                 self.workspace_list_offset_for_drag_row(mouse.row, *grab_row_offset)
@@ -958,6 +1062,10 @@ impl AppState {
             }
 
             MouseEventKind::ScrollUp if in_sidebar => {
+                if crate::ui::components::explorer::enabled(self) {
+                    self.scroll_explorer(-1);
+                    return None;
+                }
                 let agent_area = self.agent_panel_rect();
                 let over_agent_panel = agent_area != Rect::default()
                     && mouse.row >= agent_area.y
@@ -977,6 +1085,10 @@ impl AppState {
                 }
             }
             MouseEventKind::ScrollDown if in_sidebar => {
+                if crate::ui::components::explorer::enabled(self) {
+                    self.scroll_explorer(1);
+                    return None;
+                }
                 let agent_area = self.agent_panel_rect();
                 let over_agent_panel = agent_area != Rect::default()
                     && mouse.row >= agent_area.y
@@ -1012,6 +1124,37 @@ impl AppState {
             MouseEventKind::Down(MouseButton::Right) if in_sidebar && !self.sidebar_collapsed => {
                 self.workspace_press = None;
                 self.tab_press = None;
+                if crate::ui::components::explorer::enabled(self) {
+                    if self
+                        .explorer_scrollbar_target_at(mouse.column, mouse.row)
+                        .is_some()
+                    {
+                        return None;
+                    }
+                    if let Some(target) = self.explorer_target_at(mouse.column, mouse.row) {
+                        let idx = match target {
+                            crate::ui::components::explorer::ExplorerRowTarget::Workspace {
+                                ws_idx,
+                            }
+                            | crate::ui::components::explorer::ExplorerRowTarget::Detail {
+                                ws_idx,
+                            }
+                            | crate::ui::components::explorer::ExplorerRowTarget::Pane {
+                                ws_idx,
+                                ..
+                            } => ws_idx,
+                        };
+                        self.selected = idx;
+                        self.context_menu = Some(ContextMenuState {
+                            kind: self.workspace_context_menu_kind(terminal_runtimes, idx),
+                            x: mouse.column,
+                            y: mouse.row,
+                            list: MenuListState::new(0),
+                        });
+                        self.mode = Mode::ContextMenu;
+                    }
+                    return None;
+                }
                 if self
                     .workspace_list_scrollbar_target_at(mouse.column, mouse.row)
                     .is_some()
@@ -1020,38 +1163,7 @@ impl AppState {
                 }
                 if let Some(idx) = self.workspace_at_row(mouse.row) {
                     self.selected = idx;
-                    let kind = self
-                        .workspaces
-                        .get(idx)
-                        .and_then(|ws| {
-                            let group_state = crate::ui::workspace_parent_group_state(self, idx);
-                            let git_space = ws.git_space().cloned().or_else(|| {
-                                ws.resolved_identity_cwd_from(&self.terminals, terminal_runtimes)
-                                    .as_deref()
-                                    .and_then(crate::workspace::git_space_metadata)
-                            });
-                            let is_linked_worktree = ws.worktree_space().map_or_else(
-                                || {
-                                    git_space
-                                        .as_ref()
-                                        .is_some_and(|space| space.is_linked_worktree)
-                                },
-                                |space| space.is_linked_worktree,
-                            );
-                            let show_git_menu = ws.worktree_space().is_some()
-                                || git_space
-                                    .as_ref()
-                                    .is_some_and(|space| !space.is_linked_worktree);
-                            show_git_menu.then_some(ContextMenuKind::GitWorkspace {
-                                ws_idx: idx,
-                                is_linked_worktree,
-                                has_worktree_children: group_state.is_some(),
-                                collapsed: group_state
-                                    .as_ref()
-                                    .is_some_and(|(_, collapsed)| *collapsed),
-                            })
-                        })
-                        .unwrap_or(ContextMenuKind::Workspace { ws_idx: idx });
+                    let kind = self.workspace_context_menu_kind(terminal_runtimes, idx);
                     self.context_menu = Some(ContextMenuState {
                         kind,
                         x: mouse.column,

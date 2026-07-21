@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Added an opt-in Explorer left-sidebar component that combines workspace context and attention badges while preserving the default Workspaces and Attention layout.
 - Added a unified command palette at `prefix+p` with grouped commands and runtime entities, leading scope tokens (`>`, `:`, `#`, `*`, `;`), and a contextual action panel.
 
 ### Changed

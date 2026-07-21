@@ -192,7 +192,7 @@ fn connection_add_preserves_config_and_is_immediately_listable() {
 fn connection_check_selects_named_transports_and_reports_timeout_and_malformed_json() {
     let dir = TestDir::new();
     let response = format!(
-        r#"printf '%s\n' '{{"version":1,"id":"connection-check","result":{{"type":"host_status","axis_version":"{}","protocol_version":1,"executable":"/fake/axis"}}}}'"#,
+        r#"cat >/dev/null; printf '%s\n' '{{"version":1,"id":"connection-check","result":{{"type":"host_status","axis_version":"{}","protocol_version":1,"executable":"/fake/axis"}}}}'"#,
         env!("CARGO_PKG_VERSION")
     );
     fake(&dir, "ssh", &response);
@@ -219,7 +219,7 @@ fn connection_check_selects_named_transports_and_reports_timeout_and_malformed_j
         "timeout"
     );
 
-    fake(&dir, "netbird", "printf 'not-json'");
+    fake(&dir, "netbird", "cat >/dev/null; printf 'not-json'");
     let malformed = run(&dir, CONFIG, &["check", "mesh", "--json"]);
     assert_eq!(malformed.status.code(), Some(1));
     assert!(malformed.stderr.is_empty());

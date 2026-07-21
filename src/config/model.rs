@@ -931,6 +931,7 @@ pub enum UiComponentId {
     Workspaces,
     #[serde(alias = "agents")]
     Attention,
+    Explorer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -1099,12 +1100,27 @@ impl Default for AttentionComponentConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ExplorerComponentConfig {
+    pub title: String,
+}
+
+impl Default for ExplorerComponentConfig {
+    fn default() -> Self {
+        Self {
+            title: "EXPLORER".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 #[serde(default)]
 pub struct UiComponentsConfig {
     pub workspaces: WorkspacesComponentConfig,
     #[serde(alias = "agents")]
     pub attention: AttentionComponentConfig,
+    pub explorer: ExplorerComponentConfig,
 }
 
 // Presets resolve here; render and input only receive the ordinary settings below.
@@ -1852,6 +1868,38 @@ sidebar_collapsed_mode = "hidden"
         assert_eq!(
             config.ui.components.attention,
             AttentionComponentConfig::default()
+        );
+        assert_eq!(
+            config.ui.components.explorer,
+            ExplorerComponentConfig::default()
+        );
+    }
+
+    #[test]
+    fn explorer_is_opt_in_and_attention_agents_alias_still_parses() {
+        let config: Config = toml::from_str(
+            r#"
+[ui.left_sidebar]
+components = ["explorer"]
+
+[ui.components.explorer]
+title = "session"
+
+[ui.components.agents]
+title = "agents"
+"#,
+        )
+        .expect("explorer config should parse");
+
+        assert_eq!(
+            config.ui.left_sidebar.components,
+            vec![UiComponentId::Explorer]
+        );
+        assert_eq!(config.ui.components.explorer.title, "session");
+        assert_eq!(config.ui.components.attention.title, "agents");
+        assert_eq!(
+            Config::default().ui.left_sidebar.components,
+            vec![UiComponentId::Workspaces, UiComponentId::Attention]
         );
     }
 

@@ -1,6 +1,6 @@
 use crate::config::{
-    AttentionComponentConfig, Keybinds, NewTerminalCwdConfig, SoundConfig, ToastConfig,
-    ToastDelivery, UiSectionConfig, WorkspacesComponentConfig,
+    AttentionComponentConfig, ExplorerComponentConfig, Keybinds, NewTerminalCwdConfig, SoundConfig,
+    ToastConfig, ToastDelivery, UiSectionConfig, WorkspacesComponentConfig,
 };
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Direction, Rect};
@@ -737,8 +737,10 @@ pub struct ViewState {
     pub right_sidebar_rect: Rect,
     pub workspace_list_rect: Rect,
     pub attention_rect: Rect,
+    pub explorer_rect: Rect,
     pub sidebar_section_divider_rect: Rect,
     pub workspace_card_areas: Vec<WorkspaceCardArea>,
+    pub explorer_workspace_areas: Vec<crate::ui::components::explorer::ExplorerRowArea>,
     pub tab_bar_rect: Rect,
     pub tab_content_rect: Rect,
     pub session_context_rect: Rect,
@@ -762,8 +764,10 @@ impl Default for ViewState {
             right_sidebar_rect: Rect::default(),
             workspace_list_rect: Rect::default(),
             attention_rect: Rect::default(),
+            explorer_rect: Rect::default(),
             sidebar_section_divider_rect: Rect::default(),
             workspace_card_areas: Vec::new(),
+            explorer_workspace_areas: Vec::new(),
             tab_bar_rect: Rect::default(),
             tab_content_rect: Rect::default(),
             session_context_rect: Rect::default(),
@@ -1082,6 +1086,9 @@ impl Default for SettingsState {
 
 #[derive(Clone)]
 pub(crate) enum DragTarget {
+    ExplorerScrollbar {
+        grab_row_offset: u16,
+    },
     WorkspaceReorder {
         source_ws_idx: usize,
         insert_idx: Option<usize>,
@@ -1417,6 +1424,7 @@ pub struct AppState {
     pub(crate) finder_zoxide: bool,
     pub copy_mode: Option<CopyModeState>,
     pub workspace_scroll: usize,
+    pub(crate) explorer_scroll: usize,
     pub agent_panel_scroll: usize,
     pub tab_scroll: usize,
     pub tab_scroll_follow_active: bool,
@@ -1459,6 +1467,7 @@ pub struct AppState {
     pub right_sidebar: UiSectionConfig,
     pub workspaces_component: WorkspacesComponentConfig,
     pub attention_component: AttentionComponentConfig,
+    pub explorer_component: ExplorerComponentConfig,
     /// Manual ratio of sidebar height allocated to Workspaces; `None` uses configured sizing.
     pub sidebar_section_split: Option<f32>,
     pub agent_panel_sort: AgentPanelSort,
@@ -1787,6 +1796,7 @@ impl AppState {
             finder_zoxide: false,
             copy_mode: None,
             workspace_scroll: 0,
+            explorer_scroll: 0,
             agent_panel_scroll: 0,
             tab_scroll: 0,
             tab_scroll_follow_active: true,
@@ -1824,6 +1834,7 @@ impl AppState {
             right_sidebar: crate::config::Config::default().ui.right_sidebar,
             workspaces_component: crate::config::WorkspacesComponentConfig::default(),
             attention_component: crate::config::AttentionComponentConfig::default(),
+            explorer_component: crate::config::ExplorerComponentConfig::default(),
             sidebar_section_split: None,
             agent_panel_sort: AgentPanelSort::Priority,
             next_agent_state_change_seq: 0,

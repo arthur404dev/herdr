@@ -369,6 +369,9 @@ density = "detailed"
 title = "attention"
 density = "compact"
 sort = "priority"
+
+[ui.components.explorer]
+title = "explorer"
 ```
 
 Set `enabled = false` to disable a section, or replace its `components` list. With both left-sidebar components enabled, `sizing = "adaptive"` fits Workspaces to its rows up to `primary_max_percent`; Workspaces scrolls after that cap and Attention receives the remaining height. `sizing = "fixed"` uses `primary_max_percent` as the split. A single enabled component uses the full sidebar height.
@@ -376,6 +379,18 @@ Set `enabled = false` to disable a section, or replace its `components` list. Wi
 Dragging the divider between Workspaces and Attention creates a session snapshot override between 10% and 90%. Double-click the divider to clear that override and return to configured automatic sizing.
 
 Component `title` values change the section labels. `density` can be `compact` or `detailed`. Detailed Workspaces rows show the Git branch below the workspace name. Detailed Attention rows keep the source on top and wrap the title/body below it, while compact rows use `source | message`. Attention combines explicit Attention items with projected agent rows. Its `sort` can be `priority` or `spaces`; `workspaces` is accepted as an alias for `spaces`. The older `ui.agent_panel_sort` remains an alias for `ui.components.attention.sort`, `[ui.components.agents]` remains an alias for the Attention component table, and `"agents"` remains an alias for the `"attention"` component id.
+
+Explorer is an opt-in replacement for the default Workspaces and Attention pair:
+
+```toml
+[ui.left_sidebar]
+components = ["explorer"]
+
+[ui.components.explorer]
+title = "explorer"
+```
+
+The default `components = ["workspaces", "attention"]` remains unchanged. When selected, Explorer expands only the active workspace and shows other workspaces as compact rows. Targeted explicit attention is attached to workspace badges; unresolved or global attention is attached to the session-root badge. Explorer follows both collapse modes: `compact` keeps its narrow rail and `hidden` removes it. It is desktop-only and yields to the existing mobile layout at `mobile_width_threshold`.
 
 The right sidebar is deferred: it remains zero-width and does not render a file tree, even if configured. Mobile layout behavior is unchanged.
 

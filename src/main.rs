@@ -371,6 +371,11 @@ title = "attention"
 density = "compact"
 sort = "priority"
 
+# Optional combined workspace and attention view. Enable with
+# [ui.left_sidebar] components = ["explorer"]
+[ui.components.explorer]
+title = "EXPLORER"
+
 # Background notification popup delivery
 [ui.toast]
 # off = disable pop-up notifications

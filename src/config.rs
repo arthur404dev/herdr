@@ -19,9 +19,9 @@ pub use self::{
     },
     model::{
         validated_sidebar_bounds, AgentPanelSortConfig, AttentionComponentConfig, Config,
-        ConfigReloadReport, ConfigReloadStatus, HostCursorModeConfig, NewTerminalCwdConfig,
-        ResourcePolicyConfig, ShellModeConfig, SidebarCollapsedModeConfig, ToastAxisPosition,
-        ToastClipboardPosition, ToastConfig, ToastDelivery, UpdateChannelConfig,
+        ConfigReloadReport, ConfigReloadStatus, ExplorerComponentConfig, HostCursorModeConfig,
+        NewTerminalCwdConfig, ResourcePolicyConfig, ShellModeConfig, SidebarCollapsedModeConfig,
+        ToastAxisPosition, ToastClipboardPosition, ToastConfig, ToastDelivery, UpdateChannelConfig,
         WorkspacesComponentConfig, MAX_TOAST_DELAY_SECONDS,
     },
     sound::SoundConfig,

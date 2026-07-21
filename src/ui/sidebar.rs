@@ -6,7 +6,7 @@ use ratatui::{
     Frame,
 };
 
-use super::components::{attention, workspaces};
+use super::components::{attention, explorer, workspaces};
 use super::scrollbar::{render_scrollbar, should_show_scrollbar};
 use super::status::{agent_icon, state_dot, state_label, state_label_color};
 use super::text::{display_width, display_width_u16, truncate_end};
@@ -1021,6 +1021,11 @@ pub(super) fn render_sidebar_collapsed(app: &AppState, frame: &mut Frame, area: 
 
     let p = &app.palette;
     render_sidebar_separator(app, frame, area);
+    if explorer::enabled(app) {
+        explorer::render(app, frame, app.view.explorer_rect, true);
+        render_sidebar_toggle(app, frame, area, true, p);
+        return;
+    }
 
     let ws_area = app.view.workspace_list_rect;
     let attention_area = app.view.attention_rect;
@@ -1028,7 +1033,7 @@ pub(super) fn render_sidebar_collapsed(app: &AppState, frame: &mut Frame, area: 
         match component {
             UiComponentId::Workspaces => workspaces::render_collapsed(app, frame, ws_area),
             UiComponentId::Attention => attention::render_collapsed(app, frame, attention_area),
-            UiComponentId::Tabs | UiComponentId::PaneStatus => {}
+            UiComponentId::Tabs | UiComponentId::PaneStatus | UiComponentId::Explorer => {}
         }
     }
 
@@ -1202,6 +1207,12 @@ pub(super) fn render_sidebar(
     let p = &app.palette;
     let is_navigating = matches!(app.mode, Mode::Navigate);
     render_sidebar_separator(app, frame, area);
+    if explorer::enabled(app) {
+        explorer::render(app, frame, app.view.explorer_rect, false);
+        render_sidebar_footer(app, frame);
+        render_sidebar_toggle(app, frame, area, false, p);
+        return;
+    }
 
     let ws_area = app.view.workspace_list_rect;
     let detail_area = app.view.attention_rect;
@@ -1214,7 +1225,7 @@ pub(super) fn render_sidebar(
             UiComponentId::Attention => {
                 attention::render_expanded(app, terminal_runtimes, frame, detail_area)
             }
-            UiComponentId::Tabs | UiComponentId::PaneStatus => {}
+            UiComponentId::Tabs | UiComponentId::PaneStatus | UiComponentId::Explorer => {}
         }
     }
     if !sidebar_component_enabled(app, UiComponentId::Workspaces) {
