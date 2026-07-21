@@ -1344,7 +1344,14 @@ new_tab = "ctrl+notakey"
             local_stream_pair("client-handshake-port-forward-full");
         let (server_event_tx, mut server_event_rx) = mpsc::channel(1);
         server_event_tx
-            .try_send(ServerEvent::QuitSignal)
+            .try_send(ServerEvent::ShutdownSignal(
+                crate::platform::ServerShutdownSignal {
+                    number: None,
+                    name: "TEST",
+                    sender_pid: None,
+                    sender_uid: None,
+                },
+            ))
             .expect("fill server queue");
         let should_quit = Arc::new(AtomicBool::new(false));
         let handle = std::thread::spawn(move || {
@@ -1375,7 +1382,7 @@ new_tab = "ctrl+notakey"
         ));
         assert!(matches!(
             server_event_rx.blocking_recv().unwrap(),
-            ServerEvent::QuitSignal
+            ServerEvent::ShutdownSignal(_)
         ));
         assert!(matches!(
             server_event_rx.blocking_recv().unwrap(),

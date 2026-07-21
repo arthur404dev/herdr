@@ -648,14 +648,14 @@ mod tests {
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         let thread_state = Arc::clone(&state);
         let worker = thread::spawn(move || {
-            let mut child = spawn_bridge_child(stubborn_command(), &thread_state)
+            let mut child = spawn_bridge_process(stubborn_command(), &thread_state)
                 .unwrap()
                 .unwrap();
             let pid = child.id() as libc::pid_t;
             pid_tx.send(pid).unwrap();
             child.wait().unwrap();
             clear_bridge_child(&thread_state, pid);
-            assert!(spawn_bridge_child(stubborn_command(), &thread_state)
+            assert!(spawn_bridge_process(stubborn_command(), &thread_state)
                 .unwrap()
                 .is_none());
             done_tx.send(()).unwrap();
