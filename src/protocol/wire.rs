@@ -16,7 +16,7 @@ use crate::control_plane_read::ControlPlaneCatalog;
 // ---------------------------------------------------------------------------
 
 /// Current protocol version. Bumped when wire format changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// Maximum allowed frame payload size (2 MB). Frames larger than this are
 /// rejected to prevent denial-of-service via oversized length prefixes.
@@ -665,6 +665,15 @@ impl std::fmt::Debug for PortForwardLease {
     }
 }
 
+/// Machine-readable reason a server connection is ending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShutdownDisposition {
+    /// This client connection is terminal and must not reconnect automatically.
+    Terminal,
+    /// A live server handoff is underway; reconnect to the same logical target.
+    LiveHandoff,
+}
+
 /// Messages sent from the server to the client over the client protocol socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerMessage {
@@ -695,7 +704,9 @@ pub enum ServerMessage {
 
     /// Server is shutting down. Clients should exit gracefully.
     ServerShutdown {
-        /// Optional reason for the shutdown.
+        /// Machine-readable client behavior.
+        disposition: ShutdownDisposition,
+        /// Optional human-readable reason for the shutdown.
         reason: Option<String>,
     },
 
@@ -1574,6 +1585,7 @@ mod tests {
     #[test]
     fn server_shutdown_roundtrip() {
         let msg = ServerMessage::ServerShutdown {
+            disposition: ShutdownDisposition::LiveHandoff,
             reason: Some("updating".to_owned()),
         };
         let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
@@ -1882,6 +1894,10 @@ mod tests {
 
     #[test]
     fn version_compatible() {
+        assert_eq!(
+            PROTOCOL_VERSION, 19,
+            "typed shutdown disposition needs a distinct identity from protocol 18"
+        );
         assert_eq!(
             check_client_version(PROTOCOL_VERSION),
             VersionCheck::Compatible

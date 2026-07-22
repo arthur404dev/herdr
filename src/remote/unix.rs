@@ -332,7 +332,6 @@ fn compatible_host_executable(bytes: &[u8], expected_id: &str) -> io::Result<Str
             id,
             result:
                 HostResult::HostStatus {
-                    axis_version,
                     protocol_version,
                     executable,
                     ..
@@ -341,7 +340,6 @@ fn compatible_host_executable(bytes: &[u8], expected_id: &str) -> io::Result<Str
         }) if id == expected_id
             && version == HOST_CONTROL_PROTOCOL_VERSION
             && protocol_version == HOST_CONTROL_PROTOCOL_VERSION
-            && axis_version == current_version()
             && !executable.is_empty() =>
         {
             Ok(executable)
@@ -904,6 +902,10 @@ mod tests {
                 axis: "'/opt/axis bin/axis'"
             }),
             "'/opt/axis bin/axis' host-control"
+        );
+        assert_eq!(
+            helper_command(HelperCommand::FleetUpdate),
+            "axis fleet-update-helper"
         );
         assert_eq!(
             bridge_command("'/opt/axis bin/axis'", "work"),
@@ -1940,14 +1942,14 @@ mod tests {
     }
 
     #[test]
-    fn remote_server_restart_reason_offers_restart_for_version_mismatch() {
+    fn remote_server_restart_reason_allows_compatible_version_mismatch() {
         assert_eq!(
             remote_server_restart_reason(Some("0.0.0"), Some(CURRENT_PROTOCOL), true, false),
-            Some(RemoteServerRestartReason::VersionMismatch)
+            None
         );
         assert_eq!(
             remote_server_restart_reason(None, Some(CURRENT_PROTOCOL), true, false),
-            Some(RemoteServerRestartReason::VersionMismatch)
+            None
         );
     }
 
@@ -2012,19 +2014,17 @@ mod tests {
     }
 
     #[test]
-    fn remote_install_plan_requires_stop_for_incompatible_running_server() {
+    fn remote_install_plan_ignores_semver_when_protocol_is_compatible() {
         assert_eq!(
             remote_install_running_server_plan(
                 Some("0.0.0"),
                 Some(CURRENT_PROTOCOL),
                 true,
-                true,
+                false,
                 false,
                 false
             ),
-            RemoteInstallRunningServerPlan::StopRequired(
-                RemoteServerRestartReason::VersionMismatch
-            )
+            RemoteInstallRunningServerPlan::KeepRunning
         );
     }
 
@@ -2129,22 +2129,38 @@ mod tests {
             io::ErrorKind::InvalidData
         );
 
-        let incompatible = bytes
-            .windows(current_version().len())
-            .position(|window| window == current_version().as_bytes())
-            .map(|offset| {
-                let mut bytes = bytes.clone();
-                bytes.splice(
-                    offset..offset + current_version().len(),
-                    b"0.0.0".iter().copied(),
-                );
-                bytes
-            })
-            .unwrap();
+        let different_semver = crate::control_plane::HostControlResponse::Success {
+            version: crate::control_plane::HOST_CONTROL_PROTOCOL_VERSION,
+            id: "test".into(),
+            result: crate::control_plane::HostResult::HostStatus {
+                axis_version: "0.0.0".into(),
+                protocol_version: crate::control_plane::HOST_CONTROL_PROTOCOL_VERSION,
+                executable: "/opt/axis bin/axis".into(),
+                capabilities: Default::default(),
+            },
+        };
         assert_eq!(
-            compatible_host_executable(&incompatible, "test")
-                .unwrap_err()
-                .kind(),
+            compatible_host_executable(&serde_json::to_vec(&different_semver).unwrap(), "test")
+                .unwrap(),
+            "/opt/axis bin/axis"
+        );
+        let incompatible_protocol = crate::control_plane::HostControlResponse::Success {
+            version: crate::control_plane::HOST_CONTROL_PROTOCOL_VERSION,
+            id: "test".into(),
+            result: crate::control_plane::HostResult::HostStatus {
+                axis_version: current_version(),
+                protocol_version: 0,
+                executable: "/opt/axis bin/axis".into(),
+                capabilities: Default::default(),
+            },
+        };
+        assert_eq!(
+            compatible_host_executable(
+                &serde_json::to_vec(&incompatible_protocol).unwrap(),
+                "test"
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidData
         );
         assert_eq!(

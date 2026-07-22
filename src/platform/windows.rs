@@ -1,3 +1,24 @@
+pub(crate) fn exec_staged_client_platform(
+    _executable: &std::path::Path,
+    _args: &[std::ffi::OsString],
+    _marker: &str,
+) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "automatic client restart after a protocol-changing handoff is not supported on Windows; rerun the original axis command",
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn launch_transient_update_platform(
+    _args: &[std::ffi::OsString],
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "fleet update from inside Axis is unsupported on Windows; detach and rerun the command",
+    ))
+}
+
 pub(crate) fn replace_file(
     source: &std::path::Path,
     destination: &std::path::Path,
@@ -812,6 +833,13 @@ fn read_unicode_string(process: HANDLE, unicode: UNICODE_STRING) -> Option<Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn transient_fleet_update_is_actionably_unsupported() {
+        let error = super::launch_transient_update_platform(&[]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("detach and rerun"));
+    }
+
     use std::{
         fs,
         process::{Command, Stdio},

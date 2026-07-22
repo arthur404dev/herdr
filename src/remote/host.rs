@@ -568,16 +568,14 @@ fn host_status_via_transport(
         .map_err(io::Error::from)?;
     match serde_json::from_slice::<HostControlResponse>(&output.stdout) {
         Ok(HostControlResponse::Success {
+            version,
             id,
-            result:
-                HostResult::HostStatus {
-                    axis_version,
-                    protocol_version,
-                    ..
-                },
+            result: HostResult::HostStatus {
+                protocol_version, ..
+            },
             ..
         }) if id == "remote-probe"
-            && axis_version == current_version()
+            && version == HOST_CONTROL_PROTOCOL_VERSION
             && protocol_version == HOST_CONTROL_PROTOCOL_VERSION =>
         {
             Ok(())
@@ -611,10 +609,10 @@ impl RemoteTransport for OpenSshTransport {
         stdin: &[u8],
         control: HelperControl,
     ) -> Result<Output, TransportError> {
-        if stdin.len() > MAX_HELPER_MESSAGE_BYTES {
+        if !helper.accepts_stdin_len(stdin.len()) {
             return Err(TransportError::new(
                 TransportErrorKind::Bounds,
-                "remote helper input exceeds 65536 bytes",
+                "remote helper input exceeds its operation limit",
             ));
         }
         let remote_command = helper_command(helper);
@@ -723,10 +721,10 @@ impl RemoteTransport for NetBirdTransport {
         stdin: &[u8],
         control: HelperControl,
     ) -> Result<Output, TransportError> {
-        if stdin.len() > MAX_HELPER_MESSAGE_BYTES {
+        if !helper.accepts_stdin_len(stdin.len()) {
             return Err(TransportError::new(
                 TransportErrorKind::Bounds,
-                "remote helper input exceeds 65536 bytes",
+                "remote helper input exceeds its operation limit",
             ));
         }
         let mut command = self.command();
@@ -763,6 +761,7 @@ impl RemoteTransport for NetBirdTransport {
 pub(super) fn helper_command(helper: HelperCommand<'_>) -> String {
     match helper {
         HelperCommand::HostControl { axis } => format!("{axis} host-control"),
+        HelperCommand::FleetUpdate => "axis fleet-update-helper".to_string(),
     }
 }
 
@@ -1023,7 +1022,7 @@ pub(super) fn prepare_remote_axis(
 
     if override_binary.is_none() {
         for candidate in &remote_binary_candidates {
-            if remote_binary_matches(transport, candidate).unwrap_or(false) {
+            if remote_binary_compatible(transport, candidate).unwrap_or(false) {
                 return Ok(PreparedRemoteAxis {
                     remote_axis: candidate.clone(),
                     installed_or_replaced: false,
@@ -1031,7 +1030,7 @@ pub(super) fn prepare_remote_axis(
                 });
             }
         }
-        if remote_binary_matches(transport, &remote_axis)? {
+        if remote_binary_compatible(transport, &remote_axis)? {
             return Ok(PreparedRemoteAxis {
                 remote_axis,
                 installed_or_replaced: false,
@@ -1230,28 +1229,45 @@ pub(super) fn is_mise_shim_path(path: &str) -> bool {
     path.ends_with("/mise/shims/axis")
 }
 
-pub(super) fn remote_binary_matches(
+fn remote_binary_identity(
     ssh: &impl RemoteBootstrapTransport,
     remote_axis: &RemoteAxis,
-) -> io::Result<bool> {
+) -> io::Result<Option<(String, u32)>> {
     let command = format!(
         "test -x {0} && {0} --version && {0} status client --json",
         remote_axis.shell_path
     );
     let output = ssh.sh_output(&command)?;
     if !output.status.success() {
-        return Ok(false);
+        return Ok(None);
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut lines = stdout.lines();
     let version = lines.next().unwrap_or_default().trim();
     let status = lines.next().unwrap_or_default();
-    Ok(version == format!("axis {}", current_version())
-        && parse_client_status_json(status)
-            .map(|status| status.protocol == CURRENT_PROTOCOL)
-            .unwrap_or(false)
-        && ssh.host_status(remote_axis).is_ok())
+    Ok(parse_client_status_json(status)
+        .filter(|_| ssh.host_status(remote_axis).is_ok())
+        .map(|status| (version.to_string(), status.protocol)))
+}
+
+fn remote_binary_compatible(
+    ssh: &impl RemoteBootstrapTransport,
+    remote_axis: &RemoteAxis,
+) -> io::Result<bool> {
+    Ok(remote_binary_identity(ssh, remote_axis)?
+        .is_some_and(|(_, protocol)| protocol == CURRENT_PROTOCOL))
+}
+
+pub(super) fn remote_binary_matches(
+    ssh: &impl RemoteBootstrapTransport,
+    remote_axis: &RemoteAxis,
+) -> io::Result<bool> {
+    Ok(
+        remote_binary_identity(ssh, remote_axis)?.is_some_and(|(version, protocol)| {
+            version == format!("axis {}", current_version()) && protocol == CURRENT_PROTOCOL
+        }),
+    )
 }
 
 pub(super) fn remote_binary_exists(
@@ -1372,7 +1388,6 @@ pub(super) enum RemoteServerRestartReason {
     ProtocolMismatch,
     DaemonDetachMissing,
     BinaryUpdated,
-    VersionMismatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1442,7 +1457,7 @@ pub(super) fn ensure_remote_server_ready(
 }
 
 pub(super) fn remote_server_restart_reason(
-    version: Option<&str>,
+    _version: Option<&str>,
     protocol: Option<u32>,
     detached_server_daemon: bool,
     remote_binary_changed: bool,
@@ -1452,9 +1467,6 @@ pub(super) fn remote_server_restart_reason(
     }
     if !detached_server_daemon {
         return Some(RemoteServerRestartReason::DaemonDetachMissing);
-    }
-    if version != Some(current_version().as_str()) {
-        return Some(RemoteServerRestartReason::VersionMismatch);
     }
     if remote_binary_changed {
         return Some(RemoteServerRestartReason::BinaryUpdated);
@@ -1719,11 +1731,6 @@ pub(super) fn confirm_remote_server_stop(
         RemoteServerRestartReason::BinaryUpdated => {
             eprintln!(
                 "the remote axis binary was installed or replaced. restart the remote server so it uses the prepared binary."
-            );
-        }
-        RemoteServerRestartReason::VersionMismatch => {
-            eprintln!(
-                "the remote server is still running a different axis version. restart it so it uses the prepared binary."
             );
         }
     }

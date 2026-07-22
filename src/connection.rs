@@ -107,6 +107,18 @@ impl Drop for AttachmentResource {
 
 #[allow(dead_code)] // See AttachmentState: the CLI currently consumes only run().
 impl ClientAttachment {
+    #[cfg(test)]
+    pub(crate) fn test_fake(socket: std::path::PathBuf, dropped: Arc<AtomicBool>) -> Self {
+        Self {
+            state: AttachmentState::Connected {
+                connection: "local".into(),
+                session: "test".into(),
+            },
+            resource: Some(AttachmentResource::Fake { socket, dropped }),
+            propagate_keybindings: true,
+        }
+    }
+
     pub fn state(&self) -> &AttachmentState {
         &self.state
     }
@@ -200,16 +212,19 @@ impl ClientAttachment {
     }
 
     pub fn run(self) -> Result<(), ConnectionError> {
-        let socket = self.socket().ok_or_else(|| ConnectionError {
-            code: "disconnected",
-            message: "client attachment is disconnected; retry before running it".into(),
-        })?;
+        let socket = self
+            .socket()
+            .map(std::path::Path::to_path_buf)
+            .ok_or_else(|| ConnectionError {
+                code: "disconnected",
+                message: "client attachment is disconnected; retry before running it".into(),
+            })?;
         #[cfg(unix)]
         let (connection, session) = match &self.state {
             AttachmentState::Connected {
                 connection,
                 session,
-            } => (connection.as_str(), session.as_str()),
+            } => (connection.clone(), session.clone()),
             AttachmentState::Disconnected { .. } => {
                 return Err(ConnectionError {
                     code: "disconnected",
@@ -220,16 +235,18 @@ impl ClientAttachment {
         #[cfg(unix)]
         {
             let gateway = self.gateway();
+            let keybindings = if self.propagate_keybindings {
+                crate::remote::RemoteKeybindings::Local
+            } else {
+                crate::remote::RemoteKeybindings::Server
+            };
             crate::remote::run_client_at(
-                socket,
-                if self.propagate_keybindings {
-                    crate::remote::RemoteKeybindings::Local
-                } else {
-                    crate::remote::RemoteKeybindings::Server
-                },
-                connection,
-                session,
+                &socket,
+                keybindings,
+                &connection,
+                &session,
                 gateway,
+                move || drop(self),
             )
             .map_err(|error| ConnectionError {
                 code: "attach_failed",
@@ -405,6 +422,58 @@ impl ConnectionService {
             #[cfg(unix)]
             manage_ssh_config: config.remote.manage_ssh_config,
         })
+    }
+
+    #[cfg(unix)]
+    fn fleet_connection_config(&self, connection: &str) -> ConnectionConfig {
+        self.configs
+            .get(connection)
+            .cloned()
+            .unwrap_or_else(|| ConnectionConfig::Remote {
+                transport: ConfigTransport::Openssh,
+                target: connection.to_string(),
+                propagate_keybindings: true,
+                auto_forward_ports: false,
+                default_session: None,
+                keybindings: Default::default(),
+            })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn execute_fleet_helper(
+        &self,
+        connection: &str,
+        input: &[u8],
+    ) -> Result<std::process::Output, ConnectionError> {
+        use crate::remote::{HelperCommand, HelperControl, RemoteTransport};
+
+        let config = self.fleet_connection_config(connection);
+        if matches!(config, ConnectionConfig::Local { .. }) {
+            return Err(ConnectionError {
+                code: "invalid_target",
+                message: "local is not a remote fleet transport".into(),
+            });
+        }
+        let transport =
+            crate::remote::select_transport(&config, self.manage_ssh_config).map_err(|error| {
+                ConnectionError {
+                    code: transport_error_code(error.kind),
+                    message: error.to_string(),
+                }
+            })?;
+        transport
+            .execute_helper(
+                HelperCommand::FleetUpdate,
+                input,
+                HelperControl {
+                    timeout: Duration::from_secs(180),
+                    ..HelperControl::default()
+                },
+            )
+            .map_err(|error| ConnectionError {
+                code: transport_error_code(error.kind),
+                message: error.to_string(),
+            })
     }
 
     pub fn host_control(&self, connection: &str) -> Result<HostControlClient<'_>, ConnectionError> {
@@ -864,8 +933,7 @@ fn decode_check(
                 },
         }) if id == expected_id
             && version == HOST_CONTROL_PROTOCOL_VERSION
-            && protocol_version == HOST_CONTROL_PROTOCOL_VERSION
-            && axis_version == env!("CARGO_PKG_VERSION") =>
+            && protocol_version == HOST_CONTROL_PROTOCOL_VERSION =>
         {
             ConnectionReadiness {
                 connection,
@@ -1028,6 +1096,60 @@ mod tests {
             service.check("here", None, cancelled).error.unwrap().code,
             "cancelled"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fleet_targets_prefer_configured_transport_and_fall_back_to_openssh() {
+        let service = service();
+        assert!(matches!(
+            service.fleet_connection_config("mesh"),
+            ConnectionConfig::Remote {
+                transport: ConfigTransport::Netbird,
+                ..
+            }
+        ));
+        assert!(matches!(
+            service.fleet_connection_config("raw.example"),
+            ConnectionConfig::Remote {
+                transport: ConfigTransport::Openssh,
+                target,
+                ..
+            } if target == "raw.example"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_uses_host_control_protocol_not_axis_semver_for_readiness() {
+        let response = |protocol_version| HostControlResponse::Success {
+            version: HOST_CONTROL_PROTOCOL_VERSION,
+            id: "connection-check".into(),
+            result: HostResult::HostStatus {
+                axis_version: "99.0.0".into(),
+                protocol_version,
+                executable: "axis".into(),
+                capabilities: Default::default(),
+            },
+        };
+
+        let compatible = response(HOST_CONTROL_PROTOCOL_VERSION);
+        let readiness = decode_check(
+            service().show("mesh").unwrap(),
+            &serde_json::to_vec(&compatible).unwrap(),
+            "connection-check",
+        );
+        assert!(readiness.ready);
+        assert_eq!(readiness.axis_version.as_deref(), Some("99.0.0"));
+
+        let incompatible = response(HOST_CONTROL_PROTOCOL_VERSION + 1);
+        let readiness = decode_check(
+            service().show("mesh").unwrap(),
+            &serde_json::to_vec(&incompatible).unwrap(),
+            "connection-check",
+        );
+        assert!(!readiness.ready);
+        assert_eq!(readiness.error.unwrap().code, "protocol");
     }
 
     #[cfg(unix)]

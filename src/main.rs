@@ -573,6 +573,13 @@ fn main() -> io::Result<()> {
     if args.get(1).map(String::as_str) == Some("host-control") && args.len() == 2 {
         return host_control::serve_stdio(std::io::stdin().lock(), std::io::stdout().lock());
     }
+    #[cfg(not(windows))]
+    if args.get(1).map(String::as_str) == Some("fleet-update-helper") && args.len() == 2 {
+        return update::serve_fleet_update_helper(
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+        );
+    }
 
     if let cli::CommandOutcome::Handled(code) = cli::maybe_run(&args)? {
         std::process::exit(code);
@@ -591,10 +598,26 @@ fn main() -> io::Result<()> {
     if args.get(1).map(|s| s.as_str()) == Some("client") {
         let loaded_config = config::Config::load();
         exit_if_nested_disabled(&loaded_config.config);
-        return client::run_client();
+        return client::run_client(client::ClientLaunchContext::capture()?);
     }
 
     if args.get(1).map(|s| s.as_str()) == Some("update") {
+        #[cfg(not(windows))]
+        match update::parse_fleet_update_args(&args[2..]) {
+            Ok(Some(options)) => {
+                if let Err(err) = update::fleet_update(options) {
+                    eprintln!("update failed: {err}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("{err}");
+                eprintln!("{}", update::UPDATE_USAGE);
+                std::process::exit(2);
+            }
+        }
         let options = match update::parse_self_update_args(&args[2..]) {
             Ok(options) => options,
             Err(err) if err.starts_with("usage:") => {
@@ -603,7 +626,7 @@ fn main() -> io::Result<()> {
             }
             Err(err) => {
                 eprintln!("{err}");
-                eprintln!("usage: axis update [--handoff]");
+                eprintln!("{}", update::UPDATE_USAGE);
                 std::process::exit(2);
             }
         };
@@ -629,6 +652,7 @@ fn main() -> io::Result<()> {
         println!("       axis session attach <name>");
         println!("       axis completion zsh");
         println!("       axis update [--handoff]");
+        println!("       axis update --target <local|connection> [--target <local|connection> ...] [--source <binary>]");
         println!("       axis channel set <stable|preview>");
         println!("       axis server stop");
         println!("       axis server reload-config");

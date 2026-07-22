@@ -5,17 +5,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const HOST_CONTROL_PROTOCOL_VERSION: u32 = 1;
-/// Latest released Axis client wire protocol (v0.7.3) is 16; workspace candidate discovery
-/// and client-owned Sessions control-plane messages share the current source advance to 17.
+/// Latest released Axis client wire protocol (v0.7.4) is 16. Workspace candidate discovery
+/// and client-owned Sessions control-plane messages advanced source to 17; browser bridging then
+/// advanced it to 18, and typed live-handoff shutdown disposition advances it to 19.
 ///
 /// Migration/rejection map: v16 omits both capability entries (though `workspace.create` exists),
 /// rejects `workspace.candidates`, and has no client-owned Sessions messages; v17 adds them,
-/// including the session reset operation.
+/// including session reset; v18 adds browser-open request/result messages; v19 makes live-handoff
+/// client continuity machine-readable.
 /// Invalid roots are rejected; missing/failing zoxide is an empty optional source. Clients should
 /// gate discovery on `capabilities.methods` and fall back to an explicitly supplied path.
 #[allow(dead_code)] // Executable control-plane contract consumed by tests and downstream clients.
 pub const WIRE_PROTOCOL_ASSESSMENT: &str =
-    "v0.7.3=16; source=17; workspace.candidates and client-owned Sessions/reset added; bumped";
+    "v0.7.4=16; source=19; v17 added Sessions/reset; v18 added browser bridging; v19 added typed live-handoff shutdown; bumped";
 pub const MAX_CONNECTIONS: usize = 128;
 pub const MAX_NAME_LEN: usize = 64;
 pub const MAX_TARGET_LEN: usize = 512;

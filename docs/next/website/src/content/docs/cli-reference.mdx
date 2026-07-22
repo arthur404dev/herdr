@@ -19,12 +19,15 @@ axis --no-session            # single-process escape hatch
 axis --default-config        # print default config
 axis update                  # download and install from the configured channel
 axis update --handoff        # opt into live handoff for supported running servers
+axis update --source ./axis --target local --target workbox
 axis completion zsh          # generate a zsh completion script
 axis channel show            # print stable or preview
 axis channel set preview     # opt into preview builds
 axis channel set stable      # return Linux/macOS direct installs to stable
 axis --version               # print version
 ```
+
+Fleet update stages and verifies the requested binary on every explicit target before activating any target. Prefer configured connection names such as `workbox`: they honor that connection's selected transport, including NetBird. A target not found in `[connections]` is intentionally treated as a raw OpenSSH destination for canonical one-off fallback. Targets activate in command-line order; an unreachable or indeterminate host stops the rollout, and Axis never substitutes a destructive server stop.
 
 Status commands:
 

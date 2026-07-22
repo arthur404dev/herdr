@@ -1,8 +1,58 @@
+pub(crate) fn launch_transient_update_platform(args: &[std::ffi::OsString]) -> std::io::Result<()> {
+    let unit = transient_update_unit();
+    let status = transient_update_command(args)?.status()?;
+    if status.success() {
+        for line in transient_update_report(&unit) {
+            eprintln!("{line}");
+        }
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "systemd-run failed with status {status}"
+        )))
+    }
+}
+
+fn transient_update_unit() -> String {
+    format!("axis-fleet-update-{}.service", std::process::id())
+}
+
+fn transient_update_report(unit: &str) -> [String; 4] {
+    [
+        format!("fleet update unit: {unit}"),
+        format!("status: systemctl --user status {unit}"),
+        format!("logs: journalctl --user-unit {unit}"),
+        format!("result: systemctl --user show {unit} -p Result -p ExecMainStatus"),
+    ]
+}
+
+fn transient_update_command(args: &[std::ffi::OsString]) -> std::io::Result<Command> {
+    let executable = std::env::current_exe()?;
+    let mut command = Command::new(executable);
+    command
+        .args(args.iter().skip(1))
+        .env_remove(crate::AXIS_ENV_VAR);
+    systemd_run_command(&command, &transient_update_unit())
+}
+
 pub(crate) fn replace_file(
     source: &std::path::Path,
     destination: &std::path::Path,
 ) -> std::io::Result<()> {
     std::fs::rename(source, destination)
+}
+
+pub(crate) fn exec_staged_client_platform(
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    marker: &str,
+) -> std::io::Error {
+    use std::os::unix::process::CommandExt as _;
+
+    std::process::Command::new(executable)
+        .args(args.iter().skip(1))
+        .env(marker, "1")
+        .exec()
 }
 
 use std::{
@@ -2488,6 +2538,47 @@ mod tests {
                     || String::from_utf8_lossy(&output.stdout).trim() == "not-found"
             );
         }
+    }
+
+    #[test]
+    fn transient_fleet_update_reports_unit_status_logs_and_result_commands() {
+        assert_eq!(
+            transient_update_report("axis-fleet-update-7.service"),
+            [
+                "fleet update unit: axis-fleet-update-7.service",
+                "status: systemctl --user status axis-fleet-update-7.service",
+                "logs: journalctl --user-unit axis-fleet-update-7.service",
+                "result: systemctl --user show axis-fleet-update-7.service -p Result -p ExecMainStatus",
+            ]
+        );
+    }
+
+    #[test]
+    fn transient_fleet_update_delegates_exact_plan_once_without_axis_marker() {
+        let args = [
+            OsString::from("axis"),
+            OsString::from("update"),
+            OsString::from("--target"),
+            OsString::from("local"),
+            OsString::from("--target"),
+            OsString::from("host.example"),
+            OsString::from("--source"),
+            OsString::from("/tmp/axis candidate"),
+        ];
+        let command = transient_update_command(&args).unwrap();
+        let command_args = command.get_args().collect::<Vec<_>>();
+        let separator = command_args.iter().position(|arg| *arg == "--").unwrap();
+        assert_eq!(
+            &command_args[separator + 2..],
+            &args[1..],
+            "the delegated process must receive the original plan exactly once"
+        );
+        assert!(command_args.iter().any(|arg| {
+            arg.to_string_lossy() == format!("--property=UnsetEnvironment={}", crate::AXIS_ENV_VAR)
+        }));
+        assert!(command_args
+            .iter()
+            .any(|arg| { arg.to_string_lossy() == format!("--unit={}", transient_update_unit()) }));
     }
 
     #[test]

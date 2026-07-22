@@ -20,6 +20,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 #[cfg(not(windows))]
+use crate::remote::{MAX_FLEET_HEADER_BYTES, MAX_FLEET_PAYLOAD_BYTES};
+#[cfg(not(windows))]
 use interprocess::local_socket::traits::Stream as _;
 use serde::{Deserialize, Deserializer};
 
@@ -966,6 +968,84 @@ fn target_client_protocol_server_is_running() -> Result<bool, String> {
     }))
 }
 
+pub(crate) const UPDATE_USAGE: &str = "usage: axis update [--handoff]\n       axis update --target <local|connection> [--target <local|connection> ...] [--source <binary>]";
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FleetUpdateOptions {
+    pub(crate) source: PathBuf,
+    pub(crate) targets: Vec<String>,
+}
+
+#[cfg(not(windows))]
+pub(crate) fn parse_fleet_update_args(
+    args: &[String],
+) -> Result<Option<FleetUpdateOptions>, String> {
+    if !args
+        .iter()
+        .any(|arg| arg == "--target" || arg == "--source")
+    {
+        return Ok(None);
+    }
+    let mut source = None;
+    let mut targets = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--source" => {
+                index += 1;
+                source = args.get(index).map(PathBuf::from);
+                if source.is_none() {
+                    return Err("--source requires a binary path".into());
+                }
+            }
+            "--target" => {
+                index += 1;
+                let target = args
+                    .get(index)
+                    .ok_or("--target requires local or an SSH target")?;
+                if target.is_empty() || target.starts_with('-') {
+                    return Err(
+                        "fleet targets must be non-empty and must not start with '-'".into(),
+                    );
+                }
+                targets.push(target.clone());
+            }
+            "--handoff" => {}
+            arg => return Err(format!("unknown fleet update option: {arg}")),
+        }
+        index += 1;
+    }
+    if targets.is_empty() {
+        return Err("fleet update requires at least one explicit --target".into());
+    }
+    let mut unique_targets = std::collections::BTreeSet::new();
+    for target in &targets {
+        if target != "local" && target.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "invalid fleet target {target:?}: whitespace is not allowed"
+            ));
+        }
+        if !unique_targets.insert(target) {
+            return Err(format!("duplicate fleet target: {target}"));
+        }
+    }
+    let source = source
+        .map(Ok)
+        .unwrap_or_else(env::current_exe)
+        .map_err(|err| format!("cannot resolve update source: {err}"))?;
+    let source = fs::canonicalize(source)
+        .map_err(|err| format!("cannot resolve update source binary: {err}"))?;
+    if !source
+        .metadata()
+        .map_err(|err| format!("cannot inspect update source binary: {err}"))?
+        .is_file()
+    {
+        return Err("update source must be a regular file".into());
+    }
+    Ok(Some(FleetUpdateOptions { source, targets }))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct SelfUpdateOptions {
     pub(crate) live_handoff: bool,
@@ -976,9 +1056,7 @@ pub(crate) fn parse_self_update_args(args: &[String]) -> Result<SelfUpdateOption
     for arg in args {
         match arg.as_str() {
             "--handoff" => options.live_handoff = true,
-            "--help" | "-h" => {
-                return Err("usage: axis update [--handoff]".to_string());
-            }
+            "--help" | "-h" => return Err(UPDATE_USAGE.to_string()),
             _ => return Err(format!("unknown update option: {arg}")),
         }
     }
@@ -1941,6 +2019,780 @@ fn homebrew_cellar_keg_root(path: &Path) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 /// Manual self-update command (`axis update`).
+#[cfg(not(windows))]
+#[derive(Debug)]
+struct FleetTarget {
+    name: String,
+    operation_id: String,
+    executable: PathBuf,
+    stage: PathBuf,
+    rollback: PathBuf,
+    server_running: bool,
+    old_version: Option<String>,
+    old_protocol: Option<u64>,
+}
+
+#[cfg(not(windows))]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum FleetHelperRequest {
+    Discover {
+        operation_id: String,
+    },
+    Stage {
+        operation_id: String,
+        payload_bytes: u64,
+    },
+    Activate {
+        operation_id: String,
+    },
+    LiveHandoff {
+        operation_id: String,
+        version: String,
+        protocol: u64,
+    },
+    Probe {
+        server: bool,
+    },
+    ReverseHandoff {
+        operation_id: String,
+        version: String,
+        protocol: u64,
+    },
+    Cleanup {
+        operation_id: String,
+    },
+}
+
+#[cfg(not(windows))]
+struct FleetHelperPaths {
+    executable: PathBuf,
+    stage: PathBuf,
+    rollback: PathBuf,
+    rollback_temp: PathBuf,
+    rollback_backup: PathBuf,
+}
+
+#[cfg(not(windows))]
+fn validate_fleet_operation_id(id: &str) -> io::Result<()> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid fleet operation ID",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn fleet_helper_paths(executable: PathBuf, operation_id: &str) -> io::Result<FleetHelperPaths> {
+    validate_fleet_operation_id(operation_id)?;
+    let executable = fs::canonicalize(executable)?;
+    let parent = executable
+        .parent()
+        .ok_or_else(|| io::Error::other("Axis executable has no parent"))?
+        .to_owned();
+    Ok(FleetHelperPaths {
+        executable,
+        stage: parent.join(format!(".axis-fleet-stage-{operation_id}")),
+        rollback: parent.join(".axis-fleet-rollback"),
+        rollback_temp: parent.join(format!(".axis-fleet-rollback-{operation_id}.tmp")),
+        rollback_backup: parent.join(format!(".axis-fleet-rollback-{operation_id}.bak")),
+    })
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RollbackStep {
+    Copy,
+    Permissions,
+    SyncFile,
+    Checksum,
+    Rename,
+    SyncDirectory,
+}
+
+#[cfg(not(windows))]
+fn prepare_rollback_with(
+    paths: &FleetHelperPaths,
+    mut inject: impl FnMut(RollbackStep) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = paths
+        .executable
+        .parent()
+        .ok_or_else(|| io::Error::other("Axis executable has no parent"))?;
+    let _ = fs::remove_file(&paths.rollback_temp);
+    let _ = fs::remove_file(&paths.rollback_backup);
+    let result = (|| {
+        let mut temporary = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&paths.rollback_temp)?;
+        inject(RollbackStep::Copy)?;
+        io::copy(&mut fs::File::open(&paths.executable)?, &mut temporary)?;
+        inject(RollbackStep::Permissions)?;
+        fs::set_permissions(
+            &paths.rollback_temp,
+            fs::metadata(&paths.executable)?.permissions(),
+        )?;
+        inject(RollbackStep::SyncFile)?;
+        temporary.sync_all()?;
+        inject(RollbackStep::Checksum)?;
+        if crate::checksum::file_sha256(&paths.executable)?
+            != crate::checksum::file_sha256(&paths.rollback_temp)?
+        {
+            return Err(io::Error::other("rollback copy verification failed"));
+        }
+        let had_rollback = paths.rollback.exists();
+        if had_rollback {
+            fs::hard_link(&paths.rollback, &paths.rollback_backup)?;
+        }
+        inject(RollbackStep::Rename)?;
+        fs::rename(&paths.rollback_temp, &paths.rollback)?;
+        if let Err(error) =
+            inject(RollbackStep::SyncDirectory).and_then(|_| fs::File::open(parent)?.sync_all())
+        {
+            if had_rollback {
+                fs::rename(&paths.rollback_backup, &paths.rollback)?;
+            } else {
+                fs::remove_file(&paths.rollback)?;
+            }
+            let _ = fs::File::open(parent).and_then(|directory| directory.sync_all());
+            return Err(error);
+        }
+        let _ = fs::remove_file(&paths.rollback_backup);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&paths.rollback_temp);
+        let _ = fs::remove_file(&paths.rollback_backup);
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn copy_fleet_payload(
+    reader: &mut impl io::BufRead,
+    writer: &mut impl Write,
+    payload_bytes: u64,
+) -> io::Result<()> {
+    if payload_bytes > MAX_FLEET_PAYLOAD_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "fleet payload is too large",
+        ));
+    }
+    let copied = io::copy(&mut io::Read::take(&mut *reader, payload_bytes), writer)?;
+    let mut trailing = [0_u8; 1];
+    if copied != payload_bytes || reader.read(&mut trailing)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "fleet payload length does not match request",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn serve_fleet_update_helper(
+    mut reader: impl io::BufRead,
+    mut writer: impl Write,
+) -> io::Result<()> {
+    let mut header = Vec::new();
+    let read = io::BufRead::read_until(
+        &mut io::Read::take(&mut reader, (MAX_FLEET_HEADER_BYTES + 1) as u64),
+        b'\n',
+        &mut header,
+    )?;
+    if read == 0 || header.last() != Some(&b'\n') || read > MAX_FLEET_HEADER_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "fleet helper header is missing a newline or too large",
+        ));
+    }
+    let request: FleetHelperRequest = serde_json::from_slice(&header[..header.len() - 1])
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let current_exe = env::current_exe()?;
+    let run = |executable: &Path, args: &[&str]| -> io::Result<Vec<u8>> {
+        let output = Command::new(executable).args(args).output()?;
+        if !output.status.success() {
+            return Err(io::Error::other("Axis helper command failed"));
+        }
+        Ok(output.stdout)
+    };
+    let output = match request {
+        FleetHelperRequest::Discover { operation_id } => {
+            let paths = fleet_helper_paths(current_exe, &operation_id)?;
+            let status = run(&paths.executable, &["status", "server", "--json"])?;
+            let status: serde_json::Value =
+                serde_json::from_slice(&status).map_err(io::Error::other)?;
+            serde_json::to_vec(&serde_json::json!({
+                "executable": paths.executable,
+                "stage": paths.stage,
+                "rollback": paths.rollback,
+                "status": status,
+            }))
+            .map_err(io::Error::other)?
+        }
+        FleetHelperRequest::Stage {
+            operation_id,
+            payload_bytes,
+        } => {
+            let paths = fleet_helper_paths(current_exe, &operation_id)?;
+            let mut file = fs::File::create(&paths.stage)?;
+            if let Err(error) = copy_fleet_payload(&mut reader, &mut file, payload_bytes) {
+                drop(file);
+                let _ = fs::remove_file(&paths.stage);
+                return Err(error);
+            }
+            file.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&paths.stage, fs::Permissions::from_mode(0o755))?;
+            }
+            let (version, protocol) = binary_identity(&paths.stage).map_err(io::Error::other)?;
+            serde_json::to_vec(&serde_json::json!({"sha256": crate::checksum::file_sha256(&paths.stage)?, "version": version, "protocol": protocol})).map_err(io::Error::other)?
+        }
+        FleetHelperRequest::Activate { operation_id } => {
+            let paths = fleet_helper_paths(current_exe, &operation_id)?;
+            prepare_rollback_with(&paths, |_| Ok(()))?;
+            fs::rename(&paths.stage, &paths.executable)?;
+            b"{}".to_vec()
+        }
+        FleetHelperRequest::LiveHandoff {
+            operation_id,
+            version,
+            protocol,
+        } => {
+            let paths = fleet_helper_paths(current_exe, &operation_id)?;
+            let executable = paths
+                .executable
+                .to_str()
+                .ok_or_else(|| io::Error::other("Axis path is not UTF-8"))?;
+            run(
+                &paths.executable,
+                &[
+                    "server",
+                    "live-handoff",
+                    "--import-exe",
+                    executable,
+                    "--expected-protocol",
+                    &protocol.to_string(),
+                    "--expected-version",
+                    &version,
+                ],
+            )?
+        }
+        FleetHelperRequest::Probe { server } => run(
+            &fs::canonicalize(current_exe)?,
+            &["status", if server { "server" } else { "client" }, "--json"],
+        )?,
+        FleetHelperRequest::ReverseHandoff {
+            operation_id,
+            version,
+            protocol,
+        } => {
+            let paths = fleet_helper_paths(current_exe, &operation_id)?;
+            let rollback = paths
+                .rollback
+                .to_str()
+                .ok_or_else(|| io::Error::other("Axis path is not UTF-8"))?;
+            run(
+                &paths.executable,
+                &[
+                    "server",
+                    "live-handoff",
+                    "--import-exe",
+                    rollback,
+                    "--expected-protocol",
+                    &protocol.to_string(),
+                    "--expected-version",
+                    &version,
+                ],
+            )?
+        }
+        FleetHelperRequest::Cleanup { operation_id } => {
+            let paths = fleet_helper_paths(current_exe, &operation_id)?;
+            for path in [paths.stage, paths.rollback_temp, paths.rollback_backup] {
+                if let Err(error) = fs::remove_file(path) {
+                    if error.kind() != io::ErrorKind::NotFound {
+                        return Err(error);
+                    }
+                }
+            }
+            b"{}".to_vec()
+        }
+    };
+    writer.write_all(&output)
+}
+
+#[cfg(not(windows))]
+fn fleet_remote(
+    service: &crate::connection::ConnectionService,
+    target: &str,
+    request: &FleetHelperRequest,
+    payload: &[u8],
+) -> Result<std::process::Output, String> {
+    let mut input = serde_json::to_vec(request).map_err(|error| error.to_string())?;
+    input.push(b'\n');
+    input.extend_from_slice(payload);
+    service
+        .execute_fleet_helper(target, &input)
+        .map_err(|error| error.message)
+}
+
+#[cfg(not(windows))]
+fn binary_identity(path: &Path) -> Result<(String, u64), String> {
+    let output = Command::new(path)
+        .args(["status", "client", "--json"])
+        .output()
+        .map_err(|err| format!("failed to inspect {}: {err}", path.display()))?;
+    if !output.status.success() {
+        return Err(format!("{} is not a working Axis binary", path.display()));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|err| format!("invalid Axis identity from {}: {err}", path.display()))?;
+    let version = value
+        .get("version")
+        .and_then(|v| v.as_str())
+        .ok_or("staged binary omitted version")?;
+    let protocol = value
+        .get("protocol")
+        .and_then(|v| v.as_u64())
+        .ok_or("staged binary omitted protocol")?;
+    Ok((version.to_string(), protocol))
+}
+
+#[cfg(not(windows))]
+fn discover_fleet_target(
+    service: &crate::connection::ConnectionService,
+    name: &str,
+) -> Result<FleetTarget, String> {
+    let operation_id = std::process::id().to_string();
+    if name == "local" {
+        let executable = fs::canonicalize(env::current_exe().map_err(|err| err.to_string())?)
+            .map_err(|err| format!("cannot resolve local Axis binary: {err}"))?;
+        let parent = executable
+            .parent()
+            .ok_or("local Axis binary has no parent")?;
+        let status = Command::new(&executable)
+            .args(["status", "server", "--json"])
+            .output()
+            .map_err(|err| format!("cannot discover local server: {err}"))?;
+        if !status.status.success() {
+            return Err(format!(
+                "cannot discover local server: status command exited {}",
+                status.status
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&status.stdout)
+            .map_err(|err| format!("local server returned invalid status: {err}"))?;
+        return Ok(FleetTarget {
+            name: name.into(),
+            operation_id: operation_id.clone(),
+            stage: parent.join(format!(".axis-fleet-stage-{operation_id}")),
+            rollback: parent.join(".axis-fleet-rollback"),
+            executable,
+            server_running: value
+                .get("running")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            old_version: value
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            old_protocol: value.get("protocol").and_then(|v| v.as_u64()),
+        });
+    }
+    let output = fleet_remote(
+        service,
+        name,
+        &FleetHelperRequest::Discover {
+            operation_id: operation_id.clone(),
+        },
+        &[],
+    )?;
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|err| format!("target {name} returned invalid discovery: {err}"))?;
+    let path = |field| {
+        value
+            .get(field)
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("target {name} omitted {field}"))
+    };
+    let executable = path("executable")?;
+    let stage = path("stage")?;
+    let rollback = path("rollback")?;
+    if !executable.is_absolute() || !stage.is_absolute() || !rollback.is_absolute() {
+        return Err(format!("target {name} returned a non-absolute fleet path"));
+    }
+    let status = value
+        .get("status")
+        .ok_or_else(|| format!("target {name} omitted status"))?;
+    Ok(FleetTarget {
+        name: name.into(),
+        operation_id,
+        stage,
+        rollback,
+        executable,
+        server_running: status
+            .get("running")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        old_version: status
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        old_protocol: status.get("protocol").and_then(|v| v.as_u64()),
+    })
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FleetServerTransition {
+    None,
+    LiveHandoff,
+}
+
+#[cfg(not(windows))]
+fn fleet_server_transition(target: &FleetTarget) -> FleetServerTransition {
+    if target.server_running {
+        FleetServerTransition::LiveHandoff
+    } else {
+        FleetServerTransition::None
+    }
+}
+
+#[cfg(not(windows))]
+fn reverse_handoff_is_authoritative(target: &FleetTarget) -> bool {
+    target.server_running && target.old_version.is_some() && target.old_protocol.is_some()
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+struct FleetStagedIdentity {
+    sha256: String,
+    version: String,
+    protocol: u64,
+}
+
+#[cfg(not(windows))]
+trait FleetExecutor {
+    fn discover(&mut self, name: &str) -> Result<FleetTarget, String>;
+    fn stage(&mut self, target: &FleetTarget) -> Result<FleetStagedIdentity, String>;
+    fn activate(
+        &mut self,
+        target: &FleetTarget,
+        version: &str,
+        protocol: u64,
+    ) -> Result<(), String>;
+    fn verify(&mut self, target: &FleetTarget) -> Result<serde_json::Value, String>;
+    fn reverse_handoff(&mut self, target: &FleetTarget) -> Result<(), String>;
+    fn cleanup(&mut self, target: &FleetTarget);
+}
+
+#[cfg(not(windows))]
+struct SystemFleetExecutor<'a> {
+    service: &'a crate::connection::ConnectionService,
+    source: &'a Path,
+    source_bytes: &'a [u8],
+}
+
+#[cfg(not(windows))]
+impl FleetExecutor for SystemFleetExecutor<'_> {
+    fn discover(&mut self, name: &str) -> Result<FleetTarget, String> {
+        discover_fleet_target(self.service, name)
+    }
+
+    fn stage(&mut self, target: &FleetTarget) -> Result<FleetStagedIdentity, String> {
+        if target.name == "local" {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::copy(self.source, &target.stage)
+                .map_err(|err| format!("failed to stage local binary: {err}"))?;
+            fs::set_permissions(&target.stage, fs::Permissions::from_mode(0o755))
+                .map_err(|err| err.to_string())?;
+            let sha256 =
+                crate::checksum::file_sha256(&target.stage).map_err(|err| err.to_string())?;
+            let (version, protocol) = binary_identity(&target.stage)?;
+            return Ok(FleetStagedIdentity {
+                sha256,
+                version,
+                protocol,
+            });
+        }
+        let output = fleet_remote(
+            self.service,
+            &target.name,
+            &FleetHelperRequest::Stage {
+                operation_id: target.operation_id.clone(),
+                payload_bytes: self.source_bytes.len() as u64,
+            },
+            self.source_bytes,
+        )?;
+        serde_json::from_slice(&output.stdout).map_err(|error| {
+            format!(
+                "target {} returned invalid staged identity: {error}",
+                target.name
+            )
+        })
+    }
+
+    fn activate(
+        &mut self,
+        target: &FleetTarget,
+        version: &str,
+        protocol: u64,
+    ) -> Result<(), String> {
+        let executable = target
+            .executable
+            .to_str()
+            .ok_or("target executable path is not UTF-8")?;
+        if target.name == "local" {
+            let paths = fleet_helper_paths(target.executable.clone(), &target.operation_id)
+                .map_err(|err| err.to_string())?;
+            prepare_rollback_with(&paths, |_| Ok(())).map_err(|err| err.to_string())?;
+            fs::rename(&target.stage, &target.executable).map_err(|err| err.to_string())?;
+            if fleet_server_transition(target) == FleetServerTransition::LiveHandoff {
+                let success = Command::new(&target.executable)
+                    .args([
+                        "server",
+                        "live-handoff",
+                        "--import-exe",
+                        executable,
+                        "--expected-protocol",
+                        &protocol.to_string(),
+                        "--expected-version",
+                        version,
+                    ])
+                    .status()
+                    .map_err(|err| err.to_string())?
+                    .success();
+                if !success {
+                    return Err("live handoff failed".into());
+                }
+            }
+            return Ok(());
+        }
+        fleet_remote(
+            self.service,
+            &target.name,
+            &FleetHelperRequest::Activate {
+                operation_id: target.operation_id.clone(),
+            },
+            &[],
+        )?;
+        if fleet_server_transition(target) == FleetServerTransition::LiveHandoff {
+            fleet_remote(
+                self.service,
+                &target.name,
+                &FleetHelperRequest::LiveHandoff {
+                    operation_id: target.operation_id.clone(),
+                    version: version.into(),
+                    protocol,
+                },
+                &[],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn verify(&mut self, target: &FleetTarget) -> Result<serde_json::Value, String> {
+        let args = if target.server_running {
+            ["status", "server", "--json"]
+        } else {
+            ["status", "client", "--json"]
+        };
+        let output = if target.name == "local" {
+            Command::new(&target.executable)
+                .args(args)
+                .output()
+                .map_err(|err| err.to_string())?
+        } else {
+            fleet_remote(
+                self.service,
+                &target.name,
+                &FleetHelperRequest::Probe {
+                    server: target.server_running,
+                },
+                &[],
+            )?
+        };
+        serde_json::from_slice(&output.stdout).map_err(|err| format!("invalid status: {err}"))
+    }
+
+    fn reverse_handoff(&mut self, target: &FleetTarget) -> Result<(), String> {
+        let rollback = target
+            .rollback
+            .to_str()
+            .ok_or("target rollback path is not UTF-8")?;
+        let old_version = target
+            .old_version
+            .as_deref()
+            .ok_or("old version unavailable")?;
+        let old_protocol = target
+            .old_protocol
+            .ok_or("old protocol unavailable")?
+            .to_string();
+        if target.name == "local" {
+            let success = Command::new(&target.executable)
+                .args([
+                    "server",
+                    "live-handoff",
+                    "--import-exe",
+                    rollback,
+                    "--expected-protocol",
+                    &old_protocol,
+                    "--expected-version",
+                    old_version,
+                ])
+                .status()
+                .map_err(|err| err.to_string())?
+                .success();
+            return success
+                .then_some(())
+                .ok_or_else(|| "reverse handoff failed".into());
+        }
+        fleet_remote(
+            self.service,
+            &target.name,
+            &FleetHelperRequest::ReverseHandoff {
+                operation_id: target.operation_id.clone(),
+                version: old_version.into(),
+                protocol: target.old_protocol.ok_or("old protocol unavailable")?,
+            },
+            &[],
+        )
+        .map(|_| ())
+    }
+
+    fn cleanup(&mut self, target: &FleetTarget) {
+        if target.name == "local" {
+            let _ = fs::remove_file(&target.stage);
+        } else {
+            let _ = fleet_remote(
+                self.service,
+                &target.name,
+                &FleetHelperRequest::Cleanup {
+                    operation_id: target.operation_id.clone(),
+                },
+                &[],
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run_fleet_update(
+    names: &[String],
+    version: &str,
+    protocol: u64,
+    expected_sha: &str,
+    executor: &mut impl FleetExecutor,
+) -> Result<(), String> {
+    let mut targets = Vec::with_capacity(names.len());
+    for name in names {
+        targets.push(executor.discover(name)?);
+    }
+
+    for (staged, target) in targets.iter().enumerate() {
+        let identity = match executor.stage(target) {
+            Ok(identity) => identity,
+            Err(error) => {
+                for target in &targets[..=staged] {
+                    executor.cleanup(target);
+                }
+                return Err(error);
+            }
+        };
+        if identity.sha256 != expected_sha
+            || identity.version != version
+            || identity.protocol != protocol
+        {
+            for target in &targets[..=staged] {
+                executor.cleanup(target);
+            }
+            return Err(format!(
+                "target {} staged binary identity verification failed; no host was activated",
+                target.name
+            ));
+        }
+    }
+
+    for (index, target) in targets.iter().enumerate() {
+        if let Err(error) = executor.activate(target, version, protocol) {
+            for target in &targets[index + 1..] {
+                executor.cleanup(target);
+            }
+            return Err(format!("activation state for {} is indeterminate: {error}; later targets were not activated and no destructive fallback was attempted", target.name));
+        }
+        let value = match executor.verify(target) {
+            Ok(value) => value,
+            Err(error) => {
+                for target in &targets[index + 1..] {
+                    executor.cleanup(target);
+                }
+                return Err(format!("activation state for {} is indeterminate after handoff: {error}; rollback was not attempted", target.name));
+            }
+        };
+        let verified = value.get("version").and_then(|v| v.as_str()) == Some(version)
+            && value.get("protocol").and_then(|v| v.as_u64()) == Some(protocol)
+            && (!target.server_running
+                || value.get("running").and_then(|v| v.as_bool()) == Some(true));
+        if !verified {
+            let rolled_back = reverse_handoff_is_authoritative(target)
+                && executor.reverse_handoff(target).is_ok();
+            for target in &targets[index + 1..] {
+                executor.cleanup(target);
+            }
+            if rolled_back {
+                return Err(format!("{} failed committed verification and was reverse-handed off to its rollback binary; later targets were not activated", target.name));
+            }
+            return Err(format!("{} failed committed verification; rollback is preserved at {} and later targets were not activated", target.name, target.rollback.display()));
+        }
+        eprintln!("activated {version} on {}", target.name);
+    }
+    for target in &targets {
+        executor.cleanup(target);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn fleet_update(options: FleetUpdateOptions) -> Result<(), String> {
+    if running_inside_axis() {
+        crate::platform::launch_transient_update(&env::args_os().collect::<Vec<_>>())
+            .map_err(|err| format!("cannot delegate fleet update outside Axis: {err}"))?;
+        eprintln!("fleet update delegated to a transient user service");
+        return Ok(());
+    }
+    let (version, protocol) = binary_identity(&options.source)?;
+    let loaded = crate::config::Config::load();
+    let service = crate::connection::ConnectionService::from_config(&loaded.config)
+        .map_err(|error| error.message)?;
+    let source_bytes =
+        fs::read(&options.source).map_err(|error| format!("cannot read source binary: {error}"))?;
+    let expected_sha = crate::checksum::file_sha256(&options.source)
+        .map_err(|err| format!("cannot checksum source binary: {err}"))?;
+    run_fleet_update(
+        &options.targets,
+        &version,
+        protocol,
+        &expected_sha,
+        &mut SystemFleetExecutor {
+            service: &service,
+            source: &options.source,
+            source_bytes: &source_bytes,
+        },
+    )
+}
+
 pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
     let channel = UpdateChannel::configured();
     #[cfg(windows)]
@@ -2625,6 +3477,445 @@ mod tests {
         assert!(running_inside_axis_env(Some(crate::AXIS_ENV_VALUE)));
         assert!(!running_inside_axis_env(None));
         assert!(!running_inside_axis_env(Some("0")));
+    }
+
+    #[test]
+    fn fleet_update_args_require_explicit_bounded_targets() {
+        assert!(parse_fleet_update_args(&[]).unwrap().is_none());
+        assert_eq!(
+            parse_fleet_update_args(&["--target".into()]).unwrap_err(),
+            "--target requires local or an SSH target"
+        );
+        assert!(
+            parse_fleet_update_args(&["--target".into(), "-unsafe".into()])
+                .unwrap_err()
+                .contains("must not start")
+        );
+    }
+
+    #[test]
+    fn fleet_update_args_reject_duplicates_unsafe_targets_and_non_files() {
+        let source = std::env::current_exe().unwrap();
+        for targets in [vec!["local", "local"], vec!["host.example", "host.example"]] {
+            let args = vec![
+                "--source".into(),
+                source.to_string_lossy().into_owned(),
+                "--target".into(),
+                targets[0].into(),
+                "--target".into(),
+                targets[1].into(),
+            ];
+            assert!(parse_fleet_update_args(&args)
+                .unwrap_err()
+                .contains("duplicate fleet target"));
+        }
+        assert!(parse_fleet_update_args(&[
+            "--source".into(),
+            source.to_string_lossy().into_owned(),
+            "--target".into(),
+            "host name".into(),
+        ])
+        .unwrap_err()
+        .contains("whitespace"));
+        assert!(parse_fleet_update_args(&[
+            "--source".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            "--target".into(),
+            "local".into(),
+        ])
+        .unwrap_err()
+        .contains("regular file"));
+    }
+
+    #[derive(Clone, Copy)]
+    enum FakeVerify {
+        Match,
+        Mismatch,
+        Uncertain,
+    }
+
+    struct FakeFleetExecutor {
+        events: Vec<String>,
+        fail_discover: Option<usize>,
+        fail_stage: Option<usize>,
+        bad_stage: Option<(usize, &'static str)>,
+        fail_activate: Option<usize>,
+        verify: FakeVerify,
+    }
+
+    impl Default for FakeFleetExecutor {
+        fn default() -> Self {
+            Self {
+                events: Vec::new(),
+                fail_discover: None,
+                fail_stage: None,
+                bad_stage: None,
+                fail_activate: None,
+                verify: FakeVerify::Match,
+            }
+        }
+    }
+
+    impl FakeFleetExecutor {
+        fn index(target: &FleetTarget) -> usize {
+            target.name.trim_start_matches('h').parse().unwrap()
+        }
+    }
+
+    impl FleetExecutor for FakeFleetExecutor {
+        fn discover(&mut self, name: &str) -> Result<FleetTarget, String> {
+            let index = name.trim_start_matches('h').parse().unwrap();
+            self.events.push(format!("discover:{index}"));
+            if self.fail_discover == Some(index) {
+                return Err("discovery failed".into());
+            }
+            Ok(FleetTarget {
+                name: name.into(),
+                operation_id: index.to_string(),
+                executable: format!("/axis-{index}").into(),
+                stage: format!("/stage-{index}").into(),
+                rollback: format!("/rollback-{index}").into(),
+                server_running: true,
+                old_version: Some("old".into()),
+                old_protocol: Some(1),
+            })
+        }
+
+        fn stage(&mut self, target: &FleetTarget) -> Result<FleetStagedIdentity, String> {
+            let index = Self::index(target);
+            self.events.push(format!("stage:{index}"));
+            if self.fail_stage == Some(index) {
+                return Err("stage failed".into());
+            }
+            let mut identity = FleetStagedIdentity {
+                sha256: "sha".into(),
+                version: "new".into(),
+                protocol: 2,
+            };
+            if let Some((bad, field)) = self.bad_stage.filter(|(bad, _)| *bad == index) {
+                let _ = bad;
+                match field {
+                    "sha" => identity.sha256 = "bad".into(),
+                    "version" => identity.version = "bad".into(),
+                    "protocol" => identity.protocol = 99,
+                    _ => unreachable!(),
+                }
+            }
+            Ok(identity)
+        }
+
+        fn activate(&mut self, target: &FleetTarget, _: &str, _: u64) -> Result<(), String> {
+            let index = Self::index(target);
+            self.events.push(format!("activate:{index}"));
+            if self.fail_activate == Some(index) {
+                return Err("unavailable".into());
+            }
+            Ok(())
+        }
+
+        fn verify(&mut self, target: &FleetTarget) -> Result<serde_json::Value, String> {
+            let index = Self::index(target);
+            self.events.push(format!("verify:{index}"));
+            match self.verify {
+                FakeVerify::Match => {
+                    Ok(serde_json::json!({"version":"new", "protocol":2, "running":true}))
+                }
+                FakeVerify::Mismatch => {
+                    Ok(serde_json::json!({"version":"wrong", "protocol":2, "running":true}))
+                }
+                FakeVerify::Uncertain => Err("unavailable".into()),
+            }
+        }
+
+        fn reverse_handoff(&mut self, target: &FleetTarget) -> Result<(), String> {
+            self.events.push(format!("reverse:{}", Self::index(target)));
+            Ok(())
+        }
+
+        fn cleanup(&mut self, target: &FleetTarget) {
+            self.events.push(format!("cleanup:{}", Self::index(target)));
+        }
+    }
+
+    fn fake_run(executor: &mut FakeFleetExecutor) -> Result<(), String> {
+        run_fleet_update(
+            &["h0".into(), "h1".into(), "h2".into()],
+            "new",
+            2,
+            "sha",
+            executor,
+        )
+    }
+
+    #[test]
+    fn fleet_coordinator_discovery_failure_starts_no_mutating_phase() {
+        let mut fake = FakeFleetExecutor {
+            fail_discover: Some(1),
+            ..Default::default()
+        };
+        assert!(fake_run(&mut fake).is_err());
+        assert_eq!(fake.events, ["discover:0", "discover:1"]);
+    }
+
+    #[test]
+    fn fleet_coordinator_stage_failures_prevent_activation_and_cleanup_staged_targets() {
+        for field in ["transport", "sha", "version", "protocol"] {
+            let mut fake = FakeFleetExecutor::default();
+            if field == "transport" {
+                fake.fail_stage = Some(1);
+            } else {
+                fake.bad_stage = Some((1, field));
+            }
+            assert!(fake_run(&mut fake).is_err());
+            assert!(!fake
+                .events
+                .iter()
+                .any(|event| event.starts_with("activate:")));
+            let cleanups = fake
+                .events
+                .iter()
+                .filter(|event| event.starts_with("cleanup:"))
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(cleanups, vec!["cleanup:0", "cleanup:1"]);
+        }
+    }
+
+    #[test]
+    fn fleet_coordinator_indeterminate_activation_stops_order_and_preserves_uncertain_rollback() {
+        let mut fake = FakeFleetExecutor {
+            fail_activate: Some(0),
+            ..Default::default()
+        };
+        assert!(fake_run(&mut fake).unwrap_err().contains("indeterminate"));
+        assert!(!fake
+            .events
+            .iter()
+            .any(|event| event == "activate:1" || event.starts_with("reverse:")));
+        assert!(fake
+            .events
+            .ends_with(&["cleanup:1".into(), "cleanup:2".into()]));
+    }
+
+    #[test]
+    fn fleet_coordinator_success_cleans_every_stage() {
+        let mut fake = FakeFleetExecutor::default();
+        fake_run(&mut fake).unwrap();
+        assert!(fake.events.ends_with(&[
+            "cleanup:0".into(),
+            "cleanup:1".into(),
+            "cleanup:2".into()
+        ]));
+    }
+
+    #[test]
+    fn fleet_coordinator_post_check_rolls_back_only_authoritative_mismatch() {
+        let mut mismatch = FakeFleetExecutor {
+            verify: FakeVerify::Mismatch,
+            ..Default::default()
+        };
+        assert!(fake_run(&mut mismatch)
+            .unwrap_err()
+            .contains("reverse-handed off"));
+        assert_eq!(
+            mismatch
+                .events
+                .iter()
+                .filter(|event| event.starts_with("reverse:"))
+                .count(),
+            1
+        );
+
+        let mut uncertain = FakeFleetExecutor {
+            verify: FakeVerify::Uncertain,
+            ..Default::default()
+        };
+        assert!(fake_run(&mut uncertain)
+            .unwrap_err()
+            .contains("indeterminate"));
+        assert!(!uncertain
+            .events
+            .iter()
+            .any(|event| event.starts_with("reverse:")));
+    }
+
+    #[test]
+    fn fleet_helper_rejects_unsafe_operation_ids_and_derives_sibling_paths() {
+        for id in ["", "../escape", "bad/slash", "bad space"] {
+            assert!(validate_fleet_operation_id(id).is_err());
+        }
+        assert!(validate_fleet_operation_id(&"x".repeat(65)).is_err());
+        let root = std::env::temp_dir().join(format!("axis-fleet-paths-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("axis");
+        fs::write(&executable, b"axis").unwrap();
+        let paths = fleet_helper_paths(executable.clone(), "safe_1-id").unwrap();
+        assert_eq!(paths.executable, executable);
+        assert_eq!(paths.stage, root.join(".axis-fleet-stage-safe_1-id"));
+        assert_eq!(paths.rollback, root.join(".axis-fleet-rollback"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fleet_helper_bounds_header_and_declared_payload() {
+        let oversized = vec![b'x'; MAX_FLEET_HEADER_BYTES + 1];
+        assert!(serve_fleet_update_helper(io::Cursor::new(oversized), Vec::new()).is_err());
+        assert!(serve_fleet_update_helper(
+            io::Cursor::new(br#"{\"operation\":\"probe\",\"server\":false}"#),
+            Vec::new(),
+        )
+        .is_err());
+
+        let mut output = Vec::new();
+        copy_fleet_payload(&mut io::Cursor::new(b"axis"), &mut output, 4).unwrap();
+        assert_eq!(output, b"axis");
+        assert!(copy_fleet_payload(&mut io::Cursor::new(b"short"), &mut Vec::new(), 6).is_err());
+        assert!(copy_fleet_payload(&mut io::Cursor::new(b"trailing"), &mut Vec::new(), 4).is_err());
+        assert!(copy_fleet_payload(
+            &mut io::Cursor::new(Vec::<u8>::new()),
+            &mut Vec::new(),
+            MAX_FLEET_PAYLOAD_BYTES as u64 + 1,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rollback_copy_failure_preserves_existing_rollback_and_canonical() {
+        let root = std::env::temp_dir().join(format!("axis-fleet-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("axis");
+        fs::write(&executable, b"canonical").unwrap();
+        let paths = fleet_helper_paths(executable.clone(), "failure").unwrap();
+        fs::write(&paths.rollback, b"previous rollback").unwrap();
+        let error = prepare_rollback_with(&paths, |step| {
+            if step == RollbackStep::Copy {
+                Err(io::Error::other("injected copy failure"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "injected copy failure");
+        assert_eq!(fs::read(&paths.executable).unwrap(), b"canonical");
+        assert_eq!(fs::read(&paths.rollback).unwrap(), b"previous rollback");
+        assert!(!paths.rollback_temp.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rollback_failures_preserve_existing_files_and_success_replaces_atomically() {
+        for (index, failed_step) in [
+            RollbackStep::Copy,
+            RollbackStep::Permissions,
+            RollbackStep::SyncFile,
+            RollbackStep::Checksum,
+            RollbackStep::Rename,
+            RollbackStep::SyncDirectory,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = std::env::temp_dir().join(format!(
+                "axis-fleet-rollback-step-{}-{index}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            let executable = root.join("axis");
+            fs::write(&executable, b"canonical").unwrap();
+            let paths = fleet_helper_paths(executable, "failure").unwrap();
+            fs::write(&paths.rollback, b"previous rollback").unwrap();
+            assert!(prepare_rollback_with(&paths, |step| {
+                if step == failed_step {
+                    Err(io::Error::other("injected failure"))
+                } else {
+                    Ok(())
+                }
+            })
+            .is_err());
+            assert_eq!(fs::read(&paths.executable).unwrap(), b"canonical");
+            assert_eq!(fs::read(&paths.rollback).unwrap(), b"previous rollback");
+            assert!(!paths.rollback_temp.exists());
+            assert!(!paths.rollback_backup.exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "axis-fleet-rollback-success-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("axis");
+        fs::write(&executable, b"canonical").unwrap();
+        let paths = fleet_helper_paths(executable, "success").unwrap();
+        fs::write(&paths.rollback, b"previous rollback").unwrap();
+        prepare_rollback_with(&paths, |_| Ok(())).unwrap();
+        assert_eq!(fs::read(&paths.rollback).unwrap(), b"canonical");
+        assert!(!paths.rollback_temp.exists());
+        assert!(!paths.rollback_backup.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reverse_handoff_needs_authoritative_identity() {
+        let target = |running, version: Option<&str>, protocol| FleetTarget {
+            name: "local".into(),
+            operation_id: "test".into(),
+            executable: "/axis".into(),
+            stage: "/stage".into(),
+            rollback: "/rollback".into(),
+            server_running: running,
+            old_version: version.map(str::to_string),
+            old_protocol: protocol,
+        };
+        assert_eq!(
+            fleet_server_transition(&target(true, Some("0.8.22"), Some(12))),
+            FleetServerTransition::LiveHandoff
+        );
+        assert_eq!(
+            fleet_server_transition(&target(false, None, None)),
+            FleetServerTransition::None
+        );
+        assert!(reverse_handoff_is_authoritative(&target(
+            true,
+            Some("0.8.22"),
+            Some(12)
+        )));
+        assert!(!reverse_handoff_is_authoritative(&target(
+            true,
+            None,
+            Some(12)
+        )));
+        assert!(!reverse_handoff_is_authoritative(&target(
+            true,
+            Some("0.8.22"),
+            None
+        )));
+        assert!(!reverse_handoff_is_authoritative(&target(
+            false,
+            Some("0.8.22"),
+            Some(12)
+        )));
+    }
+
+    #[test]
+    fn fleet_update_args_preserve_explicit_target_order() {
+        let source = std::env::current_exe().unwrap();
+        let parsed = parse_fleet_update_args(&[
+            "--source".into(),
+            source.to_string_lossy().into_owned(),
+            "--target".into(),
+            "local".into(),
+            "--target".into(),
+            "host.example".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.targets, ["local", "host.example"]);
+        assert!(parsed.source.is_absolute());
     }
 
     #[test]

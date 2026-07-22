@@ -1917,6 +1917,7 @@ impl HeadlessServer {
             self.send_to_client(
                 client_id,
                 ServerMessage::ServerShutdown {
+                    disposition: crate::protocol::ShutdownDisposition::Terminal,
                     reason: Some(
                         format!(
                             "terminal session {action} failed: connection is not pending terminal session"
@@ -1932,6 +1933,7 @@ impl HeadlessServer {
             self.send_to_client(
                 client_id,
                 ServerMessage::ServerShutdown {
+                    disposition: crate::protocol::ShutdownDisposition::Terminal,
                     reason: Some(format!(
                         "terminal session {action} failed: terminal target {target} not found"
                     )),
@@ -2878,6 +2880,7 @@ impl HeadlessServer {
             self.send_to_client(
                 client_id,
                 ServerMessage::ServerShutdown {
+                    disposition: crate::protocol::ShutdownDisposition::Terminal,
                     reason: Some(reason.clone()),
                 },
             );
@@ -2896,6 +2899,7 @@ impl HeadlessServer {
             self.send_to_client(
                 client_id,
                 ServerMessage::ServerShutdown {
+                    disposition: crate::protocol::ShutdownDisposition::Terminal,
                     reason: Some("detached".to_owned()),
                 },
             );
@@ -2903,13 +2907,31 @@ impl HeadlessServer {
     }
 
     #[cfg(unix)]
+    fn handoff_disposition(mode: &ClientConnectionMode) -> crate::protocol::ShutdownDisposition {
+        if matches!(
+            mode,
+            ClientConnectionMode::TerminalAttach { .. }
+                | ClientConnectionMode::TerminalObserve { .. }
+        ) {
+            crate::protocol::ShutdownDisposition::Terminal
+        } else {
+            crate::protocol::ShutdownDisposition::LiveHandoff
+        }
+    }
+
+    #[cfg(unix)]
     fn disconnect_all_clients_for_handoff(&mut self) {
         let client_ids = self.clients.keys().copied().collect::<Vec<_>>();
         for client_id in client_ids {
-            self.send_client_graphics_cleanup(client_id);
+            let disposition = self
+                .clients
+                .get(&client_id)
+                .map(|client| Self::handoff_disposition(&client.mode))
+                .unwrap_or(crate::protocol::ShutdownDisposition::Terminal);
             self.send_to_client(
                 client_id,
                 ServerMessage::ServerShutdown {
+                    disposition,
                     reason: Some(
                         "live update in progress; reconnect after handoff completes".to_owned(),
                     ),
@@ -2935,6 +2957,7 @@ impl HeadlessServer {
             self.send_to_client(
                 client_id,
                 ServerMessage::ServerShutdown {
+                    disposition: crate::protocol::ShutdownDisposition::Terminal,
                     reason: Some(
                         "terminal attach failed: connection is not pending terminal attach"
                             .to_owned(),
@@ -2949,6 +2972,7 @@ impl HeadlessServer {
             self.send_to_client(
                 client_id,
                 ServerMessage::ServerShutdown {
+                    disposition: crate::protocol::ShutdownDisposition::Terminal,
                     reason: Some(format!(
                         "terminal attach failed: terminal {terminal_id} not found"
                     )),
@@ -2963,6 +2987,7 @@ impl HeadlessServer {
                 self.send_to_client(
                     client_id,
                     ServerMessage::ServerShutdown {
+                        disposition: crate::protocol::ShutdownDisposition::Terminal,
                         reason: Some(format!(
                             "terminal attach failed: terminal {terminal_id} already has an attached client; retry with --takeover"
                         )),
@@ -2975,6 +3000,7 @@ impl HeadlessServer {
                 self.send_to_client(
                     existing_owner,
                     ServerMessage::ServerShutdown {
+                        disposition: crate::protocol::ShutdownDisposition::Terminal,
                         reason: Some("terminal attach taken over".to_owned()),
                     },
                 );
@@ -3120,6 +3146,7 @@ impl HeadlessServer {
             self.send_to_client(
                 client_id,
                 ServerMessage::ServerShutdown {
+                    disposition: crate::protocol::ShutdownDisposition::Terminal,
                     reason: Some("detached".to_owned()),
                 },
             );
@@ -3366,6 +3393,11 @@ impl HeadlessServer {
                 if self.handoff_in_progress {
                     if let Ok(message) =
                         Self::frame_server_message(&ServerMessage::ServerShutdown {
+                            disposition: if direct_attach_requested {
+                                crate::protocol::ShutdownDisposition::Terminal
+                            } else {
+                                crate::protocol::ShutdownDisposition::LiveHandoff
+                            },
                             reason: Some(
                                 "live update in progress; reconnect after handoff completes"
                                     .to_owned(),
@@ -4789,6 +4821,7 @@ impl HeadlessServer {
                         self.send_to_client(
                             client_id,
                             ServerMessage::ServerShutdown {
+                                disposition: crate::protocol::ShutdownDisposition::Terminal,
                                 reason: Some(format!(
                                     "terminal attach ended: terminal {terminal_id} not found"
                                 )),
@@ -5212,6 +5245,7 @@ impl HeadlessServer {
         // Clear client-local host graphics, then send ServerShutdown to all connected clients.
         self.send_all_clients_graphics_cleanup();
         let shutdown_msg = ServerMessage::ServerShutdown {
+            disposition: crate::protocol::ShutdownDisposition::Terminal,
             reason: Some("server is shutting down".to_owned()),
         };
         self.send_to_all_clients(shutdown_msg);
@@ -5235,6 +5269,7 @@ impl HeadlessServer {
         if !self.clients.is_empty() {
             self.send_all_clients_graphics_cleanup();
             let shutdown_msg = ServerMessage::ServerShutdown {
+                disposition: crate::protocol::ShutdownDisposition::Terminal,
                 reason: Some("server is shutting down".to_owned()),
             };
             self.send_to_all_clients(shutdown_msg);
@@ -5881,7 +5916,7 @@ mod tests {
 
     fn read_server_shutdown_reason(bytes: Vec<u8>) -> Option<String> {
         match read_server_message(bytes) {
-            ServerMessage::ServerShutdown { reason } => reason,
+            ServerMessage::ServerShutdown { reason, .. } => reason,
             other => panic!("expected shutdown, got {other:?}"),
         }
     }
@@ -11450,5 +11485,27 @@ next_tab = ""
              handle_internal_event_with_forwarding (bypass risk):\n  {}",
             bypass_lines.join("\n  ")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_handoff_only_reconnects_app_clients() {
+        assert_eq!(
+            HeadlessServer::handoff_disposition(&ClientConnectionMode::App),
+            crate::protocol::ShutdownDisposition::LiveHandoff
+        );
+        for mode in [
+            ClientConnectionMode::TerminalAttach {
+                terminal_id: "one".into(),
+            },
+            ClientConnectionMode::TerminalObserve {
+                terminal_id: "two".into(),
+            },
+        ] {
+            assert_eq!(
+                HeadlessServer::handoff_disposition(&mode),
+                crate::protocol::ShutdownDisposition::Terminal
+            );
+        }
     }
 }

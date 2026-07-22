@@ -4,6 +4,8 @@ use std::process::Output;
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;
 
+use super::{MAX_FLEET_HEADER_BYTES, MAX_FLEET_PAYLOAD_BYTES};
+
 /// Transport-neutral operations required by Axis host control and attach.
 pub(crate) trait RemoteTransport {
     fn capabilities(&self) -> TransportCapabilities;
@@ -69,6 +71,20 @@ pub(crate) struct TransportCapabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HelperCommand<'a> {
     HostControl { axis: &'a str },
+    FleetUpdate,
+}
+
+impl HelperCommand<'_> {
+    pub(crate) fn max_stdin_bytes(self) -> usize {
+        match self {
+            Self::HostControl { .. } => MAX_HELPER_MESSAGE_BYTES,
+            Self::FleetUpdate => MAX_FLEET_PAYLOAD_BYTES + MAX_FLEET_HEADER_BYTES + 1,
+        }
+    }
+
+    pub(crate) fn accepts_stdin_len(self, len: usize) -> bool {
+        len <= self.max_stdin_bytes()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,3 +142,16 @@ impl From<TransportError> for std::io::Error {
 }
 
 pub(super) const MAX_HELPER_MESSAGE_BYTES: usize = 64 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fleet_update_accepts_exact_framed_maximum_only() {
+        let helper = HelperCommand::FleetUpdate;
+        let maximum = MAX_FLEET_PAYLOAD_BYTES + MAX_FLEET_HEADER_BYTES + 1;
+        assert!(helper.accepts_stdin_len(maximum));
+        assert!(!helper.accepts_stdin_len(maximum + 1));
+    }
+}

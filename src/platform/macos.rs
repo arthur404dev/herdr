@@ -1,8 +1,30 @@
+pub(crate) fn launch_transient_update_platform(
+    _args: &[std::ffi::OsString],
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "fleet update from inside Axis requires Linux systemd-run; detach and rerun the command",
+    ))
+}
+
 pub(crate) fn replace_file(
     source: &std::path::Path,
     destination: &std::path::Path,
 ) -> std::io::Result<()> {
     std::fs::rename(source, destination)
+}
+
+pub(crate) fn exec_staged_client_platform(
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    marker: &str,
+) -> std::io::Error {
+    use std::os::unix::process::CommandExt as _;
+
+    std::process::Command::new(executable)
+        .args(args.iter().skip(1))
+        .env(marker, "1")
+        .exec()
 }
 
 use std::collections::BTreeSet;
@@ -1279,6 +1301,13 @@ pub fn process_exists(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_fleet_update_is_actionably_unsupported() {
+        let error = launch_transient_update_platform(&[]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("detach and rerun"));
+    }
 
     #[test]
     fn server_signal_handler_preserves_errno_when_write_returns_ebadf() {

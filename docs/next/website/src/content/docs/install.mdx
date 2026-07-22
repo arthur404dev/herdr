@@ -136,15 +136,58 @@ Preview builds are manually published GitHub prereleases from the current develo
 
 Windows beta builds are preview-only for now. `axis channel set stable` is rejected on Windows until stable Windows releases are available.
 
-By default, `axis update` installs the new binary and leaves compatible running sessions alone. If an update changes Axis's client/server protocol, Axis asks whether to stop the old server after installing. Stop the old server to use the new version. Stopping exits pane processes. For the default session, run `axis server stop`, then run `axis` again. For a named session, run `axis session stop <name>`, then run `axis session attach <name>` again.
+Client/server compatibility is determined by exact wire and host-control protocol versions, not by the Axis semantic version. This preview uses wire protocol `19`; a client or host-control peer with an incompatible schema is rejected rather than allowed to continue. Compatible semver differences can remain attached.
 
-To opt into experimental live server handoff for supported running sessions, run:
+By default, `axis update` installs the new binary and leaves compatible running sessions alone. To request live server handoff for a supported running session, run:
 
 ```bash
 axis update --handoff
 ```
 
-Live handoff does not apply to Homebrew, mise, or Nix package-manager updates. For those installs, update with the package manager, then restart that Axis session when you are ready to use the new server. If a running session still uses the old server, stop it with `axis server stop` or `axis session stop <name>`, then run Axis again.
+A typed same-wire handoff keeps full app clients attached by reconnecting them with bounded retry and backoff. This works for local app clients and app clients attached through a named remote connection. If retry expires, Axis restores the terminal and prints the command needed to reattach. Direct terminal attaches close instead of reconnecting; rerun the original attach command.
+
+For a cross-protocol handoff, the compatible new binary must already be staged at the client's canonical launch path before the server changes protocol. A client that receives the typed handoff mismatch re-executes that trusted canonical path once, preserving its original target and arguments; an ordinary protocol rejection never triggers re-exec, and the one-shot marker prevents loops. Clients released before this behavior cannot cross the first incompatible handoff automatically: update or stage those clients first, then perform the server handoff. If the staged re-exec fails, rerun the original Axis command.
+
+Live handoff does not apply to Homebrew, mise, or Nix package-manager updates. For those installs, update with the package manager, then restart that Axis session when you are ready to use the new server. A deliberate stop remains available with `axis server stop` or `axis session stop <name>`, but it exits pane processes.
+
+### Safe fleet update
+
+Fleet update deploys one already-built Axis binary to an explicit ordered target list:
+
+```bash
+axis update --target local --target workbox
+axis update --source /absolute/path/to/axis --target local --target workbox
+```
+
+Repeat `--target` for every host. `--source` is optional and defaults to the currently running executable; when supplied, it must resolve to a regular file. Target order is activation order, so put the host containing the initiating local client before any server whose incompatible protocol it must survive. `local` selects this host. A configured connection name such as `workbox` preserves its configured transport and authentication path, including NetBird. A name not found in `[connections]` is treated as a raw OpenSSH target.
+
+The coordinator discovers every target, then stages and verifies the binary checksum, build identity, and protocol on every target before activating any target. A discovery, transfer, or staged verification failure activates none. Activation then proceeds in the exact command-line order. Running servers are replaced only through live handoff: fleet update never falls back to `ServerStop`, so it does not intentionally terminate panes. Each host retains one rollback binary.
+
+After each activation, Axis verifies the committed binary identity and running-server state. A definite mismatch is reverse-handed off only when the old running server's version and protocol provide authoritative rollback identity. An unreachable host or ambiguous activation/post-check is indeterminate: Axis preserves its rollback, stops the rollout, leaves later hosts inactive, and does not guess or use a destructive fallback.
+
+When fleet update is invoked inside an Axis pane on Linux, it delegates itself to a transient user systemd unit so the initiating pane does not supervise replacement of its own server. Axis prints commands in this form:
+
+```text
+fleet update unit: axis-fleet-update-<pid>.service
+status: systemctl --user status axis-fleet-update-<pid>.service
+logs: journalctl --user-unit axis-fleet-update-<pid>.service
+result: systemctl --user show axis-fleet-update-<pid>.service -p Result -p ExecMainStatus
+```
+
+Use those commands to observe completion; the initiating command returning only confirms delegation. On macOS or another platform without this Linux systemd delegation, detach from Axis and rerun the fleet command in a normal terminal. Fleet update is not supported on Windows.
+
+#### Recovery matrix
+
+| Failure | What Axis does | Operator action |
+| --- | --- | --- |
+| Discovery, staging, checksum, build, or protocol verification fails | Activates no hosts and cleans staged files it can identify | Fix the target or source and rerun the same explicit command |
+| Same-wire client reconnect times out | Restores the terminal and prints reattach guidance | Run the printed local or named-remote attach command |
+| Cross-wire staged client re-exec fails or was already attempted | Prevents a loop and prints recovery guidance | Rerun the original Axis command from the canonical new binary |
+| Activation or post-check is indeterminate | Stops before later targets; preserves rollback; does not auto-rollback or stop the server | Inspect the host and transient-unit logs, establish its authoritative state, then decide whether to rerun or recover manually |
+| Committed verification definitely mismatches and old identity is authoritative | Reverse-handoffs to the single rollback binary and stops | Verify the restored server and investigate the new binary before retrying |
+| Committed verification fails without authoritative old identity | Preserves rollback and stops without guessing | Inspect the host; perform manual recovery only after confirming which server is active |
+
+This workflow has automated state-machine coverage, but it is not a claim that a production deployment was performed. Before production use, manually validate the exact binary and connection configuration on two disposable hosts, including a protocol-changing handoff, one unreachable host, rollback, client identity, and preservation of the active pane process.
 
 ## Requirements
 

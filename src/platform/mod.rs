@@ -236,6 +236,19 @@ pub(crate) fn detached_custom_command_process(command: &str) -> std::process::Co
     detached_custom_command_process_platform(command)
 }
 
+pub(crate) fn exec_staged_client(
+    executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+    marker: &str,
+) -> std::io::Error {
+    exec_staged_client_platform(executable, args, marker)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn launch_transient_update(args: &[std::ffi::OsString]) -> std::io::Result<()> {
+    launch_transient_update_platform(args)
+}
+
 pub(crate) fn pane_custom_command_pty_builder(command: &str) -> portable_pty::CommandBuilder {
     pane_custom_command_pty_builder_platform(command)
 }
@@ -1070,6 +1083,16 @@ mod launch_guard_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_staged_client_exec_returns_actionable_io_error() {
+        let error = exec_staged_client(
+            std::path::Path::new("/axis-test/missing/staged-client"),
+            &["axis".into(), "client".into()],
+            "AXIS_TEST_REEXEC",
+        );
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn relative_socket_identity_is_anchored_to_the_launch_cwd() {

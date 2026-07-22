@@ -503,14 +503,20 @@ pub(crate) fn run_client_at(
     connection: &str,
     session: &str,
     gateway: Option<std::net::SocketAddr>,
+    release_attachment: impl FnOnce(),
 ) -> io::Result<()> {
-    run_client_process(
+    let marker = local_socket.with_extension("handoff-ready");
+    let _ = std::fs::remove_file(&marker);
+    let result = run_client_process_with_handoff_marker(
         local_socket,
         "",
         keybindings,
         Some((connection, session)),
         gateway,
-    )
+        Some((&marker, release_attachment)),
+    );
+    let _ = std::fs::remove_file(marker);
+    result
 }
 
 pub(super) fn run_client_process(
@@ -519,6 +525,24 @@ pub(super) fn run_client_process(
     keybindings: RemoteKeybindings,
     context: Option<(&str, &str)>,
     gateway: Option<std::net::SocketAddr>,
+) -> io::Result<()> {
+    run_client_process_with_handoff_marker(
+        local_socket,
+        reattach_command,
+        keybindings,
+        context,
+        gateway,
+        None::<(&Path, fn())>,
+    )
+}
+
+fn run_client_process_with_handoff_marker(
+    local_socket: &Path,
+    reattach_command: &str,
+    keybindings: RemoteKeybindings,
+    context: Option<(&str, &str)>,
+    gateway: Option<std::net::SocketAddr>,
+    handoff: Option<(&Path, impl FnOnce())>,
 ) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
@@ -545,7 +569,23 @@ pub(super) fn run_client_process(
     } else {
         command.env_remove(crate::remote::PORT_GATEWAY_ENV_VAR);
     }
-    let status = command.status()?;
+    let marker = handoff.as_ref().map(|(marker, _)| (*marker).to_path_buf());
+    if let Some(marker) = &marker {
+        command.env(crate::remote::HANDOFF_READY_MARKER_ENV_VAR, marker);
+    }
+    let mut child = command.spawn()?;
+    let mut release_attachment = handoff.map(|(_, release)| release);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if marker.as_deref().is_some_and(Path::exists) {
+            if let Some(release) = release_attachment.take() {
+                release();
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
 
     if status.success() {
         Ok(())

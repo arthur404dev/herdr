@@ -311,8 +311,9 @@ pub fn ensure_server_ready() -> io::Result<()> {
 }
 
 pub fn auto_detect_launch() -> io::Result<()> {
+    let launch = crate::client::ClientLaunchContext::capture()?;
     ensure_server_ready()?;
-    crate::client::run_client()
+    crate::client::run_client(launch)
 }
 
 // ---------------------------------------------------------------------------

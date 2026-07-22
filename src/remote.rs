@@ -1,7 +1,13 @@
 pub(crate) const CONNECTION_CONTEXT_ENV_VAR: &str = "AXIS_CONNECTION_CONTEXT";
 pub(crate) const SESSION_CONTEXT_ENV_VAR: &str = "AXIS_SESSION_CONTEXT";
+#[cfg(not(windows))]
+pub(crate) const MAX_FLEET_HEADER_BYTES: usize = 4 * 1024;
+#[cfg(not(windows))]
+pub(crate) const MAX_FLEET_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 #[cfg(unix)]
 pub(crate) const PORT_GATEWAY_ENV_VAR: &str = "AXIS_PORT_GATEWAY";
+#[cfg(unix)]
+pub(crate) const HANDOFF_READY_MARKER_ENV_VAR: &str = "AXIS_HANDOFF_READY_MARKER";
 
 #[cfg(unix)]
 mod bridge;
