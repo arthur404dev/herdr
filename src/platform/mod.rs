@@ -328,6 +328,19 @@ pub fn launch_managed_server_daemon(
 }
 
 #[cfg(unix)]
+pub fn validate_live_handoff_safety(has_live_panes: bool) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::validate_live_handoff_safety_platform(has_live_panes)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = has_live_panes;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
 pub fn launch_managed_handoff_import_daemon(
     command: std::process::Command,
     ownership_identity: &std::path::Path,

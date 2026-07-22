@@ -25,13 +25,14 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use super::{
-    already_running_managed_daemon, normalized_socket_path, pane_process_snapshot,
-    read_limited_reader, wait_for_managed_daemon_attestation, wait_for_managed_daemon_socket,
-    ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess, LimitedRead,
-    ManagedDaemonAttestation, ManagedDaemonLaunch, ManagedDaemonLaunchDisposition,
-    ManagedDaemonLaunchGuard, ManagedDaemonOwner, ManagedDaemonReadiness, PaneProcessRequest,
-    PaneProcessSnapshot, PaneTcpDialEndpoint, PaneTcpListener, PaneTcpListenerResolveError,
-    PaneTcpListenerSnapshot, ServerShutdownSignal, Signal,
+    already_running_managed_daemon, managed_daemon_child_attested, normalized_socket_path,
+    pane_process_snapshot, read_limited_reader, wait_for_managed_daemon_attestation,
+    wait_for_managed_daemon_socket, ClipboardCommand, ClipboardImage, ForegroundJob,
+    ForegroundProcess, LimitedRead, ManagedDaemonAttestation, ManagedDaemonLaunch,
+    ManagedDaemonLaunchDisposition, ManagedDaemonLaunchGuard, ManagedDaemonOwner,
+    ManagedDaemonReadiness, PaneProcessRequest, PaneProcessSnapshot, PaneTcpDialEndpoint,
+    PaneTcpListener, PaneTcpListenerResolveError, PaneTcpListenerSnapshot, ServerShutdownSignal,
+    Signal,
 };
 use crate::api::schema::{TcpListenerBind, TcpListenerFamily};
 
@@ -501,6 +502,76 @@ pub(super) fn attest_managed_server_child_platform(
             "Windows daemon ownership requested on Linux",
         )),
     }
+}
+
+pub(super) fn validate_live_handoff_safety_platform(has_live_panes: bool) -> std::io::Result<()> {
+    if !has_live_panes {
+        return Ok(());
+    }
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup")?;
+    let Some(unit) =
+        managed_live_handoff_unit(&cgroup, has_live_panes, managed_daemon_child_attested())
+    else {
+        return Ok(());
+    };
+    let output = user_manager_command("systemctl")
+        .args([
+            "--user",
+            "show",
+            &unit,
+            "--property=KillMode",
+            "--property=Delegate",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "cannot verify safe live handoff ownership for managed systemd unit {unit}; a normal restart is required"
+        )));
+    }
+    validate_managed_live_handoff_properties(&unit, &String::from_utf8_lossy(&output.stdout))
+}
+
+fn managed_live_handoff_unit(
+    cgroup: &str,
+    has_live_panes: bool,
+    managed_daemon_attested: bool,
+) -> Option<String> {
+    (has_live_panes && managed_daemon_attested)
+        .then(|| managed_systemd_unit_from_cgroup(cgroup))
+        .flatten()
+}
+
+fn managed_systemd_unit_from_cgroup(cgroup: &str) -> Option<String> {
+    let user_manager = format!("user@{}.service", unsafe { libc::geteuid() });
+    cgroup.lines().find_map(|line| {
+        let (_, path) = line.split_once("::")?;
+        let components = Path::new(path)
+            .components()
+            .filter_map(|component| component.as_os_str().to_str())
+            .collect::<Vec<_>>();
+        let unit = (*components.last()?).to_owned();
+        (validate_systemd_unit_name(&unit).is_ok()
+            && components
+                .iter()
+                .any(|component| *component == user_manager)
+            && !components.iter().any(|component| {
+                component.starts_with("session-") && component.ends_with(".scope")
+            }))
+        .then_some(unit)
+    })
+}
+
+fn validate_managed_live_handoff_properties(unit: &str, properties: &str) -> std::io::Result<()> {
+    let kill_mode = properties
+        .lines()
+        .any(|line| line == "KillMode=control-group");
+    let delegated = properties.lines().any(|line| line == "Delegate=yes");
+    if kill_mode && delegated {
+        return Err(std::io::Error::other(format!(
+            "refusing live handoff with active panes in managed systemd unit {unit}: KillMode=control-group would terminate pane processes when the old server exits; a normal restart is required"
+        )));
+    }
+    Ok(())
 }
 
 fn cgroup_attests_systemd_unit(cgroup: &str, unit: &str) -> bool {
@@ -2326,6 +2397,47 @@ mod tests {
             &unit
         ));
         assert!(!cgroup_attests_systemd_unit(&format!("0::/{unit}"), &unit));
+    }
+
+    #[test]
+    fn managed_populated_handoff_is_refused_without_mutation() {
+        let uid = unsafe { libc::geteuid() };
+        let unit = format!("axis-server-{uid}-deadbeef.service");
+        let cgroup =
+            format!("0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}\n");
+        let marker = String::from("unchanged");
+
+        let detected = managed_live_handoff_unit(&cgroup, true, true).unwrap();
+        let error = validate_managed_live_handoff_properties(
+            &detected,
+            "Delegate=yes\nKillMode=control-group\n",
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("normal restart is required"));
+        assert_eq!(marker, "unchanged");
+    }
+
+    #[test]
+    fn managed_empty_handoff_is_allowed() {
+        let uid = unsafe { libc::geteuid() };
+        let unit = format!("axis-server-{uid}-deadbeef.service");
+        let cgroup =
+            format!("0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}\n");
+        assert_eq!(managed_live_handoff_unit(&cgroup, false, true), None);
+    }
+
+    #[test]
+    fn unmanaged_populated_handoff_is_allowed() {
+        let uid = unsafe { libc::geteuid() };
+        let unit = format!("axis-server-{uid}-deadbeef.service");
+        let cgroup =
+            format!("0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}\n");
+        assert_eq!(managed_live_handoff_unit(&cgroup, true, false), None);
+        assert_eq!(
+            managed_live_handoff_unit("0::/user.slice/session-2.scope\n", true, false),
+            None
+        );
     }
 
     #[test]

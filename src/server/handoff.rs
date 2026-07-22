@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 #[cfg(unix)]
-const HANDOFF_VERSION: u32 = 1;
+const HANDOFF_VERSION: u32 = 2;
 #[cfg(unix)]
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(unix)]
@@ -473,4 +473,55 @@ fn recv_fds(stream: &UnixStream, expected: usize) -> io::Result<Vec<RawFd>> {
 #[cfg(unix)]
 pub(crate) fn log_import_result(panes: usize) {
     info!(panes, "handoff import ready");
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_import_is_rejected_before_source_socket_commit() {
+        let socket_path = std::env::temp_dir().join(format!(
+            "axis-handoff-v1-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let source = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(read_line_unbuffered(&mut stream).unwrap(), "token\n");
+            serde_json::to_writer(
+                &mut stream,
+                &serde_json::json!({
+                    "version": 1,
+                    "source_version": "0.8.23",
+                    "source_protocol": 17,
+                    "expected_version": null,
+                    "expected_protocol": 17,
+                    "snapshot": {"version": 3, "workspaces": [], "active": null, "selected": 0},
+                    "panes": []
+                }),
+            )
+            .unwrap();
+            stream.write_all(b"\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.is_empty(), "v1 import must not be validated");
+        });
+
+        let error = match receive(&socket_path, "token") {
+            Ok(_) => panic!("v1 handoff unexpectedly accepted"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("unsupported handoff version 1"));
+        source.join().unwrap();
+        assert!(
+            socket_path.exists(),
+            "source socket must remain for rollback"
+        );
+        std::fs::remove_file(socket_path).unwrap();
+    }
 }
