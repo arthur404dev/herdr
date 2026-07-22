@@ -536,6 +536,9 @@ fn exit_if_nested_disabled(config: &config::Config) {
 
 fn main() -> io::Result<()> {
     let raw_args: Vec<String> = std::env::args().collect();
+    if let Some(code) = cli::maybe_run_browser_opener(&raw_args)? {
+        std::process::exit(code);
+    }
     let args = match session::configure_from_args(&raw_args) {
         Ok(args) => args,
         Err(err) => {
@@ -639,6 +642,7 @@ fn main() -> io::Result<()> {
         println!("       axis tab <subcommand> ...");
         println!("       axis notification <subcommand> ...");
         println!("       axis attention <subcommand> ...");
+        println!("       axis browser open <url> [--callback-port PORT]");
         println!("       axis agent <subcommand> ...");
         println!("       axis pane <subcommand> ...");
         println!("       axis wait <subcommand> ...");

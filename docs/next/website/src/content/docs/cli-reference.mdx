@@ -101,6 +101,14 @@ axis notification show <title> [--body TEXT] [--position top-left|top-right|bott
 
 `notification show` uses the configured `[ui.toast]` delivery. `--position` only affects in-app Axis toasts. `--sound` defaults to `none`; `done` and `request` play the existing finished and needs-attention sounds only when the notification is shown.
 
+## Browser
+
+```bash
+axis browser open <url> [--callback-port PORT]
+```
+
+Inside an Axis pane, submit an HTTP(S) URL to the most recently active local full-app client viewing that workspace. `--callback-port` additionally requires that exact pane's listener to be forwarded. Axis preserves inherited and pane-specific `BROWSER` values; otherwise it sets `BROWSER` to a private single-executable helper. On Linux the same private helper intercepts `xdg-open`, including ACLI 1.3.22, and falls through to the system `xdg-open` when no remote browser-capable client is attached. Remote client selection remains gated by `auto_forward_ports = true` (false by default); installing the helper environment grants no capability.
+
 ## Attention
 
 ```bash

@@ -422,6 +422,13 @@ pub enum ClientMessage {
         reconnect: Option<SessionRef>,
         error: Option<String>,
     },
+
+    /// Report local OS submission of a correlated browser-open request.
+    BrowserOpenResult {
+        client_id: u64,
+        request_id: u64,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -754,6 +761,15 @@ pub enum ServerMessage {
 
     /// Confirm whether a reconnect destination applied the arriving context.
     ReconnectAccepted { error: Option<String> },
+
+    /// Ask the selected local app client to submit an authorization URL to the OS.
+    BrowserOpenRequest {
+        client_id: u64,
+        request_id: u64,
+        pane_id: String,
+        url: String,
+        callback_port: Option<u16>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1152,6 +1168,14 @@ mod tests {
             }),
             11
         );
+        assert_eq!(
+            tag(&ClientMessage::BrowserOpenResult {
+                client_id: 7,
+                request_id: 9,
+                error: None,
+            }),
+            13
+        );
     }
 
     #[test]
@@ -1401,6 +1425,33 @@ mod tests {
         let (decoded, _): (ServerMessage, _) =
             bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn browser_open_wire_roundtrip_and_tags_are_append_only() {
+        let request = ServerMessage::BrowserOpenRequest {
+            client_id: 7,
+            request_id: 9,
+            pane_id: "w1:p1".into(),
+            url: "https://example.com/callback?mode=demo".into(),
+            callback_port: Some(43123),
+        };
+        let encoded = bincode::serde::encode_to_vec(&request, bincode::config::standard()).unwrap();
+        assert_eq!(encoded[0], 15);
+        let (decoded, _): (ServerMessage, _) =
+            bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
+        assert_eq!(request, decoded);
+
+        let result = ClientMessage::BrowserOpenResult {
+            client_id: 7,
+            request_id: 9,
+            error: None,
+        };
+        let encoded = bincode::serde::encode_to_vec(&result, bincode::config::standard()).unwrap();
+        assert_eq!(encoded[0], 13);
+        let (decoded, _): (ClientMessage, _) =
+            bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
+        assert_eq!(result, decoded);
     }
 
     #[test]

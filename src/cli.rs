@@ -13,6 +13,11 @@ use crate::api::schema::{
 mod agent;
 mod api;
 mod attention;
+pub(crate) mod browser;
+
+pub(crate) fn maybe_run_browser_opener(args: &[String]) -> std::io::Result<Option<i32>> {
+    browser::maybe_run_opener(args)
+}
 mod catalog;
 mod completion;
 mod connection;
@@ -76,6 +81,7 @@ pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
         "tab" => tab::run_tab_command(&args[2..])?,
         "notification" => notification::run_notification_command(&args[2..])?,
         "attention" => attention::run_attention_command(&args[2..])?,
+        "browser" => browser::run_browser_command(&args[2..])?,
         "agent" => agent::run_agent_command(&args[2..])?,
         "terminal" => run_terminal_command(&args[2..])?,
         "pane" => pane::run_pane_command(&args[2..])?,

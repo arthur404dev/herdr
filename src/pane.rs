@@ -1,4 +1,6 @@
 use std::cell::Cell;
+#[cfg(target_os = "linux")]
+use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 use std::sync::{
@@ -101,6 +103,24 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
     }
     cmd.env(crate::AXIS_ENV_VAR, crate::AXIS_ENV_VALUE);
     crate::integration::apply_pane_base_env(cmd);
+    if let Ok(helper_dir) = crate::cli::browser::install_helpers() {
+        if cmd.get_env("BROWSER").is_none() && std::env::var_os("BROWSER").is_none() {
+            cmd.env("BROWSER", helper_dir.join("axis-browser"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let inherited = cmd
+                .get_env("PATH")
+                .map(OsString::from)
+                .or_else(|| std::env::var_os("PATH"))
+                .unwrap_or_default();
+            let mut paths = vec![helper_dir];
+            paths.extend(std::env::split_paths(&inherited));
+            if let Ok(path) = std::env::join_paths(paths) {
+                cmd.env("PATH", path);
+            }
+        }
+    }
     if let Some(identity) = &launch_env.identity {
         cmd.env(
             crate::integration::AXIS_WORKSPACE_ID_ENV_VAR,
@@ -2724,6 +2744,97 @@ impl PaneRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    #[cfg(unix)]
+    impl EnvGuard {
+        fn set(values: &[(&'static str, Option<&std::ffi::OsStr>)]) -> Self {
+            let previous = values
+                .iter()
+                .map(|(key, value)| {
+                    let previous = std::env::var_os(key);
+                    unsafe {
+                        match value {
+                            Some(value) => std::env::set_var(key, value),
+                            None => std::env::remove_var(key),
+                        }
+                    }
+                    (*key, previous)
+                })
+                .collect();
+            Self(previous)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.0.drain(..) {
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pane_browser_bridge_uses_single_helper_and_preserves_browser_values() {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let runtime =
+            std::env::temp_dir().join(format!("axis-browser-env-test-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        let _env = EnvGuard::set(&[
+            ("XDG_RUNTIME_DIR", Some(runtime.as_os_str())),
+            ("BROWSER", None),
+        ]);
+
+        let mut defaulted = CommandBuilder::new("axis-test");
+        apply_pane_launch_env(&mut defaulted, &PaneLaunchEnv::default());
+        let browser = defaulted.get_env("BROWSER").unwrap();
+        assert_eq!(
+            std::path::Path::new(browser).file_name().unwrap(),
+            "axis-browser"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            std::env::split_paths(defaulted.get_env("PATH").unwrap())
+                .next()
+                .unwrap(),
+            std::path::Path::new(browser).parent().unwrap()
+        );
+
+        unsafe { std::env::set_var("BROWSER", "inherited-browser") };
+        let mut inherited = CommandBuilder::new("axis-test");
+        apply_pane_launch_env(&mut inherited, &PaneLaunchEnv::default());
+        assert_eq!(
+            inherited.get_env("BROWSER"),
+            Some(std::ffi::OsStr::new("inherited-browser"))
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            std::env::split_paths(inherited.get_env("PATH").unwrap())
+                .next()
+                .unwrap(),
+            std::path::Path::new(browser).parent().unwrap()
+        );
+
+        let mut explicit = CommandBuilder::new("axis-test");
+        apply_pane_launch_env(
+            &mut explicit,
+            &PaneLaunchEnv::from_extra(vec![("BROWSER".into(), "custom-browser".into())]),
+        );
+        assert_eq!(
+            explicit.get_env("BROWSER"),
+            Some(std::ffi::OsStr::new("custom-browser"))
+        );
+        std::fs::remove_dir_all(runtime).unwrap();
+    }
 
     #[test]
     fn shutdown_liveness_treats_reaped_direct_child_as_gone() {

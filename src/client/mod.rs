@@ -2190,6 +2190,44 @@ async fn run_client_loop(
                             runtime.reconcile(snapshots);
                         }
                     }
+                    ServerMessage::BrowserOpenRequest {
+                        client_id,
+                        request_id,
+                        pane_id,
+                        url,
+                        callback_port,
+                    } => {
+                        #[cfg(unix)]
+                        let callback_ready = callback_port.is_none_or(|port| {
+                            port_forward_runtime
+                                .as_ref()
+                                .is_some_and(|runtime| runtime.forwards_pane_port(&pane_id, port))
+                        });
+                        #[cfg(not(unix))]
+                        let callback_ready = {
+                            let _ = pane_id;
+                            callback_port.is_none()
+                        };
+                        let error = if callback_ready {
+                            crate::platform::open_url(&url)
+                                .err()
+                                .map(|_| "local browser launch failed".to_owned())
+                        } else {
+                            Some(format!(
+                                "callback port {} is not locally forwarded for this pane",
+                                callback_port.unwrap_or_default()
+                            ))
+                        };
+                        write_to_server(
+                            &mut write_stream,
+                            &ClientMessage::BrowserOpenResult {
+                                client_id,
+                                request_id,
+                                error,
+                            },
+                        )
+                        .map_err(ClientError::ConnectionLost)?;
+                    }
                     ServerMessage::Welcome { .. } | ServerMessage::ReconnectAccepted { .. } => {
                         debug!("received unexpected handshake message in main loop");
                     }

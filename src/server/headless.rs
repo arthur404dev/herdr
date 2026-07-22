@@ -228,6 +228,8 @@ pub struct HeadlessServer {
     tcp_gateway: Option<crate::server::tcp_gateway::TcpGateway>,
     listener_projection_demand: Option<crate::api::TcpListenerDemand>,
     port_forward_clients: std::collections::HashSet<u64>,
+    pending_browser_opens: HashMap<u64, PendingBrowserOpen>,
+    next_browser_open_request_id: u64,
     finder_discovery_jobs: HashMap<u64, crate::app::control_plane_runtime::FinderDiscoveryJob>,
     #[cfg(unix)]
     next_client_id: u64,
@@ -263,6 +265,67 @@ pub struct HeadlessServer {
     server_event_rx: mpsc::Receiver<ServerEvent>,
     /// Sender for server events (cloned for each client thread).
     server_event_tx: mpsc::Sender<ServerEvent>,
+}
+
+struct PendingBrowserOpen {
+    client_id: u64,
+    api_id: String,
+    respond_to: std::sync::mpsc::Sender<String>,
+    deadline: Instant,
+}
+
+const BROWSER_OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_BROWSER_URL_LEN: usize = 4096;
+
+fn validate_browser_url(url: &str) -> Result<(), &'static str> {
+    if url.is_empty() || url.len() > MAX_BROWSER_URL_LEN {
+        return Err("authorization URL must be between 1 and 4096 bytes");
+    }
+    if url.chars().any(char::is_control) || url.contains([' ', '\\']) {
+        return Err("authorization URL contains invalid characters");
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err("authorization URL is malformed");
+    };
+    if !matches!(scheme, "http" | "https") {
+        return Err("authorization URL must use http or https");
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err("authorization URL must have a host and no credentials");
+    }
+    let valid_host = if let Some(authority) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = authority.split_once(']') else {
+            return Err("authorization URL has an invalid host");
+        };
+        host.parse::<std::net::Ipv6Addr>().is_ok()
+            && (suffix.is_empty()
+                || suffix
+                    .strip_prefix(':')
+                    .is_some_and(|port| port.parse::<u16>().is_ok()))
+    } else {
+        let (host, port) = authority
+            .rsplit_once(':')
+            .map_or((authority, None), |(host, port)| (host, Some(port)));
+        !host.is_empty()
+            && host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+            && port.is_none_or(|port| port.parse::<u16>().is_ok())
+    };
+    if !valid_host {
+        return Err("authorization URL has an invalid host or port");
+    }
+    let bytes = url.as_bytes();
+    if bytes.iter().enumerate().any(|(index, byte)| {
+        *byte == b'%'
+            && bytes
+                .get(index + 1..index + 3)
+                .is_none_or(|hex| !hex.iter().all(u8::is_ascii_hexdigit))
+    }) {
+        return Err("authorization URL has invalid percent encoding");
+    }
+    Ok(())
 }
 
 fn apply_terminal_attach_scroll(
@@ -443,6 +506,8 @@ impl HeadlessServer {
             tcp_gateway,
             listener_projection_demand: None,
             port_forward_clients: std::collections::HashSet::new(),
+            pending_browser_opens: HashMap::new(),
+            next_browser_open_request_id: 0,
             finder_discovery_jobs: HashMap::new(),
             #[cfg(unix)]
             next_client_id: 1,
@@ -626,6 +691,7 @@ impl HeadlessServer {
                         needs_full_render = true;
                     }
                     self.poll_client_control_planes();
+                    self.expire_browser_opens(Instant::now());
                 }
                 LoopEvent::Internal(ev) => {
                     if self.handle_internal_event_with_forwarding(ev) {
@@ -3651,14 +3717,54 @@ impl HeadlessServer {
                 reconnect,
                 error,
             ),
+            ServerEvent::ClientBrowserOpenResult {
+                client_id,
+                claimed_client_id,
+                request_id,
+                error,
+            } => {
+                let Some(pending) = self.pending_browser_opens.get(&request_id) else {
+                    return false;
+                };
+                if claimed_client_id != client_id || pending.client_id != client_id {
+                    warn!(
+                        client_id,
+                        claimed_client_id, request_id, "ignored stale or misrouted browser result"
+                    );
+                    return false;
+                }
+                let Some(pending) = self.pending_browser_opens.remove(&request_id) else {
+                    return false;
+                };
+                let response = if let Some(message) = error {
+                    serde_json::to_string(&api::schema::ErrorResponse {
+                        id: pending.api_id,
+                        error: api::schema::ErrorBody {
+                            code: "browser_open_failed".into(),
+                            message,
+                        },
+                    })
+                } else {
+                    serde_json::to_string(&api::schema::SuccessResponse {
+                        id: pending.api_id,
+                        result: api::schema::ResponseResult::Ok {},
+                    })
+                };
+                let _ = pending
+                    .respond_to
+                    .send(response.unwrap_or_else(|_| "{}".into()));
+                false
+            }
             ServerEvent::ClientDetach { client_id } => {
                 info!(client_id, "client detached");
+                self.fail_browser_opens_for_client(client_id);
                 self.send_terminal_stream_detach_shutdown(client_id);
                 self.remove_client_and_resize_if_needed(client_id);
                 true
             }
             ServerEvent::ClientDisconnected { client_id } => {
                 info!(client_id, "client disconnected");
+                self.fail_browser_opens_for_client(client_id);
                 self.remove_client_and_resize_if_needed(client_id);
                 self.reconcile_listener_projection_demand();
                 true
@@ -3717,6 +3823,7 @@ impl HeadlessServer {
                 | ServerEvent::ClientReconnectArrived { .. }
                 | ServerEvent::ClientReconnectResult { .. }
                 | ServerEvent::ClientControlPlaneResult { .. }
+                | ServerEvent::ClientBrowserOpenResult { .. }
                 | ServerEvent::ClientDisconnected { .. }
                 | ServerEvent::ClientWriterDrained { .. }
                 | ServerEvent::ShutdownSignal(_)
@@ -3742,6 +3849,149 @@ impl HeadlessServer {
     /// play sounds — in headless mode we forward these to clients instead.
     fn handle_api_request_with_shutdown_check(&mut self, msg: api::ApiRequestMessage) -> bool {
         self.handle_api_request_with_shutdown_check_inner(msg, false)
+    }
+
+    fn handle_browser_open_api(
+        &mut self,
+        id: String,
+        params: api::schema::BrowserOpenParams,
+        respond_to: std::sync::mpsc::Sender<String>,
+    ) {
+        let error = |code: &str, message: &str| {
+            serde_json::to_string(&api::schema::ErrorResponse {
+                id: id.clone(),
+                error: api::schema::ErrorBody {
+                    code: code.into(),
+                    message: message.into(),
+                },
+            })
+            .unwrap_or_else(|_| "{}".into())
+        };
+        if let Err(message) = validate_browser_url(&params.url) {
+            let _ = respond_to.send(error("invalid_url", message));
+            return;
+        }
+        let workspace_id = self
+            .app
+            .state
+            .workspaces
+            .iter()
+            .enumerate()
+            .find_map(|(ws_idx, ws)| {
+                ws.tabs
+                    .iter()
+                    .flat_map(|tab| tab.panes.keys())
+                    .any(|pane_id| {
+                        self.app.public_pane_id(ws_idx, *pane_id).as_deref()
+                            == Some(&params.pane_id)
+                    })
+                    .then(|| ws.id.clone())
+            });
+        let Some(workspace_id) = workspace_id else {
+            let _ = respond_to.send(error("pane_not_found", "pane not found"));
+            return;
+        };
+        let client_id = self
+            .clients
+            .iter()
+            .filter(|(client_id, client)| {
+                self.port_forward_clients.contains(client_id)
+                    && client.is_full_app_client()
+                    && client
+                        .surface
+                        .as_ref()
+                        .and_then(ClientSurfaceState::active_workspace_id)
+                        == Some(workspace_id.as_str())
+            })
+            .max_by_key(|(_, client)| client.last_activity)
+            .map(|(&client_id, _)| client_id);
+        let Some(client_id) = client_id else {
+            let _ = respond_to.send(error(
+                "browser_client_unavailable",
+                "no capable local app client is viewing this pane's workspace",
+            ));
+            return;
+        };
+        self.next_browser_open_request_id = self.next_browser_open_request_id.wrapping_add(1);
+        let request_id = self.next_browser_open_request_id;
+        self.pending_browser_opens.insert(
+            request_id,
+            PendingBrowserOpen {
+                client_id,
+                api_id: id,
+                respond_to,
+                deadline: Instant::now() + BROWSER_OPEN_TIMEOUT,
+            },
+        );
+        if !self.send_to_client(
+            client_id,
+            ServerMessage::BrowserOpenRequest {
+                client_id,
+                request_id,
+                pane_id: params.pane_id,
+                url: params.url,
+                callback_port: params.callback_port,
+            },
+        ) {
+            if let Some(pending) = self.pending_browser_opens.remove(&request_id) {
+                let _ = pending.respond_to.send(
+                    serde_json::to_string(&api::schema::ErrorResponse {
+                        id: pending.api_id,
+                        error: api::schema::ErrorBody {
+                            code: "browser_client_unavailable".into(),
+                            message: "local app client disconnected".into(),
+                        },
+                    })
+                    .unwrap_or_else(|_| "{}".into()),
+                );
+            }
+        }
+    }
+
+    fn fail_browser_opens_for_client(&mut self, client_id: u64) {
+        let request_ids = self
+            .pending_browser_opens
+            .iter()
+            .filter_map(|(&request_id, pending)| {
+                (pending.client_id == client_id).then_some(request_id)
+            })
+            .collect::<Vec<_>>();
+        for request_id in request_ids {
+            if let Some(pending) = self.pending_browser_opens.remove(&request_id) {
+                let _ = pending.respond_to.send(
+                    serde_json::to_string(&api::schema::ErrorResponse {
+                        id: pending.api_id,
+                        error: api::schema::ErrorBody {
+                            code: "browser_client_unavailable".into(),
+                            message: "local app client disconnected".into(),
+                        },
+                    })
+                    .unwrap_or_else(|_| "{}".into()),
+                );
+            }
+        }
+    }
+
+    fn expire_browser_opens(&mut self, now: Instant) {
+        let expired = self
+            .pending_browser_opens
+            .iter()
+            .filter_map(|(&request_id, pending)| (pending.deadline <= now).then_some(request_id))
+            .collect::<Vec<_>>();
+        for request_id in expired {
+            if let Some(pending) = self.pending_browser_opens.remove(&request_id) {
+                let _ = pending.respond_to.send(
+                    serde_json::to_string(&api::schema::ErrorResponse {
+                        id: pending.api_id,
+                        error: api::schema::ErrorBody {
+                            code: "browser_open_timeout".into(),
+                            message: "local app client did not acknowledge browser launch".into(),
+                        },
+                    })
+                    .unwrap_or_else(|_| "{}".into()),
+                );
+            }
+        }
     }
 
     fn handle_api_request_with_shutdown_check_inner(
@@ -3856,6 +4106,11 @@ impl HeadlessServer {
                     return true;
                 }
             }
+        }
+
+        if let api::schema::Method::BrowserOpen(params) = msg.request.method.clone() {
+            self.handle_browser_open_api(msg.request.id, params, msg.respond_to);
+            return false;
         }
 
         match &msg.request.method {
@@ -5412,6 +5667,86 @@ mod tests {
     use crate::app::AppState;
     use crate::protocol::CursorState;
 
+    #[test]
+    fn browser_open_targets_latest_capable_workspace_client_and_correlates_result() {
+        let mut server = workspace_test_server(&["browser"]);
+        let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
+        let public_pane_id = server.app.public_pane_id(0, pane_id).unwrap();
+        let (older_control, _) = connect_test_app_client(&mut server, 1, 80, 24);
+        let (latest_control, _) = connect_test_app_client(&mut server, 2, 80, 24);
+        server.port_forward_clients.extend([1, 2]);
+        let (respond_to, response) = std::sync::mpsc::channel();
+
+        server.handle_browser_open_api(
+            "browser-test".into(),
+            api::schema::BrowserOpenParams {
+                pane_id: public_pane_id.clone(),
+                url: "https://example.com/authorize?mode=demo".into(),
+                callback_port: Some(43123),
+            },
+            respond_to,
+        );
+
+        assert!(older_control.try_recv().is_err());
+        let request = protocol::read_message::<_, ServerMessage>(
+            &mut std::io::Cursor::new(latest_control.recv().unwrap()),
+            MAX_FRAME_SIZE,
+        )
+        .unwrap();
+        let request_id = match request {
+            ServerMessage::BrowserOpenRequest {
+                client_id: 2,
+                request_id,
+                pane_id,
+                callback_port: Some(43123),
+                ..
+            } if pane_id == public_pane_id => request_id,
+            other => panic!("unexpected browser request: {other:?}"),
+        };
+        assert!(
+            !server.handle_server_event(ServerEvent::ClientBrowserOpenResult {
+                client_id: 1,
+                claimed_client_id: 1,
+                request_id,
+                error: None,
+            })
+        );
+        assert!(response.try_recv().is_err());
+        assert!(
+            !server.handle_server_event(ServerEvent::ClientBrowserOpenResult {
+                client_id: 2,
+                claimed_client_id: 2,
+                request_id,
+                error: None,
+            })
+        );
+        let response: serde_json::Value = serde_json::from_str(&response.recv().unwrap()).unwrap();
+        assert_eq!(response["id"], "browser-test");
+        assert_eq!(response["result"]["type"], "ok");
+    }
+
+    #[test]
+    fn browser_url_validation_accepts_only_bounded_http_urls_without_credentials() {
+        assert!(validate_browser_url("https://example.com/callback?label=a%20b").is_ok());
+        assert!(validate_browser_url("http://127.0.0.1:43123/callback").is_ok());
+        for invalid in [
+            "ftp://example.com",
+            "https://user:secret@example.com/",
+            "https://example.com/bad\nheader",
+            "https://example.com/%zz",
+            "https://",
+            "not a url",
+        ] {
+            assert!(
+                validate_browser_url(invalid).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
+        assert!(
+            validate_browser_url(&format!("https://example.com/{}", "x".repeat(4096))).is_err()
+        );
+    }
+
     fn test_headless_server() -> HeadlessServer {
         test_headless_server_with_event_hub(api::EventHub::default())
     }
@@ -5463,6 +5798,8 @@ mod tests {
             tcp_gateway: None,
             listener_projection_demand: None,
             port_forward_clients: std::collections::HashSet::new(),
+            pending_browser_opens: HashMap::new(),
+            next_browser_open_request_id: 0,
             finder_discovery_jobs: HashMap::new(),
             #[cfg(unix)]
             next_client_id: 1,

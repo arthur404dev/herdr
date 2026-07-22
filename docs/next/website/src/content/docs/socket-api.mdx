@@ -91,6 +91,15 @@ Read pane output:
 axis pane read w1:p2 --source recent --lines 50
 ```
 
+Open an authorization URL on the local machine attached to the current remote pane:
+
+```bash
+axis browser open https://example.com/authorize
+axis browser open http://127.0.0.1:43123/callback --callback-port 43123
+```
+
+This command is available inside Axis panes through a private single-executable `BROWSER` helper. Axis preserves inherited and pane-specific `BROWSER` values. On Linux the helper directory also intercepts direct `xdg-open` calls (including ACLI 1.3.22) and delegates to the downstream system opener when no capable remote client is attached. Helper installation is not a capability grant: server-side client selection still requires `auto_forward_ports = true`, selects only the most recently active full-app client viewing the caller's workspace, and verifies an optional callback port is forwarded from that exact pane before opening the URL. The request supplies a pane, URL, and optional callback port but cannot select a client; access follows the existing user-authorized Axis API socket model.
+
 ## Raw methods
 
 Raw socket method names use dot notation:
@@ -101,6 +110,7 @@ Raw socket method names use dot notation:
 | Notification | `notification.show` |
 | Attention | `attention.raise`, `attention.clear`, `attention.list` |
 | Client | `client.window_title.set`, `client.window_title.clear` |
+| Browser | `browser.open` |
 | Session | `session.snapshot` |
 | Workspace | `workspace.create`, `workspace.list`, `workspace.candidates`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.close`, `workspace.resources`, `workspace.stop`, `workspace.pin`, `workspace.unpin`, `workspace.extend`, `workspace.collect` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |

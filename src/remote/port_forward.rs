@@ -38,6 +38,12 @@ impl PortForwardRuntime {
         }
     }
 
+    pub(crate) fn forwards_pane_port(&self, pane_id: &str, port: u16) -> bool {
+        self.ports
+            .get(&port)
+            .is_some_and(|bound| bound.target.0 == pane_id)
+    }
+
     /// Reconciles one complete projected pane inventory. Omitted pane IDs are tombstones.
     pub(crate) fn reconcile(&mut self, snapshots: Vec<PaneTcpListenerSnapshot>) {
         if crate::server::tcp_gateway::probe(self.gateway, &self.capability).is_err() {
@@ -414,6 +420,8 @@ mod tests {
         let (_gateway, address, capability) = authenticated_gateway();
         let mut runtime = PortForwardRuntime::new(address, capability);
         runtime.reconcile(vec![snapshot(port, 1, true)]);
+        assert!(runtime.forwards_pane_port("p_1", port));
+        assert!(!runtime.forwards_pane_port("p_2", port));
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok());
         assert!(TcpStream::connect((Ipv6Addr::LOCALHOST, port)).is_ok());
 
@@ -424,6 +432,7 @@ mod tests {
         }]);
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok());
         runtime.reconcile(Vec::new());
+        assert!(!runtime.forwards_pane_port("p_1", port));
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
         assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
         assert!(TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_ok());

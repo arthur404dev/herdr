@@ -37,6 +37,7 @@ pub(super) fn command() -> Command {
         .subcommand(tab_command())
         .subcommand(notification_command())
         .subcommand(attention_command())
+        .subcommand(browser_command())
         .subcommand(agent_command())
         .subcommand(pane_command())
         .subcommand(wait_command())
@@ -383,6 +384,17 @@ fn notification_command() -> Command {
                     "bottom-right",
                 ]))
                 .arg(option("sound", "SOUND").value_parser(["none", "done", "request"])),
+        )
+}
+
+fn browser_command() -> Command {
+    Command::new("browser")
+        .about("Open a URL on the attached local client")
+        .subcommand(
+            Command::new("open")
+                .about("Open a URL on the attached local client")
+                .arg(required("url", "URL"))
+                .arg(option("callback-port", "PORT")),
         )
 }
 

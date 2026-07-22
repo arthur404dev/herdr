@@ -334,6 +334,7 @@ fn api_method_name(method: &Method) -> &'static str {
         Method::AttentionList(_) => "attention.list",
         Method::ClientWindowTitleSet(_) => "client.window_title.set",
         Method::ClientWindowTitleClear(_) => "client.window_title.clear",
+        Method::BrowserOpen(_) => "browser.open",
         Method::SessionSnapshot(_) => "session.snapshot",
         Method::WorkspaceCreate(_) => "workspace.create",
         Method::WorkspaceList(_) => "workspace.list",

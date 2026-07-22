@@ -363,6 +363,13 @@ pub(crate) enum ServerEvent {
         reconnect: Option<crate::control_plane::SessionRef>,
         error: Option<String>,
     },
+    /// A client completed a correlated local browser-open request.
+    ClientBrowserOpenResult {
+        client_id: u64,
+        claimed_client_id: u64,
+        request_id: u64,
+        error: Option<String>,
+    },
     /// A client detached gracefully.
     ClientDetach { client_id: u64 },
     /// A client connection was lost.
@@ -835,6 +842,16 @@ fn client_read_loop(
                 request_id,
                 catalog,
                 reconnect,
+                error,
+            },
+            ClientMessage::BrowserOpenResult {
+                client_id: claimed_client_id,
+                request_id,
+                error,
+            } => ServerEvent::ClientBrowserOpenResult {
+                client_id,
+                claimed_client_id,
+                request_id,
                 error,
             },
             ClientMessage::AttachTerminal {
