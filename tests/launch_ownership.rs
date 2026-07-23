@@ -216,10 +216,18 @@ fn server_pid(runtime_dir: &Path, session: &str) -> u32 {
 struct TransientServiceServer {
     base: PathBuf,
     unit: String,
+    session: String,
     helper_pid: u32,
     server_pid: u32,
     api_socket: PathBuf,
     client_socket: PathBuf,
+}
+
+struct PendingTransientService {
+    base: PathBuf,
+    runtime_dir: PathBuf,
+    unit: String,
+    armed: bool,
 }
 
 struct PaneWorkload {
@@ -282,12 +290,54 @@ impl TransientServiceServer {
     }
 }
 
+fn stop_named_session(socket: &Path, session: &str) {
+    let Ok(mut stream) = UnixStream::connect(socket) else {
+        return;
+    };
+    let _ = serde_json::to_writer(
+        &mut stream,
+        &serde_json::json!({
+            "id": "test:cleanup",
+            "method": "session.stop",
+            "params": {"session": session}
+        }),
+    );
+    let _ = stream.write_all(b"\n");
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = BufReader::new(stream).read_line(&mut String::new());
+}
+
+fn stop_transient_unit(unit: &str) {
+    let _ = user_manager_command("systemctl")
+        .args(["--user", "kill", "--kill-whom=all", "--signal=KILL", unit])
+        .status();
+    let _ = user_manager_command("systemctl")
+        .args(["--user", "stop", unit])
+        .status();
+}
+
+impl Drop for PendingTransientService {
+    fn drop(&mut self) {
+        if self.armed {
+            stop_transient_unit(&self.unit);
+            if let Ok(pids) = support::axis_server_pids_for_runtime_dir(&self.runtime_dir) {
+                for pid in pids {
+                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                    let _ = wait_for_process_exit(pid, Duration::from_secs(2));
+                }
+            }
+            support::unregister_runtime_dir(&self.runtime_dir);
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+}
+
 impl Drop for TransientServiceServer {
     fn drop(&mut self) {
-        self.kill_unit_cgroup();
-        let _ = user_manager_command("systemctl")
-            .args(["--user", "stop", &self.unit])
-            .status();
+        stop_named_session(&self.api_socket, &self.session);
+        self.kill_helper_group();
+        let _ = wait_for_process_exit(self.helper_pid, Duration::from_secs(2));
+        stop_transient_unit(&self.unit);
         unsafe {
             libc::kill(self.server_pid as libc::pid_t, libc::SIGKILL);
         }
@@ -331,6 +381,12 @@ fn spawn_remote_bridge_in_transient_service(label: &str, session: &str) -> Trans
         "systemd-run failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let mut pending = PendingTransientService {
+        base: base.clone(),
+        runtime_dir: runtime_dir.clone(),
+        unit: unit.clone(),
+        armed: true,
+    };
     support::wait_for_socket(&socket, Duration::from_secs(10));
     let server_pid = server_pid(&runtime_dir, session);
     let control_group = String::from_utf8(
@@ -358,9 +414,11 @@ fn spawn_remote_bridge_in_transient_service(label: &str, session: &str) -> Trans
         .find(|pid| process_exists(*pid) && process_identity(*pid).sid == *pid)
         .expect("initiating helper session leader should remain in its unit");
 
+    pending.armed = false;
     TransientServiceServer {
         base,
         unit,
+        session: session.to_owned(),
         helper_pid,
         server_pid,
         api_socket: socket,
@@ -625,6 +683,124 @@ fn named_servers_require_independent_durable_owners() {
         !first_exited,
         "first named server died with its initiating service instead of a durable owner"
     );
+}
+
+#[test]
+#[ignore = "opt-in real user-systemd live-handoff migration"]
+fn legacy_systemd_kill_mode_migrates_without_losing_live_pane() {
+    let launched = spawn_remote_bridge_in_transient_service("m", "m");
+    let workload = spawn_pane_workload(&launched);
+    let old_pid = launched.server_pid;
+    let old_identity = process_identity(old_pid);
+    let unit = old_identity
+        .cgroup
+        .lines()
+        .find_map(|line| line.rsplit('/').next())
+        .filter(|name| name.starts_with("axis-server-") && name.ends_with(".service"))
+        .unwrap()
+        .to_owned();
+    let drop_in_dir = PathBuf::from(format!("/run/user/{}/systemd/user/{unit}.d", unsafe {
+        libc::geteuid()
+    }));
+    fs::create_dir_all(&drop_in_dir).unwrap();
+    fs::write(
+        drop_in_dir.join("40-axis-test-legacy.conf"),
+        "[Service]\nKillMode=control-group\n",
+    )
+    .unwrap();
+    assert!(user_manager_command("systemctl")
+        .args(["--user", "daemon-reload"])
+        .status()
+        .unwrap()
+        .success());
+    let kill_mode = || {
+        String::from_utf8(
+            user_manager_command("systemctl")
+                .args(["--user", "show", &unit, "--property=KillMode", "--value"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned()
+    };
+    assert_eq!(kill_mode(), "control-group");
+    eprintln!(
+        "migration before unit={unit} server_pid={old_pid} pane_pid={} kill_mode=control-group",
+        workload.pid
+    );
+
+    let response = request(
+        &launched.api_socket,
+        serde_json::json!({"id":"test:migration-handoff","method":"server.live_handoff","params":{}}),
+    );
+    assert!(
+        response.get("error").is_none(),
+        "handoff failed: {response}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let replacement_pid = loop {
+        let replacement = support::axis_server_pids_for_runtime_dir(&launched.base.join("runtime"))
+            .unwrap()
+            .into_iter()
+            .find(|pid| *pid != old_pid);
+        if let Some(pid) = replacement {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replacement server did not appear"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    support::wait_for_socket(&launched.api_socket, Duration::from_secs(10));
+    assert_eq!(kill_mode(), "process");
+    assert!(wait_for_process_exit(old_pid, Duration::from_secs(5)));
+    assert!(process_exists(replacement_pid));
+    assert!(process_exists(workload.pid));
+    eprintln!(
+        "migration after unit={unit} predecessor_pid={old_pid} replacement_pid={replacement_pid} pane_pid={} kill_mode={} pane_alive=true",
+        workload.pid,
+        kill_mode()
+    );
+    assert_eq!(
+        fs::read_to_string(&workload.pid_marker).unwrap().trim(),
+        workload.pid.to_string()
+    );
+    wait_for_pane_marker(
+        &launched.api_socket,
+        &workload.pane_id,
+        &workload.output_marker,
+    );
+
+    let stop = Command::new(env!("CARGO_BIN_EXE_axis"))
+        .args(["--session", "m", "server", "stop"])
+        .env("XDG_CONFIG_HOME", launched.base.join("config"))
+        .env("XDG_RUNTIME_DIR", launched.base.join("runtime"))
+        .env_remove("AXIS_SOCKET_PATH")
+        .env_remove("AXIS_CLIENT_SOCKET_PATH")
+        .env_remove("AXIS_ENV")
+        .output()
+        .unwrap();
+    assert!(
+        stop.status.success(),
+        "stop failed: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert!(wait_for_process_exit(
+        replacement_pid,
+        Duration::from_secs(5)
+    ));
+    eprintln!(
+        "migration cleanup replacement_pid={replacement_pid} exited=true pane_pid={} pane_alive={}",
+        workload.pid,
+        process_exists(workload.pid)
+    );
+    let _ = fs::remove_dir_all(&drop_in_dir);
+    let _ = user_manager_command("systemctl")
+        .args(["--user", "daemon-reload"])
+        .status();
 }
 
 #[test]

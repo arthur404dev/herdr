@@ -110,6 +110,8 @@ axis --remote workbox --handoff
 
 Compatibility is based on the wire protocol, not the Axis semantic version. A same-wire handoff keeps full app clients in the terminal and reconnects them with bounded retry/backoff. If that retry expires, Axis restores the terminal and prints an exact reattach command. Direct terminal attaches exit and must be rerun.
 
+On systemd Linux, current Axis-managed servers and their managed handoff replacements use process-only service cleanup so the old server can exit without systemd terminating delegated pane processes. Axis validates this policy before transferring live panes. An attested legacy control-group unit automatically receives a one-time runtime-only drop-in, followed by a user-manager reload and strict verification that the same service process, start time, cgroup, and delegation remain active with process-only cleanup before any handoff side effects. The drop-in remains for the life of the legacy unit; mixed, unknown, non-delegated, or changed units are rejected.
+
 For a cross-wire handoff, stage the compatible new binary at the client's canonical launch path before replacing the server. Only the typed handoff mismatch may re-exec that trusted path, and it does so at most once while preserving the original target and arguments. Ordinary protocol mismatches never auto-exec. Clients from before this migration need one manual update/restart before they can cross a protocol-changing handoff.
 
 Plain `axis update` leaves a compatible running server alone. `axis update --handoff` only applies to installs managed by Axis's own updater. Homebrew, mise, and Nix installs update through their package managers; restart or reattach the session when ready to run the new server.

@@ -165,7 +165,7 @@ The coordinator discovers every target, then stages and verifies the binary chec
 
 After each activation, Axis verifies the committed binary identity and running-server state. A definite mismatch is reverse-handed off only when the old running server's version and protocol provide authoritative rollback identity. An unreachable host or ambiguous activation/post-check is indeterminate: Axis preserves its rollback, stops the rollout, leaves later hosts inactive, and does not guess or use a destructive fallback.
 
-When fleet update is invoked inside an Axis pane on Linux, it delegates itself to a transient user systemd unit so the initiating pane does not supervise replacement of its own server. Axis prints commands in this form:
+When fleet update is invoked inside an Axis pane on Linux, it delegates itself to a transient user systemd unit so the initiating pane does not supervise replacement of its own server. This detached helper intentionally uses control-group cleanup so all helper descendants are collected when it finishes; managed servers and handoff replacements separately use process-only cleanup to preserve delegated panes. Axis prints commands in this form:
 
 ```text
 fleet update unit: axis-fleet-update-<pid>.service

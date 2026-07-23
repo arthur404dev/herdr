@@ -66,7 +66,7 @@ pub fn unregister_runtime_dir(path: &Path) {
 pub fn axis_server_pids_for_runtime_dir(runtime_dir: &Path) -> std::io::Result<Vec<u32>> {
     let mut pids = Vec::new();
     for pid in iter_worktree_server_pids()? {
-        let Some(process_runtime_dir) = process_runtime_dir(pid)? else {
+        let Ok(Some(process_runtime_dir)) = process_runtime_dir(pid) else {
             continue;
         };
         if process_runtime_dir == runtime_dir {

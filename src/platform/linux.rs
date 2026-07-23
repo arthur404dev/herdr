@@ -32,7 +32,11 @@ fn transient_update_command(args: &[std::ffi::OsString]) -> std::io::Result<Comm
     command
         .args(args.iter().skip(1))
         .env_remove(crate::AXIS_ENV_VAR);
-    systemd_run_command(&command, &transient_update_unit())
+    systemd_run_command(
+        &command,
+        &transient_update_unit(),
+        SystemdKillMode::ControlGroup,
+    )
 }
 
 pub(crate) fn replace_file(
@@ -281,7 +285,7 @@ fn launch_systemd_user_service(
     let owner = ManagedDaemonOwner::SystemdUserService { unit: unit.clone() };
     let attestation = ManagedDaemonAttestation::create()?;
     attestation.configure(command, &owner);
-    let mut systemd_run = systemd_run_command(command, &unit)?;
+    let mut systemd_run = systemd_run_command(command, &unit, SystemdKillMode::Process)?;
     let output = systemd_run.output().map_err(|err| {
         std::io::Error::new(
             err.kind(),
@@ -343,7 +347,26 @@ fn managed_server_unit_name(socket_path: &Path) -> std::io::Result<String> {
     }))
 }
 
-fn systemd_run_command(command: &Command, unit: &str) -> std::io::Result<Command> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemdKillMode {
+    Process,
+    ControlGroup,
+}
+
+impl SystemdKillMode {
+    fn property(self) -> &'static str {
+        match self {
+            Self::Process => "--property=KillMode=process",
+            Self::ControlGroup => "--property=KillMode=control-group",
+        }
+    }
+}
+
+fn systemd_run_command(
+    command: &Command,
+    unit: &str,
+    kill_mode: SystemdKillMode,
+) -> std::io::Result<Command> {
     let program = command.get_program().to_os_string();
     let args = command
         .get_args()
@@ -374,10 +397,9 @@ fn systemd_run_command(command: &Command, unit: &str) -> std::io::Result<Command
     systemd_run
         .args(["--user", "--collect", "--quiet"])
         .arg(format!("--unit={unit}"))
+        .args(["--property=Type=exec", "--property=Delegate=yes"])
+        .arg(kill_mode.property())
         .args([
-            "--property=Type=exec",
-            "--property=Delegate=yes",
-            "--property=KillMode=control-group",
             "--property=StandardInput=null",
             "--property=StandardOutput=null",
             "--property=StandardError=null",
@@ -564,21 +586,343 @@ pub(super) fn validate_live_handoff_safety_platform(has_live_panes: bool) -> std
     else {
         return Ok(());
     };
+    validate_systemd_unit_name(&unit)?;
+    let expected_pid = std::process::id();
+    let before = inspect_managed_live_handoff_unit(&unit, expected_pid)?;
+    match before.kill_mode {
+        SystemdKillMode::Process => Ok(()),
+        SystemdKillMode::ControlGroup => {
+            let runtime_dir = authoritative_runtime_dir()?;
+            migrate_managed_live_handoff_unit(&unit, &runtime_dir, &before, expected_pid)
+        }
+    }
+}
+
+fn authoritative_runtime_dir() -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let expected = PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }));
+    let candidate = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path == &expected)
+        .unwrap_or(expected);
+    let metadata = std::fs::symlink_metadata(&candidate)?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(std::io::Error::other(
+            "current systemd user runtime directory is not authoritative",
+        ));
+    }
+    Ok(candidate)
+}
+
+fn migrate_managed_live_handoff_unit(
+    unit: &str,
+    runtime_dir: &Path,
+    before: &ManagedUnitProperties,
+    expected_pid: u32,
+) -> std::io::Result<()> {
+    migrate_managed_live_handoff_unit_with(
+        unit,
+        before,
+        || write_managed_live_handoff_drop_in(unit, runtime_dir),
+        || {
+            reload_managed_live_handoff_unit()
+                .map_err(|_| managed_handoff_error(unit, "cannot reload runtime unit policy"))
+        },
+        || inspect_managed_live_handoff_unit(unit, expected_pid),
+        reload_managed_live_handoff_unit,
+    )
+}
+
+fn reload_managed_live_handoff_unit() -> std::io::Result<()> {
+    let output = managed_live_handoff_reload_command().output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "daemon-reload exited {}",
+            output.status
+        )))
+    }
+}
+
+fn migrate_managed_live_handoff_unit_with<W, R, I, C>(
+    unit: &str,
+    before: &ManagedUnitProperties,
+    write: W,
+    reload: R,
+    inspect: I,
+    cleanup_reload: C,
+) -> std::io::Result<()>
+where
+    W: FnOnce() -> std::io::Result<PathBuf>,
+    R: FnOnce() -> std::io::Result<()>,
+    I: FnOnce() -> std::io::Result<ManagedUnitProperties>,
+    C: FnOnce() -> std::io::Result<()>,
+{
+    let owned_drop_in = write()?;
+    let result = reload()
+        .and_then(|()| inspect())
+        .and_then(|after| verify_managed_live_handoff_migration(unit, before, &after));
+    match result {
+        Ok(()) => Ok(()),
+        Err(original) => Err(cleanup_failed_managed_live_handoff_migration(
+            &owned_drop_in,
+            original,
+            cleanup_reload,
+        )),
+    }
+}
+
+fn cleanup_failed_managed_live_handoff_migration<C>(
+    owned_drop_in: &Path,
+    original: std::io::Error,
+    cleanup_reload: C,
+) -> std::io::Error
+where
+    C: FnOnce() -> std::io::Result<()>,
+{
+    let mut diagnostics = Vec::new();
+    if let Err(err) = std::fs::remove_file(owned_drop_in) {
+        diagnostics.push(format!("remove owned drop-in: {err}"));
+    } else if let Some(parent) = owned_drop_in.parent() {
+        if let Err(err) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+            diagnostics.push(format!("sync drop-in directory: {err}"));
+        }
+        let _ = std::fs::remove_dir(parent);
+    }
+    if let Err(err) = cleanup_reload() {
+        diagnostics.push(format!("cleanup daemon-reload: {err}"));
+    }
+    std::io::Error::new(
+        original.kind(),
+        format!(
+            "{original}; migration cleanup diagnostics: {}",
+            if diagnostics.is_empty() {
+                "none".to_owned()
+            } else {
+                diagnostics.join("; ")
+            }
+        ),
+    )
+}
+
+fn write_managed_live_handoff_drop_in(unit: &str, runtime_dir: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    validate_systemd_unit_name(unit)?;
+    let runtime = std::fs::canonicalize(runtime_dir)?;
+    let metadata = std::fs::symlink_metadata(&runtime)?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(managed_handoff_error(unit, "unsafe runtime directory"));
+    }
+    let user_dir = runtime.join("systemd/user");
+    std::fs::create_dir_all(&user_dir)?;
+    if std::fs::canonicalize(&user_dir)?.parent() != Some(runtime.join("systemd").as_path()) {
+        return Err(managed_handoff_error(unit, "unsafe systemd runtime path"));
+    }
+    let drop_in_dir = user_dir.join(format!("{unit}.d"));
+    match std::fs::symlink_metadata(&drop_in_dir) {
+        Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
+            return Err(managed_handoff_error(unit, "unsafe runtime drop-in path"));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(&drop_in_dir)?
+        }
+        Err(err) => return Err(err),
+    }
+    let target = drop_in_dir.join("50-axis-kill-mode.conf");
+    match std::fs::symlink_metadata(&target) {
+        Ok(_) => {
+            return Err(managed_handoff_error(
+                unit,
+                "runtime drop-in already exists",
+            ))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let temporary = drop_in_dir.join(format!(
+        ".50-axis-kill-mode.conf.{}.tmp",
+        std::process::id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    if let Err(err) = (|| {
+        file.write_all(b"[Service]\nKillMode=process\n")?;
+        file.sync_all()?;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&temporary, &target)?;
+        std::fs::File::open(&drop_in_dir)?.sync_all()
+    })() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err);
+    }
+    Ok(target)
+}
+
+fn managed_live_handoff_reload_command() -> Command {
+    let mut command = user_manager_command("systemctl");
+    command.args(["--user", "daemon-reload"]);
+    command
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManagedUnitProperties {
+    active_state: String,
+    sub_state: String,
+    main_pid: u32,
+    start_timestamp: String,
+    control_group: String,
+    delegate: String,
+    kill_mode: SystemdKillMode,
+}
+
+fn inspect_managed_live_handoff_unit(
+    unit: &str,
+    expected_pid: u32,
+) -> std::io::Result<ManagedUnitProperties> {
     let output = user_manager_command("systemctl")
         .args([
             "--user",
             "show",
-            &unit,
-            "--property=KillMode",
+            unit,
+            "--property=ActiveState",
+            "--property=SubState",
+            "--property=MainPID",
+            "--property=ExecMainStartTimestampMonotonic",
+            "--property=ControlGroup",
             "--property=Delegate",
+            "--property=KillMode",
         ])
         .output()?;
     if !output.status.success() {
-        return Err(std::io::Error::other(format!(
-            "cannot verify safe live handoff ownership for managed systemd unit {unit}; a normal restart is required"
-        )));
+        return Err(managed_handoff_error(unit, "cannot inspect unit policy"));
     }
-    validate_managed_live_handoff_properties(&unit, &String::from_utf8_lossy(&output.stdout))
+    parse_managed_live_handoff_properties(
+        unit,
+        &String::from_utf8_lossy(&output.stdout),
+        expected_pid,
+    )
+}
+
+fn parse_managed_live_handoff_properties(
+    unit: &str,
+    properties: &str,
+    expected_pid: u32,
+) -> std::io::Result<ManagedUnitProperties> {
+    let mut values = BTreeMap::new();
+    for line in properties.lines() {
+        let (name, value) = line
+            .split_once('=')
+            .ok_or_else(|| managed_handoff_error(unit, "malformed unit policy"))?;
+        if !matches!(
+            name,
+            "ActiveState"
+                | "SubState"
+                | "MainPID"
+                | "ExecMainStartTimestampMonotonic"
+                | "ControlGroup"
+                | "Delegate"
+                | "KillMode"
+        ) || values.insert(name, value).is_some()
+        {
+            return Err(managed_handoff_error(
+                unit,
+                "unexpected or duplicate unit policy field",
+            ));
+        }
+    }
+    let required = |name| {
+        values
+            .get(name)
+            .copied()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| managed_handoff_error(unit, &format!("missing {name}")))
+    };
+    let main_pid = required("MainPID")?
+        .parse::<u32>()
+        .map_err(|_| managed_handoff_error(unit, "invalid MainPID"))?;
+    if required("ActiveState")? != "active"
+        || required("SubState")? != "running"
+        || main_pid != expected_pid
+    {
+        return Err(managed_handoff_error(
+            unit,
+            "unit is not active/running with the current server as MainPID",
+        ));
+    }
+    let delegate = required("Delegate")?.to_owned();
+    if delegate != "yes" {
+        return Err(managed_handoff_error(unit, "Delegate must be yes"));
+    }
+    let kill_mode = match required("KillMode")? {
+        "process" => SystemdKillMode::Process,
+        "control-group" => SystemdKillMode::ControlGroup,
+        "mixed" => {
+            return Err(managed_handoff_error(
+                unit,
+                "KillMode=mixed can terminate delegated pane processes",
+            ))
+        }
+        value => {
+            return Err(managed_handoff_error(
+                unit,
+                &format!("unsafe or unknown KillMode={value}"),
+            ))
+        }
+    };
+    Ok(ManagedUnitProperties {
+        active_state: "active".into(),
+        sub_state: "running".into(),
+        main_pid,
+        start_timestamp: required("ExecMainStartTimestampMonotonic")?.to_owned(),
+        control_group: required("ControlGroup")?.to_owned(),
+        delegate,
+        kill_mode,
+    })
+}
+
+fn verify_managed_live_handoff_migration(
+    unit: &str,
+    before: &ManagedUnitProperties,
+    after: &ManagedUnitProperties,
+) -> std::io::Result<()> {
+    if after.kill_mode != SystemdKillMode::Process {
+        return Err(managed_handoff_error(
+            unit,
+            "runtime KillMode migration was not applied",
+        ));
+    }
+    if before.active_state != after.active_state
+        || before.sub_state != after.sub_state
+        || before.main_pid != after.main_pid
+        || before.start_timestamp != after.start_timestamp
+        || before.control_group != after.control_group
+        || before.delegate != after.delegate
+    {
+        return Err(managed_handoff_error(
+            unit,
+            "unit identity changed during runtime migration",
+        ));
+    }
+    Ok(())
+}
+
+fn managed_handoff_error(unit: &str, reason: &str) -> std::io::Error {
+    std::io::Error::other(format!(
+        "cannot safely live hand off managed systemd unit {unit}: {reason}; no handoff was attempted"
+    ))
 }
 
 fn managed_live_handoff_unit(
@@ -609,19 +953,6 @@ fn managed_systemd_unit_from_cgroup(cgroup: &str) -> Option<String> {
             }))
         .then_some(unit)
     })
-}
-
-fn validate_managed_live_handoff_properties(unit: &str, properties: &str) -> std::io::Result<()> {
-    let kill_mode = properties
-        .lines()
-        .any(|line| line == "KillMode=control-group");
-    let delegated = properties.lines().any(|line| line == "Delegate=yes");
-    if kill_mode && delegated {
-        return Err(std::io::Error::other(format!(
-            "refusing live handoff with active panes in managed systemd unit {unit}: KillMode=control-group would terminate pane processes when the old server exits; a normal restart is required"
-        )));
-    }
-    Ok(())
 }
 
 fn cgroup_attests_systemd_unit(cgroup: &str, unit: &str) -> bool {
@@ -2449,23 +2780,211 @@ mod tests {
         assert!(!cgroup_attests_systemd_unit(&format!("0::/{unit}"), &unit));
     }
 
+    fn managed_properties(pid: u32, kill_mode: &str) -> String {
+        format!("ActiveState=active\nSubState=running\nMainPID={pid}\nExecMainStartTimestampMonotonic=1234\nControlGroup=/user.slice/axis.service\nDelegate=yes\nKillMode={kill_mode}\n")
+    }
+
     #[test]
-    fn managed_populated_handoff_is_refused_without_mutation() {
-        let uid = unsafe { libc::geteuid() };
-        let unit = format!("axis-server-{uid}-deadbeef.service");
-        let cgroup =
-            format!("0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}\n");
-        let marker = String::from("unchanged");
-
-        let detected = managed_live_handoff_unit(&cgroup, true, true).unwrap();
-        let error = validate_managed_live_handoff_properties(
-            &detected,
-            "Delegate=yes\nKillMode=control-group\n",
+    fn managed_handoff_policy_classifies_only_process_and_control_group() {
+        let unit = "axis-server-1-deadbeef.service";
+        for (value, mode) in [
+            ("process", SystemdKillMode::Process),
+            ("control-group", SystemdKillMode::ControlGroup),
+        ] {
+            assert_eq!(
+                parse_managed_live_handoff_properties(unit, &managed_properties(42, value), 42)
+                    .unwrap()
+                    .kill_mode,
+                mode
+            );
+        }
+        for invalid in ["mixed", "none"] {
+            assert!(parse_managed_live_handoff_properties(
+                unit,
+                &managed_properties(42, invalid),
+                42
+            )
+            .is_err());
+        }
+        assert!(parse_managed_live_handoff_properties(
+            unit,
+            &managed_properties(41, "process"),
+            42
         )
-        .unwrap_err();
+        .is_err());
+        for replacement in ["ActiveState=inactive", "SubState=dead", "Delegate=no"] {
+            let properties = managed_properties(42, "process").replace(
+                match replacement {
+                    "ActiveState=inactive" => "ActiveState=active",
+                    "SubState=dead" => "SubState=running",
+                    _ => "Delegate=yes",
+                },
+                replacement,
+            );
+            assert!(parse_managed_live_handoff_properties(unit, &properties, 42).is_err());
+        }
+    }
 
-        assert!(error.to_string().contains("normal restart is required"));
-        assert_eq!(marker, "unchanged");
+    #[test]
+    fn managed_handoff_runtime_drop_in_is_atomic_and_reload_is_exact() {
+        let base = std::env::temp_dir().join(format!("axis-handoff-dropin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).unwrap();
+        let unit = "axis-server-1-deadbeef.service";
+        write_managed_live_handoff_drop_in(unit, &base).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(
+                base.join("systemd/user")
+                    .join(format!("{unit}.d/50-axis-kill-mode.conf"))
+            )
+            .unwrap(),
+            "[Service]\nKillMode=process\n"
+        );
+        assert!(
+            std::fs::read_dir(base.join("systemd/user").join(format!("{unit}.d")))
+                .unwrap()
+                .all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp"))
+        );
+        let command = managed_live_handoff_reload_command();
+        assert!(Path::new(command.get_program()).ends_with("systemctl"));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["--user", "daemon-reload"]
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn managed_handoff_drop_in_rejects_unit_injection_and_symlinks() {
+        let base = std::env::temp_dir().join(format!("axis-handoff-unsafe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).unwrap();
+        assert!(write_managed_live_handoff_drop_in("../evil.service", &base).is_err());
+        std::fs::create_dir_all(base.join("systemd/user")).unwrap();
+        std::os::unix::fs::symlink(
+            "/tmp",
+            base.join("systemd/user/axis-server-1-deadbeef.service.d"),
+        )
+        .unwrap();
+        assert!(
+            write_managed_live_handoff_drop_in("axis-server-1-deadbeef.service", &base).is_err()
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn managed_handoff_migration_failures_remove_only_owned_drop_in() {
+        use std::cell::Cell;
+
+        let unit = "axis-server-1-deadbeef.service";
+        let before = parse_managed_live_handoff_properties(
+            unit,
+            &managed_properties(42, "control-group"),
+            42,
+        )
+        .unwrap();
+        let after =
+            parse_managed_live_handoff_properties(unit, &managed_properties(42, "process"), 42)
+                .unwrap();
+
+        for stage in ["write", "reload", "reinspect"] {
+            let base = std::env::temp_dir().join(format!(
+                "axis-handoff-cleanup-{}-{stage}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir(&base).unwrap();
+            let drop_in_dir = base.join("systemd/user").join(format!("{unit}.d"));
+            std::fs::create_dir_all(&drop_in_dir).unwrap();
+            let unrelated = drop_in_dir.join("90-unrelated.conf");
+            std::fs::write(&unrelated, "unrelated").unwrap();
+            let cleanup_reloads = Cell::new(0);
+
+            let result = match stage {
+                "write" => migrate_managed_live_handoff_unit_with(
+                    unit,
+                    &before,
+                    || Err(std::io::Error::other("injected write failure")),
+                    || Ok(()),
+                    || Ok(after.clone()),
+                    || {
+                        cleanup_reloads.set(cleanup_reloads.get() + 1);
+                        Ok(())
+                    },
+                ),
+                "reload" => migrate_managed_live_handoff_unit_with(
+                    unit,
+                    &before,
+                    || write_managed_live_handoff_drop_in(unit, &base),
+                    || Err(std::io::Error::other("injected reload failure")),
+                    || Ok(after.clone()),
+                    || {
+                        cleanup_reloads.set(cleanup_reloads.get() + 1);
+                        Ok(())
+                    },
+                ),
+                _ => migrate_managed_live_handoff_unit_with(
+                    unit,
+                    &before,
+                    || write_managed_live_handoff_drop_in(unit, &base),
+                    || Ok(()),
+                    || Err(std::io::Error::other("injected reinspection failure")),
+                    || {
+                        cleanup_reloads.set(cleanup_reloads.get() + 1);
+                        Ok(())
+                    },
+                ),
+            };
+
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(&format!("injected {stage}")), "{error}");
+            assert_eq!(cleanup_reloads.get(), usize::from(stage != "write"));
+            assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "unrelated");
+            assert!(!drop_in_dir.join("50-axis-kill-mode.conf").exists());
+            assert!(std::fs::read_dir(&drop_in_dir).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            }));
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[test]
+    fn managed_handoff_migration_verifies_identity_invariants() {
+        let unit = "axis-server-1-deadbeef.service";
+        let before = parse_managed_live_handoff_properties(
+            unit,
+            &managed_properties(42, "control-group"),
+            42,
+        )
+        .unwrap();
+        let after =
+            parse_managed_live_handoff_properties(unit, &managed_properties(42, "process"), 42)
+                .unwrap();
+        verify_managed_live_handoff_migration(unit, &before, &after).unwrap();
+        for changed in [
+            ManagedUnitProperties {
+                main_pid: 43,
+                ..after.clone()
+            },
+            ManagedUnitProperties {
+                start_timestamp: "999".into(),
+                ..after.clone()
+            },
+            ManagedUnitProperties {
+                control_group: "/changed".into(),
+                ..after.clone()
+            },
+        ] {
+            assert!(verify_managed_live_handoff_migration(unit, &before, &changed).is_err());
+        }
     }
 
     #[test]
@@ -2579,6 +3098,12 @@ mod tests {
         assert!(command_args
             .iter()
             .any(|arg| { arg.to_string_lossy() == format!("--unit={}", transient_update_unit()) }));
+        assert!(command_args
+            .iter()
+            .any(|arg| *arg == "--property=KillMode=control-group"));
+        assert!(!command_args
+            .iter()
+            .any(|arg| *arg == "--property=KillMode=process"));
     }
 
     #[test]
@@ -2586,8 +3111,12 @@ mod tests {
         let mut command = Command::new("/tmp/axis");
         command.arg("server").env("AXIS_TEST_SECRET", "not-in-argv");
 
-        let systemd_run =
-            systemd_run_command(&command, "axis-server-1000-deadbeef.service").unwrap();
+        let systemd_run = systemd_run_command(
+            &command,
+            "axis-server-1000-deadbeef.service",
+            SystemdKillMode::Process,
+        )
+        .unwrap();
         let args = systemd_run
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -2595,6 +3124,13 @@ mod tests {
 
         assert!(args.iter().any(|arg| arg == "--setenv=AXIS_TEST_SECRET"));
         assert!(!args.iter().any(|arg| arg.contains("not-in-argv")));
+        assert!(args.iter().any(|arg| arg == "--collect"));
+        assert!(args.iter().any(|arg| arg == "--property=Type=exec"));
+        assert!(args.iter().any(|arg| arg == "--property=Delegate=yes"));
+        assert!(args.iter().any(|arg| arg == "--property=KillMode=process"));
+        assert!(!args
+            .iter()
+            .any(|arg| arg == "--property=KillMode=control-group"));
     }
 
     #[test]

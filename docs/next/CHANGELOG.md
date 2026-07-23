@@ -16,7 +16,7 @@
 ### Fixed
 - Remote clipboard-image forwarding now repairs stale forwarding state and retries without requiring a fresh attach.
 - Live handoff now preserves alternate-screen state.
-- Live handoff now refuses to transfer active panes out of Axis-managed Linux systemd services whose control-group cleanup would terminate them; use a normal restart for those sessions.
+- New Axis-managed Linux systemd servers and handoff replacements now use process-only service cleanup, so live handoff preserves delegated pane processes. Before handoff, servers started by an older attested runtime automatically receive a one-time runtime-only process-cleanup drop-in; Axis reloads and strictly verifies the unchanged running unit before transferring panes.
 - `axis --remote` now installs remote helper binaries without routing the binary stream through a multiline `/bin/sh -c` command, fixing installs for non-POSIX login shells such as xonsh. (#1203, thanks @nhumrich)
 
 ## [0.7.3] - 2026-07-08
