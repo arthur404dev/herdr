@@ -196,6 +196,7 @@ pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
             session: session_name.clone(),
             local_socket: local_socket.clone(),
             gateway: None,
+            require_running: false,
         })
         .map_err(io::Error::from)?;
 
@@ -312,6 +313,69 @@ pub(crate) fn prepare_named_connection(
             session: session_name.into(),
             local_socket: local_socket.clone(),
             gateway,
+            require_running: false,
+        })
+        .map_err(io::Error::from)?;
+    Ok(PreparedNamedConnection {
+        socket: local_socket,
+        gateway: gateway.map(|forward| {
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, forward.local_port))
+        }),
+        _bridge: bridge,
+    })
+}
+
+pub(crate) fn prepare_existing_named_connection(
+    connection: &crate::control_plane::ConnectionConfig,
+    session_name: &str,
+    manage_ssh_config: bool,
+) -> io::Result<PreparedNamedConnection> {
+    crate::session::parse_target_name(session_name)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    let (target, auto_forward_ports) = match connection {
+        crate::control_plane::ConnectionConfig::Remote {
+            target,
+            auto_forward_ports,
+            ..
+        } => (target, *auto_forward_ports),
+        crate::control_plane::ConnectionConfig::Local { .. } => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "local connection has no remote transport",
+            ))
+        }
+    };
+    let gateway = if auto_forward_ports {
+        reserve_gateway_forward(session_name).unwrap_or_else(|error| {
+            tracing::warn!(%error, "automatic port gateway unavailable; attaching without it");
+            None
+        })
+    } else {
+        None
+    };
+    let local_socket = local_forward_socket_path(target, session_name);
+    let transport = select_transport(connection, manage_ssh_config)?;
+    let remote_axis = match &transport.0 {
+        SelectedTransportKind::OpenSsh(ssh) => find_existing_remote_axis(ssh)?,
+        SelectedTransportKind::NetBird(netbird) => find_existing_remote_axis(netbird)?,
+    };
+    transport
+        .execute_helper(
+            HelperCommand::RequireRunning {
+                axis: &remote_axis.shell_path,
+                session: session_name,
+            },
+            &[],
+            HelperControl::default(),
+        )
+        .map_err(io::Error::from)?;
+    let bridge = transport
+        .open_bridge(BridgeRequest {
+            axis: remote_axis.shell_path,
+            session: session_name.into(),
+            local_socket: local_socket.clone(),
+            gateway,
+            require_running: true,
         })
         .map_err(io::Error::from)?;
     Ok(PreparedNamedConnection {
@@ -355,8 +419,45 @@ fn compatible_host_executable(bytes: &[u8], expected_id: &str) -> io::Result<Str
     }
 }
 
-pub(crate) fn run_remote_client_bridge() -> io::Result<()> {
-    ensure_remote_server_running()?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RemoteBridgeOptions {
+    require_running: bool,
+    check_only: bool,
+}
+
+fn parse_remote_client_bridge_args(args: &[String]) -> io::Result<RemoteBridgeOptions> {
+    match args {
+        [] => Ok(RemoteBridgeOptions {
+            require_running: false,
+            check_only: false,
+        }),
+        [require] if require == "--require-running" => Ok(RemoteBridgeOptions {
+            require_running: true,
+            check_only: false,
+        }),
+        [require, check] if require == "--require-running" && check == "--check" => {
+            Ok(RemoteBridgeOptions {
+                require_running: true,
+                check_only: true,
+            })
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: axis remote-client-bridge [--require-running [--check]]",
+        )),
+    }
+}
+
+pub(crate) fn run_remote_client_bridge(args: &[String]) -> io::Result<()> {
+    let options = parse_remote_client_bridge_args(args)?;
+    if options.require_running {
+        require_remote_server_running()?;
+    } else {
+        ensure_remote_server_running()?;
+    }
+    if options.check_only {
+        return Ok(());
+    }
 
     let socket_path = crate::server::socket_paths::client_socket_path();
     let stream = UnixStream::connect(&socket_path).map_err(|err| {
@@ -380,6 +481,43 @@ pub(crate) fn run_remote_client_bridge() -> io::Result<()> {
     });
 
     copy_flush(&mut socket_to_stdout, &mut stdout).map(|_| ())
+}
+
+fn require_remote_server_running() -> io::Result<()> {
+    require_remote_server_running_at(
+        &crate::api::socket_path(),
+        &crate::server::socket_paths::client_socket_path(),
+    )
+}
+
+fn require_remote_server_running_at(
+    api_socket: &std::path::Path,
+    socket_path: &std::path::Path,
+) -> io::Result<()> {
+    let status = crate::api::read_runtime_status_at(api_socket, Duration::from_millis(500))?
+        .ok_or_else(|| io::Error::other("remote target session is not running"))?;
+    if status.protocol != Some(CURRENT_PROTOCOL) {
+        return Err(io::Error::other(
+            "remote target session uses an incompatible server protocol",
+        ));
+    }
+    if !status
+        .capabilities
+        .as_ref()
+        .is_some_and(|capabilities| capabilities.detached_server_daemon)
+    {
+        return Err(io::Error::other(
+            "remote target session does not advertise observed durable ownership",
+        ));
+    }
+    crate::ipc::connect_local_stream(socket_path)
+        .map(|_| ())
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("remote target session is not accepting clients: {error}"),
+            )
+        })
 }
 
 fn ensure_remote_server_running() -> io::Result<()> {
@@ -455,6 +593,7 @@ mod tests {
             socket.clone(),
             "default".to_string(),
             None,
+            false,
         )
         .expect("start bridge listener");
 
@@ -493,6 +632,7 @@ mod tests {
             socket.clone(),
             "default".into(),
             None,
+            false,
         )
         .unwrap();
         let mut client = UnixStream::connect(&socket).unwrap();
@@ -908,9 +1048,91 @@ mod tests {
             "axis fleet-update-helper"
         );
         assert_eq!(
-            bridge_command("'/opt/axis bin/axis'", "work"),
+            helper_command(HelperCommand::RequireRunning {
+                axis: "'/opt/axis bin/axis'",
+                session: "work session",
+            }),
+            "'/opt/axis bin/axis' --session 'work session' remote-client-bridge --require-running --check"
+        );
+        assert_eq!(
+            bridge_command("'/opt/axis bin/axis'", "work", false),
             "exec '/opt/axis bin/axis' --session work remote-client-bridge"
         );
+        assert_eq!(
+            bridge_command("'/opt/axis bin/axis'", "work session", true),
+            "exec '/opt/axis bin/axis' --session 'work session' remote-client-bridge --require-running"
+        );
+    }
+
+    #[test]
+    fn remote_bridge_require_running_cli_is_explicit() {
+        assert_eq!(
+            parse_remote_client_bridge_args(&[]).unwrap(),
+            RemoteBridgeOptions {
+                require_running: false,
+                check_only: false
+            }
+        );
+        assert_eq!(
+            parse_remote_client_bridge_args(&["--require-running".into()]).unwrap(),
+            RemoteBridgeOptions {
+                require_running: true,
+                check_only: false
+            }
+        );
+        assert_eq!(
+            parse_remote_client_bridge_args(&["--require-running".into(), "--check".into()])
+                .unwrap(),
+            RemoteBridgeOptions {
+                require_running: true,
+                check_only: true
+            }
+        );
+        assert!(parse_remote_client_bridge_args(&["--check".into()]).is_err());
+    }
+
+    #[test]
+    fn require_running_bridge_command_is_identical_for_openssh_and_netbird() {
+        let openssh = bridge_command_process(
+            &BridgeTransport::OpenSsh {
+                target: "peer".into(),
+                options: None,
+                program: "ssh".into(),
+            },
+            "axis",
+            "work",
+            None,
+            true,
+        );
+        let netbird = bridge_command_process(
+            &BridgeTransport::NetBird {
+                target: "peer".into(),
+                program: "netbird".into(),
+            },
+            "axis",
+            "work",
+            None,
+            true,
+        );
+        assert_eq!(openssh.get_args().last(), netbird.get_args().last(),);
+        assert_eq!(
+            openssh.get_args().last().unwrap(),
+            "exec axis --session work remote-client-bridge --require-running",
+        );
+    }
+
+    #[test]
+    fn require_running_rejects_missing_target_without_creating_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "axis-remote-require-running-missing-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let api_socket = dir.join("axis.sock");
+        let client_socket = dir.join("axis-client.sock");
+        let error = require_remote_server_running_at(&api_socket, &client_socket).unwrap_err();
+        assert!(error.to_string().contains("not running"));
+        assert!(!dir.exists());
     }
 
     fn remote_connection(
@@ -1036,6 +1258,7 @@ mod tests {
             "axis",
             "work",
             gateway,
+            false,
         );
         assert_eq!(
             openssh
@@ -1062,6 +1285,7 @@ mod tests {
             "axis",
             "work",
             gateway,
+            false,
         );
         assert_eq!(
             netbird
@@ -1089,6 +1313,7 @@ mod tests {
             "axis",
             "work",
             None,
+            false,
         );
         assert_eq!(
             command

@@ -82,7 +82,6 @@ pub(crate) struct ClientSurfaceState {
     pub(crate) copy_feedback: Option<CopyFeedback>,
     pub(crate) toast: Option<ToastNotification>,
     pub(crate) settings: SettingsState,
-    pub(crate) global_menu: crate::app::state::MenuListState,
     pub(crate) view: ViewState,
 }
 
@@ -144,7 +143,6 @@ impl ClientSurfaceState {
             copy_feedback: state.copy_feedback.clone(),
             toast: state.toast.clone(),
             settings: state.settings.clone(),
-            global_menu: state.global_menu,
             view: state.view.clone(),
         }
     }
@@ -203,7 +201,6 @@ impl ClientSurfaceState {
             copy_feedback: None,
             toast: None,
             settings: SettingsState::default(),
-            global_menu: crate::app::state::MenuListState::new(0),
             view: ViewState::default(),
         }
     }
@@ -349,7 +346,6 @@ impl ClientSurfaceState {
         std::mem::swap(&mut self.copy_feedback, &mut state.copy_feedback);
         std::mem::swap(&mut self.toast, &mut state.toast);
         std::mem::swap(&mut self.settings, &mut state.settings);
-        std::mem::swap(&mut self.global_menu, &mut state.global_menu);
         std::mem::swap(&mut self.view, &mut state.view);
     }
 }
@@ -360,6 +356,8 @@ pub(crate) struct ClientConnection {
     pub(crate) mode: ClientConnectionMode,
     /// True after the handshake for clients that will switch into direct terminal attach mode.
     pub(crate) pending_terminal_attach: bool,
+    /// True until an exact reconnect destination accepts this transport.
+    pub(crate) provisional_reconnect: bool,
     /// Client-local app keybindings. None means use the server's keybindings.
     pub(crate) keybindings: Option<Box<crate::config::LiveKeybindConfig>>,
     /// The client's terminal size after clamping.
@@ -417,6 +415,7 @@ impl ClientConnection {
             last_activity,
             render_encoding,
             false,
+            false,
             writer,
         )
     }
@@ -431,12 +430,14 @@ impl ClientConnection {
         last_activity: u64,
         render_encoding: RenderEncoding,
         pending_terminal_attach: bool,
+        provisional_reconnect: bool,
         writer: Option<ClientWriter>,
     ) -> Self {
         let is_app_surface = matches!(mode, ClientConnectionMode::App) && !pending_terminal_attach;
         Self {
             mode,
             pending_terminal_attach,
+            provisional_reconnect,
             keybindings,
             terminal_size,
             cell_size,
@@ -464,8 +465,12 @@ impl ClientConnection {
         self.graphics_surface_reset_pending = true;
     }
 
-    pub(crate) fn is_full_app_client(&self) -> bool {
+    pub(crate) fn has_app_surface(&self) -> bool {
         matches!(self.mode, ClientConnectionMode::App) && !self.pending_terminal_attach
+    }
+
+    pub(crate) fn is_full_app_client(&self) -> bool {
+        self.has_app_surface() && !self.provisional_reconnect
     }
 
     pub(crate) fn request_semantic_redraw_after_input(&mut self) {
@@ -489,7 +494,11 @@ impl ClientConnection {
                             self.set_host_appearance(Some(color.inferred_appearance()), false);
                     }
                 }
+                crate::raw_input::RawInputEvent::HostPaletteColor { index, color } => {
+                    next_theme = next_theme.with_palette_color(*index, *color);
+                }
                 crate::raw_input::RawInputEvent::HostColorSchemeChanged(appearance) => {
+                    next_theme = next_theme.without_palette();
                     changed |= self.set_host_appearance(Some(*appearance), true);
                 }
                 _ => {}
@@ -610,6 +619,49 @@ pub(crate) fn render_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_retains_partial_host_palette_replies() {
+        let mut client = ClientConnection::new(
+            (80, 24),
+            crate::kitty_graphics::HostCellSize::default(),
+            crate::terminal_theme::TerminalTheme::default(),
+            Some(true),
+            1,
+            RenderEncoding::SemanticFrame,
+            None,
+        );
+        let first = crate::terminal_theme::RgbColor { r: 1, g: 2, b: 3 };
+        let second = crate::terminal_theme::RgbColor { r: 4, g: 5, b: 6 };
+
+        assert!(client.update_host_theme_from_events(&[
+            crate::raw_input::RawInputEvent::HostPaletteColor {
+                index: 16,
+                color: first,
+            },
+            crate::raw_input::RawInputEvent::HostPaletteColor {
+                index: 223,
+                color: second,
+            },
+        ]));
+
+        assert_eq!(client.host_terminal_theme.palette[16], Some(first));
+        assert_eq!(client.host_terminal_theme.palette[223], Some(second));
+        assert!(client.host_terminal_theme.palette[64].is_none());
+
+        assert!(client.update_host_theme_from_events(&[
+            crate::raw_input::RawInputEvent::HostColorSchemeChanged(
+                crate::terminal_theme::HostAppearance::Light,
+            ),
+            crate::raw_input::RawInputEvent::HostPaletteColor {
+                index: 64,
+                color: second,
+            },
+        ]));
+        assert!(client.host_terminal_theme.palette[16].is_none());
+        assert_eq!(client.host_terminal_theme.palette[64], Some(second));
+        assert!(client.host_terminal_theme.palette[223].is_none());
+    }
 
     #[test]
     fn client_surface_swaps_leave_server_attention_shared() {

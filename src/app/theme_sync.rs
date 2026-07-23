@@ -26,6 +26,22 @@ impl App {
         changed | self.set_host_terminal_theme(next_theme)
     }
 
+    pub(super) fn update_host_terminal_palette(
+        &mut self,
+        index: u8,
+        color: crate::terminal_theme::RgbColor,
+    ) -> bool {
+        let next_theme = self
+            .state
+            .host_terminal_theme
+            .with_palette_color(index, color);
+        self.set_host_terminal_theme(next_theme)
+    }
+
+    pub(super) fn clear_host_terminal_palette(&mut self) -> bool {
+        self.set_host_terminal_theme(self.state.host_terminal_theme.without_palette())
+    }
+
     pub(super) fn set_host_terminal_appearance(
         &mut self,
         appearance: crate::terminal_theme::HostAppearance,

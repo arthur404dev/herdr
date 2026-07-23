@@ -174,7 +174,7 @@ pub(crate) fn run_remote(_remote: RemoteLaunch) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-pub(crate) fn run_remote_client_bridge() -> std::io::Result<()> {
+pub(crate) fn run_remote_client_bridge(_args: &[String]) -> std::io::Result<()> {
     debug_assert!(!crate::platform::capabilities().remote_attach);
     Err(std::io::Error::other(
         "remote client bridge is not supported on Windows yet",

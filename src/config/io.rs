@@ -186,6 +186,48 @@ pub fn config_path() -> PathBuf {
 
 struct ConfigWriteLock(PathBuf);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigChange {
+    Setting {
+        id: super::ConfigSettingId,
+        value: super::ConfigSettingValue,
+    },
+    DiscoverySessionRoots(Vec<String>),
+    DiscoverySessionMaxDepth(usize),
+    DiscoveryWorkspaceRoots(Vec<String>),
+    DiscoveryWorkspaceMaxDepth(usize),
+    CommandPaletteSearchOrder(Vec<super::CommandPaletteSearchGroup>),
+    CommandPaletteBinding {
+        original_query: Option<String>,
+        query: String,
+        value: Option<super::BindingConfig>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigMutationError {
+    Lock(String),
+    Read(String),
+    Transform(String),
+    InvalidCandidate(String),
+    Conflict,
+    Write(String),
+}
+
+impl std::fmt::Display for ConfigMutationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Lock(error)
+            | Self::Read(error)
+            | Self::Transform(error)
+            | Self::InvalidCandidate(error)
+            | Self::Write(error) => formatter.write_str(error),
+            Self::Conflict => formatter
+                .write_str("config changed while it was being updated; retry with the latest file"),
+        }
+    }
+}
+
 impl Drop for ConfigWriteLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -220,6 +262,256 @@ fn acquire_config_write_lock(path: &Path) -> Result<ConfigWriteLock, String> {
         }
     }
     Err("failed to acquire config write lock".into())
+}
+
+fn validate_config_candidate(content: &str) -> Result<(), ConfigMutationError> {
+    let config = toml::from_str::<Config>(content).map_err(|error| {
+        ConfigMutationError::InvalidCandidate(format!("invalid config candidate: {error}"))
+    })?;
+    config.resources.validate().map_err(|error| {
+        ConfigMutationError::InvalidCandidate(format!("invalid resource policy: {error}"))
+    })?;
+    config.validate_configured_sessions().map_err(|error| {
+        ConfigMutationError::InvalidCandidate(format!("invalid configured sessions: {error}"))
+    })?;
+    config.validate_discovery().map_err(|error| {
+        ConfigMutationError::InvalidCandidate(format!("invalid directory discovery: {error}"))
+    })?;
+    config.ui.command_palette.validate().map_err(|error| {
+        ConfigMutationError::InvalidCandidate(format!("invalid command palette config: {error}"))
+    })?;
+    super::settings::validate_slice_settings(&config).map_err(|error| {
+        ConfigMutationError::InvalidCandidate(format!("invalid settings config: {error}"))
+    })?;
+    crate::control_plane::validate_connections_detailed(&config.connections).map_err(|error| {
+        ConfigMutationError::InvalidCandidate(format!("invalid connection config: {error}"))
+    })
+}
+
+struct TemporaryConfig(PathBuf);
+
+impl Drop for TemporaryConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_config_candidate(
+    path: &Path,
+    original: &[u8],
+    candidate: &str,
+) -> Result<(), ConfigMutationError> {
+    let parent = path.parent().ok_or_else(|| {
+        ConfigMutationError::Write(format!("config path {} has no parent", path.display()))
+    })?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary =
+        TemporaryConfig(parent.join(format!(".config.toml.{}.{nonce}.tmp", std::process::id())));
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary.0)
+        .map_err(|error| ConfigMutationError::Write(error.to_string()))?;
+    if let Ok(metadata) = std::fs::metadata(path) {
+        file.set_permissions(metadata.permissions())
+            .map_err(|error| ConfigMutationError::Write(error.to_string()))?;
+    }
+    file.write_all(candidate.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| ConfigMutationError::Write(error.to_string()))?;
+    drop(file);
+
+    let current = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(ConfigMutationError::Read(error.to_string())),
+    };
+    if current != original {
+        return Err(ConfigMutationError::Conflict);
+    }
+    crate::platform::replace_file(&temporary.0, path)
+        .map_err(|error| ConfigMutationError::Write(error.to_string()))
+}
+
+pub(crate) fn mutate_config_file<F>(update: F) -> Result<(), ConfigMutationError>
+where
+    F: FnOnce(&str) -> Result<String, String>,
+{
+    let path = config_path();
+    let parent = path.parent().ok_or_else(|| {
+        ConfigMutationError::Write(format!("config path {} has no parent", path.display()))
+    })?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| ConfigMutationError::Write(error.to_string()))?;
+    let _lock = acquire_config_write_lock(&path).map_err(ConfigMutationError::Lock)?;
+    let original = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(ConfigMutationError::Read(error.to_string())),
+    };
+    let content = String::from_utf8(original.clone()).map_err(|error| {
+        ConfigMutationError::Read(format!("config is not valid UTF-8: {error}"))
+    })?;
+    let candidate = update(&content).map_err(ConfigMutationError::Transform)?;
+    validate_config_candidate(&candidate)?;
+    write_config_candidate(&path, &original, &candidate)
+}
+
+pub(crate) fn apply_config_change(content: &str, change: &ConfigChange) -> Result<String, String> {
+    if let ConfigChange::Setting { id, value } = change {
+        return super::settings::apply_setting(content, *id, value);
+    }
+    if let ConfigChange::CommandPaletteBinding {
+        original_query,
+        query,
+        value,
+    } = change
+    {
+        super::validate_command_palette_query(query)?;
+        let current = toml::from_str::<Config>(content).map_err(|error| error.to_string())?;
+        let renamed = original_query
+            .as_deref()
+            .is_some_and(|original| original != query);
+        if renamed && current.keys.command_palette.contains_key(query) {
+            return Err(format!(
+                "{} already exists",
+                super::command_palette_binding_path(query)
+            ));
+        }
+
+        let section = "keys.command_palette";
+        let mut candidate = content.to_string();
+        let mut next_value = value.clone();
+        if let Some(original) = original_query {
+            let user_configured = current
+                .keys
+                .command_palette_query_is_user_configured(original);
+            if renamed && next_value.is_none() && !user_configured {
+                next_value = current.keys.command_palette.get(original).cloned();
+            }
+            let original_key = toml::Value::String(original.clone()).to_string();
+            if renamed && user_configured {
+                candidate = rename_section_key(
+                    &candidate,
+                    section,
+                    &original_key,
+                    &toml::Value::String(query.clone()).to_string(),
+                );
+            } else {
+                candidate = remove_section_key(&candidate, section, &original_key);
+            }
+            if renamed
+                && Config::default()
+                    .keys
+                    .command_palette
+                    .contains_key(original)
+            {
+                candidate = upsert_section_raw(&candidate, section, &original_key, "\"\"");
+            }
+        }
+
+        if let Some(value) = &next_value {
+            for binding in super::binding_config_values(value) {
+                if !binding.trim().is_empty() {
+                    super::validate_action_binding(&binding).map_err(|error| {
+                        format!("{}: {error}", super::command_palette_binding_path(query))
+                    })?;
+                }
+            }
+            let raw = match value {
+                super::BindingConfig::One(value) => toml::Value::String(value.clone()).to_string(),
+                super::BindingConfig::Many(values) => {
+                    toml::Value::Array(values.iter().cloned().map(toml::Value::String).collect())
+                        .to_string()
+                }
+            };
+            let unchanged_renamed_value = original_query.as_deref().is_some_and(|original| {
+                renamed
+                    && current
+                        .keys
+                        .command_palette_query_is_user_configured(original)
+                    && current.keys.command_palette.get(original) == Some(value)
+            });
+            if !unchanged_renamed_value {
+                candidate = upsert_section_raw(
+                    &candidate,
+                    section,
+                    &toml::Value::String(query.clone()).to_string(),
+                    &raw,
+                );
+            }
+        }
+
+        let parsed = toml::from_str::<Config>(&candidate).map_err(|error| error.to_string())?;
+        let paths = [
+            original_query
+                .as_deref()
+                .map(super::command_palette_binding_path),
+            Some(super::command_palette_binding_path(query)),
+        ];
+        if let Some(diagnostic) = parsed
+            .collect_diagnostics()
+            .into_iter()
+            .find(|diagnostic| paths.iter().flatten().any(|path| diagnostic.contains(path)))
+        {
+            return Err(diagnostic);
+        }
+        return Ok(candidate);
+    }
+
+    let (section, key, value) = match change {
+        ConfigChange::DiscoverySessionRoots(roots) => (
+            "discovery.sessions",
+            "roots",
+            toml::Value::Array(roots.iter().cloned().map(toml::Value::String).collect())
+                .to_string(),
+        ),
+        ConfigChange::DiscoverySessionMaxDepth(depth) => {
+            ("discovery.sessions", "max_depth", depth.to_string())
+        }
+        ConfigChange::DiscoveryWorkspaceRoots(roots) => (
+            "discovery.workspaces",
+            "roots",
+            toml::Value::Array(roots.iter().cloned().map(toml::Value::String).collect())
+                .to_string(),
+        ),
+        ConfigChange::DiscoveryWorkspaceMaxDepth(depth) => {
+            ("discovery.workspaces", "max_depth", depth.to_string())
+        }
+        ConfigChange::Setting { .. } | ConfigChange::CommandPaletteBinding { .. } => unreachable!(),
+        ConfigChange::CommandPaletteSearchOrder(groups) => {
+            let values = groups
+                .iter()
+                .map(|group| {
+                    toml::Value::String(
+                        match group {
+                            super::CommandPaletteSearchGroup::Workspaces => "workspaces",
+                            super::CommandPaletteSearchGroup::LiveActivity => "live_activity",
+                            super::CommandPaletteSearchGroup::Sessions => "sessions",
+                            super::CommandPaletteSearchGroup::Connections => "connections",
+                            super::CommandPaletteSearchGroup::Commands => "commands",
+                            super::CommandPaletteSearchGroup::Axis => "axis",
+                        }
+                        .into(),
+                    )
+                })
+                .collect();
+            (
+                "ui.command_palette",
+                "search_order",
+                toml::Value::Array(values).to_string(),
+            )
+        }
+    };
+    Ok(upsert_section_raw(content, section, key, &value))
+}
+
+pub(crate) fn save_config_change(change: ConfigChange) -> Result<(), ConfigMutationError> {
+    mutate_config_file(|content| apply_config_change(content, &change))
 }
 
 pub fn create_remote_connection(
@@ -573,6 +865,12 @@ fn load_live_config_from_str(content: &str) -> Result<LoadedConfig, Vec<String>>
         ));
         invalid_sections.push("discovery".to_string());
     }
+    if let Err(error) = config.ui.command_palette.validate() {
+        diagnostics.push(format!(
+            "invalid ui config: {error}; keeping current ui settings"
+        ));
+        invalid_sections.push("ui".to_string());
+    }
     load_live_section(
         table,
         "connections",
@@ -698,6 +996,29 @@ pub fn upsert_section_bool(content: &str, section: &str, key: &str, value: bool)
     upsert_section_raw(content, section, key, &value.to_string())
 }
 
+fn rename_section_key(content: &str, section: &str, old_key: &str, new_key: &str) -> String {
+    let mut in_section = section.is_empty();
+    let mut lines = content.lines().map(str::to_owned).collect::<Vec<_>>();
+    for line in &mut lines {
+        let trimmed = line.trim();
+        if toml_table_header_name(trimmed).is_some() {
+            in_section = toml_table_header_name(trimmed) == Some(section);
+        } else if in_section
+            && (trimmed.starts_with(&format!("{old_key} "))
+                || trimmed.starts_with(&format!("{old_key}=")))
+        {
+            let key_start = line.len() - line.trim_start().len();
+            line.replace_range(key_start..key_start + old_key.len(), new_key);
+            break;
+        }
+    }
+    let mut result = lines.join("\n");
+    if content.ends_with('\n') {
+        result.push('\n');
+    }
+    result
+}
+
 pub fn remove_section_key(content: &str, section: &str, key: &str) -> String {
     let header = format!("[{section}]");
     let lines: Vec<&str> = content.lines().collect();
@@ -783,7 +1104,6 @@ fn is_top_level_keys_assignment(trimmed: &str) -> bool {
 }
 
 fn upsert_section_raw(content: &str, section: &str, key: &str, value: &str) -> String {
-    let header = format!("[{section}]");
     let assignment = format!("{key} = {value}");
     let lines: Vec<&str> = content.lines().collect();
     let mut result = Vec::new();
@@ -795,7 +1115,7 @@ fn upsert_section_raw(content: &str, section: &str, key: &str, value: &str) -> S
         let line = lines[i];
         let trimmed = line.trim();
 
-        if trimmed == header {
+        if toml_table_header_name(trimmed) == Some(section) {
             found_section = true;
             result.push(line.to_string());
             i += 1;
@@ -803,7 +1123,7 @@ fn upsert_section_raw(content: &str, section: &str, key: &str, value: &str) -> S
             while i < lines.len() {
                 let current = lines[i];
                 let current_trimmed = current.trim();
-                if current_trimmed.starts_with('[') && current_trimmed.ends_with(']') {
+                if toml_table_header_name(current_trimmed).is_some() {
                     if !inserted {
                         result.push(assignment.clone());
                         inserted = true;
@@ -814,12 +1134,19 @@ fn upsert_section_raw(content: &str, section: &str, key: &str, value: &str) -> S
                 if current_trimmed.starts_with(&format!("{key} "))
                     || current_trimmed.starts_with(&format!("{key}="))
                 {
-                    result.push(assignment.clone());
                     inserted = true;
+                    let assignment_start = i;
+                    i += 1;
+                    while i < lines.len() && assignment_continues(&lines[assignment_start..i]) {
+                        i += 1;
+                    }
+                    let indent = &current[..current.len() - current.trim_start().len()];
+                    let suffix = assignment_trailing_comment(&lines[assignment_start..i]);
+                    result.push(format!("{indent}{assignment}{suffix}"));
                 } else {
                     result.push(current.to_string());
+                    i += 1;
                 }
-                i += 1;
             }
 
             continue;
@@ -833,7 +1160,7 @@ fn upsert_section_raw(content: &str, section: &str, key: &str, value: &str) -> S
         if !result.is_empty() && !result.last().is_some_and(|line| line.trim().is_empty()) {
             result.push(String::new());
         }
-        result.push(header);
+        result.push(format!("[{section}]"));
         result.push(assignment);
     } else if !inserted {
         result.push(assignment);
@@ -842,9 +1169,261 @@ fn upsert_section_raw(content: &str, section: &str, key: &str, value: &str) -> S
     result.join("\n") + "\n"
 }
 
+fn assignment_trailing_comment(lines: &[&str]) -> String {
+    let mut single = false;
+    let mut double = false;
+    let mut escaped = false;
+    for line in lines {
+        for (index, character) in line.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match character {
+                '\\' if double => escaped = true,
+                '\'' if !double => single = !single,
+                '"' if !single => double = !double,
+                '#' if !single && !double => {
+                    let spacing_start = line[..index].trim_end().len();
+                    return line[spacing_start..].to_string();
+                }
+                _ => {}
+            }
+        }
+    }
+    String::new()
+}
+
+fn assignment_continues(lines: &[&str]) -> bool {
+    let mut square = 0isize;
+    let mut curly = 0isize;
+    let mut single = false;
+    let mut double = false;
+    let mut escaped = false;
+    for line in lines {
+        for character in line.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match character {
+                '\\' if double => escaped = true,
+                '\'' if !double => single = !single,
+                '"' if !single => double = !double,
+                '#' if !single && !double => break,
+                '[' if !single && !double => square += 1,
+                ']' if !single && !double => square -= 1,
+                '{' if !single && !double => curly += 1,
+                '}' if !single && !double => curly -= 1,
+                _ => {}
+            }
+        }
+    }
+    square > 0 || curly > 0 || single || double
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_palette_binding_crud_is_atomic_and_preserves_comments() {
+        let content = "# heading\n[keys.command_palette]\n\"\" = \"prefix+alt+f\" # built-in\n\":work\"   = [\"prefix+alt+w\", \"ctrl+alt+w\"] # inline\n\":other\" = \"prefix+alt+o\" # sibling\n";
+        let added = apply_config_change(
+            content,
+            &ConfigChange::CommandPaletteBinding {
+                original_query: None,
+                query: "@".into(),
+                value: Some(super::super::BindingConfig::one("prefix+alt+a")),
+            },
+        )
+        .unwrap();
+        assert!(added.contains("\"@\" = \"prefix+alt+a\""));
+
+        let edited = apply_config_change(
+            &added,
+            &ConfigChange::CommandPaletteBinding {
+                original_query: Some("@".into()),
+                query: "@".into(),
+                value: Some(super::super::BindingConfig::one("ctrl+alt+a")),
+            },
+        )
+        .unwrap();
+        assert!(edited.contains("\"@\" = \"ctrl+alt+a\""));
+
+        let renamed = apply_config_change(
+            &edited,
+            &ConfigChange::CommandPaletteBinding {
+                original_query: Some(":work".into()),
+                query: ":team".into(),
+                value: Some(super::super::BindingConfig::Many(vec![
+                    "prefix+alt+w".into(),
+                    "ctrl+alt+w".into(),
+                ])),
+            },
+        )
+        .unwrap();
+        assert!(renamed.contains("# heading"));
+        assert!(renamed.contains("\":team\"   = [\"prefix+alt+w\", \"ctrl+alt+w\"] # inline"));
+        assert!(renamed.contains("\":other\" = \"prefix+alt+o\" # sibling"));
+        assert!(!renamed.contains(":work"));
+
+        let deleted = apply_config_change(
+            &renamed,
+            &ConfigChange::CommandPaletteBinding {
+                original_query: Some(":team".into()),
+                query: ":team".into(),
+                value: None,
+            },
+        )
+        .unwrap();
+        assert!(!deleted.contains(":team"));
+
+        let reset = apply_config_change(
+            &deleted,
+            &ConfigChange::CommandPaletteBinding {
+                original_query: Some(String::new()),
+                query: String::new(),
+                value: None,
+            },
+        )
+        .unwrap();
+        assert!(!reset.contains("# built-in"));
+        assert!(reset.contains("# sibling"));
+    }
+
+    #[test]
+    fn command_palette_binding_rejects_duplicate_invalid_and_conflicting_changes() {
+        let content =
+            "[keys.command_palette]\n\":work\" = \"prefix+alt+w\"\n\":other\" = \"prefix+alt+o\"\n";
+        let duplicate = ConfigChange::CommandPaletteBinding {
+            original_query: Some(":work".into()),
+            query: ":other".into(),
+            value: None,
+        };
+        assert!(apply_config_change(content, &duplicate)
+            .unwrap_err()
+            .contains("already exists"));
+        assert!(apply_config_change(
+            content,
+            &ConfigChange::CommandPaletteBinding {
+                original_query: None,
+                query: "\n".into(),
+                value: Some(super::super::BindingConfig::one("prefix+x")),
+            },
+        )
+        .is_err());
+        assert!(apply_config_change(
+            content,
+            &ConfigChange::CommandPaletteBinding {
+                original_query: None,
+                query: "api".into(),
+                value: Some(super::super::BindingConfig::one("not-a-key")),
+            },
+        )
+        .is_err());
+        assert!(apply_config_change(
+            content,
+            &ConfigChange::CommandPaletteBinding {
+                original_query: None,
+                query: "api".into(),
+                value: Some(super::super::BindingConfig::one("prefix+alt+w")),
+            },
+        )
+        .unwrap_err()
+        .contains("keys.command_palette.\"api\""));
+    }
+
+    #[test]
+    fn built_in_palette_rename_copies_effective_binding_and_disables_old_query() {
+        let renamed = apply_config_change(
+            "# keep\n",
+            &ConfigChange::CommandPaletteBinding {
+                original_query: Some(String::new()),
+                query: "api".into(),
+                value: None,
+            },
+        )
+        .unwrap();
+        assert!(renamed.contains("\"\" = \"\""), "{renamed}");
+        assert!(renamed.contains("\"api\" = \"prefix+f\""), "{renamed}");
+        let reloaded: Config = toml::from_str(&renamed).unwrap();
+        assert!(
+            super::super::binding_config_values(&reloaded.keys.command_palette[""])
+                .iter()
+                .all(String::is_empty)
+        );
+        assert_eq!(
+            reloaded.keys.command_palette["api"],
+            super::super::BindingConfig::one("prefix+f")
+        );
+    }
+
+    #[test]
+    fn typed_search_order_requires_exact_membership() {
+        let missing = ConfigChange::CommandPaletteSearchOrder(vec![
+            super::super::CommandPaletteSearchGroup::Axis,
+        ]);
+        let candidate = apply_config_change("", &missing).unwrap();
+        assert!(validate_config_candidate(&candidate).is_err());
+
+        let complete = ConfigChange::CommandPaletteSearchOrder(
+            super::super::CommandPaletteSearchGroup::ALL.to_vec(),
+        );
+        assert!(validate_config_candidate(&apply_config_change("", &complete).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn scalar_setting_mutation_enforces_sidebar_cross_field_validation() {
+        let content = "[ui]\nsidebar_min_width = 18\nsidebar_max_width = 36\n";
+        let invalid = apply_config_change(
+            content,
+            &ConfigChange::Setting {
+                id: super::super::ConfigSettingId::SidebarMinWidth,
+                value: super::super::ConfigSettingValue::Integer(40),
+            },
+        )
+        .unwrap();
+        assert!(validate_config_candidate(&invalid).is_err());
+
+        let valid = apply_config_change(
+            content,
+            &ConfigChange::Setting {
+                id: super::super::ConfigSettingId::SidebarMaxWidth,
+                value: super::super::ConfigSettingValue::Integer(40),
+            },
+        )
+        .unwrap();
+        assert!(validate_config_candidate(&valid).is_ok());
+    }
+
+    #[test]
+    fn component_candidate_validation_rejects_duplicates_and_bad_placement() {
+        for content in [
+            "[ui.left_sidebar]\ncomponents = [\"attention\", \"attention\"]\n",
+            "[ui.top_bar]\ncomponents = [\"attention\"]\n",
+        ] {
+            assert!(validate_config_candidate(content)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid settings config"));
+        }
+    }
+
+    #[test]
+    fn typed_change_preserves_comments_and_unrelated_config() {
+        let content = "# heading\n[discovery.sessions]\n# priority\nroots = [\n  \"~/one\",\n  \"~/two\",\n] # old roots\nmax_depth = 2 # keep depth\n\n[ui]\nconfirm_close = true\n";
+        let updated = apply_config_change(
+            content,
+            &ConfigChange::DiscoverySessionRoots(vec!["~/three".into()]),
+        )
+        .unwrap();
+
+        assert!(updated.starts_with("# heading\n"));
+        assert!(updated.contains("roots = [\"~/three\"] # old roots"));
+        assert!(updated.contains("max_depth = 2 # keep depth"));
+        assert!(updated.contains("confirm_close = true"));
+    }
 
     #[test]
     fn upsert_top_level_bool_replaces_existing_value() {

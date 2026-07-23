@@ -1509,16 +1509,20 @@ impl PaneRuntime {
 
     #[cfg(unix)]
     pub fn handoff_history_ansi(&self) -> Option<String> {
+        let ansi = self.snapshot_history()?;
         if self
             .terminal
             .input_state()
             .is_some_and(|input_state| input_state.alternate_screen)
         {
-            return None;
+            return (ansi.len()
+                <= crate::server::handoff::MAX_ALTERNATE_SCREEN_REPLAY_BYTES_PER_PANE)
+                .then_some(ansi);
         }
-        self.snapshot_history().map(|history| {
-            truncate_handoff_history(history, crate::server::handoff::MAX_REPLAY_BYTES_PER_PANE)
-        })
+        Some(truncate_handoff_history(
+            ansi,
+            crate::server::handoff::MAX_HISTORY_REPLAY_BYTES_PER_PANE,
+        ))
     }
 
     pub fn apply_host_terminal_theme(&self, theme: crate::terminal_theme::TerminalTheme) {
@@ -3197,12 +3201,38 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn handoff_history_ansi_skips_alternate_screen() {
+    async fn handoff_history_ansi_captures_complete_alternate_screen() {
         let runtime = PaneRuntime::test_with_scrollback_bytes(
             40,
             5,
             4096,
             b"primary\r\n\x1b[?1049halt-screen",
+        );
+
+        let ansi = runtime.handoff_history_ansi().unwrap();
+        assert!(ansi.contains("alt-screen"));
+        assert!(!ansi.contains("primary"));
+
+        let mut replay = b"\x1b[?1049h".to_vec();
+        replay.extend_from_slice(ansi.as_bytes());
+        let restored = PaneRuntime::test_with_screen_bytes(40, 5, &replay);
+        assert!(restored
+            .input_state()
+            .is_some_and(|state| state.alternate_screen));
+        assert!(restored.recent_text(5).contains("alt-screen"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handoff_history_ansi_drops_oversized_alternate_screen_without_truncating() {
+        let oversized =
+            "x".repeat(crate::server::handoff::MAX_ALTERNATE_SCREEN_REPLAY_BYTES_PER_PANE + 1);
+        let bytes = format!("\x1b[?1049h{oversized}");
+        let runtime = PaneRuntime::test_with_scrollback_bytes(
+            u16::MAX,
+            3,
+            bytes.len().saturating_mul(2),
+            bytes.as_bytes(),
         );
 
         assert!(runtime.handoff_history_ansi().is_none());

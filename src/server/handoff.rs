@@ -25,7 +25,9 @@ const OWNED_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 #[cfg(unix)]
 pub(crate) const MAX_FDS_PER_HANDOFF: usize = 64;
 #[cfg(unix)]
-pub(crate) const MAX_REPLAY_BYTES_PER_PANE: usize = 8 * 1024;
+pub(crate) const MAX_HISTORY_REPLAY_BYTES_PER_PANE: usize = 8 * 1024;
+// Keep worst-case JSON escaping for 64 pane snapshots below the 16 MiB manifest limit.
+pub(crate) const MAX_ALTERNATE_SCREEN_REPLAY_BYTES_PER_PANE: usize = 32 * 1024;
 #[cfg(unix)]
 pub(crate) const COMMIT_TIMEOUT: Duration = READY_TIMEOUT;
 
@@ -38,6 +40,8 @@ pub(crate) struct HandoffManifest {
     pub expected_version: Option<String>,
     pub expected_protocol: Option<u32>,
     pub snapshot: crate::persist::SessionSnapshot,
+    #[serde(default)]
+    pub host_terminal_theme: crate::terminal_theme::TerminalTheme,
     pub panes: Vec<crate::handoff_runtime::HandoffRuntimeState>,
 }
 
@@ -311,6 +315,7 @@ pub(crate) fn report_owned(stream: &mut UnixStream) -> io::Result<()> {
 #[cfg(unix)]
 pub(crate) fn manifest_for(
     snapshot: crate::persist::SessionSnapshot,
+    host_terminal_theme: crate::terminal_theme::TerminalTheme,
     panes: Vec<crate::handoff_runtime::HandoffRuntimeState>,
     expected_protocol: Option<u32>,
     expected_version: Option<String>,
@@ -322,6 +327,7 @@ pub(crate) fn manifest_for(
         expected_version,
         expected_protocol,
         snapshot,
+        host_terminal_theme,
         panes,
     }
 }

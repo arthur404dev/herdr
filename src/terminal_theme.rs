@@ -1,3 +1,4 @@
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RgbColor {
     pub r: u8,
@@ -22,10 +23,50 @@ impl RgbColor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub type IndexedPalette = [Option<RgbColor>; 256];
+
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalTheme {
     pub foreground: Option<RgbColor>,
     pub background: Option<RgbColor>,
+    #[cfg_attr(unix, serde(with = "indexed_palette_serde"))]
+    pub palette: IndexedPalette,
+}
+
+#[cfg(unix)]
+mod indexed_palette_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{IndexedPalette, RgbColor};
+
+    pub fn serialize<S>(palette: &IndexedPalette, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        palette.as_slice().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<IndexedPalette, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let colors = Vec::<Option<RgbColor>>::deserialize(deserializer)?;
+        let len = colors.len();
+        colors
+            .try_into()
+            .map_err(|_| serde::de::Error::invalid_length(len, &"256 palette colors"))
+    }
+}
+
+impl Default for TerminalTheme {
+    fn default() -> Self {
+        Self {
+            foreground: None,
+            background: None,
+            palette: [None; 256],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +75,16 @@ pub enum DefaultColorKind {
     Background,
 }
 
-pub const HOST_COLOR_QUERY_SEQUENCE: &str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
+pub static HOST_COLOR_QUERY_SEQUENCE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        let mut sequence = String::new();
+        for index in 0..=255 {
+            use std::fmt::Write;
+            let _ = write!(sequence, "\x1b]4;{index};?\x1b\\");
+        }
+        sequence.push_str("\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
+        sequence
+    });
 pub const HOST_COLOR_SCHEME_REPORT_ENABLE_SEQUENCE: &str = "\x1b[?2031h";
 pub const HOST_COLOR_SCHEME_REPORT_DISABLE_SEQUENCE: &str = "\x1b[?2031l";
 
@@ -47,8 +97,22 @@ impl TerminalTheme {
         self
     }
 
+    pub fn with_palette_color(mut self, index: u8, color: RgbColor) -> Self {
+        self.palette[usize::from(index)] = Some(color);
+        self
+    }
+
+    pub fn without_palette(mut self) -> Self {
+        self.palette = [None; 256];
+        self
+    }
+
+    pub fn has_default_colors(self) -> bool {
+        self.foreground.is_some() || self.background.is_some()
+    }
+
     pub fn is_empty(self) -> bool {
-        self.foreground.is_none() && self.background.is_none()
+        !self.has_default_colors() && self.palette.iter().all(Option::is_none)
     }
 }
 
@@ -64,6 +128,20 @@ pub fn parse_default_color_response(sequence: &str) -> Option<(DefaultColorKind,
         _ => return None,
     };
     Some((kind, parse_rgb_color(value)?))
+}
+
+pub fn parse_palette_color_response(sequence: &str) -> Option<(u8, RgbColor)> {
+    let body = sequence.strip_prefix("\x1b]")?;
+    let body = body
+        .strip_suffix("\x1b\\")
+        .or_else(|| body.strip_suffix('\u{7}'))?;
+    let mut parts = body.split(';');
+    if parts.next()? != "4" {
+        return None;
+    }
+    let index = parts.next()?.parse::<u8>().ok()?;
+    let color = parse_rgb_color(parts.next()?)?;
+    (parts.next().is_none()).then_some((index, color))
 }
 
 pub fn osc_set_default_color_sequence(kind: DefaultColorKind, color: RgbColor) -> String {
@@ -156,6 +234,88 @@ mod tests {
                 },
             ))
         );
+    }
+
+    #[test]
+    fn host_query_covers_every_palette_slot_once() {
+        let queries = HOST_COLOR_QUERY_SEQUENCE
+            .split("\x1b\\")
+            .filter(|query| query.starts_with("\x1b]4;"))
+            .collect::<Vec<_>>();
+        assert_eq!(queries.len(), 256);
+        for (index, query) in queries.into_iter().enumerate() {
+            assert_eq!(query, format!("\x1b]4;{index};?"));
+        }
+        assert!(HOST_COLOR_QUERY_SEQUENCE.ends_with("\x1b]10;?\x1b\\\x1b]11;?\x1b\\"));
+    }
+
+    #[test]
+    fn parses_palette_responses_with_st_and_bel() {
+        assert_eq!(
+            parse_palette_color_response("\x1b]4;64;rgb:1111/2222/3333\x1b\\"),
+            Some((
+                64,
+                RgbColor {
+                    r: 0x11,
+                    g: 0x22,
+                    b: 0x33,
+                },
+            ))
+        );
+        assert_eq!(
+            parse_palette_color_response("\x1b]4;223;#abcdef\u{7}"),
+            Some((
+                223,
+                RgbColor {
+                    r: 0xab,
+                    g: 0xcd,
+                    b: 0xef,
+                },
+            ))
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_palette_responses() {
+        assert_eq!(
+            parse_palette_color_response("\x1b]4;256;#123456\x1b\\"),
+            None
+        );
+        assert_eq!(parse_palette_color_response("\x1b]4;x;#123456\x1b\\"), None);
+        assert_eq!(parse_palette_color_response("\x1b]4;1;nope\x1b\\"), None);
+        assert_eq!(
+            parse_palette_color_response("\x1b]4;1;#123456;extra\x1b\\"),
+            None
+        );
+    }
+
+    #[test]
+    fn partial_palette_updates_only_one_slot() {
+        let color = RgbColor { r: 1, g: 2, b: 3 };
+        let theme = TerminalTheme::default().with_palette_color(64, color);
+        assert_eq!(theme.palette[64], Some(color));
+        assert!(!theme.is_empty());
+        assert!(!theme.has_default_colors());
+        assert!(theme
+            .palette
+            .iter()
+            .enumerate()
+            .all(|(index, value)| index == 64 || value.is_none()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_theme_round_trips_for_handoff() {
+        let mut theme = TerminalTheme {
+            foreground: Some(RgbColor { r: 1, g: 2, b: 3 }),
+            ..TerminalTheme::default()
+        };
+        theme.palette[223] = Some(RgbColor { r: 4, g: 5, b: 6 });
+
+        let encoded = serde_json::to_vec(&theme).unwrap();
+        let decoded: TerminalTheme = serde_json::from_slice(&encoded).unwrap();
+
+        assert_eq!(decoded, theme);
     }
 
     #[test]

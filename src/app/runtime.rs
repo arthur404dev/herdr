@@ -135,11 +135,10 @@ impl App {
         &mut self,
         first: crate::raw_input::RawInputEvent,
     ) -> bool {
-        let mut changed = self.handle_raw_input_event(first).await;
-
+        let mut events = vec![first];
         while let Some(rx) = self.input_rx.as_mut() {
             match rx.try_recv() {
-                Ok(event) => changed |= self.handle_raw_input_event(event).await,
+                Ok(event) => events.push(event),
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     self.input_rx = None;
@@ -148,6 +147,25 @@ impl App {
             }
         }
 
+        let mut changed = false;
+        let mut events = events.into_iter().peekable();
+        while let Some(event) = events.next() {
+            if let crate::raw_input::RawInputEvent::HostPaletteColor { index, color } = event {
+                let mut theme = self
+                    .state
+                    .host_terminal_theme
+                    .with_palette_color(index, color);
+                while let Some(crate::raw_input::RawInputEvent::HostPaletteColor { index, color }) =
+                    events.peek()
+                {
+                    theme = theme.with_palette_color(*index, *color);
+                    events.next();
+                }
+                changed |= self.set_host_terminal_theme(theme);
+            } else {
+                changed |= self.handle_raw_input_event(event).await;
+            }
+        }
         changed
     }
 
@@ -214,9 +232,13 @@ impl App {
             crate::raw_input::RawInputEvent::HostDefaultColor { kind, color } => {
                 self.update_host_terminal_theme(kind, color)
             }
+            crate::raw_input::RawInputEvent::HostPaletteColor { index, color } => {
+                self.update_host_terminal_palette(index, color)
+            }
             crate::raw_input::RawInputEvent::HostColorSchemeChanged(appearance) => {
+                let changed = self.clear_host_terminal_palette();
                 self.query_host_terminal_theme();
-                self.set_host_terminal_appearance(appearance, true)
+                changed | self.set_host_terminal_appearance(appearance, true)
             }
             crate::raw_input::RawInputEvent::Unsupported => false,
         };
@@ -1278,6 +1300,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn raw_input_batch_accumulates_palette_replies() {
+        let (mut app, _) = test_app_with_pane();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        app.input_rx = Some(rx);
+        tx.send(crate::raw_input::RawInputEvent::HostPaletteColor {
+            index: 223,
+            color: crate::terminal_theme::RgbColor { r: 4, g: 5, b: 6 },
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            app.handle_raw_input_batch(crate::raw_input::RawInputEvent::HostPaletteColor {
+                index: 16,
+                color: crate::terminal_theme::RgbColor { r: 1, g: 2, b: 3 },
+            })
+            .await
+        );
+        assert_eq!(
+            app.state.host_terminal_theme.palette[16],
+            Some(crate::terminal_theme::RgbColor { r: 1, g: 2, b: 3 })
+        );
+        assert_eq!(
+            app.state.host_terminal_theme.palette[223],
+            Some(crate::terminal_theme::RgbColor { r: 4, g: 5, b: 6 })
+        );
+    }
+
+    #[tokio::test]
     async fn raw_input_batch_does_not_start_pending_agent_resume_before_render() {
         let (mut app, pane_id) = test_app_with_pane();
         app.state.ensure_test_terminals();
@@ -1334,6 +1385,7 @@ mod tests {
                 g: 20,
                 b: 20,
             }),
+            palette: [None; 256],
         };
         let terminal_id = app.state.workspaces[0]
             .terminal_id(pane_id)

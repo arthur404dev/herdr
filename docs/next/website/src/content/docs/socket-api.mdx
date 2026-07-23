@@ -127,14 +127,14 @@ Some CLI commands are conveniences around these methods. For example, `axis agen
 Workspace discovery and governance examples:
 
 ```json
-{"id":"req_candidates","method":"workspace.candidates","params":{"roots":["/home/dev/Projects"],"max_depth":3,"limit":50,"zoxide":true}}
+{"id":"req_candidates","method":"workspace.candidates","params":{"roots":["/home/dev/Projects"],"max_depth":3,"limit":50}}
 {"id":"req_resources","method":"workspace.resources","params":{"workspace_id":"w1"}}
 {"id":"req_pin","method":"workspace.pin","params":{"workspace_id":"w1"}}
 {"id":"req_extend","method":"workspace.extend","params":{"workspace_id":"w1","seconds":3600}}
 {"id":"req_collect","method":"workspace.collect","params":{"workspace_id":"w1"}}
 ```
 
-Use **workspace**, not “space”, in client UI and records. `workspace.resources` truthfully reports measurement, enforcement, stop, placement errors, and lifecycle state. Lifecycle events are `workspace.resources_changed`, `workspace.pin_changed`, and `workspace.lifecycle_changed`; subscribe with resource names `workspace.resources_changed`, `workspace.pin_changed`, and `workspace.lifecycle_changed`. Unsupported hosts report capabilities instead of pretending enforcement. `capabilities.workspace_candidates_zoxide` is false on Windows until Axis can contain the optional command's descendants; rooted directory discovery remains available. Stop and collection target only the Axis-owned process group; privileged `sudo` descendants, Docker containers, and system services that escape it are out of scope. Collection never deletes files or worktrees. See [Remote control plane](/docs/remote-control-plane/) for guarantees and escape hatches.
+Use **workspace**, not “space”, in client UI and records. `workspace.resources` truthfully reports measurement, enforcement, stop, placement errors, and lifecycle state. Lifecycle events are `workspace.resources_changed`, `workspace.pin_changed`, and `workspace.lifecycle_changed`; subscribe with resource names `workspace.resources_changed`, `workspace.pin_changed`, and `workspace.lifecycle_changed`. Unsupported hosts report capabilities instead of pretending enforcement. Rooted directory discovery remains available on every supported platform. Stop and collection target only the Axis-owned process group; privileged `sudo` descendants, Docker containers, and system services that escape it are out of scope. Collection never deletes files or worktrees. See [Remote control plane](/docs/remote-control-plane/) for guarantees and escape hatches.
 
 `session.snapshot` returns a one-time bootstrap snapshot for clients that keep
 their own local runtime cache. The response includes version/protocol metadata,

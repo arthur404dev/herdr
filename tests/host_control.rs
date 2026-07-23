@@ -1,13 +1,26 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-fn exchange(config_home: &std::path::Path, request: &str) -> serde_json::Value {
+fn exchange(root: &std::path::Path, request: &str) -> serde_json::Value {
+    for dir in ["home", "config", "state", "runtime"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
     let mut child = Command::new(env!("CARGO_BIN_EXE_axis"))
         .arg("host-control")
-        .env("XDG_CONFIG_HOME", config_home)
+        .env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_RUNTIME_DIR", root.join("runtime"))
+        .env_remove("AXIS_CONFIG_PATH")
+        .env_remove("AXIS_ENV")
+        .env_remove("AXIS_PANE_ID")
+        .env_remove("AXIS_TAB_ID")
+        .env_remove("AXIS_WORKSPACE_ID")
+        .env_remove("AXIS_STARTUP_CWD")
         .env_remove("AXIS_SOCKET_PATH")
         .env_remove("AXIS_CLIENT_SOCKET_PATH")
         .env_remove("AXIS_SESSION")
+        .env_remove("AXIS_SESSION_CONTEXT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -30,7 +43,12 @@ fn exchange(config_home: &std::path::Path, request: &str) -> serde_json::Value {
         output.stdout.iter().filter(|byte| **byte == b'\n').count(),
         1
     );
-    serde_json::from_slice(&output.stdout).unwrap()
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "invalid host-control JSON ({error}): {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
 }
 
 fn request(id: &str, method: &str, params: serde_json::Value) -> String {
@@ -70,14 +88,17 @@ fn host_control_stop_targets_only_selected_named_session() {
                 serde_json::json!({"session": session}),
             ),
         );
-        assert_eq!(created["result"]["session"]["running"], true);
+        assert_eq!(created["result"]["session"]["running"], true, "{created}");
     }
 
     let stopped = exchange(
         &root,
         &request("3", "session.stop", serde_json::json!({"session": "first"})),
     );
-    assert_eq!(stopped["result"]["session"]["session"], "first");
+    assert_eq!(
+        stopped["result"]["session"]["session"], "first",
+        "{stopped}"
+    );
     let first = exchange(
         &root,
         &request(
@@ -94,8 +115,8 @@ fn host_control_stop_targets_only_selected_named_session() {
             serde_json::json!({"session": "second"}),
         ),
     );
-    assert_eq!(first["result"]["session"]["running"], false);
-    assert_eq!(second["result"]["session"]["running"], true);
+    assert_eq!(first["result"]["session"]["running"], false, "{first}");
+    assert_eq!(second["result"]["session"]["running"], true, "{second}");
 
     let _ = exchange(
         &root,
@@ -130,7 +151,7 @@ fn host_control_subprocess_covers_session_lifecycle_and_idempotency() {
     );
     assert_eq!(
         status["result"]["capabilities"]["session"],
-        serde_json::json!(["inspect", "focus", "stop", "reset"])
+        serde_json::json!(["inspect", "focus", "stop", "reset", "catalog"])
     );
 
     let created = exchange(

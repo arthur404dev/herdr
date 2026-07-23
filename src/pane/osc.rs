@@ -936,7 +936,7 @@ pub(super) fn restore_host_terminal_theme_if_needed(
     let Some(owner_pgid) = core.transient_default_color_owner_pgid else {
         return false;
     };
-    if core.host_terminal_theme.is_empty() {
+    if !core.host_terminal_theme.has_default_colors() {
         return false;
     }
     if !should_restore_host_terminal_theme(owner_pgid, shell_pid, alternate_screen, foreground_job)
@@ -984,6 +984,7 @@ mod tests {
                 g: colors.background.g,
                 b: colors.background.b,
             }),
+            palette: [None; 256],
         }
     }
 
@@ -1686,6 +1687,7 @@ mod tests {
                 g: 0x22,
                 b: 0x33,
             }),
+            palette: [None; 256],
         };
 
         pane.apply_host_terminal_theme(host_theme);

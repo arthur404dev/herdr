@@ -2,7 +2,7 @@
 // managed by axis; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // AXIS_INTEGRATION_ID=omp
-// AXIS_INTEGRATION_VERSION=4
+// AXIS_INTEGRATION_VERSION=7
 // @ts-nocheck
 
 import { createConnection } from "node:net";

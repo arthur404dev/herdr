@@ -46,7 +46,6 @@ fn workspace_candidates(args: &[String]) -> std::io::Result<i32> {
     let mut roots = Vec::new();
     let mut max_depth = None;
     let mut limit = None;
-    let mut zoxide = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -75,10 +74,6 @@ fn workspace_candidates(args: &[String]) -> std::io::Result<i32> {
                 }
                 index += 2;
             }
-            "--zoxide" => {
-                zoxide = true;
-                index += 1;
-            }
             "--json" => index += 1,
             other => {
                 eprintln!("unknown option: {other}");
@@ -93,7 +88,6 @@ fn workspace_candidates(args: &[String]) -> std::io::Result<i32> {
         roots,
         max_depth,
         limit,
-        zoxide,
     })
 }
 
@@ -242,9 +236,7 @@ fn workspace_extend(args: &[String]) -> std::io::Result<i32> {
 fn print_workspace_help() {
     eprintln!("axis workspace commands:");
     eprintln!("  axis workspace list");
-    eprintln!(
-        "  axis workspace candidates [--root PATH] [--max-depth N] [--limit N] [--zoxide] [--json]"
-    );
+    eprintln!("  axis workspace candidates [--root PATH] [--max-depth N] [--limit N] [--json]");
     eprintln!("  axis workspace create [--cwd PATH] [--label TEXT] [--env KEY=VALUE] [--focus] [--no-focus]");
     eprintln!("  axis workspace get <workspace_id>");
     eprintln!("  axis workspace focus <workspace_id>");
@@ -260,7 +252,13 @@ fn print_workspace_help() {
 
 #[cfg(test)]
 mod tests {
+    use super::workspace_candidates;
     use crate::api::schema::{Method, Request, WorkspaceCandidatesParams};
+
+    #[test]
+    fn candidates_reject_removed_zoxide_flag() {
+        assert_eq!(workspace_candidates(&["--zoxide".into()]).unwrap(), 2);
+    }
 
     #[test]
     fn candidate_request_has_stable_cli_json_shape() {
@@ -270,7 +268,6 @@ mod tests {
                 roots: vec!["/projects".into()],
                 max_depth: Some(2),
                 limit: Some(20),
-                zoxide: true,
             }),
         };
         let json = serde_json::to_value(request).unwrap();
@@ -278,6 +275,5 @@ mod tests {
         assert_eq!(json["params"]["roots"][0], "/projects");
         assert_eq!(json["params"]["max_depth"], 2);
         assert_eq!(json["params"]["limit"], 20);
-        assert_eq!(json["params"]["zoxide"], true);
     }
 }

@@ -46,8 +46,8 @@ mod terminal;
 
 pub(crate) use self::{
     modal::{
-        handle_global_menu_key, handle_keybind_help_key, handle_navigator_key,
-        insert_navigator_search_text, insert_rename_input_text,
+        handle_keybind_help_key, handle_navigator_key, insert_navigator_search_text,
+        insert_rename_input_text,
     },
     navigate::{
         terminal_direct_indexed_navigation_action, terminal_direct_non_indexed_navigation_action,
@@ -100,7 +100,6 @@ impl App {
                     self.handle_context_menu_key_via_api(key_event);
                 }
                 Mode::Settings => self.handle_settings_key(key_event),
-                Mode::GlobalMenu => handle_global_menu_key(&mut self.state, key_event),
                 Mode::KeybindHelp => handle_keybind_help_key(&mut self.state, key_event),
                 Mode::Navigator => {
                     handle_navigator_key(&mut self.state, &self.terminal_runtimes, key_event)
@@ -159,7 +158,7 @@ impl App {
                 if let Some(input) = &mut self.state.control_plane.create_input {
                     input.push_str(text);
                     true
-                } else if self.state.control_plane.search_focused {
+                } else if self.state.control_plane.search_accepts_input() {
                     self.state.control_plane.query.push_str(text);
                     self.state.control_plane.update_query_scope();
                     self.state.control_plane.clamp();
@@ -321,22 +320,26 @@ impl App {
             if let Some(action) = self.state.handle_mouse(&mut self.terminal_runtimes, mouse) {
                 match action {
                     MouseAction::Settings(action) => match action {
-                        SettingsAction::SaveTheme(name) => self.save_theme(&name),
-                        SettingsAction::SaveSound(enabled) => self.save_sound(enabled),
+                        SettingsAction::SaveTheme(name) => {
+                            let _ = self.save_theme(&name);
+                        }
+                        SettingsAction::SaveSound(enabled) => {
+                            let _ = self.save_sound(enabled);
+                        }
                         SettingsAction::SaveToastDelivery(delivery) => {
-                            self.save_toast_delivery(delivery)
+                            let _ = self.save_toast_delivery(delivery);
                         }
                         SettingsAction::SaveAgentBorderLabels(enabled) => {
-                            self.save_agent_border_labels(enabled)
+                            let _ = self.save_agent_border_labels(enabled);
                         }
                         SettingsAction::SaveRestoreSessionOnStart(enabled) => {
-                            self.save_restore_session_on_start(enabled)
+                            let _ = self.save_restore_session_on_start(enabled);
                         }
                         SettingsAction::SavePaneHistory(enabled) => {
-                            self.save_pane_history_persistence(enabled)
+                            let _ = self.save_pane_history_persistence(enabled);
                         }
                         SettingsAction::SaveSwitchAsciiInputSourceInPrefix(enabled) => {
-                            self.save_switch_ascii_input_source_in_prefix(enabled)
+                            let _ = self.save_switch_ascii_input_source_in_prefix(enabled);
                         }
                         SettingsAction::InstallRecommendedIntegrations => {
                             self.install_recommended_integrations()
@@ -390,6 +393,16 @@ impl App {
                     MouseAction::ContextMenu { menu, idx } => {
                         self.apply_context_menu_action_via_api(menu, idx)
                     }
+                    MouseAction::OpenControlPlane => {
+                        if self.state.mode == Mode::ControlPlane {
+                            self.close_control_plane();
+                        } else {
+                            self.open_control_plane("");
+                            self.state.control_plane.select_section(
+                                crate::app::control_plane::ControlPlaneSection::Axis,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -399,7 +412,7 @@ impl App {
             self.refresh_integration_recommendations();
         }
         if self.state.agent_panel_sort != previous_agent_panel_sort {
-            self.save_agent_panel_sort(self.state.agent_panel_sort);
+            let _ = self.save_agent_panel_sort(self.state.agent_panel_sort);
         }
 
         if let Some(content) = self.state.request_clipboard_write.take() {
@@ -577,7 +590,7 @@ pub(crate) fn modal_paste_target_active(state: &AppState) -> bool {
             .is_some_and(|open| open.search_focused),
         Mode::Navigator => state.navigator.search_focused,
         Mode::ControlPlane => {
-            state.control_plane.search_focused || state.control_plane.create_input.is_some()
+            state.control_plane.create_input.is_some() || state.control_plane.search_accepts_input()
         }
         _ => false,
     }
@@ -759,6 +772,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paste_routes_to_control_plane_create_form_without_typing_v() {
+        let mut app = test_app();
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.create_input = Some(String::new());
+
+        app.handle_paste("feature/clipboard".into()).await;
+        assert_eq!(
+            app.state.control_plane.create_input.as_deref(),
+            Some("feature/clipboard")
+        );
+
+        app.handle_key(crate::input::TerminalKey::new(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL,
+        ))
+        .await;
+        assert_eq!(
+            app.state.control_plane.create_input.as_deref(),
+            Some("feature/clipboard")
+        );
+    }
+
+    #[tokio::test]
     async fn paste_routes_to_rename_modal_input() {
         let mut app = test_app();
         app.state.workspaces = vec![crate::workspace::Workspace::test_new("test")];
@@ -838,6 +874,14 @@ mod tests {
         assert!(!modal_paste_target_active(&state));
         state.navigator.search_focused = true;
         assert!(modal_paste_target_active(&state));
+
+        state.mode = Mode::ControlPlane;
+        state.control_plane.create_input = Some(String::new());
+        assert!(modal_paste_target_active(&state));
+        assert!(is_modal_paste_shortcut(&KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL,
+        )));
 
         state.mode = Mode::ConfirmClose;
         assert!(!modal_paste_target_active(&state));

@@ -70,17 +70,19 @@ Use `--remote` for a one-off OpenSSH target. Use a named connection for validati
 
 ## Command palette
 
-Press `prefix+p` (default prefix: `ctrl+b`) to open the command palette. Its **All** view groups commands, connections, sessions, workspaces, and live activities with counts; **Commands** shows the runnable command group by itself. Type to fuzzy-filter, use Tab to cycle sections, or start the query with a scope token: `>` connections, `:` sessions, `#` workspaces, `*` activities, and `;` commands. The token is not part of the filter, and deleting it returns to **All**.
+Press `prefix+p` (default prefix: `ctrl+b`) to open the command palette. Search is persistent while you move through the palette: printable typing and Backspace continue filtering even after you select a row. Its **All** view groups commands, connections, sessions, workspaces, live activities, and Axis destinations with counts; **Commands** shows the runnable command group by itself. Configure the All-group priority with `[ui.command_palette].search_order`; it defaults to Workspaces, Live Activity, Sessions, Connections, Commands, then Axis. This changes only All-result ordering, not tabs or scoped sections. The tabs also include **Connections**, **Sessions**, **Workspaces**, **Live Activity**, and **Axis**. Start the query with a scope token: `>` connections, `:` sessions, `#` workspaces, `*` activities, `;` commands, and `@` Axis preferences and tools. The token is not part of the filter, and deleting it returns to **All**.
 
-Press `a` while search is not focused to open the selected row's action panel. Up and Down select an available action, Enter runs it, and Esc closes the panel before closing the palette. The footer and panel show the same contextual actions and keys; mouse users can click an action directly.
+The **Axis** scope keeps preferences and tools in the same searchable palette: theme, sound alerts, notification popups, pane labels, session restore, keybinds, integrations, experiments, configuration reload, release notes, and detach. Boolean preferences toggle inline; themes and notification choices open child palettes, while keybinds remain searchable and read-only. Integration status and existing install actions are shown in place. These destinations are also included in **All**, so global search does not require leaving the palette.
 
-`prefix+p` previously selected the previous tab. That deliberate migration reserves it for the palette; previous tab is now `prefix+shift+left`. Existing `prefix+f` Finder and `prefix+s` Sessions entry points remain available.
+Use Up/Down or click a row to move selection without leaving the search target. Plain `a` remains search text; press `Ctrl+N` to create, `Ctrl+R` to refresh, `Ctrl+A` to open the selected row's action panel, or `Ctrl+?` for help. Other row actions are available from the action panel; Enter opens the selected destination or runs the selected action, and Esc closes the palette (or the panel first). The footer and panel show the same contextual actions and keys; mouse users can click visible labels directly.
+
+`prefix+p` previously selected the previous tab. That deliberate migration reserves it for the palette; previous tab is now `prefix+shift+left`. Palette entry points are query bindings under `[keys.command_palette]`: the built-in empty query opens All and `:` opens Sessions. Values accept one binding string or a list; `""` disables an entry. Scope tokens are `>` Connections, `:` Sessions, `#` Workspaces, `*` Live Activity, `;` Commands, and `@` Axis. Configure, capture, reset, or delete bindings from **Axis → Settings → Input & keybindings → Command palette bindings**.
 
 ## Discover and open workspaces
 
-Press `prefix+f` (default prefix: `ctrl+b`) to find workspaces, directories, and live activity in the current session. It opens on **All**: open workspaces stay first with a filled marker, directory candidates from the session's resolved workspace roots follow, then live activity. A session root is persisted independently of its workspaces; new workspaces inherit it by default. Nerd Font icons identify each entity type. Type to fuzzy-filter everything, then press Enter to focus an open workspace or activity, or create a workspace in the selected directory. The Workspaces and Live Activity tabs scope the same results. `[discovery.workspaces]` controls the default roots, depth, and optional zoxide ranking; a configured session can replace those defaults with `[sessions.<name>.workspaces]`. Zoxide only ranks paths inside the resolved roots, and bounded filesystem discovery remains the fallback. Activity results use their effective human label plus workspace and tab context rather than internal terminal IDs.
+Press `prefix+f` (default prefix: `ctrl+b`) to find workspaces, directories, and live activity in the current session. It opens on **All**: open workspaces stay first with a filled marker, directory candidates from the session's resolved workspace roots follow, then live activity. A session root is persisted independently of its workspaces; new workspaces inherit it by default. Nerd Font icons identify each entity type. Type to fuzzy-filter everything, then press Enter to focus an open workspace or activity, or create a workspace in the selected directory. The Workspaces and Live Activity tabs scope the same results. `[discovery.workspaces]` controls the default roots and depth; a configured session can replace those defaults with `[sessions.<name>.workspaces]`. Configured root order is authoritative; within each root, Git repositories and worktrees rank ahead of ordinary directories, followed by depth, name, and path. Activity results use their effective human label plus workspace and tab context rather than internal terminal IDs.
 
-`prefix+s` also opens on **All**, combining connections, running or configured sessions, and discovered session directories in one fuzzy-searchable list while retaining its scoped tabs. Configure durable named worlds and bounded directory discovery on each host:
+`prefix+s` opens the palette on **Sessions**, combining connections, running or configured sessions, and discovered session directories in one fuzzy-searchable list while retaining its scoped tabs. Enter on a stopped configured session starts it and switches only after the host confirms the expected session; failures and root conflicts leave the palette open. Workspace rows omit an `unknown` agent state while still showing freshness (`online`, `stale`, or `disconnected`) and meaningful agent states. Configure durable named worlds and bounded directory discovery on each host:
 
 ```toml
 [sessions.tao]
@@ -96,14 +98,13 @@ max_depth = 1
 [discovery.workspaces]
 roots = ["."]
 max_depth = 4
-zoxide = true
 
 [sessions.tao.workspaces]
 roots = [".", "./tools"]
 max_depth = 3
 ```
 
-Configured sessions remain visible while stopped and start on selection; Axis does not eagerly start every configured session. Children under session discovery roots appear as candidates and become normal persisted sessions when selected. Common actions remain available without leaving search (`Ctrl+N` create, `Ctrl+X` stop, `Ctrl+D` delete, `Ctrl+R` refresh); press `?` for the contextual action reference. Mouse users can select rows and matching footer actions.
+Configured sessions remain visible while stopped and start on selection; Axis does not eagerly start every configured session. Children under session discovery roots appear as candidates and become normal persisted sessions when selected. Create and refresh remain available without leaving search (`Ctrl+N`, `Ctrl+R`); stop, delete, and other row actions are available from the selected row's action panel (`Ctrl+A`). Press `Ctrl+?` for the contextual action reference. Mouse users can select rows and matching footer actions.
 
 In Sessions, `+` adds a remote connection and `Ctrl+N` creates a session on the selected/current connection. The same connection operation is available publicly:
 
@@ -116,11 +117,11 @@ The control plane uses live public snapshots and reports loading, disconnected, 
 Workspace discovery is bounded and explicit:
 
 ```bash
-axis workspace candidates --root ~/Projects --max-depth 3 --limit 50 --zoxide --json
+axis workspace candidates --root ~/Projects --max-depth 3 --limit 50 --json
 axis workspace create --cwd ~/Projects/example --label example
 ```
 
-Directory roots are required by the API. The CLI defaults to its current directory when no `--root` is supplied. `--zoxide` ranks entries inside those roots before filesystem candidates on Unix when zoxide is available; absence or failure falls back to directory discovery. Zoxide is disabled on Windows until descendant process containment is available, while directory discovery still works. Clients should check `capabilities.methods` and `capabilities.workspace_candidates_zoxide` before enabling the optional source.
+Directory roots are required by the API. The CLI defaults to its current directory when no `--root` is supplied. Discovery is bounded by root count, depth, traversal work, elapsed time, and candidate count. Clients should check `capabilities.methods` before using workspace discovery.
 
 `axis catalog --json` returns the combined connection/session catalog used by machine clients. Workspace, tab, pane, agent, resource, and lifecycle operations retain CLI/API parity through the existing socket API.
 

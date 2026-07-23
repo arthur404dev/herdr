@@ -108,7 +108,7 @@ impl App {
         } else if action == NavigateAction::CopyMode {
             self.cancel_copy_mode_if_active();
             self.execute_tui_navigate_action(action, ActionContext::Prefix);
-        } else if copy_mode_survives_prefix_action(action) {
+        } else if copy_mode_survives_prefix_action(&action) {
             self.execute_tui_navigate_action(action, ActionContext::Prefix);
             if self.state.copy_mode.is_some() {
                 self.state.sync_copy_mode_with_focus();
@@ -417,7 +417,7 @@ impl App {
             NavigateAction::OpenNavigator => {
                 self.state.open_navigator_from(&self.terminal_runtimes)
             }
-            NavigateAction::OpenPalette => self.open_control_plane(),
+            NavigateAction::OpenPalette(query) => self.open_control_plane(query),
         }
 
         finish_action_context(&mut self.state, context, previous_mode);
@@ -1276,7 +1276,7 @@ pub(crate) fn handle_navigate_key(state: &mut AppState, key: KeyEvent) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NavigateAction {
     NewWorkspace,
     NewWorktree,
@@ -1323,10 +1323,10 @@ pub(crate) enum NavigateAction {
     OpenNotificationTarget,
     Detach,
     OpenNavigator,
-    OpenPalette,
+    OpenPalette(String),
 }
 
-fn copy_mode_survives_prefix_action(action: NavigateAction) -> bool {
+fn copy_mode_survives_prefix_action(action: &NavigateAction) -> bool {
     matches!(
         action,
         NavigateAction::SwitchWorkspace(_)
@@ -1458,13 +1458,15 @@ fn non_indexed_action_for_key(
         ),
         (&kb.detach, NavigateAction::Detach),
         (&kb.goto, NavigateAction::OpenNavigator),
-        (&kb.finder, NavigateAction::OpenPalette),
     ] {
         if action_matches(bindings, key, dispatch) {
             return Some(action);
         }
     }
-    None
+    kb.command_palette
+        .iter()
+        .find(|binding| action_matches(&binding.bindings, key, dispatch))
+        .map(|binding| NavigateAction::OpenPalette(binding.query.clone()))
 }
 
 #[cfg(test)]
@@ -1716,7 +1718,7 @@ pub(super) fn execute_navigate_action_in_context(
         }
         NavigateAction::OpenNavigator => state.open_navigator_from(terminal_runtimes),
         // Runtime client ownership lives on App; pure-state dispatch cannot open these surfaces.
-        NavigateAction::OpenPalette => {}
+        NavigateAction::OpenPalette(_) => {}
     }
 
     finish_action_context(state, context, previous_mode);
@@ -1871,6 +1873,33 @@ mod tests {
         app.state.active = (!app.state.workspaces.is_empty()).then_some(0);
         app.state.selected = 0;
         app
+    }
+
+    #[test]
+    fn custom_palette_queries_dispatch_for_direct_and_prefix_bindings() {
+        let mut state = state_with_workspaces(&["test"]);
+        let config: Config = toml::from_str(
+            "[keys.command_palette]\n\":work\" = \"prefix+y\"\n\"api\" = \"ctrl+p\"\n",
+        )
+        .unwrap();
+        state.keybinds = config.keybinds();
+
+        assert_eq!(
+            action_for_key(
+                &state,
+                TerminalKey::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                BindingDispatch::Prefix,
+            ),
+            Some(NavigateAction::OpenPalette(":work".into()))
+        );
+        assert_eq!(
+            action_for_key(
+                &state,
+                TerminalKey::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                BindingDispatch::Direct,
+            ),
+            Some(NavigateAction::OpenPalette("api".into()))
+        );
     }
 
     #[test]

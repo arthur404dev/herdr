@@ -100,6 +100,7 @@ mod remote_boundary_tests {
             session: "default".into(),
             local_socket: "axis.sock".into(),
             gateway: None,
+            require_running: false,
         };
         let capabilities = TransportCapabilities {
             long_lived_bridge: true,
@@ -208,7 +209,6 @@ const DEFAULT_CONFIG: &str = r##"# axis configuration
 # open_notification_target = "prefix+o"
 # workspace_picker = "prefix+w"
 # goto = "prefix+g"
-# finder = "prefix+f"
 # new_workspace = "prefix+shift+n"
 # new_worktree = "prefix+shift+g"
 # open_worktree = ""    # optional, unset by default
@@ -261,6 +261,11 @@ const DEFAULT_CONFIG: &str = r##"# axis configuration
 # key = "prefix+alt+g"
 # type = "pane"
 # command = "lazygit"
+
+# Open the command palette with an exact initial query. Values accept one key or a list.
+# [keys.command_palette]
+# "" = "prefix+f"
+# ":" = "prefix+s"
 
 # Legacy indexed shortcut config is still parsed for compatibility.
 # Prefer switch_tab, switch_workspace, and focus_agent for new configs.
@@ -341,6 +346,10 @@ preset = "workbench"
 # Accepts: hex (#89b4fa), named colors (cyan, blue, magenta), or rgb(r,g,b)
 # accent = "cyan"
 
+# Group priority for the All command-palette search. Every group must appear exactly once.
+# [ui.command_palette]
+# search_order = ["workspaces", "live_activity", "sessions", "connections", "commands", "axis"]
+
 [ui.top_bar]
 enabled = true
 components = ["tabs"]
@@ -412,8 +421,6 @@ title = "EXPLORER"
 # Resume supported AI-agent panes into their native conversation sessions after
 # a Axis server restart. Requires official integrations that report session refs.
 # resume_agents_on_restore = true
-# Legacy global zoxide toggle. Prefer [discovery.workspaces].zoxide.
-# finder_zoxide = false
 
 # Durable host-local sessions are always shown in prefix+s, even while stopped.
 # [sessions.tao]
@@ -423,7 +430,6 @@ title = "EXPLORER"
 # [sessions.tao.workspaces]
 # roots = [".", "./tools"]
 # max_depth = 3
-# zoxide = true
 
 [discovery.sessions]
 # Immediate children of these host-local roots become prefix+s candidates.
@@ -434,7 +440,6 @@ max_depth = 1
 # Relative roots resolve inside the active session root and may not escape it.
 roots = ["."]
 max_depth = 4
-zoxide = false
 
 [remote]
 # Whether axis manages the ssh config used for `axis --remote`.
@@ -587,7 +592,7 @@ fn main() -> io::Result<()> {
 
     // Subcommands and flags (no TUI, no logging needed)
     if args.get(1).map(|s| s.as_str()) == Some("remote-client-bridge") {
-        return remote::run_remote_client_bridge();
+        return remote::run_remote_client_bridge(&args[2..]);
     }
 
     if args.get(1).map(|s| s.as_str()) == Some("server") {
@@ -984,7 +989,9 @@ mod tests {
         assert!(DEFAULT_CONFIG.contains("primary_max_percent = 50"));
         assert!(DEFAULT_CONFIG.contains("[ui.components.workspaces]"));
         assert!(DEFAULT_CONFIG.contains("[ui.components.attention]"));
-        assert!(DEFAULT_CONFIG.contains("# finder = \"prefix+f\""));
+        assert!(DEFAULT_CONFIG.contains("# [keys.command_palette]"));
+        assert!(DEFAULT_CONFIG.contains("# \"\" = \"prefix+f\""));
+        assert!(DEFAULT_CONFIG.contains("# \":\" = \"prefix+s\""));
         assert!(DEFAULT_CONFIG.contains("# previous_tab = \"prefix+shift+left\""));
         let default = config::Config::default();
         assert_eq!(parsed.ui.preset, config::UiPreset::Workbench);
@@ -993,6 +1000,24 @@ mod tests {
         assert_eq!(parsed.ui.left_sidebar, default.ui.left_sidebar);
         assert_eq!(parsed.ui.right_sidebar, default.ui.right_sidebar);
         assert_eq!(parsed.ui.components, default.ui.components);
+    }
+
+    #[test]
+    fn default_config_keeps_nested_palette_and_later_ui_scalars_separate() {
+        let enabled = DEFAULT_CONFIG
+            .replace("# [ui.command_palette]", "[ui.command_palette]")
+            .replace(
+                "# search_order = [\"workspaces\", \"live_activity\", \"sessions\", \"connections\", \"commands\", \"axis\"]",
+                "search_order = [\"axis\", \"commands\", \"connections\", \"sessions\", \"live_activity\", \"workspaces\"]",
+            )
+            .replace("# mouse_capture = true", "mouse_capture = false");
+        let parsed: config::Config = toml::from_str(&enabled).unwrap();
+
+        assert_eq!(
+            parsed.ui.command_palette.search_order[0],
+            config::CommandPaletteSearchGroup::Axis
+        );
+        assert!(!parsed.ui.mouse_capture);
     }
 
     #[test]

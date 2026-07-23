@@ -12,8 +12,10 @@ use crate::api::schema::{
 };
 use crate::app::control_plane::{ControlPlaneRequest, ControlPlaneTarget};
 use crate::app::{App, Mode};
-use crate::control_plane::{HostRequest, SessionRef};
-use crate::control_plane_read::{ControlPlaneCatalog, ControlPlaneClient};
+use crate::control_plane::{HostRequest, ReconnectTarget, SessionRef};
+use crate::control_plane_read::{
+    validate_session_created, ControlPlaneCatalog, ControlPlaneClient,
+};
 use crate::protocol::ClientControlPlaneOperation;
 
 const CONTROL_PLANE_QUEUE_CAPACITY: usize = 8;
@@ -28,6 +30,7 @@ struct ControlPlaneJob {
 enum ControlPlaneOperation {
     Open,
     Request(ControlPlaneRequest),
+    ActivateConnection { connection: String },
     Poll,
     Close,
 }
@@ -43,6 +46,7 @@ struct ControlPlaneJobResult {
     kind: ControlPlaneResultKind,
     changed: bool,
     catalog: Option<ControlPlaneCatalog>,
+    reconnect: Option<SessionRef>,
     error: Option<Option<String>>,
 }
 
@@ -53,6 +57,7 @@ impl ControlPlaneJobResult {
             kind: ControlPlaneResultKind::Snapshot,
             changed: false,
             catalog: None,
+            reconnect: None,
             error: None,
         }
     }
@@ -63,6 +68,7 @@ impl ControlPlaneJobResult {
             kind,
             changed: true,
             catalog: None,
+            reconnect: None,
             error: Some(Some(error)),
         }
     }
@@ -90,7 +96,22 @@ impl RealControlPlaneJobExecutor {
             kind: ControlPlaneResultKind::Snapshot,
             changed: true,
             catalog: Some(self.client.catalog().clone()),
+            reconnect: None,
             error: Some(error),
+        }
+    }
+
+    fn activate_connection(&mut self, connection: String) -> ControlPlaneJobResult {
+        match self.client.activate_connection(&connection) {
+            Ok(target) => ControlPlaneJobResult {
+                generation: 0,
+                kind: ControlPlaneResultKind::Mutation,
+                changed: true,
+                catalog: None,
+                reconnect: Some(target),
+                error: Some(None),
+            },
+            Err(error) => ControlPlaneJobResult::failed(0, ControlPlaneResultKind::Mutation, error),
         }
     }
 
@@ -102,6 +123,17 @@ impl RealControlPlaneJobExecutor {
             ControlPlaneResultKind::Snapshot
         } else {
             ControlPlaneResultKind::Mutation
+        };
+        let reconnect = match &request {
+            ControlPlaneRequest::CreateSession {
+                connection,
+                session,
+                ..
+            } => Some(SessionRef {
+                connection: connection.clone(),
+                session: session.clone(),
+            }),
+            _ => None,
         };
         let result = match request {
             ControlPlaneRequest::Refresh | ControlPlaneRequest::Retry => Ok(()),
@@ -116,9 +148,12 @@ impl RealControlPlaneJobExecutor {
                         connection,
                         session: session.clone(),
                     },
-                    HostRequest::SessionCreate { session, root },
+                    HostRequest::SessionCreate {
+                        session: session.clone(),
+                        root,
+                    },
                 )
-                .map(|_| ()),
+                .and_then(|result| validate_session_created(result, &session)),
             ControlPlaneRequest::Stop(ControlPlaneTarget::Session(session)) => self
                 .client
                 .execute_session_action(
@@ -150,6 +185,9 @@ impl RealControlPlaneJobExecutor {
         };
         let mut refreshed = self.refresh(result.err());
         refreshed.kind = kind;
+        if refreshed.error == Some(None) {
+            refreshed.reconnect = reconnect;
+        }
         refreshed
     }
 }
@@ -159,6 +197,9 @@ impl ControlPlaneJobExecutor for RealControlPlaneJobExecutor {
         match operation {
             ControlPlaneOperation::Open | ControlPlaneOperation::Poll => self.refresh(None),
             ControlPlaneOperation::Request(request) => self.request(request),
+            ControlPlaneOperation::ActivateConnection { connection } => {
+                self.activate_connection(connection)
+            }
             ControlPlaneOperation::Close => ControlPlaneJobResult::unchanged(0),
         }
     }
@@ -173,7 +214,7 @@ struct RunningControlPlaneJob {
     worker: JoinHandle<()>,
 }
 
-pub(crate) struct FinderDiscoveryJob {
+pub(crate) struct ControlPlaneDiscoveryJob {
     pub(crate) result: mpsc::Receiver<Vec<crate::api::schema::WorkspaceCandidate>>,
     pub(crate) worker: JoinHandle<()>,
 }
@@ -499,7 +540,9 @@ fn operation_kind(operation: &ControlPlaneOperation) -> ControlPlaneResultKind {
         | ControlPlaneOperation::Open
         | ControlPlaneOperation::Poll
         | ControlPlaneOperation::Close => ControlPlaneResultKind::Snapshot,
-        ControlPlaneOperation::Request(_) => ControlPlaneResultKind::Mutation,
+        ControlPlaneOperation::Request(_) | ControlPlaneOperation::ActivateConnection { .. } => {
+            ControlPlaneResultKind::Mutation
+        }
     }
 }
 
@@ -508,6 +551,7 @@ fn operation_label(operation: &ControlPlaneOperation) -> &'static str {
         ControlPlaneOperation::Request(ControlPlaneRequest::CreateSession { .. }) => {
             "session create"
         }
+        ControlPlaneOperation::ActivateConnection { .. } => "connection activation",
         ControlPlaneOperation::Request(ControlPlaneRequest::Stop(_)) => "session stop",
         ControlPlaneOperation::Request(ControlPlaneRequest::ResetSession(_)) => "session reset",
         ControlPlaneOperation::Request(ControlPlaneRequest::DeleteSession(_)) => "session delete",
@@ -528,16 +572,16 @@ fn refresh_like(operation: &ControlPlaneOperation) -> bool {
     )
 }
 
-/// Contextual finder request with no runtime target: always runs against the
+/// Contextual control-plane request with no runtime target: always runs against the
 /// currently attached session's local runtime.
-fn is_contextual_finder_request(request: &ControlPlaneRequest) -> bool {
+fn is_contextual_control_plane_request(request: &ControlPlaneRequest) -> bool {
     matches!(request, ControlPlaneRequest::CreateWorkspace { .. })
 }
 
-/// Target-bearing finder request: runs against the local runtime only when its
+/// Target-bearing control-plane request: runs against the local runtime only when its
 /// target session matches the currently attached session. Returns the target's
 /// `SessionRef` so callers can gate execution.
-fn finder_request_target_session(request: &ControlPlaneRequest) -> Option<SessionRef> {
+fn control_plane_request_target_session(request: &ControlPlaneRequest) -> Option<SessionRef> {
     match request {
         ControlPlaneRequest::Focus(ControlPlaneTarget::Workspace(workspace)) => Some(SessionRef {
             connection: workspace.connection.clone(),
@@ -569,6 +613,13 @@ fn finder_request_target_session(request: &ControlPlaneRequest) -> Option<Sessio
     }
 }
 
+fn color_text(color: ratatui::style::Color) -> String {
+    match color {
+        ratatui::style::Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+        color => format!("{color:?}").to_lowercase(),
+    }
+}
+
 fn executor_factory(
     service: crate::connection::ConnectionService,
 ) -> impl Fn() -> Box<dyn ControlPlaneJobExecutor> + Send + Sync + 'static {
@@ -580,7 +631,164 @@ fn executor_factory(
 }
 
 impl App {
-    pub(crate) fn open_control_plane(&mut self) {
+    fn sync_control_plane_settings(&mut self) {
+        use crate::config::{
+            ConfigSettingId, ConfigSettingValue, ThemeColorId, UiSectionField, UiSectionId,
+            CONFIG_SETTING_SPECS,
+        };
+
+        let config = crate::config::Config::load().config;
+        let effective_sound = self.state.sound_enabled();
+        let control_plane = &mut self.state.control_plane;
+        control_plane.session_root = control_plane
+            .current_session
+            .as_ref()
+            .and_then(|session| config.sessions.get(&session.session))
+            .map(|session| session.root.clone())
+            .unwrap_or_else(|| self.state.session_root.display().to_string());
+        control_plane.current_session_roots = config.discovery.sessions.roots.clone();
+        control_plane.current_session_max_depth = config.discovery.sessions.max_depth;
+        control_plane.current_workspace_roots = config.discovery.workspaces.roots.clone();
+        control_plane.current_workspace_max_depth = config.discovery.workspaces.max_depth;
+        control_plane.effective_workspace_roots = Some(
+            self.state
+                .workspace_discovery_roots
+                .iter()
+                .map(|root| root.display().to_string())
+                .collect(),
+        );
+        control_plane.effective_workspace_max_depth = Some(self.state.control_plane_max_depth);
+        control_plane.configured_connections = config
+            .connections
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        if !control_plane
+            .configured_connections
+            .iter()
+            .any(|(name, _)| name == "local")
+        {
+            control_plane.configured_connections.insert(
+                0,
+                (
+                    "local".into(),
+                    crate::control_plane::ConnectionConfig::Local {
+                        keybindings: Default::default(),
+                        default_session: None,
+                    },
+                ),
+            );
+        }
+        control_plane.search_order = config.ui.command_palette.resolved_search_order();
+        control_plane.command_palette_bindings = config
+            .keys
+            .command_palette
+            .iter()
+            .map(|(query, current)| {
+                let effective = self
+                    .state
+                    .keybinds
+                    .command_palette
+                    .iter()
+                    .find(|binding| binding.query == *query)
+                    .map_or_else(crate::config::BindingConfig::empty, |binding| {
+                        crate::config::action_binding_value(&binding.bindings)
+                    });
+                crate::app::control_plane::CommandPaletteBinding {
+                    query: query.clone(),
+                    user_configured: config.keys.command_palette_query_is_user_configured(query),
+                    current: current.clone(),
+                    effective,
+                }
+            })
+            .collect();
+        control_plane.current_settings = CONFIG_SETTING_SPECS
+            .iter()
+            .map(|spec| (spec.id, spec.id.value(&config)))
+            .collect();
+        control_plane.effective_settings = control_plane.current_settings.clone();
+
+        let mut set_effective = |id, value| {
+            if let Some((_, current)) = control_plane
+                .effective_settings
+                .iter_mut()
+                .find(|(current_id, _)| *current_id == id)
+            {
+                *current = value;
+            }
+        };
+        set_effective(
+            ConfigSettingId::ThemeName,
+            ConfigSettingValue::OptionalText(Some(self.state.theme_name.clone())),
+        );
+        set_effective(
+            ConfigSettingId::UiAccent,
+            ConfigSettingValue::Text(color_text(self.state.palette.accent)),
+        );
+        for (id, color) in [
+            (ThemeColorId::Accent, self.state.palette.accent),
+            (ThemeColorId::PanelBg, self.state.palette.panel_bg),
+            (ThemeColorId::Surface0, self.state.palette.surface0),
+            (ThemeColorId::Surface1, self.state.palette.surface1),
+            (ThemeColorId::SurfaceDim, self.state.palette.surface_dim),
+            (ThemeColorId::Overlay0, self.state.palette.overlay0),
+            (ThemeColorId::Overlay1, self.state.palette.overlay1),
+            (ThemeColorId::Text, self.state.palette.text),
+            (ThemeColorId::Subtext0, self.state.palette.subtext0),
+            (ThemeColorId::Mauve, self.state.palette.mauve),
+            (ThemeColorId::Green, self.state.palette.green),
+            (ThemeColorId::Yellow, self.state.palette.yellow),
+            (ThemeColorId::Red, self.state.palette.red),
+            (ThemeColorId::Blue, self.state.palette.blue),
+            (ThemeColorId::Teal, self.state.palette.teal),
+            (ThemeColorId::Peach, self.state.palette.peach),
+        ] {
+            set_effective(
+                ConfigSettingId::ThemeColor(id),
+                ConfigSettingValue::OptionalText(Some(color_text(color))),
+            );
+        }
+        for (id, section) in [
+            (UiSectionId::Top, &self.state.top_bar),
+            (UiSectionId::Bottom, &self.state.bottom_bar),
+            (UiSectionId::Left, &self.state.left_sidebar),
+            (UiSectionId::Right, &self.state.right_sidebar),
+        ] {
+            set_effective(
+                ConfigSettingId::UiSection(id, UiSectionField::Enabled),
+                ConfigSettingValue::Bool(section.enabled),
+            );
+            set_effective(
+                ConfigSettingId::UiSection(id, UiSectionField::Components),
+                ConfigSettingValue::Components(section.components.clone()),
+            );
+        }
+        set_effective(
+            ConfigSettingId::SoundEnabled,
+            ConfigSettingValue::Bool(effective_sound),
+        );
+
+        self.state.control_plane.effective_keybinds =
+            crate::app::keybind_help::keybind_help_rows(&self.state);
+        self.state.control_plane.integration_recommendations =
+            self.state.integration_recommendations.clone();
+        self.state.control_plane.update_ready =
+            self.state.latest_release_notes_available || self.state.update_available.is_some();
+        self.state.control_plane.current_pane_history =
+            self.state.pane_history_persistence_enabled();
+        self.state.control_plane.current_ascii_input_source =
+            self.state.switch_ascii_input_source_in_prefix_enabled();
+        self.state.control_plane.current_palette = Some(self.state.palette.clone());
+        self.state.control_plane.current_theme = Some(self.state.theme_name.clone());
+        self.state.control_plane.current_sound = self.state.sound_enabled();
+        self.state.control_plane.current_toast =
+            Some(format!("{:?}", self.state.toast_delivery()).to_lowercase());
+        self.state.control_plane.current_pane_labels = self.state.agent_border_labels_enabled();
+        self.state.control_plane.current_restore_session =
+            self.state.restore_session_on_start_enabled();
+    }
+
+    pub(crate) fn open_control_plane(&mut self, query: impl Into<String>) {
         if self.state.control_plane.current_session.is_none() {
             self.state.control_plane.current_session = Some(SessionRef {
                 connection: "local".into(),
@@ -588,11 +796,12 @@ impl App {
                     .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.into()),
             });
         }
-        self.state.control_plane.open();
+        self.state.control_plane.open(query);
+        self.sync_control_plane_settings();
         self.state.mode = Mode::ControlPlane;
         self.state.control_plane.request = None;
-        self.seed_local_finder();
-        self.start_finder_discovery();
+        self.seed_local_control_plane();
+        self.start_control_plane_discovery();
         if self.client_owned_control_plane {
             self.pending_client_control_plane = Some(ClientControlPlaneOperation::Refresh);
         } else if let Some(jobs) = self.control_plane_jobs.as_mut() {
@@ -607,11 +816,11 @@ impl App {
     /// Assign an estate catalog, then re-seed local runtime rows so workspaces/agents survive.
     pub(crate) fn apply_control_plane_catalog(&mut self, catalog: ControlPlaneCatalog) {
         self.state.control_plane.catalog = catalog;
-        self.seed_local_finder();
+        self.seed_local_control_plane();
         self.state.control_plane.clamp();
     }
 
-    fn seed_local_finder(&mut self) {
+    fn seed_local_control_plane(&mut self) {
         let Some(target) = self.state.control_plane.current_session.clone() else {
             return;
         };
@@ -686,9 +895,9 @@ impl App {
         self.state.control_plane.clamp();
     }
 
-    fn start_finder_discovery(&mut self) {
-        if self.finder_discovery_job.is_some() {
-            self.finder_discovery_pending = true;
+    fn start_control_plane_discovery(&mut self) {
+        if self.control_plane_discovery_job.is_some() {
+            self.control_plane_discovery_pending = true;
             self.state.control_plane.loading = true;
             return;
         }
@@ -709,9 +918,8 @@ impl App {
                 .iter()
                 .map(|root| root.to_string_lossy().into_owned())
                 .collect(),
-            max_depth: Some(self.state.finder_max_depth),
+            max_depth: Some(self.state.control_plane_max_depth),
             limit: Some(crate::workspace_discovery::MAX_CANDIDATES),
-            zoxide: self.state.finder_zoxide,
         };
         let (sender, result) = mpsc::sync_channel(1);
         let worker = std::thread::spawn(move || {
@@ -722,11 +930,11 @@ impl App {
             let _ = sender.send(candidates);
         });
         self.state.control_plane.loading = true;
-        self.finder_discovery_job = Some(FinderDiscoveryJob { result, worker });
+        self.control_plane_discovery_job = Some(ControlPlaneDiscoveryJob { result, worker });
     }
 
-    fn poll_finder_discovery(&mut self) -> bool {
-        let Some(job) = self.finder_discovery_job.as_ref() else {
+    fn poll_control_plane_discovery(&mut self) -> bool {
+        let Some(job) = self.control_plane_discovery_job.as_ref() else {
             return false;
         };
         let candidates = match job.result.try_recv() {
@@ -734,7 +942,7 @@ impl App {
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
         };
-        if let Some(job) = self.finder_discovery_job.take() {
+        if let Some(job) = self.control_plane_discovery_job.take() {
             let _ = job.worker.join();
         }
         self.state.control_plane.candidates = candidates;
@@ -742,10 +950,10 @@ impl App {
             self.state.control_plane.loading = false;
             self.state.control_plane.clamp();
         }
-        if std::mem::take(&mut self.finder_discovery_pending)
+        if std::mem::take(&mut self.control_plane_discovery_pending)
             && self.state.mode == Mode::ControlPlane
         {
-            self.start_finder_discovery();
+            self.start_control_plane_discovery();
         }
         true
     }
@@ -764,14 +972,15 @@ impl App {
     }
 
     pub(crate) fn poll_control_plane_jobs(&mut self) -> bool {
-        let finder_changed = self.poll_finder_discovery();
+        let control_plane_changed = self.poll_control_plane_discovery();
         if self.client_owned_control_plane {
-            return finder_changed;
+            return control_plane_changed;
         }
         let mut pending_catalog = None;
+        let mut completed_activation = None;
         let changed = {
             let Some(jobs) = self.control_plane_jobs.as_mut() else {
-                return finder_changed;
+                return control_plane_changed;
             };
             let sessions_open = jobs.open;
             let results = jobs.drain(sessions_open);
@@ -782,6 +991,9 @@ impl App {
                     changed |= result.changed;
                     if let Some(catalog) = result.catalog {
                         pending_catalog = Some(catalog);
+                    }
+                    if result.error == Some(None) {
+                        completed_activation = result.reconnect;
                     }
                     if let Some(error) = result.error {
                         self.state.control_plane.error = error;
@@ -795,19 +1007,27 @@ impl App {
         if let Some(catalog) = pending_catalog {
             self.apply_control_plane_catalog(catalog);
         }
-        changed || finder_changed
+        if let Some(target) = completed_activation {
+            self.pending_client_reconnect =
+                Some(crate::control_plane::ReconnectTarget::session_only(target));
+            self.close_control_plane();
+        }
+        changed || control_plane_changed
     }
 
-    fn run_local_finder_request(&mut self, request: ControlPlaneRequest) {
+    fn run_local_control_plane_request(&mut self, request: ControlPlaneRequest) {
         match request {
-            ControlPlaneRequest::Refresh => self.start_finder_discovery(),
+            ControlPlaneRequest::Refresh => self.start_control_plane_discovery(),
             ControlPlaneRequest::Focus(ControlPlaneTarget::Workspace(workspace)) => {
-                self.runtime_workspace_focus("tui.finder.workspace.focus", workspace.workspace_id);
+                self.runtime_workspace_focus(
+                    "tui.control_plane.workspace.focus",
+                    workspace.workspace_id,
+                );
                 self.close_control_plane();
             }
             ControlPlaneRequest::Focus(ControlPlaneTarget::Agent(agent)) => {
                 self.dispatch_runtime_mutation(
-                    "tui.finder.agent.focus",
+                    "tui.control_plane.agent.focus",
                     Method::AgentFocus(AgentTarget {
                         target: agent.pane_id,
                     }),
@@ -816,7 +1036,7 @@ impl App {
             }
             ControlPlaneRequest::Focus(ControlPlaneTarget::Candidate { candidate, .. }) => {
                 self.runtime_workspace_create(
-                    "tui.finder.workspace.create",
+                    "tui.control_plane.workspace.create",
                     WorkspaceCreateParams {
                         cwd: Some(candidate.path),
                         focus: true,
@@ -828,7 +1048,7 @@ impl App {
             }
             ControlPlaneRequest::CreateWorkspace { root } => {
                 self.runtime_workspace_create(
-                    "tui.finder.workspace.create",
+                    "tui.control_plane.workspace.create",
                     WorkspaceCreateParams {
                         cwd: Some(root),
                         focus: true,
@@ -836,11 +1056,11 @@ impl App {
                         env: Default::default(),
                     },
                 );
-                self.start_finder_discovery();
+                self.start_control_plane_discovery();
             }
             ControlPlaneRequest::Stop(ControlPlaneTarget::Workspace(workspace)) => {
                 self.dispatch_runtime_mutation(
-                    "tui.finder.workspace.stop",
+                    "tui.control_plane.workspace.stop",
                     Method::WorkspaceStop(WorkspaceTarget {
                         workspace_id: workspace.workspace_id,
                     }),
@@ -848,19 +1068,22 @@ impl App {
             }
             ControlPlaneRequest::Stop(ControlPlaneTarget::Agent(agent)) => {
                 self.dispatch_runtime_mutation(
-                    "tui.finder.agent.stop",
+                    "tui.control_plane.agent.stop",
                     Method::PaneClose(PaneTarget {
                         pane_id: agent.pane_id,
                     }),
                 );
             }
             ControlPlaneRequest::DeleteWorkspace(workspace) => {
-                self.runtime_workspace_close("tui.finder.workspace.close", workspace.workspace_id);
-                self.start_finder_discovery();
+                self.runtime_workspace_close(
+                    "tui.control_plane.workspace.close",
+                    workspace.workspace_id,
+                );
+                self.start_control_plane_discovery();
             }
             ControlPlaneRequest::Pin(workspace, pinned) => {
                 self.dispatch_runtime_mutation(
-                    "tui.finder.workspace.pin",
+                    "tui.control_plane.workspace.pin",
                     if pinned {
                         Method::WorkspacePin(WorkspaceTarget {
                             workspace_id: workspace.workspace_id,
@@ -874,7 +1097,7 @@ impl App {
             }
             ControlPlaneRequest::Extend(workspace) => {
                 self.dispatch_runtime_mutation(
-                    "tui.finder.workspace.extend",
+                    "tui.control_plane.workspace.extend",
                     Method::WorkspaceExtend(WorkspaceExtendParams {
                         workspace_id: workspace.workspace_id,
                         seconds: 3600,
@@ -903,9 +1126,226 @@ impl App {
         let Some(request) = self.state.control_plane.request.take() else {
             return;
         };
-        if request == ControlPlaneRequest::ToggleSound {
-            self.save_sound(!self.state.sound_enabled());
-            return;
+        match request {
+            ControlPlaneRequest::PreviewColor(id, value) => {
+                if !crate::config::valid_color(&value) {
+                    let error = format!("{} is not a valid color", id.spec().path);
+                    self.state.control_plane.settings_input_error = Some(error.clone());
+                    self.state.control_plane.error = Some(error);
+                    return;
+                }
+                let color = crate::config::parse_color(&value);
+                use crate::config::{ConfigSettingId, ThemeColorId};
+                match id {
+                    ConfigSettingId::UiAccent
+                    | ConfigSettingId::ThemeColor(ThemeColorId::Accent) => {
+                        self.state.palette.accent = color
+                    }
+                    ConfigSettingId::ThemeColor(ThemeColorId::PanelBg) => {
+                        self.state.palette.panel_bg = color
+                    }
+                    ConfigSettingId::ThemeColor(ThemeColorId::Surface0) => {
+                        self.state.palette.surface0 = color
+                    }
+                    ConfigSettingId::ThemeColor(ThemeColorId::Surface1) => {
+                        self.state.palette.surface1 = color
+                    }
+                    ConfigSettingId::ThemeColor(ThemeColorId::SurfaceDim) => {
+                        self.state.palette.surface_dim = color
+                    }
+                    ConfigSettingId::ThemeColor(ThemeColorId::Overlay0) => {
+                        self.state.palette.overlay0 = color
+                    }
+                    ConfigSettingId::ThemeColor(ThemeColorId::Overlay1) => {
+                        self.state.palette.overlay1 = color
+                    }
+                    ConfigSettingId::ThemeColor(ThemeColorId::Text) => {
+                        self.state.palette.text = color
+                    }
+                    ConfigSettingId::ThemeColor(ThemeColorId::Subtext0) => {
+                        self.state.palette.subtext0 = color
+                    }
+                    ConfigSettingId::ThemeColor(ThemeColorId::Mauve) => {
+                        self.state.palette.mauve = color
+                    }
+                    ConfigSettingId::ThemeColor(ThemeColorId::Green) => {
+                        self.state.palette.green = color
+                    }
+                    ConfigSettingId::ThemeColor(ThemeColorId::Yellow) => {
+                        self.state.palette.yellow = color
+                    }
+                    ConfigSettingId::ThemeColor(ThemeColorId::Red) => {
+                        self.state.palette.red = color
+                    }
+                    ConfigSettingId::ThemeColor(ThemeColorId::Blue) => {
+                        self.state.palette.blue = color
+                    }
+                    ConfigSettingId::ThemeColor(ThemeColorId::Teal) => {
+                        self.state.palette.teal = color
+                    }
+                    ConfigSettingId::ThemeColor(ThemeColorId::Peach) => {
+                        self.state.palette.peach = color
+                    }
+                    _ => return,
+                }
+                self.state.control_plane.settings_input_error = None;
+                self.state.control_plane.error = None;
+                return;
+            }
+            ControlPlaneRequest::SaveConfigChange(change) => {
+                if let Err(error) = crate::config::save_config_change(change) {
+                    let error = error.to_string();
+                    self.state.control_plane.error = Some(error.clone());
+                    if self.state.control_plane.settings_input.is_some() {
+                        self.state.control_plane.settings_input_error = Some(error);
+                    }
+                    return;
+                }
+                let report = self.apply_config_from_disk(false);
+                if report.status != crate::config::ConfigReloadStatus::Applied {
+                    let error = report.diagnostics.join("; ");
+                    self.state.control_plane.error = Some(error.clone());
+                    if self.state.control_plane.settings_input.is_some() {
+                        self.state.control_plane.settings_input_error = Some(error);
+                    }
+                    return;
+                }
+                self.sync_control_plane_settings();
+                self.state.control_plane.error = None;
+                self.state.control_plane.restore_settings_parent();
+                self.state.control_plane.axis_original_theme = None;
+                self.state.control_plane.axis_original_palette = None;
+                self.start_control_plane_discovery();
+                if self.client_owned_control_plane {
+                    self.pending_client_control_plane = Some(ClientControlPlaneOperation::Refresh);
+                } else if let Some(jobs) = self.control_plane_jobs.as_mut() {
+                    if let Err(error) =
+                        jobs.submit(ControlPlaneOperation::Request(ControlPlaneRequest::Refresh))
+                    {
+                        self.state.control_plane.error = Some(error);
+                    }
+                } else {
+                    self.state.control_plane.error = Some("control plane is unavailable".into());
+                }
+                return;
+            }
+            ControlPlaneRequest::ToggleSound => {
+                let _ = self.save_sound(!self.state.sound_enabled());
+                return;
+            }
+            ControlPlaneRequest::PreviewTheme(name) => {
+                if let Some(mut palette) = crate::app::state::Palette::from_name(&name) {
+                    if let Some(custom) = &self.state.theme_runtime.custom {
+                        palette = palette.with_overrides(custom);
+                    }
+                    if let Some(accent) = &self.state.theme_runtime.legacy_accent {
+                        palette.accent = crate::config::parse_color(accent);
+                    }
+                    self.state.palette = palette;
+                    self.state.theme_name = name;
+                }
+                return;
+            }
+            ControlPlaneRequest::RestoreThemePreview { theme, palette } => {
+                self.state.theme_name = theme;
+                self.state.palette = palette;
+                self.sync_control_plane_settings();
+                return;
+            }
+            ControlPlaneRequest::SaveTheme(name) => {
+                if self.save_theme(&name).is_ok() {
+                    self.sync_control_plane_settings();
+                    self.state.control_plane.restore_axis_parent();
+                } else if let (Some(theme), Some(palette)) = (
+                    self.state.control_plane.axis_original_theme.clone(),
+                    self.state.control_plane.axis_original_palette.clone(),
+                ) {
+                    self.state.theme_name = theme.clone();
+                    self.state.palette = palette;
+                    self.state.control_plane.current_theme = Some(theme);
+                    self.state.control_plane.current_palette = Some(self.state.palette.clone());
+                    self.state.control_plane.error = Some("failed to save theme".into());
+                }
+                return;
+            }
+            ControlPlaneRequest::SaveSound(enabled) => {
+                let _ = self.save_sound(enabled);
+                self.sync_control_plane_settings();
+                self.state.control_plane.restore_axis_parent();
+                return;
+            }
+            ControlPlaneRequest::SaveToastDelivery(delivery) => {
+                let _ = self.save_toast_delivery(delivery);
+                self.sync_control_plane_settings();
+                self.state.control_plane.restore_axis_parent();
+                return;
+            }
+            ControlPlaneRequest::SavePaneLabels(enabled) => {
+                let _ = self.save_agent_border_labels(enabled);
+                self.sync_control_plane_settings();
+                self.state.control_plane.restore_axis_parent();
+                return;
+            }
+            ControlPlaneRequest::SaveRestoreSession(enabled) => {
+                let _ = self.save_restore_session_on_start(enabled);
+                self.sync_control_plane_settings();
+                self.state.control_plane.restore_axis_parent();
+                return;
+            }
+            ControlPlaneRequest::SaveExperiment(setting, enabled) => {
+                let _ = match setting {
+                    crate::app::state::ExperimentSetting::PaneHistory => {
+                        self.save_pane_history_persistence(enabled)
+                    }
+                    crate::app::state::ExperimentSetting::SwitchAsciiInputSourceInPrefix => {
+                        self.save_switch_ascii_input_source_in_prefix(enabled)
+                    }
+                };
+                self.sync_control_plane_settings();
+                self.state.control_plane.restore_axis_parent();
+                return;
+            }
+            ControlPlaneRequest::InstallIntegration(target) => {
+                match crate::integration::install_target(target) {
+                    Ok(messages) => self.state.integration_install_messages.extend(messages),
+                    Err(error) => self.state.control_plane.error = Some(error.to_string()),
+                }
+                self.refresh_integration_recommendations();
+                self.sync_control_plane_settings();
+                self.state.control_plane.restore_axis_parent();
+                return;
+            }
+            ControlPlaneRequest::ReloadConfig => {
+                let report = self.reload_config();
+                if !report.diagnostics.is_empty() {
+                    self.state.control_plane.error = Some(report.diagnostics.join("; "));
+                }
+                self.sync_control_plane_settings();
+                self.state.control_plane.restore_axis_parent();
+                return;
+            }
+            ControlPlaneRequest::WhatsNew => {
+                if let Some(notes) = crate::release_notes::load_latest() {
+                    self.state.release_notes = Some(crate::app::state::ReleaseNotesState {
+                        version: notes.version,
+                        body: notes.body,
+                        scroll: 0,
+                        preview: notes.preview,
+                    });
+                    self.state.mode = crate::app::state::Mode::ReleaseNotes;
+                }
+                return;
+            }
+            ControlPlaneRequest::Detach => {
+                if self.state.detach_exits {
+                    self.state.should_quit = true;
+                } else {
+                    self.state.detach_requested = true;
+                }
+                self.state.mode = crate::app::state::Mode::Terminal;
+                return;
+            }
+            _ => {}
         }
         if let ControlPlaneRequest::DeleteConnection(connection) = &request {
             match crate::config::delete_remote_connection(connection) {
@@ -918,20 +1358,62 @@ impl App {
             }
             return;
         }
-        // Contextual finder request (no runtime target): always runs against
+        // Contextual control-plane request (no runtime target): always runs against
         // the currently attached session's local runtime, then re-seeds rows.
-        if is_contextual_finder_request(&request) {
-            self.run_local_finder_request(request);
-            self.seed_local_finder();
+        if is_contextual_control_plane_request(&request) {
+            self.run_local_control_plane_request(request);
+            self.seed_local_control_plane();
             return;
         }
-        // Target-bearing finder request: only execute against the local runtime
+        // A fresh foreign workspace can reconnect this client directly to its exact
+        // runtime workspace. Re-find the complete identity and authority before acting.
+        if let ControlPlaneRequest::Focus(ControlPlaneTarget::Workspace(workspace)) = &request {
+            let target_session = SessionRef {
+                connection: workspace.connection.clone(),
+                session: workspace.session.clone(),
+            };
+            if self.state.control_plane.current_session.is_some()
+                && self.state.control_plane.current_session.as_ref() != Some(&target_session)
+            {
+                let reconnectable = workspace.validate().is_ok()
+                    && self
+                        .state
+                        .control_plane
+                        .catalog
+                        .workspaces
+                        .iter()
+                        .any(|candidate| {
+                            candidate.id == *workspace
+                                && candidate.actions.focus
+                                && candidate.freshness
+                                    == crate::control_plane_read::Freshness::Fresh
+                        });
+                if !reconnectable {
+                    self.state.control_plane.error =
+                        Some("workspace is unavailable; refresh and try again".into());
+                    return;
+                }
+                let target = ReconnectTarget {
+                    session: target_session,
+                    workspace_id: Some(workspace.workspace_id.clone()),
+                };
+                if target.validate().is_err() {
+                    self.state.control_plane.error = Some("workspace target is invalid".into());
+                    return;
+                }
+                self.pending_client_reconnect = Some(target);
+                self.state.control_plane.error = None;
+                self.close_control_plane();
+                return;
+            }
+        }
+        // Target-bearing control-plane request: only execute against the local runtime
         // when the target session matches the currently attached session. A
         // non-current target must not mutate the wrong runtime and must not fall
         // through to the Sessions executor or client-owned path.
-        if let Some(target_session) = finder_request_target_session(&request) {
+        if let Some(target_session) = control_plane_request_target_session(&request) {
             if self.state.control_plane.current_session.as_ref() == Some(&target_session) {
-                self.run_local_finder_request(request);
+                self.run_local_control_plane_request(request);
                 return;
             }
             self.state.control_plane.error = Some(format!(
@@ -941,38 +1423,65 @@ impl App {
             return;
         }
         if matches!(&request, ControlPlaneRequest::Refresh) {
-            self.start_finder_discovery();
+            self.start_control_plane_discovery();
         }
+        let request = match request {
+            ControlPlaneRequest::Focus(ControlPlaneTarget::Session(session)) => {
+                match self
+                    .state
+                    .control_plane
+                    .catalog
+                    .sessions
+                    .iter()
+                    .find(|candidate| candidate.id == session && !candidate.running)
+                {
+                    Some(candidate)
+                        if candidate.actions.focus
+                            && !candidate.root_conflict
+                            && candidate.freshness
+                                == crate::control_plane_read::Freshness::Fresh =>
+                    {
+                        ControlPlaneRequest::CreateSession {
+                            connection: session.connection,
+                            session: session.session,
+                            root: candidate.root.clone(),
+                        }
+                    }
+                    Some(_) => {
+                        self.state.control_plane.error = Some(
+                            "session cannot be started; refresh and resolve its root conflict"
+                                .into(),
+                        );
+                        return;
+                    }
+                    None => ControlPlaneRequest::Focus(ControlPlaneTarget::Session(session)),
+                }
+            }
+            request => request,
+        };
         if self.client_owned_control_plane {
             self.run_client_owned_control_plane_request(request);
             return;
         }
         match request {
             ControlPlaneRequest::Focus(ControlPlaneTarget::Connection(connection)) => {
-                let result = self
-                    .control_plane_service
-                    .as_ref()
-                    .ok_or_else(|| "control plane is unavailable".to_string())
-                    .and_then(|service| {
-                        service
-                            .default_session(&connection)
-                            .map_err(|error| error.message)
-                    })
-                    .map(|session| SessionRef {
-                        connection,
-                        session,
-                    });
-                match result {
-                    Ok(target) => {
-                        self.pending_client_reconnect = Some(target);
-                        self.state.control_plane.error = None;
-                        self.close_control_plane();
-                    }
-                    Err(error) => self.state.control_plane.error = Some(error),
+                if let Some(target) = crate::control_plane_read::select_catalog_session(
+                    &connection,
+                    &self.state.control_plane.catalog.sessions,
+                ) {
+                    self.pending_client_reconnect =
+                        Some(crate::control_plane::ReconnectTarget::session_only(target));
+                    self.state.control_plane.error = None;
+                    self.close_control_plane();
+                } else {
+                    self.submit_control_plane_operation(
+                        ControlPlaneOperation::ActivateConnection { connection },
+                    );
                 }
             }
             ControlPlaneRequest::Focus(ControlPlaneTarget::Session(session)) => {
-                self.pending_client_reconnect = Some(session);
+                self.pending_client_reconnect =
+                    Some(crate::control_plane::ReconnectTarget::session_only(session));
                 self.state.control_plane.error = None;
                 self.close_control_plane();
             }
@@ -1017,7 +1526,8 @@ impl App {
                 ClientControlPlaneOperation::DefaultSession { connection }
             }
             ControlPlaneRequest::Focus(ControlPlaneTarget::Session(session)) => {
-                self.pending_client_reconnect = Some(session);
+                self.pending_client_reconnect =
+                    Some(crate::control_plane::ReconnectTarget::session_only(session));
                 self.close_control_plane();
                 return;
             }
@@ -1128,14 +1638,18 @@ impl App {
         }
     }
 
-    fn submit_control_plane_request(&mut self, request: ControlPlaneRequest) {
+    fn submit_control_plane_operation(&mut self, operation: ControlPlaneOperation) {
         if let Some(jobs) = self.control_plane_jobs.as_mut() {
-            if let Err(error) = jobs.submit(ControlPlaneOperation::Request(request)) {
+            if let Err(error) = jobs.submit(operation) {
                 self.state.control_plane.error = Some(error);
             }
         } else {
             self.state.control_plane.error = Some("control plane is unavailable".into());
         }
+    }
+
+    fn submit_control_plane_request(&mut self, request: ControlPlaneRequest) {
+        self.submit_control_plane_operation(ControlPlaneOperation::Request(request));
     }
 }
 
@@ -1166,6 +1680,7 @@ mod tests {
                 kind: ControlPlaneResultKind::Snapshot,
                 changed: true,
                 catalog: Some(ControlPlaneCatalog::default()),
+                reconnect: None,
                 error: Some(None),
             })
         }
@@ -1180,6 +1695,349 @@ mod tests {
             api_rx,
             crate::api::EventHub::default(),
         )
+    }
+
+    #[tokio::test]
+    // The process-global config environment must remain locked while async key dispatch reloads it.
+    #[allow(clippy::await_holding_lock)]
+    async fn saved_palette_binding_reloads_dispatch_and_opens_exact_query() {
+        let _env_guard = crate::config::test_config_env_lock().lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "axis-command-palette-binding-save-{}",
+            std::process::id()
+        ));
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            "[keys.command_palette]\n\"\" = \"\"\n\"list\" = [\"prefix+alt+l\", \"ctrl+alt+l\"]\n\"@\" = \"prefix+u\"\n",
+        )
+        .unwrap();
+        unsafe { std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path) };
+
+        let mut app = test_app();
+        app.state.control_plane.request = Some(ControlPlaneRequest::SaveConfigChange(
+            crate::config::ConfigChange::CommandPaletteBinding {
+                original_query: Some("@".into()),
+                query: "@".into(),
+                value: Some(crate::config::BindingConfig::one("prefix+y")),
+            },
+        ));
+        app.run_control_plane_request();
+
+        let row = app
+            .state
+            .control_plane
+            .command_palette_bindings
+            .iter()
+            .find(|binding| binding.query == "@")
+            .unwrap();
+        assert!(row.user_configured);
+        assert_eq!(row.current, crate::config::BindingConfig::one("prefix+y"));
+        assert_eq!(row.effective, crate::config::BindingConfig::one("prefix+y"));
+        let disabled = app
+            .state
+            .control_plane
+            .command_palette_bindings
+            .iter()
+            .find(|binding| binding.query.is_empty())
+            .unwrap();
+        assert!(disabled.user_configured);
+        assert_eq!(disabled.current, crate::config::BindingConfig::empty());
+        assert_eq!(disabled.effective, crate::config::BindingConfig::empty());
+        let list = app
+            .state
+            .control_plane
+            .command_palette_bindings
+            .iter()
+            .find(|binding| binding.query == "list")
+            .unwrap();
+        assert_eq!(
+            list.current,
+            crate::config::BindingConfig::Many(vec!["prefix+alt+l".into(), "ctrl+alt+l".into()])
+        );
+        let builtin = app
+            .state
+            .control_plane
+            .command_palette_bindings
+            .iter()
+            .find(|binding| binding.query == ":")
+            .unwrap();
+        assert!(!builtin.user_configured);
+        assert_eq!(
+            builtin.current,
+            crate::config::BindingConfig::one("prefix+s")
+        );
+
+        app.state.mode = Mode::Terminal;
+        app.handle_key(crate::input::TerminalKey::new(
+            app.state.prefix_code,
+            app.state.prefix_mods,
+        ))
+        .await;
+        app.handle_key(crate::input::TerminalKey::new(
+            crossterm::event::KeyCode::Char('y'),
+            crossterm::event::KeyModifiers::empty(),
+        ))
+        .await;
+        assert_eq!(app.state.mode, Mode::ControlPlane);
+        assert_eq!(app.state.control_plane.query, "@");
+
+        unsafe { std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR) };
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn production_settings_sync_loads_config_and_reports_runtime_effective_values() {
+        let _env_guard = crate::config::test_config_env_lock().lock().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "axis-control-plane-settings-sync-{}.toml",
+            std::process::id()
+        ));
+        let root = std::env::temp_dir().join(format!(
+            "axis-control-plane-settings-root-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+[theme]
+name = "configured-theme"
+
+[discovery.sessions]
+roots = ["{}"]
+max_depth = 2
+
+[discovery.workspaces]
+roots = ["{}"]
+max_depth = 3
+
+[ui.command_palette]
+search_order = ["axis", "commands", "connections", "sessions", "live_activity", "workspaces"]
+
+[ui.right_sidebar]
+enabled = true
+components = ["explorer"]
+"#,
+                root.display(),
+                root.display()
+            ),
+        )
+        .unwrap();
+        unsafe { std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path) };
+
+        let mut app = test_app();
+        app.state.theme_name = "runtime-theme".into();
+        app.state.right_sidebar = crate::config::UiSectionConfig::new(false, Vec::new());
+        app.sync_control_plane_settings();
+
+        assert_eq!(
+            app.state.control_plane.current_session_roots,
+            [root.display().to_string()]
+        );
+        assert_eq!(app.state.control_plane.current_workspace_max_depth, 3);
+        assert_eq!(
+            app.state.control_plane.search_order[0],
+            crate::config::CommandPaletteSearchGroup::Axis
+        );
+        let rows = app
+            .state
+            .control_plane
+            .settings_rows(crate::app::control_plane::SettingsPage::Root, "configured");
+        let theme = rows
+            .iter()
+            .find(|row| row.label == "Theme")
+            .expect("configured theme is searchable");
+        assert!(theme.status.contains("current configured-theme"));
+        assert!(theme.status.contains("effective runtime-theme"));
+        let rows = app.state.control_plane.settings_rows(
+            crate::app::control_plane::SettingsPage::Root,
+            "right sidebar components",
+        );
+        let right = rows
+            .iter()
+            .find(|row| row.label == "Right sidebar components")
+            .expect("configured right sidebar row is rendered");
+        let status = right.status.to_lowercase();
+        assert!(status.contains("current explorer"));
+        assert!(status.contains("effective empty"), "{status}");
+
+        unsafe { std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR) };
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir(root);
+    }
+
+    #[test]
+    fn theme_save_failure_restores_preview_and_keeps_child_open() {
+        let _env_guard = crate::config::test_config_env_lock().lock().unwrap();
+        let config_dir =
+            std::env::temp_dir().join(format!("axis-theme-save-failure-{}", std::process::id()));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        unsafe {
+            std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &config_dir);
+        }
+
+        let mut app = test_app();
+        let original_theme = app.state.theme_name.clone();
+        let original_palette = app.state.palette.clone();
+        app.state.control_plane.axis_child =
+            Some(crate::app::control_plane::AxisChildState::Theme(0));
+        app.state.control_plane.axis_original_theme = Some(original_theme.clone());
+        app.state.control_plane.axis_original_palette = Some(original_palette.clone());
+        app.state.theme_name = "dracula".into();
+        app.state.palette = crate::app::state::Palette::from_name("dracula").unwrap();
+        app.state.control_plane.request = Some(ControlPlaneRequest::SaveTheme("dracula".into()));
+
+        app.run_control_plane_request();
+
+        assert_eq!(app.state.theme_name, original_theme);
+        assert_eq!(app.state.palette, original_palette);
+        assert!(app.state.control_plane.axis_child.is_some());
+        assert_eq!(
+            app.state.control_plane.error.as_deref(),
+            Some("failed to save theme")
+        );
+        unsafe {
+            std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
+        }
+        let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    #[test]
+    fn failed_typed_config_save_retains_editor_draft_and_error() {
+        use crate::app::control_plane::{AxisChildState, SettingsDraft, SettingsPage};
+        use crate::config::{ConfigChange, ConfigSettingId, ConfigSettingValue};
+
+        let _env_guard = crate::config::test_config_env_lock().lock().unwrap();
+        let path =
+            std::env::temp_dir().join(format!("axis-typed-save-failure-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        unsafe { std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path) };
+
+        let mut app = test_app();
+        app.state.control_plane.axis_child = Some(AxisChildState::Settings(SettingsPage::Setting(
+            ConfigSettingId::ThemeName,
+        )));
+        app.state.control_plane.settings_draft = Some(SettingsDraft::SearchOrder(
+            crate::config::CommandPaletteSearchGroup::ALL.to_vec(),
+        ));
+        app.state.control_plane.request = Some(ControlPlaneRequest::SaveConfigChange(
+            ConfigChange::Setting {
+                id: ConfigSettingId::ThemeName,
+                value: ConfigSettingValue::OptionalText(Some("dracula".into())),
+            },
+        ));
+
+        app.run_control_plane_request();
+
+        assert!(matches!(
+            app.state.control_plane.axis_child,
+            Some(AxisChildState::Settings(SettingsPage::Setting(_)))
+        ));
+        assert!(app.state.control_plane.settings_draft.is_some());
+        assert!(app.state.control_plane.error.is_some());
+        unsafe { std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR) };
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn failed_scalar_config_save_retains_input() {
+        use crate::app::control_plane::{SettingsInput, SettingsInputKind, SettingsKey};
+        use crate::config::ConfigChange;
+
+        let _env_guard = crate::config::test_config_env_lock().lock().unwrap();
+        let path =
+            std::env::temp_dir().join(format!("axis-scalar-save-failure-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        unsafe { std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path) };
+
+        let mut app = test_app();
+        app.state.control_plane.settings_input = Some(SettingsInput {
+            kind: SettingsInputKind::MaxDepth(SettingsKey::WorkspaceMaxDepth),
+            value: "4".into(),
+        });
+        app.state.control_plane.request = Some(ControlPlaneRequest::SaveConfigChange(
+            ConfigChange::DiscoveryWorkspaceMaxDepth(4),
+        ));
+
+        app.run_control_plane_request();
+
+        assert!(app.state.control_plane.settings_input.is_some());
+        assert!(app.state.control_plane.settings_input_error.is_some());
+        assert!(app.state.control_plane.error.is_some());
+        unsafe { std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR) };
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn successful_discovery_save_reloads_restores_and_refreshes() {
+        use crate::app::control_plane::{AxisChildState, SettingsDraft, SettingsKey, SettingsPage};
+        use crate::config::ConfigChange;
+
+        let _env_guard = crate::config::test_config_env_lock().lock().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "axis-discovery-save-success-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        unsafe { std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path) };
+
+        let mut app = test_app();
+        app.client_owned_control_plane = true;
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.axis_child = Some(AxisChildState::Settings(SettingsPage::Roots(
+            SettingsKey::WorkspaceRoots,
+        )));
+        app.state.control_plane.settings_draft = Some(SettingsDraft::Roots {
+            key: SettingsKey::WorkspaceRoots,
+            values: vec!["~/src".into()],
+        });
+        app.state.control_plane.request = Some(ControlPlaneRequest::SaveConfigChange(
+            ConfigChange::DiscoveryWorkspaceMaxDepth(4),
+        ));
+
+        app.run_control_plane_request();
+
+        assert_eq!(app.state.control_plane_max_depth, 4);
+        assert!(app.state.control_plane.axis_child.is_none());
+        assert!(app.state.control_plane.settings_draft.is_none());
+        assert!(app.state.control_plane.loading);
+        assert_eq!(
+            app.pending_client_control_plane,
+            Some(ClientControlPlaneOperation::Refresh)
+        );
+        unsafe { std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR) };
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn color_preview_changes_only_live_palette_without_writing_config() {
+        use crate::config::{ConfigSettingId, ThemeColorId};
+
+        let _env_guard = crate::config::test_config_env_lock().lock().unwrap();
+        let path =
+            std::env::temp_dir().join(format!("axis-color-preview-{}.toml", std::process::id()));
+        std::fs::write(&path, "[theme]\nname = \"default\"\n").unwrap();
+        unsafe { std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path) };
+
+        let mut app = test_app();
+        let before = std::fs::read_to_string(&path).unwrap();
+        app.state.control_plane.request = Some(ControlPlaneRequest::PreviewColor(
+            ConfigSettingId::ThemeColor(ThemeColorId::Red),
+            "#123456".into(),
+        ));
+
+        app.run_control_plane_request();
+
+        assert_eq!(
+            app.state.palette.red,
+            ratatui::style::Color::Rgb(0x12, 0x34, 0x56)
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        unsafe { std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR) };
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1219,9 +2077,9 @@ mod tests {
     }
 
     #[test]
-    fn finder_discovers_from_session_root_and_excludes_open_paths() {
+    fn control_plane_discovers_from_session_root_and_excludes_open_paths() {
         let root = std::env::temp_dir().join(format!(
-            "axis-finder-{}-{}",
+            "axis-control-plane-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1245,9 +2103,9 @@ mod tests {
         app.state.workspace_discovery_roots = vec![root.clone()];
         app.state.active = Some(0);
         app.state.mode = Mode::ControlPlane;
-        app.start_finder_discovery();
+        app.start_control_plane_discovery();
         assert!(app.state.control_plane.loading);
-        while !app.poll_finder_discovery() {
+        while !app.poll_control_plane_discovery() {
             std::thread::sleep(Duration::from_millis(10));
         }
 
@@ -1282,6 +2140,7 @@ mod tests {
             let label = match operation {
                 ControlPlaneOperation::Open => "open".into(),
                 ControlPlaneOperation::Close => "close".into(),
+                ControlPlaneOperation::ActivateConnection { .. } => "activation".into(),
                 ControlPlaneOperation::Poll => "poll".into(),
                 ControlPlaneOperation::Request(ControlPlaneRequest::Refresh) => "refresh".into(),
                 ControlPlaneOperation::Request(ControlPlaneRequest::CreateWorkspace { root }) => {
@@ -1405,7 +2264,7 @@ mod tests {
                 executor.execute(ControlPlaneOperation::Open),
                 executor.execute(ControlPlaneOperation::Poll),
                 executor.execute(ControlPlaneOperation::Request(ControlPlaneRequest::Refresh)),
-                executor.execute(create_workspace("must-stay-in-finder")),
+                executor.execute(create_workspace("must-stay-in-control-plane")),
             ];
             let _ = done_tx.send(results);
         });
@@ -1446,7 +2305,7 @@ mod tests {
             output: None,
         }));
 
-        app.open_control_plane();
+        app.open_control_plane("");
         assert_eq!(app.state.mode, Mode::ControlPlane);
         started_rx.recv().expect("job started");
         let started = Instant::now();
@@ -1470,17 +2329,11 @@ mod tests {
             gate: Arc::clone(&gate),
             output: None,
         }));
-        app.open_control_plane();
+        app.open_control_plane("");
         started_rx.recv().expect("open started");
 
         let started = std::time::Instant::now();
-        // `open()` focuses the search field, so the first Esc clears focus and
-        // keeps the palette open; the second Esc closes it.
-        app.handle_non_terminal_key_headless(crate::input::TerminalKey::new(
-            crossterm::event::KeyCode::Esc,
-            crossterm::event::KeyModifiers::NONE,
-        ));
-        assert_eq!(app.state.mode, Mode::ControlPlane);
+        // Esc closes the palette directly while search remains the typing target.
         app.handle_non_terminal_key_headless(crate::input::TerminalKey::new(
             crossterm::event::KeyCode::Esc,
             crossterm::event::KeyModifiers::NONE,
@@ -1508,13 +2361,13 @@ mod tests {
             first: true,
         }));
 
-        app.open_control_plane();
+        app.open_control_plane("");
         assert_eq!(operations_rx.recv().unwrap(), "open");
         app.submit_control_plane_request(ControlPlaneRequest::CreateWorkspace {
             root: "must-not-run".into(),
         });
         app.close_control_plane();
-        app.open_control_plane();
+        app.open_control_plane("");
 
         assert!(app.poll_control_plane_jobs());
         assert!(app
@@ -1538,7 +2391,7 @@ mod tests {
             started: started_tx,
             gate: Arc::clone(&gate),
         }));
-        app.open_control_plane();
+        app.open_control_plane("");
         while app.control_plane_jobs.as_ref().unwrap().busy {
             app.control_plane_jobs.as_mut().unwrap().drain(true);
             std::thread::yield_now();
@@ -1549,7 +2402,7 @@ mod tests {
         });
         started_rx.recv().unwrap();
         app.close_control_plane();
-        app.open_control_plane();
+        app.open_control_plane("");
         release(&gate);
         let deadline = Instant::now() + Duration::from_secs(1);
         while app.state.control_plane.error.is_none() && Instant::now() < deadline {
@@ -1701,6 +2554,7 @@ mod tests {
             kind: ControlPlaneResultKind::Snapshot,
             changed: true,
             catalog: Some(catalog),
+            reconnect: None,
             error: Some(Some("probe failed".into())),
         };
         let mut app = test_app();
@@ -1712,7 +2566,7 @@ mod tests {
             output: Some(output),
         }));
 
-        app.open_control_plane();
+        app.open_control_plane("");
         // Headless client surfaces swap their modal mode back out before the
         // server timer advances background work.
         app.state.mode = Mode::Terminal;
@@ -1728,7 +2582,8 @@ mod tests {
 
         assert_eq!(
             app.state.control_plane.error.as_deref(),
-            Some("probe failed")
+            Some("probe failed"),
+            "control-plane job did not report its result before the deadline"
         );
         assert_eq!(
             app.state.control_plane.catalog.connections[0].id,
@@ -1839,6 +2694,7 @@ mod tests {
             kind: ControlPlaneResultKind::Snapshot,
             changed: true,
             catalog: Some(stale_catalog),
+            reconnect: None,
             error: Some(Some("stale error".into())),
         };
         let (started_tx, started_rx) = mpsc::sync_channel(2);
@@ -1874,7 +2730,7 @@ mod tests {
     }
 
     #[test]
-    fn finder_projects_the_current_remote_server_runtime() {
+    fn control_plane_projects_the_current_remote_server_runtime() {
         let mut app = test_app();
         app.state.workspaces = vec![crate::workspace::Workspace::test_new("remote-project")];
         app.state.active = Some(0);
@@ -1884,7 +2740,7 @@ mod tests {
             session: "default".into(),
         });
 
-        app.seed_local_finder();
+        app.seed_local_control_plane();
 
         assert!(!app.state.control_plane.catalog.workspaces.is_empty());
         assert!(app
@@ -1907,7 +2763,7 @@ mod tests {
             first: false,
         }));
 
-        app.open_control_plane();
+        app.open_control_plane("");
 
         assert_eq!(app.state.mode, Mode::ControlPlane);
         assert!(app.state.control_plane.current_session.is_some());
@@ -1916,7 +2772,7 @@ mod tests {
             "open must seed local workspaces before estate catalog arrives"
         );
         assert!(
-            app.finder_discovery_job.is_some() || app.finder_discovery_pending,
+            app.control_plane_discovery_job.is_some() || app.control_plane_discovery_pending,
             "open must start quickstart discovery"
         );
         assert!(app.state.control_plane.loading);
@@ -1931,7 +2787,7 @@ mod tests {
             connection: "local".into(),
             session: "default".into(),
         });
-        app.seed_local_finder();
+        app.seed_local_control_plane();
         let local_count = app.state.control_plane.catalog.workspaces.len();
         assert!(local_count > 0);
 
@@ -1979,7 +2835,7 @@ mod tests {
             "refresh must keep estate Sessions path"
         );
         assert!(
-            app.finder_discovery_job.is_some() || app.finder_discovery_pending,
+            app.control_plane_discovery_job.is_some() || app.control_plane_discovery_pending,
             "refresh must also restart discovery"
         );
     }
@@ -2001,7 +2857,7 @@ mod tests {
             Some(ClientControlPlaneOperation::Refresh)
         );
         assert!(
-            app.finder_discovery_job.is_some() || app.finder_discovery_pending,
+            app.control_plane_discovery_job.is_some() || app.control_plane_discovery_pending,
             "client-owned refresh must restart discovery alongside estate refresh"
         );
     }
@@ -2075,7 +2931,7 @@ mod tests {
     }
 
     #[test]
-    fn finder_focus_returns_immediately_to_terminal() {
+    fn control_plane_focus_returns_immediately_to_terminal() {
         let mut app = test_app();
         app.state.mode = Mode::ControlPlane;
         app.state.control_plane.request = Some(ControlPlaneRequest::Focus(
@@ -2090,7 +2946,7 @@ mod tests {
         ));
 
         let request = app.state.control_plane.request.take().unwrap();
-        app.run_local_finder_request(request);
+        app.run_local_control_plane_request(request);
 
         assert_eq!(app.state.mode, Mode::Terminal);
     }
@@ -2128,8 +2984,6 @@ mod tests {
                 candidate: crate::api::schema::WorkspaceCandidate {
                     path: "/tmp/candidate".into(),
                     suggested_name: "candidate".into(),
-                    source: crate::api::schema::WorkspaceCandidateSource::Directory,
-                    rank: None,
                 },
             }),
             ControlPlaneRequest::CreateWorkspace {
@@ -2209,6 +3063,172 @@ mod tests {
     }
 
     #[test]
+    fn stopped_session_focus_starts_before_reconnecting() {
+        let session = SessionRef {
+            connection: "remote".into(),
+            session: "stopped".into(),
+        };
+        let mut app = test_app();
+        app.client_owned_control_plane = true;
+        app.state.mode = Mode::ControlPlane;
+        app.state
+            .control_plane
+            .catalog
+            .sessions
+            .push(crate::control_plane_read::SessionView {
+                id: session.clone(),
+                running: false,
+                configured: true,
+                root: None,
+                root_conflict: false,
+                freshness: crate::control_plane_read::Freshness::Fresh,
+                actions: crate::control_plane_read::Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: false,
+                },
+            });
+        app.state.control_plane.request = Some(ControlPlaneRequest::Focus(
+            ControlPlaneTarget::Session(session),
+        ));
+
+        app.run_control_plane_request();
+
+        assert_eq!(
+            app.pending_client_control_plane,
+            Some(ClientControlPlaneOperation::CreateSession {
+                connection: "remote".into(),
+                session: "stopped".into(),
+                root: None,
+            })
+        );
+        assert!(app.pending_client_reconnect.is_none());
+    }
+
+    #[test]
+    fn stopped_session_root_conflict_stays_in_control_plane() {
+        let session = SessionRef {
+            connection: "remote".into(),
+            session: "stopped".into(),
+        };
+        let mut app = test_app();
+        app.client_owned_control_plane = true;
+        app.state.mode = Mode::ControlPlane;
+        app.state
+            .control_plane
+            .catalog
+            .sessions
+            .push(crate::control_plane_read::SessionView {
+                id: session.clone(),
+                running: false,
+                configured: true,
+                root: Some("/other/root".into()),
+                root_conflict: true,
+                freshness: crate::control_plane_read::Freshness::Fresh,
+                actions: crate::control_plane_read::Actions {
+                    inspect: true,
+                    focus: false,
+                    stop: false,
+                },
+            });
+        app.state.control_plane.request = Some(ControlPlaneRequest::Focus(
+            ControlPlaneTarget::Session(session),
+        ));
+
+        app.run_control_plane_request();
+
+        assert!(app.pending_client_control_plane.is_none());
+        assert!(app.pending_client_reconnect.is_none());
+        assert_eq!(app.state.mode, Mode::ControlPlane);
+        assert!(app.state.control_plane.error.is_some());
+    }
+
+    #[test]
+    fn activation_result_is_correlated_without_colliding_with_session_create() {
+        let target = SessionRef {
+            connection: "remote".into(),
+            session: "default".into(),
+        };
+        let mut app = test_app();
+        app.state.mode = Mode::ControlPlane;
+        app.control_plane_jobs = Some(ControlPlaneJobs::with_executor(BlockingExecutor {
+            started: mpsc::sync_channel(1).0,
+            gate: Arc::new((Mutex::new(true), Condvar::new())),
+            output: None,
+        }));
+        let jobs = app.control_plane_jobs.as_mut().unwrap();
+        jobs.open = true;
+        jobs.ready.push_back(ControlPlaneJobResult {
+            generation: 0,
+            kind: ControlPlaneResultKind::Mutation,
+            changed: true,
+            catalog: None,
+            reconnect: None,
+            error: Some(None),
+        });
+        jobs.ready.push_back(ControlPlaneJobResult {
+            generation: 0,
+            kind: ControlPlaneResultKind::Mutation,
+            changed: true,
+            catalog: None,
+            reconnect: Some(target.clone()),
+            error: Some(None),
+        });
+
+        app.poll_control_plane_jobs();
+
+        assert_eq!(
+            app.pending_client_reconnect,
+            Some(crate::control_plane::ReconnectTarget::session_only(target))
+        );
+    }
+
+    #[test]
+    fn activation_submission_error_has_no_reconnect_state() {
+        let mut app = test_app();
+        app.state.mode = Mode::ControlPlane;
+        let mut jobs = ControlPlaneJobs::with_executor(BlockingExecutor {
+            started: mpsc::sync_channel(1).0,
+            gate: Arc::new((Mutex::new(true), Condvar::new())),
+            output: None,
+        });
+        jobs.circuit_error = Some("submission failed".into());
+        app.control_plane_jobs = Some(jobs);
+        app.state.control_plane.request = Some(ControlPlaneRequest::Focus(
+            ControlPlaneTarget::Connection("remote".into()),
+        ));
+
+        app.run_control_plane_request();
+
+        assert!(app.pending_client_reconnect.is_none());
+        assert_eq!(
+            app.state.control_plane.error.as_deref(),
+            Some("submission failed")
+        );
+    }
+
+    #[test]
+    fn close_cancels_queued_activation_without_reconnect() {
+        let mut jobs = ControlPlaneJobs::with_executor(BlockingExecutor {
+            started: mpsc::sync_channel(1).0,
+            gate: Arc::new((Mutex::new(true), Condvar::new())),
+            output: None,
+        });
+        jobs.pending.push_back(ControlPlaneJob {
+            generation: 0,
+            operation: ControlPlaneOperation::ActivateConnection {
+                connection: "remote".into(),
+            },
+        });
+
+        jobs.submit(ControlPlaneOperation::Close).unwrap();
+
+        let result = jobs.ready.pop_front().unwrap();
+        assert!(result.error.is_some_and(|error| error.is_some()));
+        assert!(result.reconnect.is_none());
+    }
+
+    #[test]
     fn connection_and_session_actions_stay_on_client_owned_path() {
         let session = SessionRef {
             connection: "local".into(),
@@ -2276,6 +3296,7 @@ mod tests {
             kind: ControlPlaneResultKind::Snapshot,
             changed: true,
             catalog: Some(stale_catalog),
+            reconnect: None,
             error: Some(Some("stale error".into())),
         };
         let mut app = test_app();
@@ -2287,10 +3308,10 @@ mod tests {
             output: Some(output),
         }));
 
-        app.open_control_plane();
+        app.open_control_plane("");
         started_rx.recv().expect("job started");
         app.close_control_plane();
-        app.open_control_plane();
+        app.open_control_plane("");
         release(&gate);
         for _ in 0..100 {
             app.poll_control_plane_jobs();
@@ -2315,7 +3336,7 @@ mod tests {
             .all(|connection| connection.id != "stale-host"));
     }
 
-    // Target-bearing finder requests whose target session does not match the
+    // Target-bearing control-plane requests whose target session does not match the
     // currently attached session must not mutate the local runtime and must
     // not fall through to the Sessions executor or client-owned path.
     fn non_current_target_requests() -> Vec<ControlPlaneRequest> {
@@ -2324,7 +3345,6 @@ mod tests {
         let workspace = sample_workspace();
         let agent = sample_agent();
         vec![
-            ControlPlaneRequest::Focus(ControlPlaneTarget::Workspace(workspace.clone())),
             ControlPlaneRequest::Focus(ControlPlaneTarget::Agent(agent.clone())),
             ControlPlaneRequest::Focus(ControlPlaneTarget::Candidate {
                 session: SessionRef {
@@ -2334,8 +3354,6 @@ mod tests {
                 candidate: crate::api::schema::WorkspaceCandidate {
                     path: "/tmp/candidate".into(),
                     suggested_name: "candidate".into(),
-                    source: crate::api::schema::WorkspaceCandidateSource::Directory,
-                    rank: None,
                 },
             }),
             ControlPlaneRequest::Stop(ControlPlaneTarget::Workspace(workspace.clone())),
@@ -2347,8 +3365,89 @@ mod tests {
         ]
     }
 
+    fn foreign_workspace_view(
+        workspace: crate::control_plane::WorkspaceRef,
+        freshness: crate::control_plane_read::Freshness,
+        focus: bool,
+    ) -> crate::control_plane_read::WorkspaceView {
+        crate::control_plane_read::WorkspaceView {
+            id: workspace,
+            label: "foreign".into(),
+            agent_status: crate::api::schema::AgentStatus::Idle,
+            freshness,
+            actions: crate::control_plane_read::Actions {
+                inspect: true,
+                focus,
+                stop: true,
+            },
+        }
+    }
+
     #[test]
-    fn non_current_finder_target_is_rejected_in_executor_mode() {
+    fn foreign_workspace_focus_schedules_exact_existing_reconnect() {
+        let workspace = sample_workspace();
+        let mut app = test_app();
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.current_session = Some(SessionRef {
+            connection: "remote".into(),
+            session: "other".into(),
+        });
+        app.state
+            .control_plane
+            .catalog
+            .workspaces
+            .push(foreign_workspace_view(
+                workspace.clone(),
+                crate::control_plane_read::Freshness::Fresh,
+                true,
+            ));
+        app.state.control_plane.request = Some(ControlPlaneRequest::Focus(
+            ControlPlaneTarget::Workspace(workspace.clone()),
+        ));
+        app.run_control_plane_request();
+        assert_eq!(
+            app.pending_client_reconnect,
+            Some(ReconnectTarget {
+                session: SessionRef {
+                    connection: workspace.connection,
+                    session: workspace.session,
+                },
+                workspace_id: Some(workspace.workspace_id),
+            })
+        );
+        assert_eq!(app.state.mode, Mode::Terminal);
+    }
+
+    #[test]
+    fn stale_or_nonfocusable_foreign_workspace_does_not_reconnect() {
+        for (freshness, focus) in [
+            (crate::control_plane_read::Freshness::Stale, true),
+            (crate::control_plane_read::Freshness::Fresh, false),
+        ] {
+            let workspace = sample_workspace();
+            let mut app = test_app();
+            app.state.mode = Mode::ControlPlane;
+            app.state.control_plane.current_session = Some(SessionRef {
+                connection: "remote".into(),
+                session: "other".into(),
+            });
+            app.state
+                .control_plane
+                .catalog
+                .workspaces
+                .push(foreign_workspace_view(workspace.clone(), freshness, focus));
+            app.state.control_plane.request = Some(ControlPlaneRequest::Focus(
+                ControlPlaneTarget::Workspace(workspace),
+            ));
+            app.run_control_plane_request();
+            assert!(app.pending_client_reconnect.is_none());
+            assert!(app.state.control_plane.error.is_some());
+            assert_eq!(app.state.mode, Mode::ControlPlane);
+        }
+    }
+
+    #[test]
+    fn non_current_control_plane_target_is_rejected_in_executor_mode() {
         for request in non_current_target_requests() {
             let (operations_tx, operations_rx) = mpsc::sync_channel(8);
             let mut app = test_app();
@@ -2391,7 +3490,7 @@ mod tests {
     }
 
     #[test]
-    fn non_current_finder_target_is_rejected_in_client_owned_mode() {
+    fn non_current_control_plane_target_is_rejected_in_client_owned_mode() {
         for request in non_current_target_requests() {
             let mut app = test_app();
             app.client_owned_control_plane = true;
@@ -2425,7 +3524,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn current_remote_session_finder_target_runs_locally() {
+    async fn current_remote_session_control_plane_target_runs_locally() {
         // The currently attached session is remote; a target bearing the same
         // remote session must still run against the local runtime projection.
         let remote_session = SessionRef {
@@ -2516,7 +3615,7 @@ mod tests {
             connection: "local".into(),
             session: "default".into(),
         });
-        app.seed_local_finder();
+        app.seed_local_control_plane();
         let local_workspace_ids: Vec<String> = app
             .state
             .control_plane

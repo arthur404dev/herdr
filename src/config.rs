@@ -3,6 +3,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 mod io;
 mod keybinds;
 mod model;
+mod settings;
 mod sound;
 mod theme;
 
@@ -18,25 +19,36 @@ pub use self::{
         IndexedKeybind, Keybinds, LiveKeybindConfig,
     },
     model::{
-        validated_sidebar_bounds, AgentPanelSortConfig, AttentionComponentConfig, Config,
-        ConfigReloadReport, ConfigReloadStatus, ExplorerComponentConfig, HostCursorModeConfig,
-        NewTerminalCwdConfig, ResourcePolicyConfig, ShellModeConfig, SidebarCollapsedModeConfig,
-        ToastAxisPosition, ToastClipboardPosition, ToastConfig, ToastDelivery, UpdateChannelConfig,
-        WorkspacesComponentConfig, MAX_TOAST_DELAY_SECONDS,
+        validated_sidebar_bounds, AgentPanelSortConfig, AttentionComponentConfig,
+        CommandPaletteSearchGroup, Config, ConfigReloadReport, ConfigReloadStatus,
+        ExplorerComponentConfig, HostCursorModeConfig, NewTerminalCwdConfig, ResourcePolicyConfig,
+        ShellModeConfig, SidebarCollapsedModeConfig, ToastAxisPosition, ToastClipboardPosition,
+        ToastConfig, ToastDelivery, UpdateChannelConfig, WorkspacesComponentConfig,
+        MAX_TOAST_DELAY_SECONDS,
     },
     sound::SoundConfig,
     theme::{parse_color, CustomThemeColors, ThemeConfig},
 };
 
-// Section config lands before the render refactor imports these typed IDs.
-#[allow(unused_imports)]
-pub use self::model::{
-    UiComponentDensity, UiComponentId, UiComponentsConfig, UiPreset, UiSectionConfig,
-    UiSectionSizing,
-};
+pub use self::model::{UiComponentDensity, UiComponentId, UiSectionConfig, UiSectionSizing};
+// The binary's config parsing test asserts the public preset name; production reads it via Config.
+#[cfg_attr(not(test), allow(unused_imports))]
+pub use self::model::UiPreset;
 
-pub(crate) use self::io::upsert_top_level_bool;
-pub(crate) use self::keybinds::parse_key_combo;
+pub(crate) use self::io::{
+    mutate_config_file, save_config_change, upsert_top_level_bool, ConfigChange,
+    ConfigMutationError,
+};
+pub(crate) use self::keybinds::{
+    action_binding_value, binding_config_values, command_palette_binding_path, parse_key_combo,
+    validate_action_binding, validate_command_palette_query,
+};
+pub(crate) use self::settings::{
+    parse_byte_size, parse_duration, ui_component_allowed, ui_component_label, ui_section_label,
+    valid_color, validate_ui_section_components, ConfigSettingCategory, ConfigSettingEditor,
+    ConfigSettingEffect, ConfigSettingId, ConfigSettingValue, ThemeColorId, UiSectionField,
+    UiSectionId, CJK_IME_AGENTS, CONFIG_SETTING_SPECS, UI_COMPONENTS,
+};
 
 pub const CONFIG_PATH_ENV_VAR: &str = "AXIS_CONFIG_PATH";
 pub const DEFAULT_SCROLLBACK_LIMIT_BYTES: usize = 10_000_000;
@@ -161,6 +173,7 @@ impl Config {
             .chain(keybind_diags)
             .chain(self.remote_image_paste_key().err())
             .chain(self.ui.sound.diagnostics())
+            .chain(self.ui.command_palette.validate().err())
             .collect()
     }
 

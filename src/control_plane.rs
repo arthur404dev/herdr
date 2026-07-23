@@ -13,8 +13,8 @@ pub const HOST_CONTROL_PROTOCOL_VERSION: u32 = 1;
 /// rejects `workspace.candidates`, and has no client-owned Sessions messages; v17 adds them,
 /// including session reset; v18 adds browser-open request/result messages; v19 makes live-handoff
 /// client continuity machine-readable.
-/// Invalid roots are rejected; missing/failing zoxide is an empty optional source. Clients should
-/// gate discovery on `capabilities.methods` and fall back to an explicitly supplied path.
+/// Invalid roots are rejected. Clients should gate discovery on `capabilities.methods` and fall
+/// back to an explicitly supplied path.
 #[allow(dead_code)] // Executable control-plane contract consumed by tests and downstream clients.
 pub const WIRE_PROTOCOL_ASSESSMENT: &str =
     "v0.7.4=16; source=19; v17 added Sessions/reset; v18 added browser bridging; v19 added typed live-handoff shutdown; bumped";
@@ -24,6 +24,10 @@ pub const MAX_TARGET_LEN: usize = 512;
 pub const MAX_KEYBINDINGS: usize = 128;
 pub const MAX_EXTEND_SECONDS: u64 = 30 * 24 * 60 * 60;
 pub const MAX_REQUEST_ID_LEN: usize = 128;
+#[allow(dead_code)] // Bound for the capability-gated catalog routing added in the next slice.
+pub(crate) const MAX_CATALOG_SESSIONS: usize = 256;
+#[allow(dead_code)] // Bound for the capability-gated catalog routing added in the next slice.
+pub(crate) const MAX_CATALOG_ENTITIES: usize = 4096;
 
 /// Existing session JSON API remains authoritative below Session. This plan adds no tab/pane
 /// CRUD methods; typed tab/pane IDs remain in refs and events where existing authority needs them.
@@ -32,8 +36,8 @@ pub const SESSION_API_AUTHORITY: &str =
     "existing session API owns workspace/tab/pane/agent operations; no new tab/pane CRUD";
 
 macro_rules! reference {
-    ($name:ident { $($field:ident),+ }) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+    ($name:ident { $($field:ident: $validator:ident),+ }) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
         #[serde(deny_unknown_fields)]
         #[allow(dead_code)] // Some protocol refs are reserved for existing downstream authority.
         pub struct $name { $(pub $field: String),+ }
@@ -41,43 +45,69 @@ macro_rules! reference {
         #[allow(dead_code)] // Validation is part of the typed ref contract.
         impl $name {
             pub fn validate(&self) -> Result<(), ControlErrorCode> {
-                $(validate_name(&self.$field)?;)+
+                $($validator(&self.$field)?;)+
                 Ok(())
             }
         }
     };
 }
-reference!(ConnectionRef { connection });
+reference!(ConnectionRef {
+    connection: validate_name
+});
 reference!(SessionRef {
-    connection,
-    session
+    connection: validate_name,
+    session: validate_name
 });
 reference!(WorkspaceRef {
-    connection,
-    session,
-    workspace_id
+    connection: validate_name,
+    session: validate_name,
+    workspace_id: validate_runtime_id
 });
 reference!(TabRef {
-    connection,
-    session,
-    workspace_id,
-    tab_id
+    connection: validate_name,
+    session: validate_name,
+    workspace_id: validate_runtime_id,
+    tab_id: validate_runtime_id
 });
 reference!(PaneRef {
-    connection,
-    session,
-    workspace_id,
-    tab_id,
-    pane_id
+    connection: validate_name,
+    session: validate_name,
+    workspace_id: validate_runtime_id,
+    tab_id: validate_runtime_id,
+    pane_id: validate_runtime_id
 });
 reference!(AgentRef {
-    connection,
-    session,
-    workspace_id,
-    tab_id,
-    pane_id,
-    agent_id
+    connection: validate_name,
+    session: validate_name,
+    workspace_id: validate_runtime_id,
+    tab_id: validate_runtime_id,
+    pane_id: validate_runtime_id,
+    agent_id: validate_runtime_id
 });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReconnectTarget {
+    pub session: SessionRef,
+    pub workspace_id: Option<String>,
+}
+
+impl ReconnectTarget {
+    pub fn session_only(session: SessionRef) -> Self {
+        Self {
+            session,
+            workspace_id: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ControlErrorCode> {
+        self.session.validate()?;
+        if let Some(workspace_id) = &self.workspace_id {
+            validate_runtime_id(workspace_id)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -167,11 +197,19 @@ pub fn validate_connections_detailed(configs: &ConnectionConfigs) -> Result<(), 
 }
 
 fn validate_name(value: &str) -> Result<(), ControlErrorCode> {
+    validate_identifier(value, false)
+}
+
+fn validate_runtime_id(value: &str) -> Result<(), ControlErrorCode> {
+    validate_identifier(value, true)
+}
+
+fn validate_identifier(value: &str, allow_colon: bool) -> Result<(), ControlErrorCode> {
     if value.is_empty()
         || value.len() > MAX_NAME_LEN
-        || !value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        || !value.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') || (allow_colon && c == ':')
+        })
     {
         Err(ControlErrorCode::Validation)
     } else {
@@ -195,6 +233,8 @@ pub enum HostRequest {
     HostStatus {},
     #[serde(rename = "session.list")]
     SessionList {},
+    #[serde(rename = "session.catalog")]
+    SessionCatalog {},
     #[serde(rename = "session.create")]
     SessionCreate {
         session: String,
@@ -215,7 +255,9 @@ impl HostControlRequest {
     pub fn validate(&self) -> Result<(), ControlErrorCode> {
         validate_envelope(self.version, &self.id)?;
         match &self.request {
-            HostRequest::HostStatus {} | HostRequest::SessionList {} => Ok(()),
+            HostRequest::HostStatus {}
+            | HostRequest::SessionList {}
+            | HostRequest::SessionCatalog {} => Ok(()),
             HostRequest::SessionCreate { session, root } => {
                 validate_name(session)?;
                 if root.as_ref().is_some_and(|root| {
@@ -276,6 +318,9 @@ pub enum HostResult {
         #[serde(default)]
         candidates: Vec<SessionCandidate>,
     },
+    SessionCatalog {
+        sessions: Vec<SessionRuntimeProjection>,
+    },
     SessionCreated {
         session: SessionRecord,
     },
@@ -321,6 +366,115 @@ pub struct SessionRecord {
     pub configured: bool,
     #[serde(default)]
     pub root_conflict: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionWorkspaceProjection {
+    pub workspace_id: String,
+    pub label: String,
+    pub focused: bool,
+    pub agent_status: crate::api::schema::AgentStatus,
+}
+
+impl From<crate::api::schema::WorkspaceInfo> for SessionWorkspaceProjection {
+    fn from(workspace: crate::api::schema::WorkspaceInfo) -> Self {
+        Self {
+            workspace_id: workspace.workspace_id,
+            label: workspace.label,
+            focused: workspace.focused,
+            agent_status: workspace.agent_status,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionActivityProjection {
+    pub agent_id: String,
+    pub workspace_id: String,
+    pub tab_id: String,
+    pub pane_id: String,
+    pub label: String,
+    pub agent_status: crate::api::schema::AgentStatus,
+}
+
+impl From<crate::api::schema::AgentInfo> for SessionActivityProjection {
+    fn from(agent: crate::api::schema::AgentInfo) -> Self {
+        let label = agent
+            .display_agent
+            .or(agent.name)
+            .or(agent.agent)
+            .unwrap_or_else(|| agent.terminal_id.clone());
+        Self {
+            agent_id: agent.terminal_id,
+            workspace_id: agent.workspace_id,
+            tab_id: agent.tab_id,
+            pane_id: agent.pane_id,
+            label,
+            agent_status: agent.agent_status,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRuntimeProjection {
+    pub session: SessionRef,
+    pub workspaces: Vec<SessionWorkspaceProjection>,
+    pub activities: Vec<SessionActivityProjection>,
+}
+
+#[allow(dead_code)] // Validation is used when catalog routing is integrated in the next slice.
+impl SessionRuntimeProjection {
+    pub(crate) fn validate(&self) -> Result<usize, ControlErrorCode> {
+        self.session.validate()?;
+        let entities = self
+            .workspaces
+            .len()
+            .checked_add(self.activities.len())
+            .filter(|count| *count <= MAX_CATALOG_ENTITIES)
+            .ok_or(ControlErrorCode::Validation)?;
+        if self.workspaces.iter().any(|workspace| {
+            !valid_projection_id(&workspace.workspace_id)
+                || !valid_projection_text(&workspace.label)
+        }) || self.activities.iter().any(|activity| {
+            !valid_projection_id(&activity.agent_id)
+                || !valid_projection_id(&activity.workspace_id)
+                || !valid_projection_id(&activity.tab_id)
+                || !valid_projection_id(&activity.pane_id)
+                || !valid_projection_text(&activity.label)
+        }) {
+            return Err(ControlErrorCode::Validation);
+        }
+        Ok(entities)
+    }
+}
+
+#[allow(dead_code)] // Validation is used when catalog routing is integrated in the next slice.
+pub(crate) fn validate_session_catalog(
+    sessions: &[SessionRuntimeProjection],
+) -> Result<(), ControlErrorCode> {
+    if sessions.len() > MAX_CATALOG_SESSIONS {
+        return Err(ControlErrorCode::Validation);
+    }
+    sessions.iter().try_fold(0usize, |total, session| {
+        total
+            .checked_add(session.validate()?)
+            .filter(|count| *count <= MAX_CATALOG_ENTITIES)
+            .ok_or(ControlErrorCode::Validation)
+    })?;
+    Ok(())
+}
+
+#[allow(dead_code)] // Used by the staged projection validator.
+fn valid_projection_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_REQUEST_ID_LEN && !value.chars().any(char::is_control)
+}
+
+#[allow(dead_code)] // Used by the staged projection validator.
+fn valid_projection_text(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_TARGET_LEN && !value.chars().any(char::is_control)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -670,7 +824,7 @@ pub const RUNTIME_METHOD_CONTRACTS: &[MethodContract] = &[
     ),
     contract!(
         "workspace.candidates",
-        "roots: paths, max_depth/limit bounded, zoxide: bool",
+        "roots: paths, max_depth/limit bounded",
         "canonical directory roots",
         "typed non-live workspace candidates",
         LIST_ERRORS,
@@ -791,7 +945,7 @@ pub const CLI_GRAMMAR: &[&str] = &[
     "axis session reset <name> [--connection <name>] [--json]",
     "axis session delete <name> [--connection <name>] [--json]",
     "axis workspace list --session <session-ref> [--json]",
-    "axis workspace candidates [--root <path>] [--max-depth <n>] [--limit <n>] [--zoxide] [--json]",
+    "axis workspace candidates [--root <path>] [--max-depth <n>] [--limit <n>] [--json]",
     "axis workspace create --session <session-ref> --label <label> [--json]",
     "axis workspace inspect <workspace-ref> [--json]",
     "axis workspace resources <workspace-ref> [--json]",
@@ -876,7 +1030,6 @@ fn candidate_options(mut rest: &[&str]) -> bool {
             {
                 rest = tail
             }
-            ["--zoxide", tail @ ..] => rest = tail,
             ["--json", tail @ ..] if !json => {
                 json = true;
                 rest = tail;
@@ -897,6 +1050,95 @@ fn optional_connection_json(rest: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn runtime(session: &str, entities: usize) -> SessionRuntimeProjection {
+        SessionRuntimeProjection {
+            session: SessionRef {
+                connection: "local".into(),
+                session: session.into(),
+            },
+            workspaces: (0..entities)
+                .map(|index| SessionWorkspaceProjection {
+                    workspace_id: format!("w:{index}"),
+                    label: format!("workspace {index}"),
+                    focused: false,
+                    agent_status: crate::api::schema::AgentStatus::Unknown,
+                })
+                .collect(),
+            activities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn references_distinguish_names_from_public_runtime_ids() {
+        assert_eq!(
+            PaneRef {
+                connection: "local".into(),
+                session: "main".into(),
+                workspace_id: "w:1".into(),
+                tab_id: "w:1:t:2".into(),
+                pane_id: "w:1:p:3".into(),
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            SessionRef {
+                connection: "local:bad".into(),
+                session: "main".into(),
+            }
+            .validate(),
+            Err(ControlErrorCode::Validation)
+        );
+    }
+
+    #[test]
+    fn reconnect_target_validates_exact_and_session_only_destinations() {
+        let session = SessionRef {
+            connection: "local".into(),
+            session: "main".into(),
+        };
+        assert_eq!(
+            ReconnectTarget::session_only(session.clone()).validate(),
+            Ok(())
+        );
+        assert_eq!(
+            ReconnectTarget {
+                session: session.clone(),
+                workspace_id: Some("w:1".into()),
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            ReconnectTarget {
+                session,
+                workspace_id: Some("bad/workspace".into()),
+            }
+            .validate(),
+            Err(ControlErrorCode::Validation)
+        );
+    }
+
+    #[test]
+    fn runtime_projection_validates_identity_and_catalog_bounds() {
+        assert_eq!(validate_session_catalog(&[runtime("main", 1)]), Ok(()));
+
+        let mut invalid_identity = runtime("main", 1);
+        invalid_identity.session.session = "bad:name".into();
+        assert_eq!(
+            validate_session_catalog(&[invalid_identity]),
+            Err(ControlErrorCode::Validation)
+        );
+        assert_eq!(
+            validate_session_catalog(&vec![runtime("main", 0); MAX_CATALOG_SESSIONS + 1]),
+            Err(ControlErrorCode::Validation)
+        );
+        assert_eq!(
+            validate_session_catalog(&[runtime("main", MAX_CATALOG_ENTITIES + 1)]),
+            Err(ControlErrorCode::Validation)
+        );
+    }
 
     #[test]
     fn configured_remote_targets_reject_option_and_whitespace_injection() {
@@ -1319,14 +1561,7 @@ target = "dev.mesh"
             vec!["session", "reset", "work"],
             vec!["session", "delete", "work"],
             vec!["workspace", "list", "--session", "local/main"],
-            vec![
-                "workspace",
-                "candidates",
-                "--root",
-                "/projects",
-                "--zoxide",
-                "--json",
-            ],
+            vec!["workspace", "candidates", "--root", "/projects", "--json"],
             vec![
                 "workspace",
                 "create",

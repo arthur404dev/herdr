@@ -164,8 +164,10 @@ pub const MODE_SYNCHRONIZED_OUTPUT: u16 = 2026;
 pub const MODE_GRAPHEME_CLUSTER: u16 = 2027;
 // These are documented in vendor/libghostty-vt/include/ghostty/vt/terminal.h,
 // but the generated bindings do not currently expose named constants for them.
+const TERMINAL_OPT_COLOR_PALETTE: ffi::GhosttyTerminalOption = 14;
 const TERMINAL_DATA_COLOR_FOREGROUND: ffi::GhosttyTerminalData = 18;
 const TERMINAL_DATA_COLOR_CURSOR: ffi::GhosttyTerminalData = 20;
+const TERMINAL_DATA_COLOR_PALETTE_DEFAULT: ffi::GhosttyTerminalData = 25;
 
 const KITTY_IMAGE_STORAGE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 const APC_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -613,6 +615,31 @@ impl Terminal {
         // SAFETY: self.raw is valid and sizes are plain values.
         unsafe {
             ffi::ghostty_terminal_resize(self.raw, cols, rows, cell_width_px, cell_height_px)
+                .into_result()
+        }
+    }
+
+    pub fn default_palette(&self) -> Result<[RgbColor; 256], Error> {
+        let mut colors = [ffi::GhosttyColorRgb::default(); 256];
+        unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                TERMINAL_DATA_COLOR_PALETTE_DEFAULT,
+                colors.as_mut_ptr().cast(),
+            )
+            .into_result()?;
+        }
+        Ok(colors.map(Into::into))
+    }
+
+    pub fn set_default_palette(&mut self, colors: &[RgbColor; 256]) -> Result<(), Error> {
+        let colors = colors.map(|color| ffi::GhosttyColorRgb {
+            r: color.r,
+            g: color.g,
+            b: color.b,
+        });
+        unsafe {
+            ffi::ghostty_terminal_set(self.raw, TERMINAL_OPT_COLOR_PALETTE, colors.as_ptr().cast())
                 .into_result()
         }
     }

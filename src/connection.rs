@@ -7,10 +7,11 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::control_plane::{
-    ConnectionConfig, ConnectionConfigs, RemoteTransport as ConfigTransport,
+    ConnectionConfig, ConnectionConfigs, RemoteTransport as ConfigTransport, SessionRef,
 };
 use crate::control_plane::{
-    HostControlRequest, HostControlResponse, HostRequest, HostResult, HOST_CONTROL_PROTOCOL_VERSION,
+    HostControlRequest, HostControlResponse, HostRequest, HostResult,
+    HOST_CONTROL_PROTOCOL_VERSION, MAX_CATALOG_ENTITIES, MAX_CATALOG_SESSIONS,
 };
 
 const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -139,6 +140,11 @@ impl ClientAttachment {
             AttachmentResource::Remote(remote) => remote.gateway,
             _ => None,
         }
+    }
+
+    #[cfg(unix)]
+    pub fn is_remote(&self) -> bool {
+        matches!(self.resource.as_ref(), Some(AttachmentResource::Remote(_)))
     }
 
     pub fn switch(
@@ -348,6 +354,7 @@ impl<'a> HostControlClient<'a> {
         }
         match response {
             HostControlResponse::Success { result, .. } => {
+                validate_host_local_result(&result)?;
                 Ok(rewrite_result_connection(result, &self.connection))
             }
             HostControlResponse::Error { error, .. } => Err(ConnectionError {
@@ -630,6 +637,84 @@ impl ConnectionService {
         })
     }
 
+    pub fn begin_existing_reconnect_attachment(
+        &self,
+        target: &SessionRef,
+    ) -> Result<ClientAttachment, ConnectionError> {
+        target.validate().map_err(|_| ConnectionError {
+            code: "invalid_session",
+            message: "invalid reconnect session target".into(),
+        })?;
+        let resource = self.prepare_existing_attachment(&target.connection, &target.session)?;
+        Ok(ClientAttachment {
+            state: AttachmentState::Connected {
+                connection: target.connection.clone(),
+                session: target.session.clone(),
+            },
+            resource: Some(resource),
+            propagate_keybindings: self.propagate_keybindings(&target.connection)?,
+        })
+    }
+
+    fn prepare_existing_attachment(
+        &self,
+        name: &str,
+        session: &str,
+    ) -> Result<AttachmentResource, ConnectionError> {
+        let config = self.config(name)?;
+        match config {
+            ConnectionConfig::Local { .. } => {
+                let session_name =
+                    (session != crate::session::DEFAULT_SESSION_NAME).then_some(session);
+                let api_socket = crate::session::api_socket_path_for(session_name);
+                let client_socket = crate::session::client_socket_path_for(session_name);
+                let status =
+                    crate::api::read_runtime_status_at(&api_socket, Duration::from_millis(500))
+                        .map_err(|error| ConnectionError {
+                            code: "attach_failed",
+                            message: format!("target session status is unavailable: {error}"),
+                        })?
+                        .ok_or_else(|| ConnectionError {
+                            code: "attach_failed",
+                            message: format!("target session {session} is not running"),
+                        })?;
+                if status.protocol != Some(crate::protocol::PROTOCOL_VERSION) {
+                    return Err(ConnectionError {
+                        code: "attach_failed",
+                        message: format!(
+                            "target session {session} uses an incompatible server protocol"
+                        ),
+                    });
+                }
+                Ok(AttachmentResource::Local {
+                    socket: client_socket,
+                })
+            }
+            ConnectionConfig::Remote { .. } => {
+                #[cfg(unix)]
+                {
+                    crate::remote::prepare_existing_named_connection(
+                        config,
+                        session,
+                        self.manage_ssh_config,
+                    )
+                    .map(AttachmentResource::Remote)
+                    .map_err(|error| ConnectionError {
+                        code: "attach_failed",
+                        message: error.to_string(),
+                    })
+                }
+                #[cfg(windows)]
+                {
+                    Err(ConnectionError {
+                        code: "unsupported",
+                        message: "remote connections are not supported on Windows".into(),
+                    })
+                }
+            }
+        }
+    }
+
     fn prepare_attachment(
         &self,
         name: &str,
@@ -826,11 +911,51 @@ fn record(name: &str, config: &ConnectionConfig) -> ConnectionRecord {
     }
 }
 
+fn validate_host_local_result(result: &HostResult) -> Result<(), ConnectionError> {
+    let HostResult::SessionCatalog { sessions } = result else {
+        return Ok(());
+    };
+    if sessions.len() > MAX_CATALOG_SESSIONS {
+        return Err(protocol_error("host returned an oversized runtime catalog"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut entities = 0usize;
+    for projection in sessions {
+        if projection.session.connection != "local"
+            || crate::session::validate_name(&projection.session.session).is_err()
+            || !seen.insert(projection.session.session.as_str())
+        {
+            return Err(protocol_error("host returned an invalid runtime catalog"));
+        }
+        entities = entities
+            .checked_add(
+                projection
+                    .validate()
+                    .map_err(|_| protocol_error("host returned an invalid runtime catalog"))?,
+            )
+            .filter(|count| *count <= MAX_CATALOG_ENTITIES)
+            .ok_or_else(|| protocol_error("host returned an oversized runtime catalog"))?;
+    }
+    Ok(())
+}
+
+fn protocol_error(message: impl Into<String>) -> ConnectionError {
+    ConnectionError {
+        code: "protocol",
+        message: message.into(),
+    }
+}
+
 fn rewrite_result_connection(mut result: HostResult, connection: &str) -> HostResult {
     match &mut result {
         HostResult::SessionList { sessions, .. } => {
             for session in sessions {
                 session.reference.connection = connection.into();
+            }
+        }
+        HostResult::SessionCatalog { sessions } => {
+            for session in sessions {
+                session.session.connection = connection.into();
             }
         }
         HostResult::SessionCreated { session } | HostResult::SessionInspected { session } => {
@@ -1335,5 +1460,40 @@ mod tests {
 
         std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
         let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn runtime_catalog_validates_local_identity_and_rewrites_connection() {
+        let projection = |connection: &str, workspace_id: &str| HostResult::SessionCatalog {
+            sessions: vec![crate::control_plane::SessionRuntimeProjection {
+                session: crate::control_plane::SessionRef {
+                    connection: connection.into(),
+                    session: "main".into(),
+                },
+                workspaces: vec![crate::control_plane::SessionWorkspaceProjection {
+                    workspace_id: workspace_id.into(),
+                    label: "workspace".into(),
+                    focused: false,
+                    agent_status: crate::api::schema::AgentStatus::Idle,
+                }],
+                activities: Vec::new(),
+            }],
+        };
+
+        assert_eq!(
+            validate_host_local_result(&projection("mesh", "workspace"))
+                .unwrap_err()
+                .code,
+            "protocol"
+        );
+        assert_eq!(
+            validate_host_local_result(&projection("local", "bad\nid"))
+                .unwrap_err()
+                .code,
+            "protocol"
+        );
+        let rewritten = rewrite_result_connection(projection("local", "workspace"), "mesh");
+        assert!(
+            matches!(rewritten, HostResult::SessionCatalog { sessions } if sessions[0].session.connection == "mesh")
+        );
     }
 }

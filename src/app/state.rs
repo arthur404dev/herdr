@@ -152,7 +152,7 @@ impl Palette {
             overlay1: Color::White,
             text: Color::Reset,
             subtext0: Color::Gray,
-            mauve: Color::Gray,
+            mauve: Color::Magenta,
             green: Color::Green,
             yellow: Color::Yellow,
             red: Color::LightRed,
@@ -804,7 +804,6 @@ pub enum Mode {
     ConfirmClose,
     ContextMenu,
     Settings,
-    GlobalMenu,
     KeybindHelp,
     Navigator,
     ControlPlane,
@@ -832,7 +831,6 @@ impl Mode {
                 | Mode::ConfirmClose
                 | Mode::ConfirmRemoveWorktree
                 | Mode::ContextMenu
-                | Mode::GlobalMenu
                 | Mode::KeybindHelp
         )
     }
@@ -1420,8 +1418,7 @@ pub struct AppState {
     pub navigator: NavigatorState,
     pub(crate) control_plane: super::control_plane::ControlPlaneState,
     pub(crate) workspace_discovery_roots: Vec<std::path::PathBuf>,
-    pub(crate) finder_max_depth: usize,
-    pub(crate) finder_zoxide: bool,
+    pub(crate) control_plane_max_depth: usize,
     pub copy_mode: Option<CopyModeState>,
     pub workspace_scroll: usize,
     pub(crate) explorer_scroll: usize,
@@ -1543,7 +1540,6 @@ pub struct AppState {
     pub(crate) next_plugin_command_log_id: u64,
     pub(crate) plugin_commands_in_flight: usize,
     /// Highlight state for the bottom-right global launcher menu.
-    pub global_menu: MenuListState,
     /// Resolved host terminal default colors for theming embedded panes.
     pub host_terminal_theme: TerminalTheme,
     /// Set when a persisted session snapshot would change.
@@ -1606,11 +1602,6 @@ impl AppState {
 
     pub(crate) fn global_menu_attention_badge_visible(&self) -> bool {
         self.update_available.is_some() || self.integration_updates_available()
-    }
-
-    pub(crate) fn global_menu_item_has_badge(&self, item: &str) -> bool {
-        (item == "update ready" && self.update_available.is_some())
-            || (item == "settings" && self.integration_updates_available())
     }
 
     pub(crate) fn settings_section_has_badge(&self, section: SettingsSection) -> bool {
@@ -1792,8 +1783,7 @@ impl AppState {
             navigator: NavigatorState::default(),
             control_plane: super::control_plane::ControlPlaneState::default(),
             workspace_discovery_roots: vec![crate::worktree::expand_tilde_absolute_path("~")],
-            finder_max_depth: crate::workspace_discovery::MAX_DEPTH,
-            finder_zoxide: false,
+            control_plane_max_depth: crate::workspace_discovery::MAX_DEPTH,
             copy_mode: None,
             workspace_scroll: 0,
             explorer_scroll: 0,
@@ -1893,7 +1883,6 @@ impl AppState {
             plugin_command_logs: Vec::new(),
             next_plugin_command_log_id: 1,
             plugin_commands_in_flight: 0,
-            global_menu: MenuListState::new(0),
             host_terminal_theme: TerminalTheme::default(),
             session_dirty: false,
             terminal_runtime_shutdowns: Vec::new(),
@@ -2236,6 +2225,17 @@ impl AppState {
 mod tests {
     use super::*;
     use crossterm::event::KeyEvent;
+
+    #[test]
+    fn terminal_palette_uses_named_semantic_ansi_colors() {
+        let palette = Palette::terminal();
+        assert_eq!(palette.accent, Color::Blue);
+        assert_eq!(palette.mauve, Color::Magenta);
+        assert_eq!(palette.teal, Color::Cyan);
+        assert_eq!(palette.green, Color::Green);
+        assert_eq!(palette.yellow, Color::Yellow);
+        assert_eq!(palette.red, Color::LightRed);
+    }
 
     #[test]
     fn agent_terminal_keeps_final_child_cursor_exposed() {

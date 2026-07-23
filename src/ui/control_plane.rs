@@ -1,6 +1,7 @@
 use crate::app::{
     control_plane::{
-        ConnectionInputField, ControlPlaneAction, ControlPlaneRowKind, ControlPlaneSection,
+        AxisChildState, ConnectionInputField, ControlPlaneAction, ControlPlaneRowKind,
+        ControlPlaneSection,
     },
     AppState,
 };
@@ -51,12 +52,9 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
         } else {
             Style::default().fg(p.overlay1)
         };
-        let label = section.label();
+        let label = state.tab_label(*section);
         let label_len = label.chars().count() as u16;
-        // Keep sep only when the label still fits; exact-width tabs must not lose glyphs.
-        let sep = (idx + 1 < sections.len() && area.width > label_len) as u16;
-        let label_area = Rect::new(area.x, area.y, area.width.saturating_sub(sep), area.height);
-        let width = label_area.width as usize;
+        let width = area.width as usize;
         let text = if width == 0 {
             String::new()
         } else if label_len as usize >= width {
@@ -64,15 +62,29 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
         } else {
             format!(" {:width$}", label, width = width - 1)
         };
-        frame.render_widget(Paragraph::new(text).style(style), label_area);
-        if sep > 0 {
-            frame.render_widget(
-                Paragraph::new(Span::styled("│", Style::default().fg(p.surface1))),
-                Rect::new(area.x + area.width - 1, area.y, 1, 1),
-            );
+        frame.render_widget(Paragraph::new(text).style(style), area);
+        if idx + 1 < sections.len() && state.tabs[idx + 1].width > 0 {
+            let separator_x = area.x.saturating_add(area.width);
+            if separator_x < state.popup.right().saturating_sub(1) {
+                frame.render_widget(
+                    Paragraph::new(Span::styled("│", Style::default().fg(p.surface1))),
+                    Rect::new(separator_x, area.y, 1, 1),
+                );
+            }
         }
     }
-    let prompt = if let Some(input) = &state.connection_input {
+    let prompt = if let Some(input) = &state.settings_input {
+        let label = match input.kind {
+            crate::app::control_plane::SettingsInputKind::AddRoot(_) => "add root",
+            crate::app::control_plane::SettingsInputKind::EditRoot(_, _) => "edit root",
+            crate::app::control_plane::SettingsInputKind::MaxDepth(_) => "max depth",
+            crate::app::control_plane::SettingsInputKind::CommandPaletteQuery => {
+                "initial query (empty = All)"
+            }
+            crate::app::control_plane::SettingsInputKind::Config(id) => id.spec().label,
+        };
+        format!("{label}: {}▏", input.value)
+    } else if let Some(input) = &state.connection_input {
         format!(
             "new remote connection · {:?} · ^T transport · ^K keybinds · ^F ports",
             input.transport
@@ -89,13 +101,26 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
         )
     } else {
         format!(
-            "❯ search {}{}",
+            "❯ {} {}{}",
+            state.settings_breadcrumb().map_or_else(
+                || {
+                    state
+                        .scoped_search_label()
+                        .unwrap_or_else(|| "search".into())
+                },
+                |value| format!("{value} · search"),
+            ),
             state.query,
-            if state.search_focused { "▏" } else { "" }
+            if state.search_accepts_input() {
+                "▏"
+            } else {
+                ""
+            }
         )
     };
     frame.render_widget(
-        Paragraph::new(prompt).style(Style::default().fg(p.text)),
+        Paragraph::new(truncate_end(&prompt, state.search.width as usize))
+            .style(Style::default().fg(p.text)),
         state.search,
     );
     if state.hint.height > 0 {
@@ -109,7 +134,65 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
         );
     }
     let rows = state.rows();
-    if let Some(input) = &state.connection_input {
+    if let Some(prefix) = state.command_palette_binding_capture_prefix {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{} chord · Esc cancels",
+                if prefix { "Prefix" } else { "Direct" }
+            ))
+            .style(Style::default().fg(p.text))
+            .wrap(ratatui::widgets::Wrap { trim: false }),
+            state.body,
+        );
+    } else if let Some(input) = &state.settings_input {
+        let help = match input.kind {
+            crate::app::control_plane::SettingsInputKind::Config(id) => {
+                let spec = id.spec();
+                match spec.editor {
+                    crate::config::ConfigSettingEditor::Color { optional } => format!(
+                        "Enter #rgb, #rrggbb, rgb(r,g,b), or a named color.{}\n\n{}",
+                        if optional { " Empty unsets the override." } else { "" },
+                        if input.value.is_empty() && optional { "Unset (use default)" } else if crate::config::valid_color(&input.value) { "  Valid color preview" } else { "Invalid color" }
+                    ),
+                    crate::config::ConfigSettingEditor::OptionalPath => "Enter a path, or leave empty to unset and use the default.".into(),
+                    crate::config::ConfigSettingEditor::Path | crate::config::ConfigSettingEditor::NewCwd => "Enter a path.".into(),
+                    crate::config::ConfigSettingEditor::Integer { min, max } | crate::config::ConfigSettingEditor::OptionalInteger { min, max } => format!("Enter a value from {min} to {max}."),
+                    crate::config::ConfigSettingEditor::Duration { .. } => "Enter seconds or a duration such as 30s, 5m, 2h, or 1d.".into(),
+                    crate::config::ConfigSettingEditor::ByteSize { optional, .. } => format!("Enter bytes or a size such as 512 MiB or 2 GB.{}", if optional { " Empty unsets the limit." } else { "" }),
+                    _ => format!("Edit {}.", spec.path),
+                }
+            }
+            crate::app::control_plane::SettingsInputKind::CommandPaletteQuery =>
+                "Enter the exact initial palette query. Leave empty for All.".into(),
+            crate::app::control_plane::SettingsInputKind::MaxDepth(key) => format!(
+                "Enter a value from {} to {}.\n\nChanges are staged until Apply.",
+                if key == crate::app::control_plane::SettingsKey::WorkspaceMaxDepth { 0 } else { 1 },
+                crate::workspace_discovery::MAX_DEPTH
+            ),
+            _ => "Enter an existing directory. Relative workspace roots resolve from the current session root.\n\nRoot order is workspace priority. Changes are staged until Apply.".into(),
+        };
+        frame.render_widget(
+            Paragraph::new(help)
+                .style(Style::default().fg(p.text))
+                .wrap(ratatui::widgets::Wrap { trim: false }),
+            state.body,
+        );
+        if let crate::app::control_plane::SettingsInputKind::Config(id) = input.kind {
+            if matches!(
+                id.spec().editor,
+                crate::config::ConfigSettingEditor::Color { .. }
+            ) && crate::config::valid_color(&input.value)
+            {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        "■",
+                        Style::default().fg(crate::config::parse_color(&input.value)),
+                    )),
+                    Rect::new(state.body.x, state.body.y.saturating_add(2), 1, 1),
+                );
+            }
+        }
+    } else if let Some(input) = &state.connection_input {
         let name_cursor = if input.field == ConnectionInputField::Name {
             "▏"
         } else {
@@ -155,41 +238,50 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
             state.body,
         );
     } else if state.show_help {
-        let help = match state.section {
-            ControlPlaneSection::All => {
-                "↵  run / focus\n/  fuzzy search everything\nTab filter results\n^R refresh\nEsc close actions"
-            }
-            ControlPlaneSection::Commands => {
-                "↵  run command\n/  fuzzy search commands\nEsc close actions"
-            }
-            ControlPlaneSection::Connections => {
-                "↵  attach default session\nn create session here\n^R refresh connections\n/  return to search\nEsc close actions"
-            }
-            ControlPlaneSection::Sessions => {
-                "↵  attach / switch\nn create session\n^X stop session\nk reset session\n^D delete session\n^R refresh sessions\nEsc close actions"
-            }
-            ControlPlaneSection::Workspaces => {
-                "↵  focus open / create directory\n/  fuzzy search\nn create workspace\n^X stop workspace\n^D delete workspace\np/u pin or unpin\ne extend · g collect\nEsc close actions"
-            }
-            ControlPlaneSection::Activities => {
-                "↵  focus activity\n^X stop activity\n^R refresh activity\nEsc close actions"
-            }
-        };
+        let actions = state.selected_actions();
+        let mut help = Vec::new();
+        if actions.contains(&ControlPlaneAction::Activate) {
+            help.push(format!(
+                "↵  {}",
+                state.action_label(ControlPlaneAction::Activate)
+            ));
+        }
+        if actions.contains(&ControlPlaneAction::Create) {
+            help.push("Ctrl+n create".to_owned());
+        }
+        if actions.contains(&ControlPlaneAction::Refresh) {
+            help.push("Ctrl+r refresh".to_owned());
+        }
+        help.push("Ctrl+a action panel · Ctrl+? help".to_owned());
+        help.push("Tab scope · ↑↓ select".to_owned());
+        help.push("Type to search · Esc close".to_owned());
         frame.render_widget(
-            Paragraph::new(help).style(Style::default().fg(p.text)),
+            Paragraph::new(help.join("\n")).style(Style::default().fg(p.text)),
             state.body,
         );
     } else if rows.is_empty() {
         let message = if state.loading {
             "Loading catalog…"
         } else if state.query.is_empty() {
-            match state.section {
-                ControlPlaneSection::All => "No results available",
-                ControlPlaneSection::Commands => "No commands available",
-                ControlPlaneSection::Connections => "No connections available",
-                ControlPlaneSection::Sessions => "No sessions available",
-                ControlPlaneSection::Workspaces => "No workspaces or directories available",
-                ControlPlaneSection::Activities => "No live activity in this session",
+            if let Some(child) = state.axis_child {
+                match child {
+                    AxisChildState::Theme(_) => "No themes available",
+                    AxisChildState::Toast(_) => "No notification choices available",
+                    AxisChildState::Keybinds => "No keybinds available",
+                    AxisChildState::Integrations => "No integrations available",
+                    AxisChildState::Experiments => "No experiments available",
+                    AxisChildState::Settings(_) => "No matching settings",
+                }
+            } else {
+                match state.section {
+                    ControlPlaneSection::All => "No results available",
+                    ControlPlaneSection::Commands => "No commands available",
+                    ControlPlaneSection::Connections => "No connections available",
+                    ControlPlaneSection::Sessions => "No sessions available",
+                    ControlPlaneSection::Workspaces => "No workspaces or directories available",
+                    ControlPlaneSection::Activities => "No live activity in this session",
+                    ControlPlaneSection::Axis => "No Axis preferences available",
+                }
             }
         } else {
             "No matches"
@@ -199,7 +291,11 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
             state.body,
         );
     }
-    if !state.show_help && state.connection_input.is_none() && state.pending_confirmation.is_none()
+    if !state.show_help
+        && state.command_palette_binding_capture_prefix.is_none()
+        && state.settings_input.is_none()
+        && state.connection_input.is_none()
+        && state.pending_confirmation.is_none()
     {
         let groups = state.groups();
         let mut row_index = 0;
@@ -228,7 +324,10 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
             if let Some((label, count)) = header.filter(|_| state.grouped()) {
                 frame.render_widget(
                     Paragraph::new(Line::from(vec![
-                        Span::styled(format!("{label} "), Style::default().fg(p.overlay0)),
+                        Span::styled(
+                            format!("{label} "),
+                            Style::default().fg(section_fg(label, p)),
+                        ),
                         Span::styled(count.to_string(), Style::default().fg(p.surface1)),
                     ])),
                     area,
@@ -265,7 +364,41 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
     let in_confirm = state.pending_confirmation.is_some();
     // Form / create / confirmation / error states use the footer row only; the
     // governance row stays blank so no stale contextual actions leak through.
-    if in_form {
+    if let Some(error) = state.settings_input_error.as_ref().or(state.error.as_ref()) {
+        if state.settings_input_error.is_none() && state.reconnect_retry_target.is_some() {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("↻ retry", key),
+                    Span::styled(format!("  {error}"), Style::default().fg(p.red)),
+                    Span::styled(" · ", muted),
+                    Span::styled("esc", key),
+                    Span::styled(" dismiss", muted),
+                ])),
+                state.footer,
+            );
+        } else {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(format!("! {error}"), Style::default().fg(p.red)),
+                    Span::styled(" · ", muted),
+                    Span::styled("esc", key),
+                    Span::styled(" dismiss", muted),
+                ])),
+                state.footer,
+            );
+        }
+    } else if state.settings_input.is_some() {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("enter", key),
+                Span::styled(" Apply", label),
+                Span::styled(" · ", muted),
+                Span::styled("esc", key),
+                Span::styled(" Cancel", label),
+            ])),
+            state.footer,
+        );
+    } else if in_form {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("enter", key),
@@ -303,71 +436,45 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
             ])),
             state.footer,
         );
-    } else if let Some(error) = &state.error {
-        if state.reconnect_retry_target.is_some() {
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("↻ retry", key),
-                    Span::styled(format!("  {error}"), Style::default().fg(p.red)),
-                    Span::styled(" · ", muted),
-                    Span::styled("esc", key),
-                    Span::styled(" dismiss", muted),
-                ])),
-                state.footer,
-            );
-        } else {
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(format!("! {error}"), Style::default().fg(p.red)),
-                    Span::styled(" · ", muted),
-                    Span::styled("esc", key),
-                    Span::styled(" dismiss", muted),
-                ])),
-                state.footer,
-            );
-        }
     } else {
-        // Row 1: contextual actions only, in selected_actions() order. Omitted
-        // entirely on tiny terminals where the governance row cannot fit.
-        if state.governance.height > 0 {
-            let mut spans = Vec::new();
-            for action in state.selected_actions() {
-                if !spans.is_empty() {
-                    spans.push(Span::styled(" · ", muted));
-                }
-                let key_style = if matches!(
-                    action,
-                    ControlPlaneAction::Delete | ControlPlaneAction::Reset
-                ) {
-                    danger_key
-                } else {
-                    key
-                };
-                spans.push(Span::styled(action.key(), key_style));
-                spans.push(Span::styled(
-                    format!(" {}", state.action_label(action)),
-                    label,
-                ));
-            }
-            frame.render_widget(Paragraph::new(Line::from(spans)), state.governance);
-        }
-        // Row 2: persistent controls. Always rendered when the footer has any
-        // height, even when the contextual governance row is omitted on tiny
-        // terminals, so the palette is never left without panel/help/close.
+        // Shared bounded footer: `ctrl: n create · r refresh · a panel · ? help
+        // │ ↵ <activate> · esc close`. The governance row is gone; per-row
+        // contextual actions live in the action panel (Ctrl+a). The legend and
+        // `│` separator are structural; each kept unit label is clickable.
         if state.footer.height > 0 {
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("a", key),
-                    Span::styled(" panel", label),
-                    Span::styled(" · ", muted),
-                    Span::styled("?", key),
-                    Span::styled(" help", label),
-                    Span::styled(" · ", muted),
-                    Span::styled("esc", key),
-                    Span::styled(" close", label),
-                ])),
-                state.footer,
-            );
+            let lay = state.footer_layout();
+            let mut spans = Vec::new();
+            let has_left = lay.units.iter().any(|unit| unit.left);
+            if has_left {
+                spans.push(Span::styled("ctrl: ", muted));
+            }
+            let mut left_emitted = 0usize;
+            for u in &lay.units {
+                if u.left {
+                    if left_emitted > 0 {
+                        spans.push(Span::styled(" · ", muted));
+                    }
+                    spans.push(Span::styled(u.key.as_str(), key));
+                    spans.push(Span::styled(format!(" {}", u.label), label));
+                    left_emitted += 1;
+                }
+            }
+            let any_right = lay.units.iter().any(|u| !u.left);
+            if lay.sep_mid && any_right {
+                spans.push(Span::styled("  │  ", muted));
+            }
+            let mut right_emitted = 0usize;
+            for u in &lay.units {
+                if !u.left {
+                    if right_emitted > 0 {
+                        spans.push(Span::styled(" · ", muted));
+                    }
+                    spans.push(Span::styled(u.key.as_str(), key));
+                    spans.push(Span::styled(format!(" {}", u.label), label));
+                    right_emitted += 1;
+                }
+            }
+            frame.render_widget(Paragraph::new(Line::from(spans)), state.footer);
         }
     }
     if state.action_panel_open && state.action_panel.width >= 2 && state.action_panel.height >= 2 {
@@ -436,25 +543,39 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
 }
 
 fn scope_hint_line(p: &crate::app::state::Palette) -> Line<'static> {
-    let glyph = Style::default().fg(p.mauve);
     let label = Style::default().fg(p.overlay0);
     let sep = Style::default().fg(p.surface1);
     Line::from(vec![
-        Span::styled(">", glyph),
+        Span::styled(">", Style::default().fg(p.teal)),
         Span::styled(" connections", label),
         Span::styled(" · ", sep),
-        Span::styled(":", glyph),
+        Span::styled(":", Style::default().fg(p.blue)),
         Span::styled(" sessions", label),
         Span::styled(" · ", sep),
-        Span::styled("#", glyph),
+        Span::styled("#", Style::default().fg(p.accent)),
         Span::styled(" workspaces", label),
         Span::styled(" · ", sep),
-        Span::styled("*", glyph),
+        Span::styled("*", Style::default().fg(p.overlay1)),
         Span::styled(" activities", label),
         Span::styled(" · ", sep),
-        Span::styled(";", glyph),
+        Span::styled(";", Style::default().fg(p.mauve)),
         Span::styled(" commands", label),
+        Span::styled(" · ", sep),
+        Span::styled("@", Style::default().fg(p.accent)),
+        Span::styled(" axis", label),
     ])
+}
+
+fn section_fg(label: &str, p: &crate::app::state::Palette) -> ratatui::style::Color {
+    match label {
+        "COMMANDS" => p.mauve,
+        "CONNECTIONS" => p.teal,
+        "SESSIONS" => p.blue,
+        "WORKSPACES" => p.accent,
+        "ACTIVITIES" => p.overlay1,
+        "PREFERENCES" => p.accent,
+        _ => p.overlay0,
+    }
 }
 
 fn row_icon(kind: ControlPlaneRowKind) -> &'static str {
@@ -465,6 +586,7 @@ fn row_icon(kind: ControlPlaneRowKind) -> &'static str {
         ControlPlaneRowKind::Workspace => "󰙅",
         ControlPlaneRowKind::Directory => "",
         ControlPlaneRowKind::Activity => "󰐊",
+        ControlPlaneRowKind::Axis => "󰒓",
     }
 }
 
@@ -475,7 +597,7 @@ fn status_fg(status: &str, p: &crate::app::state::Palette) -> ratatui::style::Co
         p.red
     } else if s.contains("working") {
         p.blue
-    } else if s.contains("offline") {
+    } else if s.contains("offline") || s.contains("disconnected") {
         p.red
     } else if s.contains("stale") {
         p.yellow
@@ -507,7 +629,22 @@ fn row_line(
     let current = if row.current { "●" } else { " " };
     let icon = row_icon(row.kind);
     let label_fg = if selected { p.text } else { p.subtext0 };
-    let icon_fg = if selected { p.accent } else { p.overlay1 };
+    let icon_fg = if selected {
+        p.accent
+    } else if row.kind == ControlPlaneRowKind::Activity {
+        status_fg(&row.status, p)
+    } else if row.kind == ControlPlaneRowKind::Axis {
+        p.accent
+    } else {
+        match row.kind {
+            ControlPlaneRowKind::Command => p.mauve,
+            ControlPlaneRowKind::Connection => p.teal,
+            ControlPlaneRowKind::Session => p.blue,
+            ControlPlaneRowKind::Workspace | ControlPlaneRowKind::Directory => p.accent,
+            ControlPlaneRowKind::Activity => unreachable!(),
+            ControlPlaneRowKind::Axis => p.accent,
+        }
+    };
     let marker_fg = if selected { p.accent } else { p.subtext0 };
     let current_fg = if row.current { p.accent } else { p.subtext0 };
     let subtitle_fg = p.overlay1;
@@ -610,6 +747,7 @@ mod tests {
     use super::*;
     use crate::{
         api::schema::AgentStatus,
+        app::control_plane::ControlPlaneTarget,
         control_plane::{AgentRef, SessionRef, WorkspaceRef},
         control_plane_read::{
             Actions, AgentView, ConnectionView, Freshness, SessionView, WorkspaceView,
@@ -632,6 +770,68 @@ mod tests {
             icons.iter().collect::<std::collections::HashSet<_>>().len(),
             icons.len()
         );
+    }
+
+    #[test]
+    fn semantic_anchors_keep_labels_neutral_and_selection_wins_for_icons() {
+        let p = AppState::test_new().palette;
+        let row = crate::app::control_plane::ControlPlaneRow {
+            kind: ControlPlaneRowKind::Command,
+            label: "reload config".into(),
+            subtitle: "axis".into(),
+            status: "disconnected".into(),
+            current: false,
+            target: crate::app::control_plane::ControlPlaneTarget::Command(
+                crate::app::control_plane::ControlPlaneCommand::RefreshCatalog,
+            ),
+            can_focus: false,
+            can_stop: false,
+        };
+        let line = row_line(&row, 40, false, &p);
+        assert_eq!(line.spans[0].style.fg, Some(p.subtext0));
+        assert_eq!(line.spans[4].style.fg, Some(p.mauve));
+        assert_eq!(line.spans[6].style.fg, Some(p.subtext0));
+        assert_eq!(
+            line.spans.last().expect("status span").style.fg,
+            Some(p.red)
+        );
+
+        let selected = row_line(&row, 40, true, &p);
+        assert_eq!(selected.spans[4].style.fg, Some(p.accent));
+        assert_eq!(selected.spans[6].style.fg, Some(p.text));
+        assert_eq!(
+            selected.spans.last().expect("status span").style.fg,
+            Some(p.red)
+        );
+    }
+
+    #[test]
+    fn disconnected_connection_stays_activatable_and_red() {
+        let p = AppState::test_new().palette;
+        let row = crate::app::control_plane::ControlPlaneRow {
+            kind: ControlPlaneRowKind::Connection,
+            label: "build host".into(),
+            subtitle: "ssh://build".into(),
+            status: "disconnected".into(),
+            current: false,
+            target: crate::app::control_plane::ControlPlaneTarget::Connection("build".into()),
+            can_focus: true,
+            can_stop: false,
+        };
+        assert!(row.can_focus);
+        let line = row_line(&row, 48, false, &p);
+        assert_eq!(
+            line.spans.last().expect("status span").style.fg,
+            Some(p.red)
+        );
+        let text = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(text.contains("build host"));
+        assert!(text.contains("disconnected"));
+        assert!(!text.contains("build hostssh"));
     }
 
     #[test]
@@ -726,7 +926,19 @@ mod tests {
                 stop: false,
             },
         });
-        app.control_plane.selected = 6;
+        let connection_index = app
+            .control_plane
+            .rows()
+            .iter()
+            .position(|row| {
+                row.label == "local"
+                    && matches!(
+                        &row.target,
+                        ControlPlaneTarget::Connection(target) if target == "local"
+                    )
+            })
+            .expect("local connection row");
+        app.control_plane.selected = connection_index;
         app.control_plane
             .compute_geometry(ratatui::layout::Rect::new(0, 0, 72, 30));
         let selected = app.control_plane.selected;
@@ -757,6 +969,99 @@ mod tests {
         assert_eq!(app.control_plane.selected, selected);
         assert_eq!(app.control_plane.scroll, scroll);
         assert_eq!(app.control_plane.rows(), rows);
+    }
+
+    #[test]
+    fn custom_order_keeps_matching_rows_and_hitboxes_aligned_when_constrained() {
+        let mut app = AppState::test_new();
+        let session = SessionRef {
+            connection: "local".into(),
+            session: "tao-session".into(),
+        };
+        let actions = Actions {
+            inspect: false,
+            focus: false,
+            stop: false,
+        };
+        app.control_plane.search_order = [
+            crate::config::CommandPaletteSearchGroup::Sessions,
+            crate::config::CommandPaletteSearchGroup::Workspaces,
+            crate::config::CommandPaletteSearchGroup::Commands,
+            crate::config::CommandPaletteSearchGroup::Axis,
+        ]
+        .into();
+        app.control_plane.query = "tao".into();
+        app.control_plane.current_session = Some(session.clone());
+        app.control_plane.catalog.sessions.push(SessionView {
+            id: session.clone(),
+            running: true,
+            configured: true,
+            root: None,
+            root_conflict: false,
+            freshness: Freshness::Fresh,
+            actions,
+        });
+        app.control_plane.catalog.workspaces.push(WorkspaceView {
+            id: WorkspaceRef {
+                connection: session.connection.clone(),
+                session: session.session.clone(),
+                workspace_id: "tango".into(),
+            },
+            label: "tango".into(),
+            agent_status: AgentStatus::Idle,
+            freshness: Freshness::Fresh,
+            actions,
+        });
+
+        let groups = app.control_plane.groups();
+        assert_eq!(
+            groups.iter().map(|group| group.section).collect::<Vec<_>>(),
+            [
+                ControlPlaneSection::Sessions,
+                ControlPlaneSection::Workspaces,
+                ControlPlaneSection::Commands,
+                ControlPlaneSection::Axis,
+                ControlPlaneSection::Axis,
+            ]
+        );
+        let rows = app.control_plane.rows();
+        assert_eq!(rows[0].label, "local / tao-session");
+        assert_eq!(rows[1].label, "tango");
+        app.control_plane.selected = 1;
+        app.control_plane
+            .compute_geometry(ratatui::layout::Rect::new(0, 0, 44, 12));
+        assert_eq!(
+            app.control_plane.selected_row().map(|row| row.label),
+            Some("tango".into())
+        );
+        let hit_rows = (app.control_plane.body.y..app.control_plane.body.bottom())
+            .filter_map(|row| {
+                app.control_plane
+                    .row_at(app.control_plane.body.x, row)
+                    .map(|index| (row, index))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(hit_rows.len(), 2);
+        assert_eq!(hit_rows[0].1, 0);
+        assert_eq!(hit_rows[1].1, 1);
+        assert!(hit_rows[0].0 < hit_rows[1].0);
+
+        let mut terminal = Terminal::new(TestBackend::new(44, 24)).expect("backend");
+        terminal
+            .draw(|frame| render_control_plane_overlay(&app, frame))
+            .expect("draw");
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        let session_row = rendered.find("local / tao-session").expect("session row");
+        let workspaces = rendered.find("WORKSPACES 1").expect("workspaces header");
+        assert!(session_row < workspaces);
+        assert!(rendered.contains("tao-session"));
+        assert!(rendered.contains("tango"));
     }
 
     #[test]
@@ -862,23 +1167,25 @@ mod tests {
             .collect::<String>();
 
         for action in [
-            "󰌑 focus",
+            "↵ open",
             "n create",
-            "d delete",
-            "p pin",
-            "e extend",
-            "g collect",
             "r refresh",
+            "a panel",
+            "? help",
+            "esc close",
         ] {
             assert!(
                 snapshot.contains(action),
                 "missing footer action {action:?}"
             );
         }
-        assert!(!snapshot.contains("s stop"));
-        assert!(!snapshot.contains("u unpin"));
-        assert!(snapshot.contains("a panel"));
-        assert!(snapshot.contains("? help"));
+        // Row-specific actions belong to the action panel, not the bounded footer.
+        for action in ["s stop", "d delete", "p pin", "e extend", "g collect"] {
+            assert!(
+                !snapshot.contains(action),
+                "contextual action leaked: {action:?}"
+            );
+        }
         assert!(!snapshot.contains("? actions"));
     }
 
@@ -911,8 +1218,8 @@ mod tests {
             .collect::<String>();
         assert!(snapshot.contains("All"));
         assert!(snapshot.contains("Sessions"));
-        assert!(snapshot.contains("Connections"));
-        assert!(snapshot.contains("Workspaces"));
+        assert!(snapshot.contains("Connectio"));
+        assert!(snapshot.contains("Workspac"));
         assert!(snapshot.contains(row_icon(ControlPlaneRowKind::Connection)));
         assert!(snapshot.contains("local"));
         assert!(snapshot.contains("online"));
@@ -1187,6 +1494,48 @@ mod tests {
     }
 
     #[test]
+    fn narrow_axis_row_keeps_separator_before_status_at_44_columns() {
+        use crate::app::control_plane::{
+            ControlPlaneCommand, ControlPlaneRow, ControlPlaneRowKind, ControlPlaneTarget,
+        };
+        let p = AppState::test_new().palette;
+        let row = ControlPlaneRow {
+            kind: ControlPlaneRowKind::Axis,
+            target: ControlPlaneTarget::Command(ControlPlaneCommand::ToggleSound),
+            label: "Integrations".into(),
+            subtitle: "helper".into(),
+            status: "online".into(),
+            current: false,
+            can_focus: true,
+            can_stop: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(44, 1)).expect("backend");
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    Paragraph::new(row_line(&row, 44, false, &p)),
+                    ratatui::layout::Rect::new(0, 0, 44, 1),
+                );
+            })
+            .expect("draw");
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert_eq!(rendered.chars().count(), 44);
+        assert!(
+            !rendered.contains("helperonline"),
+            "subtitle/status concatenated: {rendered:?}"
+        );
+        let helper_end = rendered.find("helper").expect("subtitle") + "helper".len();
+        let status_start = rendered.find("online").expect("status");
+        assert!(status_start > helper_end, "separator missing: {rendered:?}");
+    }
+
+    #[test]
     fn row_layout_reserves_status_first_and_handles_wide_unicode_and_tiny_widths() {
         use crate::app::control_plane::{
             ControlPlaneCommand, ControlPlaneRow, ControlPlaneRowKind, ControlPlaneTarget,
@@ -1294,7 +1643,7 @@ mod tests {
     }
 
     #[test]
-    fn scope_hint_tokens_use_mauve_glyphs_and_surface_separators() {
+    fn scope_hint_tokens_use_category_colors_and_surface_separators() {
         let mut app = AppState::test_new();
         app.control_plane
             .compute_geometry(ratatui::layout::Rect::new(0, 0, 100, 30));
@@ -1306,15 +1655,21 @@ mod tests {
             .expect("draw");
         let buffer = terminal.backend().buffer();
 
-        // every declared token glyph is present on the hint row and mauve-colored
-        for glyph in [">", ":", "#", "*", ";"] {
+        // Scope tokens carry category color while their labels remain neutral.
+        for (glyph, color) in [
+            (">", p.teal),
+            (":", p.blue),
+            ("#", p.accent),
+            ("*", p.overlay1),
+            (";", p.mauve),
+        ] {
             let found = find_text(buffer, glyph, hint)
                 .unwrap_or_else(|| panic!("hint glyph {glyph:?} present"));
             assert_eq!(found.1, hint.y, "glyph {glyph:?} on hint row");
             assert_eq!(
                 buffer[found].style().fg,
-                Some(p.mauve),
-                "glyph {glyph:?} mauve"
+                Some(color),
+                "glyph {glyph:?} category color"
             );
         }
         // labels use overlay0
@@ -1338,7 +1693,7 @@ mod tests {
         let sep_count = (hint.x..hint.x + hint.width)
             .filter(|x| buffer[(*x, hint.y)].symbol() == "·")
             .count();
-        assert_eq!(sep_count, 4, "four scope separators");
+        assert_eq!(sep_count, 5, "five scope separators");
         for x in hint.x..hint.x + hint.width {
             if buffer[(x, hint.y)].symbol() == "·" {
                 assert_eq!(buffer[(x, hint.y)].style().fg, Some(p.surface1));
@@ -1413,6 +1768,24 @@ mod tests {
     }
 
     #[test]
+    fn terminal_backend_keeps_semantic_anchors_named_and_labels_neutral() {
+        let mut app = AppState::test_new();
+        app.palette = crate::app::state::Palette::terminal();
+        app.control_plane
+            .compute_geometry(ratatui::layout::Rect::new(0, 0, 100, 30));
+        let hint = app.control_plane.hint;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("backend");
+        terminal
+            .draw(|frame| render_control_plane_overlay(&app, frame))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let token = find_text(buffer, ">", hint).expect("connection scope token");
+        let label = find_text(buffer, "connections", hint).expect("connection label");
+        assert_eq!(buffer[token].style().fg, Some(ratatui::style::Color::Cyan));
+        assert_eq!(buffer[label].style().fg, Some(ratatui::style::Color::Gray));
+    }
+
+    #[test]
     fn title_hint_and_divider_colors_track_two_themes() {
         use crate::app::state::Palette;
         for palette in [Palette::catppuccin(), Palette::nord()] {
@@ -1434,10 +1807,57 @@ mod tests {
             let muted = find_text(buffer, "search to run", popup).expect("muted title");
             assert_eq!(buffer[muted].style().fg, Some(palette.overlay0));
             let glyph = find_text(buffer, ":", hint).expect("hint glyph");
-            assert_eq!(buffer[glyph].style().fg, Some(palette.mauve));
+            assert_eq!(buffer[glyph].style().fg, Some(palette.blue));
             let (sym, style) = cell_at(buffer, divider.x, divider.y);
             assert_eq!(sym, "─");
             assert_eq!(style.fg, Some(palette.surface1));
+        }
+    }
+
+    #[test]
+    fn palette_tabs_have_exact_responsive_buffers_and_matching_hit_areas() {
+        for (width, expected) in [
+            (
+                120,
+                " All│ Commands│ Connections│ Sessions│ Workspaces│ Live Activity│ Axis",
+            ),
+            (
+                80,
+                " All│ Commands│ Connections│ Sessions│ Workspaces│ Live Activity│ Axis",
+            ),
+            (60, " All│ Cmds│ Conn│ Sessions│ Work│ Activity│ Axis"),
+            (40, " All│Cmds│Conn│Sess│Work│Live│Axis"),
+        ] {
+            let mut app = AppState::test_new();
+            app.control_plane
+                .compute_geometry(ratatui::layout::Rect::new(0, 0, width, 20));
+            let first = app.control_plane.tabs[0];
+            let last = app.control_plane.tabs[6];
+            let span = ratatui::layout::Rect::new(
+                first.x,
+                first.y,
+                last.right().saturating_sub(first.x),
+                1,
+            );
+            let mut terminal = Terminal::new(TestBackend::new(width, 20)).expect("backend");
+            terminal
+                .draw(|frame| render_control_plane_overlay(&app, frame))
+                .expect("draw");
+            let actual: String = (span.x..span.right())
+                .map(|x| {
+                    terminal.backend().buffer()[(x, span.y)]
+                        .symbol()
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(actual, expected, "tab buffer at width {width}");
+            for (index, tab) in app.control_plane.tabs.iter().enumerate() {
+                assert!(tab.width > 0, "tab {index} is visible at width {width}");
+                assert!(tab.right() <= span.right());
+                if index > 0 {
+                    assert!(tab.x > app.control_plane.tabs[index - 1].right());
+                }
+            }
         }
     }
 
@@ -1532,6 +1952,125 @@ mod tests {
     }
 
     #[test]
+    fn footer_backend_matrix_keeps_units_and_hitboxes_in_sync() {
+        use crate::app::control_plane::FooterUnitId;
+
+        for (width, expected, retained) in [
+            (
+                100,
+                "ctrl: n create · r refresh · a panel · ? help  │  ↵ open · esc close",
+                &[
+                    FooterUnitId::Create,
+                    FooterUnitId::Refresh,
+                    FooterUnitId::Panel,
+                    FooterUnitId::Help,
+                    FooterUnitId::Activate,
+                    FooterUnitId::Close,
+                ][..],
+            ),
+            (
+                60,
+                "ctrl: n create · r refresh  │  ↵ open · esc close",
+                &[
+                    FooterUnitId::Create,
+                    FooterUnitId::Refresh,
+                    FooterUnitId::Activate,
+                    FooterUnitId::Close,
+                ][..],
+            ),
+            (
+                44,
+                "ctrl: n create  │  ↵ open · esc close",
+                &[
+                    FooterUnitId::Create,
+                    FooterUnitId::Activate,
+                    FooterUnitId::Close,
+                ][..],
+            ),
+            (
+                40,
+                "↵ open · esc close",
+                &[FooterUnitId::Activate, FooterUnitId::Close][..],
+            ),
+        ] {
+            let mut app = AppState::test_new();
+            app.control_plane.section = ControlPlaneSection::Workspaces;
+            app.control_plane.current_session = None;
+            app.control_plane.catalog.workspaces.push(WorkspaceView {
+                id: WorkspaceRef {
+                    connection: "local".into(),
+                    session: "main".into(),
+                    workspace_id: "w1".into(),
+                },
+                label: "project".into(),
+                agent_status: AgentStatus::Idle,
+                freshness: Freshness::Fresh,
+                actions: Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: false,
+                },
+            });
+            app.control_plane
+                .compute_geometry(ratatui::layout::Rect::new(0, 0, width, 10));
+            let footer = app.control_plane.footer;
+            let mut terminal = Terminal::new(TestBackend::new(width, 10)).expect("backend");
+            terminal
+                .draw(|frame| render_control_plane_overlay(&app, frame))
+                .expect("draw footer");
+            let row = footer_row_text(terminal.backend().buffer(), footer);
+            assert_eq!(row.trim_end(), expected, "footer at width {width}");
+
+            let ids: Vec<_> = app
+                .control_plane
+                .footer_layout()
+                .units
+                .iter()
+                .map(|unit| unit.id)
+                .collect();
+            assert_eq!(ids, retained, "retained footer units at width {width}");
+            for unit in app.control_plane.footer_layout().units {
+                let expected_rect = ratatui::layout::Rect::new(
+                    footer.x + unit.x,
+                    footer.y,
+                    unit.width,
+                    footer.height,
+                );
+                let actual = match unit.id {
+                    FooterUnitId::Create => app.control_plane.create_button,
+                    FooterUnitId::Refresh => app.control_plane.retry_button,
+                    FooterUnitId::Panel => app.control_plane.panel_button,
+                    FooterUnitId::Help => app.control_plane.help_button,
+                    FooterUnitId::Activate => app.control_plane.activate_button,
+                    FooterUnitId::Close => app.control_plane.close_button,
+                };
+                assert_eq!(
+                    actual, expected_rect,
+                    "hitbox for {:?} at width {width}",
+                    unit.id
+                );
+            }
+            for (id, actual) in [
+                (FooterUnitId::Create, app.control_plane.create_button),
+                (FooterUnitId::Refresh, app.control_plane.retry_button),
+                (FooterUnitId::Panel, app.control_plane.panel_button),
+                (FooterUnitId::Help, app.control_plane.help_button),
+                (FooterUnitId::Activate, app.control_plane.activate_button),
+                (FooterUnitId::Close, app.control_plane.close_button),
+            ] {
+                if !retained.contains(&id) {
+                    assert_eq!(
+                        actual,
+                        ratatui::layout::Rect::default(),
+                        "omitted {:?} at width {width}",
+                        id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn create_form_footer_renders_kind_specific_create_and_cancel() {
         let mut app = AppState::test_new();
         // Workspace create: footer reads "enter Create workspace · esc Cancel".
@@ -1588,13 +2127,15 @@ mod tests {
             .expect("draw tiny");
         let row = footer_row_text(terminal.backend().buffer(), footer);
         assert!(
-            row.contains('a'),
-            "persistent panel key present on tiny: {row:?}"
+            !row.contains("a panel"),
+            "panel is omitted at tiny width: {row:?}"
         );
         assert!(
-            row.contains("panel"),
-            "persistent panel label on tiny: {row:?}"
+            !row.contains("? help"),
+            "help is omitted at tiny width: {row:?}"
         );
+        assert!(row.contains("↵ run"), "primary action remains: {row:?}");
+        assert!(row.contains("esc close"), "close remains: {row:?}");
     }
 
     #[test]
@@ -1615,10 +2156,12 @@ mod tests {
 
         // Retry error: "↻ retry  ... · esc dismiss".
         app.control_plane.error = Some("reconnect failed".into());
-        app.control_plane.reconnect_retry_target = Some(crate::control_plane::SessionRef {
-            connection: "local".into(),
-            session: "main".into(),
-        });
+        app.control_plane.reconnect_retry_target = Some(
+            crate::control_plane::ReconnectTarget::session_only(crate::control_plane::SessionRef {
+                connection: "local".into(),
+                session: "main".into(),
+            }),
+        );
         app.control_plane
             .compute_geometry(ratatui::layout::Rect::new(0, 0, 80, 24));
         let footer = app.control_plane.footer;
@@ -1628,6 +2171,260 @@ mod tests {
         let row = footer_row_text(terminal.backend().buffer(), footer);
         assert!(row.contains("retry"), "retry label: {row:?}");
         assert!(row.contains("esc dismiss"), "retry error dismiss: {row:?}");
+    }
+
+    #[test]
+    fn settings_form_renders_breadcrumb_preview_guidance_and_bounded_footer() {
+        use crate::app::control_plane::{
+            AxisChildState, ControlPlaneSection, SettingsInput, SettingsInputKind, SettingsKey,
+            SettingsPage,
+        };
+
+        for width in [80, 40] {
+            let mut app = AppState::test_new();
+            app.control_plane.section = ControlPlaneSection::Axis;
+            app.control_plane.axis_child = Some(AxisChildState::Settings(SettingsPage::Roots(
+                SettingsKey::WorkspaceRoots,
+            )));
+            app.control_plane
+                .compute_geometry(Rect::new(0, 0, width, 16));
+            let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
+            terminal
+                .draw(|frame| render_control_plane_overlay(&app, frame))
+                .unwrap();
+            let breadcrumb = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(breadcrumb.contains("Settings › Workspace"));
+
+            app.control_plane.settings_input = Some(SettingsInput {
+                kind: SettingsInputKind::Config(crate::config::ConfigSettingId::UiAccent),
+                value: "#123456".into(),
+            });
+            app.control_plane
+                .compute_geometry(Rect::new(0, 0, width, 16));
+            terminal
+                .draw(|frame| render_control_plane_overlay(&app, frame))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let text = buffer
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(text.contains("Valid color preview"));
+            assert_eq!(
+                buffer
+                    .cell((app.control_plane.body.x, app.control_plane.body.y + 2))
+                    .unwrap()
+                    .fg,
+                ratatui::style::Color::Rgb(0x12, 0x34, 0x56)
+            );
+            assert!(footer_row_text(buffer, app.control_plane.footer).contains("Apply"));
+            assert!(app.control_plane.footer.right() <= width);
+
+            app.control_plane.settings_input.as_mut().unwrap().value = "invalid".into();
+            terminal
+                .draw(|frame| render_control_plane_overlay(&app, frame))
+                .unwrap();
+            assert!(terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .contains("Invalid color"));
+            assert_eq!(
+                app.control_plane.settings_input.as_ref().unwrap().value,
+                "invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn command_palette_binding_editor_is_truthful_at_40_columns() {
+        use crate::app::control_plane::{
+            AxisChildState, BindingDraftValue, CommandPaletteBinding, CommandPaletteBindingDraft,
+            ControlPlaneSection, SettingsPage,
+        };
+
+        let mut app = AppState::test_new();
+        app.control_plane.section = ControlPlaneSection::Axis;
+        app.control_plane.axis_child = Some(AxisChildState::Settings(
+            SettingsPage::CommandPaletteBinding,
+        ));
+        app.control_plane.command_palette_bindings = vec![CommandPaletteBinding {
+            query: String::new(),
+            user_configured: true,
+            current: crate::config::BindingConfig::one("prefix+p"),
+            effective: crate::config::BindingConfig::empty(),
+        }];
+        app.control_plane.command_palette_binding_draft = Some(CommandPaletteBindingDraft {
+            original_query: Some(String::new()),
+            query: String::new(),
+            value: BindingDraftValue::Bindings(vec!["prefix+p".into()]),
+        });
+        app.control_plane.compute_geometry(Rect::new(0, 0, 40, 16));
+        let mut terminal = Terminal::new(TestBackend::new(40, 16)).unwrap();
+        terminal
+            .draw(|frame| render_control_plane_overlay(&app, frame))
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains("Initial query · All"));
+
+        for (prefix, expected) in [(false, "Direct chord"), (true, "Prefix chord")] {
+            app.control_plane.command_palette_binding_capture_prefix = Some(prefix);
+            terminal
+                .draw(|frame| render_control_plane_overlay(&app, frame))
+                .unwrap();
+            let text = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(text.contains(expected), "capture prompt: {text:?}");
+            assert!(text.contains("Esc cancels"), "capture prompt: {text:?}");
+            assert!(app.control_plane.popup.right() <= 40);
+        }
+    }
+
+    #[test]
+    fn axis_visual_matrix_is_bounded_for_terminal_and_rgb_palettes() {
+        use crate::app::{
+            control_plane::{AxisChildState, ControlPlaneSection},
+            state::Palette,
+        };
+        let widths = [120, 100, 80, 60, 44, 40, 3];
+        let children = [
+            AxisChildState::Theme(0),
+            AxisChildState::Toast(0),
+            AxisChildState::Keybinds,
+            AxisChildState::Integrations,
+            AxisChildState::Experiments,
+        ];
+        for palette in [Palette::terminal(), Palette::catppuccin()] {
+            for width in widths {
+                for child in children {
+                    let mut app = AppState::test_new();
+                    app.palette = palette.clone();
+                    app.control_plane.section = ControlPlaneSection::Axis;
+                    app.control_plane.axis_child = Some(child);
+                    app.control_plane.current_theme = Some("catppuccin".into());
+                    app.control_plane.current_toast = Some("inside axis".into());
+                    app.control_plane.current_sound = true;
+                    app.control_plane.current_pane_labels = true;
+                    app.control_plane.current_restore_session = false;
+                    app.control_plane.update_ready = true;
+                    app.control_plane.effective_keybinds = vec![
+                        ("Open palette".into(), "prefix+p".into()),
+                        ("Reload config".into(), "prefix+r".into()),
+                    ];
+                    app.control_plane.integration_recommendations = vec![
+                        crate::integration::IntegrationRecommendation {
+                            target: crate::api::schema::IntegrationTarget::Claude,
+                            label: "Claude Code",
+                            command: "claude",
+                            available: true,
+                            path: "/tmp/axis-claude-hook".into(),
+                            state: crate::integration::IntegrationStatusKind::Outdated,
+                        },
+                        crate::integration::IntegrationRecommendation {
+                            target: crate::api::schema::IntegrationTarget::Codex,
+                            label: "Codex",
+                            command: "codex",
+                            available: false,
+                            path: "/tmp/axis-codex-hook".into(),
+                            state: crate::integration::IntegrationStatusKind::NotInstalled,
+                        },
+                    ];
+                    app.control_plane
+                        .compute_geometry(ratatui::layout::Rect::new(0, 0, width, 12));
+                    let mut terminal = Terminal::new(TestBackend::new(width, 12)).expect("backend");
+                    terminal
+                        .draw(|frame| render_control_plane_overlay(&app, frame))
+                        .expect("Axis child visual matrix draw");
+                    let state = &app.control_plane;
+                    assert!(state.footer.right() <= width);
+                    assert!(state.body.bottom() <= 12);
+                    assert!(state.search.bottom() <= state.footer.y || state.search.height == 0);
+                    let snapshot = terminal
+                        .backend()
+                        .buffer()
+                        .content
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .collect::<String>();
+                    let expected = match child {
+                        AxisChildState::Theme(_) => "catppuccin",
+                        AxisChildState::Toast(_) => "Axis",
+                        AxisChildState::Keybinds => "Open palette",
+                        AxisChildState::Integrations => "Claude Code",
+                        AxisChildState::Experiments => "pane screen history",
+                        AxisChildState::Settings(_) => "No settings available",
+                    };
+                    if width >= 40 {
+                        assert!(
+                            snapshot.contains(expected),
+                            "{child:?} missing {expected:?}: {snapshot:?}"
+                        );
+                    }
+                    assert!(!snapshot.contains("currentonline"));
+                    assert!(!snapshot.contains("statuscurrent"));
+                    let footer = footer_row_text(terminal.backend().buffer(), state.footer);
+                    if state.footer.width > 0 && state.footer.height > 0 {
+                        assert!(
+                            footer.contains("esc close"),
+                            "footer close label: {footer:?}"
+                        );
+                    }
+                }
+                let mut app = AppState::test_new();
+                app.palette = palette.clone();
+                app.control_plane.section = ControlPlaneSection::Axis;
+                app.control_plane.update_ready = true;
+                app.control_plane.current_theme = Some("catppuccin".into());
+                app.control_plane.current_toast = Some("inside axis".into());
+                app.control_plane
+                    .compute_geometry(ratatui::layout::Rect::new(0, 0, width, 12));
+                let mut terminal = Terminal::new(TestBackend::new(width, 12)).expect("backend");
+                terminal
+                    .draw(|frame| render_control_plane_overlay(&app, frame))
+                    .expect("Axis parent visual matrix draw");
+                assert!(app.control_plane.popup.right() <= width);
+                let snapshot = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>();
+                if width >= 40 {
+                    assert!(
+                        snapshot.contains("Change theme"),
+                        "Axis parent content: {snapshot:?}"
+                    );
+                    assert!(!snapshot.contains("Change themecatppuccin"));
+                }
+                assert!(app
+                    .control_plane
+                    .rows()
+                    .iter()
+                    .any(|row| row.label.eq_ignore_ascii_case("what's new")));
+            }
+        }
     }
 
     #[test]

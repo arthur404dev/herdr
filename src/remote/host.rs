@@ -633,6 +633,7 @@ impl RemoteTransport for OpenSshTransport {
             request.local_socket,
             request.session,
             request.gateway,
+            request.require_running,
         )
         .map(|bridge| Box::new(bridge) as Box<dyn Bridge>)
         .map_err(|err| TransportError::new(TransportErrorKind::Unavailable, err.to_string()))
@@ -752,6 +753,7 @@ impl RemoteTransport for NetBirdTransport {
             request.local_socket,
             request.session,
             request.gateway,
+            request.require_running,
         )
         .map(|bridge| Box::new(bridge) as Box<dyn Bridge>)
         .map_err(|err| TransportError::new(TransportErrorKind::Unavailable, err.to_string()))
@@ -761,6 +763,10 @@ impl RemoteTransport for NetBirdTransport {
 pub(super) fn helper_command(helper: HelperCommand<'_>) -> String {
     match helper {
         HelperCommand::HostControl { axis } => format!("{axis} host-control"),
+        HelperCommand::RequireRunning { axis, session } => format!(
+            "{axis} --session {} remote-client-bridge --require-running --check",
+            shell_quote(session)
+        ),
         HelperCommand::FleetUpdate => "axis fleet-update-helper".to_string(),
     }
 }
@@ -1008,6 +1014,25 @@ impl InstallSource {
             let _ = fs::remove_dir_all(dir);
         }
     }
+}
+
+pub(super) fn find_existing_remote_axis(
+    transport: &impl RemoteBootstrapTransport,
+) -> io::Result<RemoteAxis> {
+    let platform = detect_remote_platform(transport)?;
+    let remote_axis = RemoteAxis::for_platform(platform);
+    for candidate in remote_binary_candidates(transport, &remote_axis)? {
+        if remote_binary_matches(transport, &candidate).unwrap_or(false) {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "matching remote axis {} is not already installed",
+            current_version()
+        ),
+    ))
 }
 
 pub(super) fn prepare_remote_axis(
@@ -2031,7 +2056,7 @@ pub(super) fn confirm_remote_install(
 
 #[cfg(test)]
 pub(super) fn remote_bridge_command(remote_axis: &RemoteAxis, session_name: &str) -> String {
-    bridge_command(&remote_axis.shell_path, session_name)
+    bridge_command(&remote_axis.shell_path, session_name, false)
 }
 
 pub(super) fn remote_session_command(remote_axis: &RemoteAxis, session_name: &str) -> String {
@@ -2066,10 +2091,15 @@ pub(super) fn remote_live_handoff_command(remote_axis: &RemoteAxis, session_name
     )
 }
 
-pub(super) fn bridge_command(axis: &str, session_name: &str) -> String {
+pub(super) fn bridge_command(axis: &str, session_name: &str, require_running: bool) -> String {
     format!(
-        "exec {axis} --session {} remote-client-bridge",
-        shell_quote(session_name)
+        "exec {axis} --session {} remote-client-bridge{}",
+        shell_quote(session_name),
+        if require_running {
+            " --require-running"
+        } else {
+            ""
+        }
     )
 }
 

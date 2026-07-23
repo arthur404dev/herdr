@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-use crate::control_plane::{RemoteTransport, SessionRef};
+use crate::control_plane::{ReconnectTarget, RemoteTransport, SessionRef};
 use crate::control_plane_read::ControlPlaneCatalog;
 
 // ---------------------------------------------------------------------------
@@ -62,6 +62,8 @@ pub enum ClientLaunchMode {
     App,
     /// Direct terminal attach client.
     TerminalAttach,
+    /// App transport awaiting exact reconnect destination validation.
+    ProvisionalReconnect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,14 +404,13 @@ pub enum ClientMessage {
     },
 
     /// Tell a reconnect destination which control-plane context arrived.
-    ReconnectArrived { connection: String, session: String },
+    ReconnectArrived { target: ReconnectTarget },
 
     /// Report the result of a server-requested transport switch to its origin.
     ReconnectResult {
         client_id: u64,
         epoch: u64,
-        connection: String,
-        session: String,
+        target: ReconnectTarget,
         error: Option<String>,
     },
 
@@ -753,8 +754,7 @@ pub enum ServerMessage {
     Reconnect {
         client_id: u64,
         epoch: u64,
-        connection: String,
-        session: String,
+        target: ReconnectTarget,
     },
 
     /// Ask the thin client to execute one local-config Sessions operation.
@@ -1164,8 +1164,10 @@ mod tests {
         );
         assert_eq!(
             tag(&ClientMessage::ReconnectArrived {
-                connection: "dev".to_owned(),
-                session: "default".to_owned(),
+                target: ReconnectTarget::session_only(SessionRef {
+                    connection: "dev".to_owned(),
+                    session: "default".to_owned(),
+                }),
             }),
             10
         );
@@ -1173,8 +1175,10 @@ mod tests {
             tag(&ClientMessage::ReconnectResult {
                 client_id: 7,
                 epoch: 3,
-                connection: "dev".to_owned(),
-                session: "default".to_owned(),
+                target: ReconnectTarget::session_only(SessionRef {
+                    connection: "dev".to_owned(),
+                    session: "default".to_owned(),
+                }),
                 error: None,
             }),
             11
@@ -1338,20 +1342,61 @@ mod tests {
     }
 
     #[test]
-    fn client_reconnect_result_roundtrip() {
-        for error in [None, Some("connection refused".to_owned())] {
-            let msg = ClientMessage::ReconnectResult {
+    fn reconnect_messages_roundtrip_session_and_workspace_targets() {
+        let session = SessionRef {
+            connection: "dev".to_owned(),
+            session: "default".to_owned(),
+        };
+        for workspace_id in [None, Some("ws_1".to_owned())] {
+            let target = ReconnectTarget {
+                session: session.clone(),
+                workspace_id,
+            };
+            for msg in [
+                ClientMessage::ReconnectArrived {
+                    target: target.clone(),
+                },
+                ClientMessage::ReconnectResult {
+                    client_id: 7,
+                    epoch: 3,
+                    target: target.clone(),
+                    error: Some("connection refused".to_owned()),
+                },
+            ] {
+                let encoded =
+                    bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
+                let (decoded, _): (ClientMessage, _) =
+                    bincode::serde::decode_from_slice(&encoded, bincode::config::standard())
+                        .unwrap();
+                assert_eq!(msg, decoded);
+            }
+
+            let msg = ServerMessage::Reconnect {
                 client_id: 7,
                 epoch: 3,
-                connection: "dev".to_owned(),
-                session: "default".to_owned(),
-                error,
+                target,
             };
             let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
-            let (decoded, _): (ClientMessage, _) =
+            let (decoded, _): (ServerMessage, _) =
                 bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
             assert_eq!(msg, decoded);
         }
+    }
+
+    #[test]
+    fn server_reconnect_wire_tag_stays_in_place() {
+        let msg = ServerMessage::Reconnect {
+            client_id: 7,
+            epoch: 3,
+            target: ReconnectTarget::session_only(SessionRef {
+                connection: "dev".into(),
+                session: "default".into(),
+            }),
+        };
+        assert_eq!(
+            bincode::serde::encode_to_vec(msg, bincode::config::standard()).unwrap()[0],
+            11
+        );
     }
 
     #[test]

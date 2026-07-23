@@ -187,7 +187,6 @@ fn workspace_command() -> Command {
                 .arg(path_option("root", "PATH").action(ArgAction::Append))
                 .arg(option("max-depth", "N"))
                 .arg(option("limit", "N"))
-                .arg(flag("zoxide"))
                 .arg(json_flag()),
         )
         .subcommand(

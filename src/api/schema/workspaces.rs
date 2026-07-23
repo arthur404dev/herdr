@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::common::AgentStatus;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceCandidatesParams {
     #[serde(default)]
     pub roots: Vec<String>,
@@ -12,24 +13,12 @@ pub struct WorkspaceCandidatesParams {
     pub max_depth: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
-    #[serde(default)]
-    pub zoxide: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkspaceCandidateSource {
-    Directory,
-    Zoxide,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkspaceCandidate {
     pub path: String,
     pub suggested_name: String,
-    pub source: WorkspaceCandidateSource,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rank: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

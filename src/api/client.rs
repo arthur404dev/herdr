@@ -1,7 +1,11 @@
 use std::fmt;
+#[cfg(windows)]
+use std::io::Read;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::time::Duration;
+#[cfg(not(windows))]
+use std::time::Instant;
 #[cfg(windows)]
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
@@ -75,6 +79,15 @@ impl ApiClient {
         request: &Request,
         timeout: Duration,
     ) -> Result<serde_json::Value, ApiClientError> {
+        self.request_value_with_timeout_and_limit(request, timeout, None)
+    }
+
+    pub(crate) fn request_value_with_timeout_and_limit(
+        &self,
+        request: &Request,
+        timeout: Duration,
+        max_response_bytes: Option<usize>,
+    ) -> Result<serde_json::Value, ApiClientError> {
         #[cfg(windows)]
         {
             let client = self.clone();
@@ -82,7 +95,11 @@ impl ApiClient {
             run_windows_operation(timeout, move || {
                 let mut stream = client.connect()?;
                 write_request(&mut stream, &request)?;
-                read_json_line(&mut BufReader::new(stream))
+                let mut reader = BufReader::new(stream);
+                match max_response_bytes {
+                    Some(limit) => read_json_line_limited(&mut reader, limit),
+                    None => read_json_line(&mut reader),
+                }
             })
         }
         #[cfg(not(windows))]
@@ -92,7 +109,11 @@ impl ApiClient {
             set_timeout_best_effort(&stream, TimeoutKind::Recv, timeout)?;
             write_request(&mut stream, request)?;
 
-            read_json_line(&mut BufReader::new(stream))
+            let mut reader = BufReader::new(stream);
+            match max_response_bytes {
+                Some(limit) => read_json_line_limited_until(&mut reader, limit, timeout),
+                None => read_json_line(&mut reader),
+            }
         }
     }
 
@@ -310,6 +331,71 @@ fn read_json_line<T: DeserializeOwned>(
     serde_json::from_str(&line).map_err(ApiClientError::Json)
 }
 
+#[cfg(windows)]
+fn read_json_line_limited<T: DeserializeOwned>(
+    reader: &mut BufReader<LocalStream>,
+    limit: usize,
+) -> Result<T, ApiClientError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(2) as u64)
+        .read_until(b'\n', &mut bytes)?;
+    let payload_len = bytes.strip_suffix(b"\n").map_or(bytes.len(), <[u8]>::len);
+    if payload_len > limit {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidData, "api response exceeds limit").into(),
+        );
+    }
+    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(ApiClientError::EmptyResponse);
+    }
+    serde_json::from_slice(&bytes).map_err(ApiClientError::Json)
+}
+
+#[cfg(not(windows))]
+fn read_json_line_limited_until<T: DeserializeOwned>(
+    reader: &mut BufReader<LocalStream>,
+    limit: usize,
+    timeout: Duration,
+) -> Result<T, ApiClientError> {
+    let deadline = Instant::now() + timeout;
+    let mut bytes = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "API read timed out").into());
+        }
+        set_timeout_best_effort(reader.get_ref(), TimeoutKind::Recv, remaining)?;
+        let available = reader.fill_buf()?;
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "API read timed out").into());
+        }
+        if available.is_empty() {
+            break;
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let payload_len = newline.unwrap_or(available.len());
+        if bytes
+            .len()
+            .checked_add(payload_len)
+            .is_none_or(|len| len > limit)
+        {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "api response exceeds limit").into(),
+            );
+        }
+        bytes.extend_from_slice(&available[..payload_len]);
+        reader.consume(payload_len + usize::from(newline.is_some()));
+        if newline.is_some() {
+            break;
+        }
+    }
+    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(ApiClientError::EmptyResponse);
+    }
+    serde_json::from_slice(&bytes).map_err(ApiClientError::Json)
+}
+
 fn read_optional_json_line<T: DeserializeOwned>(
     reader: &mut BufReader<LocalStream>,
 ) -> Result<Option<T>, ApiClientError> {
@@ -404,6 +490,50 @@ mod tests {
             client.subscribe_value(&request, Some(Duration::from_secs(1))),
             Err(ApiClientError::Io(ref error)) if error.kind() == io::ErrorKind::Unsupported
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn limited_request_read_has_a_wall_clock_deadline() {
+        use std::io::Read as _;
+
+        let path = std::env::temp_dir().join(format!(
+            "axis-api-slow-drip-{}-{:?}.sock",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind test socket");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept test client");
+            let mut request = [0; 256];
+            let _ = stream.read(&mut request);
+            for byte in b"{\"id\":\"slow\",\"result\":{}}\n" {
+                if stream.write_all(std::slice::from_ref(byte)).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let client = ApiClient::for_target(ConnectionTarget::SocketPath(path.clone()));
+        let request = Request {
+            id: "slow".into(),
+            method: Method::Ping(PingParams::default()),
+        };
+        let started = Instant::now();
+
+        let error = client
+            .request_value_with_timeout_and_limit(&request, Duration::from_millis(50), Some(1024))
+            .expect_err("slow-drip response must exceed the wall-clock deadline");
+
+        assert!(matches!(
+            error,
+            ApiClientError::Io(ref error)
+                if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+        ));
+        assert!(started.elapsed() < Duration::from_millis(200));
+        server.join().expect("test server");
+        let _ = std::fs::remove_file(path);
     }
 
     #[cfg(unix)]

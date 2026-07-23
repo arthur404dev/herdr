@@ -4,12 +4,18 @@
 
 ### Added
 - Added an opt-in Explorer left-sidebar component that combines workspace context and attention badges while preserving the default Workspaces and Attention layout.
-- Added a unified command palette at `prefix+p` with grouped commands and runtime entities, leading scope tokens (`>`, `:`, `#`, `*`, `;`), and a contextual action panel.
+- Added a unified command palette at `prefix+p` with global host search, grouped commands and runtime entities, leading scope tokens (`>`, `:`, `#`, `*`, `;`, `@`), configurable group ordering and exact-query bindings, native workspace ranking, connection/session activation, Axis settings destinations, and a contextual action panel.
+- Added remote browser opening for pane applications, including callback-port authority checks and private `BROWSER`/Linux `xdg-open` helpers.
+- Added safe fleet update for explicit hosts with stage-all-before-activate verification, live handoff only, one rollback binary per host, and detached Linux user-systemd execution when invoked inside Axis.
 
 ### Changed
-- Previous tab moved from `prefix+p` to `prefix+shift+left`, reserving `prefix+p` for the command palette. The existing `prefix+f` Finder and `prefix+s` Sessions bindings are unchanged.
+- Previous tab moved from `prefix+p` to `prefix+shift+left`, reserving `prefix+p` for the palette. `prefix+s` now opens the same palette scoped to Sessions, and stopped sessions start before Axis reconnects to them.
+- Full app clients reconnect through same-wire live handoff; a cross-wire typed handoff may re-exec a previously staged canonical client binary once. Compatible semantic-version differences alone no longer require replacement.
+- Remote panes inherit the host terminal's indexed palette through reconnect and handoff.
 
 ### Fixed
+- Remote clipboard-image forwarding now repairs stale forwarding state and retries without requiring a fresh attach.
+- Live handoff now preserves alternate-screen state.
 - Live handoff now refuses to transfer active panes out of Axis-managed Linux systemd services whose control-group cleanup would terminate them; use a normal restart for those sessions.
 - `axis --remote` now installs remote helper binaries without routing the binary stream through a multiline `/bin/sh -c` command, fixing installs for non-POSIX login shells such as xonsh. (#1203, thanks @nhumrich)
 

@@ -124,6 +124,16 @@ impl App {
         }
 
         if self.state.mode == Mode::ControlPlane {
+            let launcher = self.state.global_launcher_rect();
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                && mouse.column >= launcher.x
+                && mouse.column < launcher.x + launcher.width
+                && mouse.row >= launcher.y
+                && mouse.row < launcher.y + launcher.height
+            {
+                return false;
+            }
+
             match mouse.kind {
                 MouseEventKind::Moved => {
                     if self.state.control_plane.action_panel_open {
@@ -165,6 +175,49 @@ impl App {
                             mouse.row,
                         ) {
                             self.state.control_plane.show_help = false;
+                        }
+                        return true;
+                    }
+                    if self.state.control_plane.settings_input_error.is_some()
+                        || self.state.control_plane.error.is_some()
+                    {
+                        if rect_contains(
+                            self.state.control_plane.retry_button,
+                            mouse.column,
+                            mouse.row,
+                        ) && self.state.control_plane.settings_input_error.is_none()
+                            && self.state.control_plane.reconnect_retry_target.is_some()
+                        {
+                            self.state.control_plane.request =
+                                Some(crate::app::control_plane::ControlPlaneRequest::Retry);
+                            self.run_control_plane_request();
+                        } else if rect_contains(
+                            self.state.control_plane.cancel_button,
+                            mouse.column,
+                            mouse.row,
+                        ) {
+                            if self.state.control_plane.settings_input_error.is_some() {
+                                self.state.control_plane.settings_input_error = None;
+                            } else {
+                                self.state.control_plane.error = None;
+                            }
+                        }
+                        return true;
+                    }
+                    if self.state.control_plane.settings_input.is_some() {
+                        if rect_contains(
+                            self.state.control_plane.confirm_button,
+                            mouse.column,
+                            mouse.row,
+                        ) {
+                            self.state.control_plane.submit_settings_input();
+                            self.run_control_plane_request();
+                        } else if rect_contains(
+                            self.state.control_plane.cancel_button,
+                            mouse.column,
+                            mouse.row,
+                        ) {
+                            self.state.control_plane.cancel_settings_input();
                         }
                         return true;
                     }
@@ -360,66 +413,24 @@ impl App {
                     {
                         // Contextual Create: run_action derives the create kind
                         // (workspace vs session) from the section and selected
-                        // row. For a selected Connection row this opens session
-                        // creation, exactly like the keyboard `n` hotkey. Add
-                        // Connection remains a first-class command (Commands
-                        // section) and the +/Ctrl+A path. The create_button
-                        // hitbox is laid out only when Create is in
-                        // selected_actions(), so Commands/Activities/All-with-
-                        // command never see a live hitbox here.
+                        // row. The create_button hitbox is laid out only when
+                        // Create is in selected_actions(). Add Connection stays
+                        // reachable via `+` and the Commands-section command.
                         self.state
                             .control_plane
                             .run_action(crate::app::control_plane::ControlPlaneAction::Create);
                     } else if rect_contains(
-                        self.state.control_plane.stop_button,
-                        mouse.column,
-                        mouse.row,
-                    ) {
-                        self.state.control_plane.stop();
-                    } else if rect_contains(
-                        self.state.control_plane.reset_button,
-                        mouse.column,
-                        mouse.row,
-                    ) {
-                        self.state.control_plane.reset();
-                    } else if rect_contains(
-                        self.state.control_plane.delete_button,
-                        mouse.column,
-                        mouse.row,
-                    ) {
-                        self.state.control_plane.delete();
-                    } else if rect_contains(
-                        self.state.control_plane.pin_button,
-                        mouse.column,
-                        mouse.row,
-                    ) {
-                        self.state.control_plane.pin(true);
-                        self.run_control_plane_request();
-                    } else if rect_contains(
-                        self.state.control_plane.unpin_button,
-                        mouse.column,
-                        mouse.row,
-                    ) {
-                        self.state.control_plane.pin(false);
-                        self.run_control_plane_request();
-                    } else if rect_contains(
-                        self.state.control_plane.extend_button,
-                        mouse.column,
-                        mouse.row,
-                    ) {
-                        self.state.control_plane.extend();
-                        self.run_control_plane_request();
-                    } else if rect_contains(
-                        self.state.control_plane.collect_button,
-                        mouse.column,
-                        mouse.row,
-                    ) {
-                        self.state.control_plane.collect();
-                    } else if rect_contains(
                         self.state.control_plane.retry_button,
                         mouse.column,
                         mouse.row,
-                    ) {
+                    ) && self
+                        .state
+                        .control_plane
+                        .selected_actions()
+                        .contains(&crate::app::control_plane::ControlPlaneAction::Refresh)
+                    {
+                        // `r refresh` footer unit; keyboard and mouse share the
+                        // same contextual action gate.
                         self.state.control_plane.request =
                             Some(crate::app::control_plane::ControlPlaneRequest::Refresh);
                         self.run_control_plane_request();
@@ -433,20 +444,14 @@ impl App {
                     {
                         let section = self.state.control_plane.sections()[idx];
                         self.state.control_plane.select_section(section);
-                    } else if rect_contains(
-                        self.state.control_plane.search,
-                        mouse.column,
-                        mouse.row,
-                    ) {
-                        self.state.control_plane.search_focused = true;
                     } else if let Some(idx) =
                         self.state.control_plane.row_at(mouse.column, mouse.row)
                     {
-                        // A normal row click selects and releases focus to the
-                        // footer hotkeys; it must not run the primary action.
-                        // Use Enter or the action panel (`a`) to activate.
                         self.state.control_plane.selected = idx;
-                        self.state.control_plane.search_focused = false;
+                        if self.state.control_plane.axis_child.is_some() {
+                            self.state.control_plane.activate();
+                            self.run_control_plane_request();
+                        }
                     } else if !rect_contains(
                         self.state.control_plane.popup,
                         mouse.column,
@@ -979,9 +984,9 @@ impl AppState {
         let body = self.keybind_help_body_rect()?;
         let viewport_rows = body.height.max(1) as usize;
         let wrap_width = body.width.max(1) as usize;
-        let total_rows = crate::ui::keybind_help_lines(self)
+        let total_rows = crate::app::keybind_help::keybind_help_line_widths(self)
             .into_iter()
-            .map(|(width, _)| width.max(1).div_ceil(wrap_width))
+            .map(|width| width.max(1).div_ceil(wrap_width))
             .sum::<usize>();
         let max_offset_from_bottom = total_rows.saturating_sub(viewport_rows);
         Some(crate::pane::ScrollMetrics {
@@ -1044,8 +1049,10 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use crossterm::event::{MouseButton, MouseEventKind};
+    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
     use ratatui::layout::Rect;
+
+    use crate::app::control_plane::ControlPlaneAction;
 
     use super::super::{app_for_mouse_test, mouse};
     use super::*;
@@ -1054,7 +1061,7 @@ mod tests {
     fn control_plane_action_panel_mouse_hover_and_click_runs_action() {
         let mut app = app_for_mouse_test();
         app.state.mode = Mode::ControlPlane;
-        app.state.control_plane.open();
+        app.state.control_plane.open("");
         app.state.control_plane.request = None;
         app.state.control_plane.action_panel_open = true;
         app.state
@@ -1074,121 +1081,10 @@ mod tests {
     }
 
     #[test]
-    fn control_plane_mouse_create_stop_delete_retry_confirm_and_cancel() {
-        let mut app = app_for_mouse_test();
-        app.state.mode = Mode::ControlPlane;
-        app.state.control_plane.section = crate::app::control_plane::ControlPlaneSection::Sessions;
-        app.state
-            .control_plane
-            .compute_geometry(Rect::new(0, 0, 80, 24));
-
-        let create = app.state.control_plane.create_button;
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            create.x,
-            create.y,
-        ));
-        assert_eq!(app.state.control_plane.create_input.as_deref(), Some(""));
-
-        app.state.control_plane.create_input = None;
-        app.state.control_plane.section =
-            crate::app::control_plane::ControlPlaneSection::Workspaces;
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            create.x,
-            create.y,
-        ));
-        assert_eq!(app.state.control_plane.create_input.as_deref(), Some(""));
-
-        app.state.control_plane.create_input = None;
-        app.state.control_plane.section = crate::app::control_plane::ControlPlaneSection::Sessions;
-        app.state
-            .control_plane
-            .catalog
-            .sessions
-            .push(crate::control_plane_read::SessionView {
-                id: crate::control_plane::SessionRef {
-                    connection: "local".into(),
-                    session: "main".into(),
-                },
-                running: true,
-                configured: false,
-                root: None,
-                root_conflict: false,
-                freshness: crate::control_plane_read::Freshness::Fresh,
-                actions: crate::control_plane_read::Actions {
-                    inspect: true,
-                    focus: true,
-                    stop: true,
-                },
-            });
-        // Recompute so the contextual Stop hitbox is laid out for the new row.
-        app.state
-            .control_plane
-            .compute_geometry(Rect::new(0, 0, 80, 24));
-        let stop = app.state.control_plane.stop_button;
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            stop.x,
-            stop.y,
-        ));
-        assert!(matches!(
-            app.state.control_plane.pending_confirmation,
-            Some(crate::app::control_plane::ControlPlaneRequest::Stop(_))
-        ));
-        // Recompute in the confirmation state so the footer Cancel hitbox is live.
-        app.state
-            .control_plane
-            .compute_geometry(Rect::new(0, 0, 80, 24));
-        let cancel = app.state.control_plane.cancel_button;
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            cancel.x,
-            cancel.y,
-        ));
-        assert!(app.state.control_plane.pending_confirmation.is_none());
-
-        // Recompute back to normal state so the contextual Delete hitbox is live.
-        app.state
-            .control_plane
-            .compute_geometry(Rect::new(0, 0, 80, 24));
-        let delete = app.state.control_plane.delete_button;
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            delete.x,
-            delete.y,
-        ));
-        assert!(matches!(
-            app.state.control_plane.pending_confirmation,
-            Some(crate::app::control_plane::ControlPlaneRequest::DeleteSession(_))
-        ));
-        // Recompute in the confirmation state so the footer Confirm hitbox is live.
-        app.state
-            .control_plane
-            .compute_geometry(Rect::new(0, 0, 80, 24));
-        let confirm = app.state.control_plane.confirm_button;
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            confirm.x,
-            confirm.y,
-        ));
-        assert!(app.state.control_plane.pending_confirmation.is_none());
-
-        app.state.control_plane.error = Some("disconnected".into());
-        let retry = app.state.control_plane.retry_button;
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            retry.x,
-            retry.y,
-        ));
-        assert!(app.state.control_plane.error.is_some());
-    }
-
-    #[test]
     fn grouped_palette_rows_hover_and_click_through_overlay_handler() {
         let mut app = app_for_mouse_test();
         app.state.mode = Mode::ControlPlane;
-        app.state.control_plane.open();
+        app.state.control_plane.open("");
         app.state
             .control_plane
             .compute_geometry(Rect::new(0, 0, 80, 24));
@@ -1202,18 +1098,18 @@ mod tests {
             body.x,
             body.y + 1,
         ));
-        // A normal row click selects and clears search focus so the footer
-        // hotkeys are usable, but it must not run the primary action.
+        // A normal row click selects without blurring the persistent search
+        // target, and it must not run the primary action.
         assert_eq!(app.state.control_plane.selected, 0);
         assert!(app.state.control_plane.create_input.is_none());
-        assert!(!app.state.control_plane.search_focused);
+        assert!(app.state.control_plane.search_focused);
     }
 
     #[test]
     fn control_plane_row_click_selects_without_activating() {
         let mut app = app_for_mouse_test();
         app.state.mode = Mode::ControlPlane;
-        app.state.control_plane.open();
+        app.state.control_plane.open("");
         app.state.control_plane.request = None;
         app.state
             .control_plane
@@ -1231,22 +1127,341 @@ mod tests {
         assert!(app.state.control_plane.create_input.is_none());
         assert!(app.state.control_plane.connection_input.is_none());
         assert!(app.state.control_plane.request.is_none());
-        assert!(!app.state.control_plane.search_focused);
+        assert!(app.state.control_plane.search_focused);
+    }
+
+    #[tokio::test]
+    async fn control_plane_row_click_keeps_real_search_handler_active() {
+        let mut app = app_for_mouse_test();
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.open("");
+        app.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let body = app.state.control_plane.body;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            body.x,
+            body.y + 1,
+        ));
+        let initial_rows = app.state.control_plane.rows().len();
+
+        app.handle_key(crate::input::TerminalKey::new(
+            KeyCode::Char('z'),
+            KeyModifiers::NONE,
+        ))
+        .await;
+        app.handle_key(crate::input::TerminalKey::new(
+            KeyCode::Char('z'),
+            KeyModifiers::NONE,
+        ))
+        .await;
+        assert_eq!(app.state.control_plane.query, "zz");
+        app.handle_key(crate::input::TerminalKey::new(
+            KeyCode::Backspace,
+            KeyModifiers::NONE,
+        ))
+        .await;
+        assert_eq!(app.state.control_plane.query, "z");
+        assert!(app.state.control_plane.rows().len() < initial_rows);
+        assert!(app.state.control_plane.rows().iter().all(|row| {
+            row.label.to_ascii_lowercase().contains('a')
+                || row.subtitle.to_ascii_lowercase().contains('a')
+        }));
+    }
+
+    #[test]
+    fn control_plane_child_help_mouse_precedes_navigation() {
+        let mut app = app_for_mouse_test();
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.section = crate::app::control_plane::ControlPlaneSection::Axis;
+        app.state.control_plane.axis_child =
+            Some(crate::app::control_plane::AxisChildState::Experiments);
+        app.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let hit = app.state.control_plane.help_button;
+        assert!(hit.width > 0);
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
+        assert!(app.state.control_plane.show_help);
+        app.state.control_plane.error = Some("save failed".into());
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
+        assert!(!app.state.control_plane.show_help);
+        assert!(app.state.control_plane.error.is_some());
+        assert!(app.state.control_plane.axis_child.is_some());
+    }
+
+    #[test]
+    fn settings_form_mouse_cancel_and_validation_dismiss_are_isolated() {
+        use crate::app::control_plane::{SettingsInput, SettingsInputKind};
+
+        let mut app = app_for_mouse_test();
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.settings_input = Some(SettingsInput {
+            kind: SettingsInputKind::Config(crate::config::ConfigSettingId::UiAccent),
+            value: "invalid".into(),
+        });
+        app.state.control_plane.settings_input_error = Some("invalid color".into());
+        app.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        assert_eq!(app.state.control_plane.retry_button, Rect::default());
+        let dismiss = app.state.control_plane.cancel_button;
+        app.handle_overlay_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            dismiss.x,
+            dismiss.y,
+        ));
+        assert!(app.state.control_plane.settings_input_error.is_none());
+        assert!(app.state.control_plane.settings_input.is_some());
+
+        app.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let cancel = app.state.control_plane.cancel_button;
+        app.handle_overlay_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            cancel.x,
+            cancel.y,
+        ));
+        assert!(app.state.control_plane.settings_input.is_none());
+    }
+
+    #[test]
+    fn command_palette_binding_editor_mouse_uses_generic_setting_rows() {
+        use crate::app::control_plane::{
+            AxisChildState, BindingDraftValue, CommandPaletteBinding, CommandPaletteBindingDraft,
+            SettingsPage,
+        };
+
+        let mut app = app_for_mouse_test();
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.section = crate::app::control_plane::ControlPlaneSection::Axis;
+        app.state.control_plane.axis_child = Some(AxisChildState::Settings(
+            SettingsPage::CommandPaletteBindings,
+        ));
+        app.state.control_plane.command_palette_bindings = vec![CommandPaletteBinding {
+            query: String::new(),
+            user_configured: true,
+            current: crate::config::BindingConfig::one("prefix+p"),
+            effective: crate::config::BindingConfig::one("prefix+p"),
+        }];
+        app.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let body = app.state.control_plane.body;
+        app.handle_overlay_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            body.x,
+            body.y + 1,
+        ));
+        assert!(matches!(
+            app.state.control_plane.axis_child,
+            Some(AxisChildState::Settings(
+                SettingsPage::CommandPaletteBinding
+            ))
+        ));
+
+        // The generic settings-row click path activates capture and reset without
+        // a command-palette-specific mouse branch.
+        app.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let rows = app.state.control_plane.rows();
+        let capture = rows
+            .iter()
+            .position(|row| row.label == "+ Capture direct binding")
+            .unwrap();
+        let body = app.state.control_plane.body;
+        app.handle_overlay_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            body.x,
+            body.y + capture as u16 + 1,
+        ));
+        assert_eq!(
+            app.state
+                .control_plane
+                .command_palette_binding_capture_prefix,
+            Some(false)
+        );
+        app.state
+            .control_plane
+            .command_palette_binding_capture_prefix = None;
+
+        app.state.control_plane.command_palette_binding_draft = Some(CommandPaletteBindingDraft {
+            original_query: Some(String::new()),
+            query: String::new(),
+            value: BindingDraftValue::Disabled,
+        });
+        app.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let rows = app.state.control_plane.rows();
+        let reset = rows
+            .iter()
+            .position(|row| row.label == "Reset to default")
+            .unwrap();
+        let body = app.state.control_plane.body;
+        app.handle_overlay_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            body.x,
+            body.y + reset as u16 + 1,
+        ));
+        assert_eq!(
+            app.state
+                .control_plane
+                .command_palette_binding_draft
+                .as_ref()
+                .unwrap()
+                .value,
+            BindingDraftValue::Default
+        );
+
+        app.state.control_plane.command_palette_binding_draft = Some(CommandPaletteBindingDraft {
+            original_query: None,
+            query: "\n".into(),
+            value: BindingDraftValue::Disabled,
+        });
+        app.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let rows = app.state.control_plane.rows();
+        let apply = rows
+            .iter()
+            .position(|row| row.label == "Apply binding")
+            .unwrap();
+        let body = app.state.control_plane.body;
+        app.handle_overlay_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            body.x,
+            body.y + apply as u16 + 1,
+        ));
+        assert!(app.state.control_plane.settings_input_error.is_some());
+    }
+
+    #[test]
+    fn control_plane_normal_footer_mouse_actions_are_clickable() {
+        // Context with Create + Refresh and no selected row.
+        let mut create = app_for_mouse_test();
+        create.state.mode = Mode::ControlPlane;
+        create.state.control_plane.open("");
+        create.state.control_plane.section =
+            crate::app::control_plane::ControlPlaneSection::Workspaces;
+        create
+            .state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let hit = create.state.control_plane.create_button;
+        assert!(hit.width > 0);
+        create.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
+        assert!(create.state.control_plane.create_input.is_some());
+
+        let mut refresh = app_for_mouse_test();
+        refresh.state.mode = Mode::ControlPlane;
+        refresh.state.control_plane.open("");
+        refresh.state.control_plane.section =
+            crate::app::control_plane::ControlPlaneSection::Workspaces;
+        refresh
+            .state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let hit = refresh.state.control_plane.retry_button;
+        assert!(hit.width > 0);
+        refresh.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
+        assert!(refresh.state.control_plane.error.is_none());
+
+        let mut panel = app_for_mouse_test();
+        panel.state.mode = Mode::ControlPlane;
+        panel.state.control_plane.open("");
+        panel
+            .state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let hit = panel.state.control_plane.panel_button;
+        panel.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
+        assert!(panel.state.control_plane.action_panel_open);
+
+        let mut help = app_for_mouse_test();
+        help.state.mode = Mode::ControlPlane;
+        help.state.control_plane.open("");
+        help.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let hit = help.state.control_plane.help_button;
+        help.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
+        assert!(help.state.control_plane.show_help);
+
+        let mut activate = app_for_mouse_test();
+        activate.state.mode = Mode::ControlPlane;
+        activate.state.control_plane.section =
+            crate::app::control_plane::ControlPlaneSection::Commands;
+        activate
+            .state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let hit = activate.state.control_plane.activate_button;
+        assert!(hit.width > 0);
+        activate.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
+        assert!(activate.state.control_plane.create_input.is_some());
+
+        let mut close = app_for_mouse_test();
+        close.state.mode = Mode::ControlPlane;
+        close.state.control_plane.open("");
+        close
+            .state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let hit = close.state.control_plane.close_button;
+        close.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
+        assert_ne!(close.state.mode, Mode::ControlPlane);
+    }
+
+    #[test]
+    fn control_plane_action_panel_mouse_click_dispatches_non_first_action() {
+        let mut app = app_for_mouse_test();
+        app.state.mode = Mode::ControlPlane;
+        app.state.control_plane.open("");
+        app.state.control_plane.section =
+            crate::app::control_plane::ControlPlaneSection::Workspaces;
+        app.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        app.state.control_plane.action_panel_open = true;
+        app.state
+            .control_plane
+            .compute_geometry(Rect::new(0, 0, 80, 24));
+        let panel = app.state.control_plane.action_panel;
+        assert_eq!(
+            app.state.control_plane.selected_actions(),
+            [ControlPlaneAction::Create, ControlPlaneAction::Refresh]
+        );
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            panel.x + 1,
+            panel.y + 2,
+        ));
+        assert!(!app.state.control_plane.action_panel_open);
+        assert_eq!(app.state.control_plane.action_panel_selected, 1);
     }
 
     #[test]
     fn control_plane_footer_create_uses_selected_row_context_in_all() {
         let mut app = app_for_mouse_test();
         app.state.mode = Mode::ControlPlane;
-        app.state.control_plane.open();
+        app.state.control_plane.open("");
+        let session = crate::control_plane::SessionRef {
+            connection: "local".into(),
+            session: crate::session::DEFAULT_SESSION_NAME.into(),
+        };
+        app.state.control_plane.current_session = Some(session.clone());
         app.state
             .control_plane
             .catalog
             .workspaces
             .push(crate::control_plane_read::WorkspaceView {
                 id: crate::control_plane::WorkspaceRef {
-                    connection: "local".into(),
-                    session: crate::session::DEFAULT_SESSION_NAME.into(),
+                    connection: session.connection,
+                    session: session.session,
                     workspace_id: "w1".into(),
                 },
                 label: "project".into(),
@@ -1410,7 +1625,7 @@ mod tests {
     fn control_plane_all_with_command_selected_invisible_create_click_does_nothing() {
         let mut app = app_for_mouse_test();
         app.state.mode = Mode::ControlPlane;
-        app.state.control_plane.open();
+        app.state.control_plane.open("");
         app.state
             .control_plane
             .compute_geometry(Rect::new(0, 0, 80, 24));
@@ -1575,7 +1790,7 @@ mod tests {
     fn control_plane_mouse_tabs_follow_sections() {
         let mut app = app_for_mouse_test();
         app.state.mode = Mode::ControlPlane;
-        app.state.control_plane.open();
+        app.state.control_plane.open("");
         app.state
             .control_plane
             .compute_geometry(Rect::new(0, 0, 80, 24));
@@ -1600,47 +1815,6 @@ mod tests {
             app.state.control_plane.section,
             crate::app::control_plane::ControlPlaneSection::Sessions
         );
-    }
-
-    #[test]
-    fn control_plane_mouse_collect_requires_confirmation() {
-        let mut app = app_for_mouse_test();
-        app.state.mode = Mode::ControlPlane;
-        app.state.control_plane.section =
-            crate::app::control_plane::ControlPlaneSection::Workspaces;
-        app.state
-            .control_plane
-            .catalog
-            .workspaces
-            .push(crate::control_plane_read::WorkspaceView {
-                id: crate::control_plane::WorkspaceRef {
-                    connection: "local".into(),
-                    session: crate::session::DEFAULT_SESSION_NAME.into(),
-                    workspace_id: "w1".into(),
-                },
-                label: "project".into(),
-                agent_status: crate::api::schema::AgentStatus::Idle,
-                freshness: crate::control_plane_read::Freshness::Fresh,
-                actions: crate::control_plane_read::Actions {
-                    inspect: true,
-                    focus: true,
-                    stop: true,
-                },
-            });
-        app.state
-            .control_plane
-            .compute_geometry(Rect::new(0, 0, 80, 24));
-        let collect = app.state.control_plane.collect_button;
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            collect.x,
-            collect.y,
-        ));
-        assert!(matches!(
-            app.state.control_plane.pending_confirmation,
-            Some(crate::app::control_plane::ControlPlaneRequest::Collect(_))
-        ));
-        assert!(app.state.control_plane.request.is_none());
     }
 
     #[test]
@@ -1738,7 +1912,7 @@ mod tests {
         // action panel. This sweeps command/connection/session/workspace/
         // candidate rows and asserts click == keyboard for the observable
         // effect, plus that the click never falls through to row selection.
-        use crate::api::schema::{WorkspaceCandidate, WorkspaceCandidateSource};
+        use crate::api::schema::WorkspaceCandidate;
         use crate::app::control_plane::{
             ControlPlaneCommand, ControlPlaneSection, ControlPlaneTarget,
         };
@@ -1865,8 +2039,6 @@ mod tests {
                     cp.candidates.push(WorkspaceCandidate {
                         path: "/tmp/project".into(),
                         suggested_name: "project".into(),
-                        source: WorkspaceCandidateSource::Directory,
-                        rank: None,
                     });
                     // Candidate Activate targets the current session, which in
                     // the default path spawns a real workspace (needs a Tokio
@@ -2070,11 +2242,11 @@ mod tests {
             app
         }
 
-        // Keyboard `n` (contextual Create) opens session creation.
+        // Ctrl+n (contextual Create) opens session creation.
         let mut n = app_with_connection_selected();
         crate::app::control_plane::handle_key(
             &mut n.state.control_plane,
-            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
         );
         assert_eq!(n.state.control_plane.create_input.as_deref(), Some(""));
         assert!(
@@ -2102,16 +2274,15 @@ mod tests {
         assert!(!click.state.control_plane.create_workspace);
         assert!(click.state.control_plane.connection_input.is_none());
 
-        // Ctrl+A still opens Add Connection — the first-class command path.
+        // Ctrl+A opens the contextual action panel; Add Connection remains
+        // reachable through its explicit `+` command path.
         let mut ctrl_a = app_with_connection_selected();
         crate::app::control_plane::handle_key(
             &mut ctrl_a.state.control_plane,
             KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
         );
-        assert!(
-            ctrl_a.state.control_plane.connection_input.is_some(),
-            "Ctrl+A opens Add Connection"
-        );
+        assert!(ctrl_a.state.control_plane.action_panel_open);
+        assert!(ctrl_a.state.control_plane.connection_input.is_none());
         assert!(ctrl_a.state.control_plane.create_input.is_none());
 
         // `+` likewise opens Add Connection.
@@ -2137,7 +2308,7 @@ mod tests {
         // payload is visible only at the handle_key layer: verify it via
         // keyboard Enter, then assert mouse parity at the App layer.
         // jobs=None keeps the drain deterministic (no real worker).
-        // CreateWorkspace is a contextual finder request that spawns a pane,
+        // CreateWorkspace is a contextual control-plane request that spawns a pane,
         // so its typed confirm is verified via keyboard only; CreateSession
         // drains through submit_control_plane_request and is verified end to
         // end via mouse.
@@ -2189,7 +2360,7 @@ mod tests {
         assert!(app.state.control_plane.request.is_none());
 
         // Workspace: typed keyboard Enter emits the CreateWorkspace payload.
-        // (Mouse typed confirm would spawn a pane via the finder path, so the
+        // (Mouse typed confirm would spawn a pane via the control-plane path, so the
         // payload is verified at the handle_key layer where it is visible.)
         let mut keyb = open_create_form(true);
         for c in "/tmp/proj".chars() {
@@ -2361,11 +2532,11 @@ mod tests {
         use crate::app::control_plane::{handle_key, ControlPlaneRequest};
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-        fn retry_target() -> crate::control_plane::SessionRef {
-            crate::control_plane::SessionRef {
+        fn retry_target() -> crate::control_plane::ReconnectTarget {
+            crate::control_plane::ReconnectTarget::session_only(crate::control_plane::SessionRef {
                 connection: "local".into(),
                 session: "main".into(),
-            }
+            })
         }
 
         fn app_with_retry_error() -> App {
@@ -2445,46 +2616,30 @@ mod tests {
             .compute_geometry(Rect::new(0, 0, 40, 10));
         assert_eq!(app.state.control_plane.governance.height, 0);
         assert!(app.state.control_plane.footer.height > 0);
-        // Contextual action hitboxes collapse first.
+        // Responsive footer keeps only the complete primary/close units here;
+        // omitted labels have no active hitbox.
+        assert!(app.state.control_plane.activate_button.width > 0);
+        assert!(app.state.control_plane.close_button.width > 0);
         for hit in [
-            app.state.control_plane.activate_button,
             app.state.control_plane.create_button,
             app.state.control_plane.stop_button,
             app.state.control_plane.delete_button,
             app.state.control_plane.retry_button,
+            app.state.control_plane.panel_button,
+            app.state.control_plane.help_button,
         ] {
             assert_eq!(
                 hit,
                 Rect::default(),
-                "contextual hit collapsed on tiny terminal"
+                "omitted tiny footer hitbox is inactive"
             );
         }
-        // Persistent controls stay laid out on the footer row.
-        for hit in [
-            app.state.control_plane.panel_button,
-            app.state.control_plane.help_button,
-            app.state.control_plane.close_button,
-        ] {
-            assert!(hit.width > 0, "persistent control stays on tiny terminal");
-            assert_eq!(hit.y, app.state.control_plane.footer.y);
-            assert!(hit.x >= app.state.control_plane.footer.x);
-            assert!(
-                hit.x.saturating_add(hit.width)
-                    <= app
-                        .state
-                        .control_plane
-                        .footer
-                        .x
-                        .saturating_add(app.state.control_plane.footer.width)
-            );
-        }
-        // Clicking the persistent panel control opens the action panel.
         let panel = app.state.control_plane.panel_button;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             panel.x,
             panel.y,
         ));
-        assert!(app.state.control_plane.action_panel_open);
+        assert!(!app.state.control_plane.action_panel_open);
     }
 }

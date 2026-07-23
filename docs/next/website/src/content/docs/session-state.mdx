@@ -101,13 +101,17 @@ Live handoff is for update and remote attach flows that need to replace a runnin
 
 This is different from snapshot restore, pane history replay, and native agent session restore. Handoff tries to keep the current processes alive. The others reconstruct state after the old server has already stopped.
 
-Live handoff is experimental and opt-in:
+Request live handoff explicitly:
 
 ```bash
 axis update --handoff
 axis --remote workbox --handoff
 ```
 
-Plain `axis update` and plain `axis --remote workbox` use the normal restart/stop flow by default.
+Compatibility is based on the wire protocol, not the Axis semantic version. A same-wire handoff keeps full app clients in the terminal and reconnects them with bounded retry/backoff. If that retry expires, Axis restores the terminal and prints an exact reattach command. Direct terminal attaches exit and must be rerun.
 
-`axis update --handoff` only applies to installs managed by Axis's own updater. Homebrew, mise, and Nix installs are updated through their package managers, so `axis update` is disabled there and cannot perform live handoff.
+For a cross-wire handoff, stage the compatible new binary at the client's canonical launch path before replacing the server. Only the typed handoff mismatch may re-exec that trusted path, and it does so at most once while preserving the original target and arguments. Ordinary protocol mismatches never auto-exec. Clients from before this migration need one manual update/restart before they can cross a protocol-changing handoff.
+
+Plain `axis update` leaves a compatible running server alone. `axis update --handoff` only applies to installs managed by Axis's own updater. Homebrew, mise, and Nix installs update through their package managers; restart or reattach the session when ready to run the new server.
+
+Fleet update uses the same live transfer without a destructive stop fallback: it discovers and stages every explicit host before activation, stops on unreachable or indeterminate state, and reverse-handoffs only when rollback identity is authoritative. See [Install and update](/docs/install/#safe-fleet-update) for sequencing and recovery.

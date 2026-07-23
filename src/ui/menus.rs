@@ -180,51 +180,6 @@ pub(super) fn render_navigate_overlay(app: &AppState, frame: &mut Frame, area: R
     }
 }
 
-pub(super) fn render_global_launcher_menu(app: &AppState, frame: &mut Frame) {
-    let rect = app.global_menu_rect();
-    let Some(inner) = render_panel_shell(frame, rect, app.palette.accent, app.palette.panel_bg)
-    else {
-        return;
-    };
-
-    let items = app.global_menu_labels();
-    for (idx, item) in items.iter().enumerate() {
-        let y = inner.y + idx as u16;
-        if y >= inner.y + inner.height {
-            break;
-        }
-        let selected = idx == app.global_menu.highlighted;
-        let rect = Rect::new(inner.x, y, inner.width, 1);
-
-        let selected_style = Style::default()
-            .fg(panel_contrast_fg(&app.palette))
-            .bg(app.palette.accent)
-            .add_modifier(Modifier::BOLD);
-        let item_style = if selected {
-            selected_style
-        } else {
-            Style::default().fg(app.palette.text)
-        };
-        let badge_style = if selected {
-            selected_style
-        } else {
-            Style::default()
-                .fg(app.palette.accent)
-                .add_modifier(Modifier::BOLD)
-        };
-
-        let line = if app.global_menu_item_has_badge(item) {
-            Line::from(vec![
-                Span::styled(" ●", badge_style),
-                Span::styled(format!(" {item} "), item_style),
-            ])
-        } else {
-            Line::from(Span::styled(format!(" {item} "), item_style))
-        };
-        frame.render_widget(Paragraph::new(line).alignment(Alignment::Left), rect);
-    }
-}
-
 pub(super) fn render_resize_overlay(app: &AppState, frame: &mut Frame, area: Rect) {
     let key = Style::default()
         .fg(app.palette.accent)

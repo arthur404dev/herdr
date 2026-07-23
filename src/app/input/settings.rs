@@ -42,20 +42,26 @@ impl App {
         let previous_section = self.state.settings.section;
         if let Some(action) = update_settings_state(&mut self.state, key) {
             match action {
-                SettingsAction::SaveTheme(name) => self.save_theme(&name),
-                SettingsAction::SaveSound(enabled) => self.save_sound(enabled),
-                SettingsAction::SaveToastDelivery(delivery) => self.save_toast_delivery(delivery),
+                SettingsAction::SaveTheme(name) => {
+                    let _ = self.save_theme(&name);
+                }
+                SettingsAction::SaveSound(enabled) => {
+                    let _ = self.save_sound(enabled);
+                }
+                SettingsAction::SaveToastDelivery(delivery) => {
+                    let _ = self.save_toast_delivery(delivery);
+                }
                 SettingsAction::SaveAgentBorderLabels(enabled) => {
-                    self.save_agent_border_labels(enabled)
+                    let _ = self.save_agent_border_labels(enabled);
                 }
                 SettingsAction::SaveRestoreSessionOnStart(enabled) => {
-                    self.save_restore_session_on_start(enabled)
+                    let _ = self.save_restore_session_on_start(enabled);
                 }
                 SettingsAction::SavePaneHistory(enabled) => {
-                    self.save_pane_history_persistence(enabled)
+                    let _ = self.save_pane_history_persistence(enabled);
                 }
                 SettingsAction::SaveSwitchAsciiInputSourceInPrefix(enabled) => {
-                    self.save_switch_ascii_input_source_in_prefix(enabled)
+                    let _ = self.save_switch_ascii_input_source_in_prefix(enabled);
                 }
                 SettingsAction::InstallRecommendedIntegrations => {
                     self.install_recommended_integrations()
@@ -635,6 +641,77 @@ mod tests {
             action,
             Some(SettingsAction::SaveRestoreSessionOnStart(false))
         );
+        assert_eq!(state.mode, Mode::Settings);
+    }
+
+    /// Characterization: Enter on the Theme section applies the previewed
+    /// theme and returns `SaveTheme`, leaving the modal. Future palette
+    /// `change theme` rows reuse this exact action via `save_theme`.
+    #[test]
+    fn settings_theme_enter_returns_save_theme_action() {
+        let mut state = state_with_workspaces(&["test"]);
+        let original = state.theme_name.clone();
+        open_settings_at(&mut state, SettingsSection::Theme);
+        // Navigate down to preview a different theme first.
+        update_settings_state(
+            &mut state,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::empty()),
+        );
+        assert_ne!(state.theme_name, original, "down previews a new theme");
+        assert_eq!(state.mode, Mode::Settings);
+
+        let action = update_settings_state(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+
+        assert_eq!(
+            action,
+            Some(SettingsAction::SaveTheme(state.theme_name.clone()))
+        );
+        assert_ne!(
+            state.mode,
+            Mode::Settings,
+            "apply leaves the settings modal"
+        );
+    }
+
+    /// Characterization: Enter on the Toast section returns
+    /// `SaveToastDelivery` for the highlighted delivery option without
+    /// leaving the modal. Future palette rows reuse this action.
+    #[test]
+    fn settings_toast_enter_returns_save_toast_delivery_action() {
+        let mut state = state_with_workspaces(&["test"]);
+        open_settings_at(&mut state, SettingsSection::Toast);
+        state.settings.list.selected = 2; // Terminal
+
+        let action = update_settings_state(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+
+        assert_eq!(
+            action,
+            Some(SettingsAction::SaveToastDelivery(ToastDelivery::Terminal))
+        );
+        assert_eq!(state.mode, Mode::Settings, "toggle stays in settings");
+    }
+
+    /// Characterization: Enter on the Pane Labels section returns
+    /// `SaveAgentBorderLabels` for the highlighted option. Future palette
+    /// rows reuse this action via `save_agent_border_labels`.
+    #[test]
+    fn settings_pane_labels_enter_returns_save_agent_border_labels_action() {
+        let mut state = state_with_workspaces(&["test"]);
+        open_settings_at(&mut state, SettingsSection::PaneLabels);
+        state.settings.list.selected = 0; // enabled
+
+        let action = update_settings_state(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+
+        assert_eq!(action, Some(SettingsAction::SaveAgentBorderLabels(true)));
         assert_eq!(state.mode, Mode::Settings);
     }
 

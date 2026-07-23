@@ -41,6 +41,7 @@ pub(crate) struct BridgeRequest {
     pub(crate) session: String,
     pub(crate) local_socket: PathBuf,
     pub(crate) gateway: Option<GatewayForward>,
+    pub(crate) require_running: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,13 +72,14 @@ pub(crate) struct TransportCapabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HelperCommand<'a> {
     HostControl { axis: &'a str },
+    RequireRunning { axis: &'a str, session: &'a str },
     FleetUpdate,
 }
 
 impl HelperCommand<'_> {
     pub(crate) fn max_stdin_bytes(self) -> usize {
         match self {
-            Self::HostControl { .. } => MAX_HELPER_MESSAGE_BYTES,
+            Self::HostControl { .. } | Self::RequireRunning { .. } => MAX_HELPER_MESSAGE_BYTES,
             Self::FleetUpdate => MAX_FLEET_PAYLOAD_BYTES + MAX_FLEET_HEADER_BYTES + 1,
         }
     }

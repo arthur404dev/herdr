@@ -129,6 +129,7 @@ pub(crate) struct GhosttyPaneCore {
     pub kitty_keyboard: KittyKeyboardTracker,
     pub initial_default_foreground: Option<crate::ghostty::RgbColor>,
     pub initial_default_background: Option<crate::ghostty::RgbColor>,
+    pub initial_default_palette: [crate::ghostty::RgbColor; 256],
     pub host_terminal_theme: crate::terminal_theme::TerminalTheme,
     pub transient_default_color_owner_pgid: Option<u32>,
     pub default_color_tracker: DefaultColorOscTracker,
@@ -378,6 +379,9 @@ impl GhosttyPaneTerminal {
             .and_then(|_| render_state.colors().ok());
         let initial_default_foreground = initial_colors.map(|colors| colors.foreground);
         let initial_default_background = initial_colors.map(|colors| colors.background);
+        let initial_default_palette = terminal
+            .default_palette()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         let mut key_encoder =
             crate::ghostty::KeyEncoder::new().map_err(|e| std::io::Error::other(e.to_string()))?;
         key_encoder.set_from_terminal(&terminal);
@@ -390,6 +394,7 @@ impl GhosttyPaneTerminal {
                 kitty_keyboard: KittyKeyboardTracker::default(),
                 initial_default_foreground,
                 initial_default_background,
+                initial_default_palette,
                 host_terminal_theme: crate::terminal_theme::TerminalTheme::default(),
                 transient_default_color_owner_pgid: None,
                 default_color_tracker: DefaultColorOscTracker::default(),
@@ -430,6 +435,19 @@ impl GhosttyPaneTerminal {
                 foreground_unowned,
                 background_unowned,
             );
+            let mut palette = core.initial_default_palette;
+            for (index, color) in theme.palette.iter().enumerate() {
+                if let Some(color) = color {
+                    palette[index] = crate::ghostty::RgbColor {
+                        r: color.r,
+                        g: color.g,
+                        b: color.b,
+                    };
+                }
+            }
+            if let Err(err) = core.terminal.set_default_palette(&palette) {
+                tracing::warn!(%err, "failed to apply host terminal palette");
+            }
         }
     }
 
@@ -2310,7 +2328,9 @@ fn contains_kitty_graphics_sequence(bytes: &[u8]) -> bool {
 }
 
 fn should_probe_host_terminal_theme_restore(core: &GhosttyPaneCore) -> bool {
-    if core.transient_default_color_owner_pgid.is_none() || core.host_terminal_theme.is_empty() {
+    if core.transient_default_color_owner_pgid.is_none()
+        || !core.host_terminal_theme.has_default_colors()
+    {
         return false;
     }
 
@@ -2652,6 +2672,7 @@ mod tests {
                     g: 0x22,
                     b: 0x33,
                 }),
+                palette: [None; 256],
             };
         }
         let core = pane.core.lock().unwrap();
@@ -2678,6 +2699,7 @@ mod tests {
                     g: 0x22,
                     b: 0x33,
                 }),
+                palette: [None; 256],
             };
         }
         let core = pane.core.lock().unwrap();
@@ -3839,6 +3861,7 @@ mod tests {
                 g: 0x2b,
                 b: 0x36,
             }),
+            palette: [None; 256],
         });
 
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1bP+q5463\x1b\\\x1b]11;?\x07", &tx);
@@ -3870,6 +3893,7 @@ mod tests {
                 g: 0xbb,
                 b: 0xcc,
             }),
+            palette: [None; 256],
         });
 
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1b]11;?\x07", &tx);
@@ -3892,6 +3916,7 @@ mod tests {
                 g: 0xbb,
                 b: 0xcc,
             }),
+            palette: [None; 256],
         });
         pane.process_pty_bytes(pane_id, 0, b"\x1b]111\x07", &tx);
         assert!(!pane.has_transient_default_color_override());
@@ -4048,6 +4073,7 @@ mod tests {
                 g: 0x2b,
                 b: 0x36,
             }),
+            palette: [None; 256],
         });
 
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1b]11;?\x07\x1b[c", &tx);
@@ -4074,6 +4100,90 @@ mod tests {
         assert_eq!(
             result.terminal_responses,
             vec![expected_osc_rgb_response("4;0", color)]
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn host_palette_is_inherited_updated_and_preserves_application_overrides() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
+        let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
+        let pane_id = PaneId::from_raw(1);
+        let missing_default = current_palette_color(&pane, 42);
+        let indices = [0, 15, 16, 64, 112, 160, 208, 223, 255];
+        let mut theme = crate::terminal_theme::TerminalTheme::default();
+
+        for index in indices {
+            theme.palette[usize::from(index)] = Some(crate::terminal_theme::RgbColor {
+                r: index,
+                g: 255 - index,
+                b: index ^ 0x5a,
+            });
+        }
+        pane.apply_host_terminal_theme(theme);
+
+        for index in indices {
+            let expected = crate::ghostty::RgbColor {
+                r: index,
+                g: 255 - index,
+                b: index ^ 0x5a,
+            };
+            assert_eq!(current_palette_color(&pane, index), expected);
+            let query = format!("\x1b]4;{index};?\x1b\\");
+            let result = pane.process_pty_bytes(pane_id, 0, query.as_bytes(), &tx);
+            assert_eq!(
+                result.terminal_responses,
+                vec![expected_osc_rgb_response(&format!("4;{index}"), expected)]
+            );
+        }
+        assert_eq!(current_palette_color(&pane, 42), missing_default);
+
+        pane.process_pty_bytes(pane_id, 0, b"\x1b]4;64;#010203\x1b\\", &tx);
+        theme.palette[64] = Some(crate::terminal_theme::RgbColor {
+            r: 0xaa,
+            g: 0xbb,
+            b: 0xcc,
+        });
+        theme.palette[112] = Some(crate::terminal_theme::RgbColor {
+            r: 0x12,
+            g: 0x34,
+            b: 0x56,
+        });
+        pane.apply_host_terminal_theme(theme);
+
+        assert_eq!(
+            current_palette_color(&pane, 64),
+            crate::ghostty::RgbColor { r: 1, g: 2, b: 3 }
+        );
+        assert_eq!(
+            current_palette_color(&pane, 112),
+            crate::ghostty::RgbColor {
+                r: 0x12,
+                g: 0x34,
+                b: 0x56,
+            }
+        );
+        {
+            let core = pane.core.lock().unwrap();
+            assert_eq!(
+                core.terminal.default_palette().unwrap()[64],
+                crate::ghostty::RgbColor {
+                    r: 0xaa,
+                    g: 0xbb,
+                    b: 0xcc,
+                }
+            );
+        }
+
+        pane.process_pty_bytes(pane_id, 0, b"\x1b]104;64\x1b\\", &tx);
+        assert_eq!(
+            current_palette_color(&pane, 64),
+            crate::ghostty::RgbColor {
+                r: 0xaa,
+                g: 0xbb,
+                b: 0xcc,
+            }
         );
         assert!(rx.try_recv().is_err());
     }
@@ -4133,6 +4243,7 @@ mod tests {
                 g: 0x2b,
                 b: 0x36,
             }),
+            palette: [None; 256],
         });
 
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1b]4;0;?\x07\x1b]11;?\x07\x1b[c", &tx);
@@ -4163,6 +4274,7 @@ mod tests {
                 g: 0x2b,
                 b: 0x36,
             }),
+            palette: [None; 256],
         });
 
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1b]11;?\x07", &tx);
@@ -4187,6 +4299,7 @@ mod tests {
                 b: 0x83,
             }),
             background: None,
+            palette: [None; 256],
         });
 
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1b]12;?\x07", &tx);
@@ -4211,6 +4324,7 @@ mod tests {
                 b: 0x83,
             }),
             background: None,
+            palette: [None; 256],
         });
 
         pane.process_pty_bytes(pane_id, 0, b"\x1b]10;rgb:11/22/33\x07", &tx);
@@ -4236,6 +4350,7 @@ mod tests {
                 b: 0x83,
             }),
             background: None,
+            palette: [None; 256],
         });
 
         pane.process_pty_bytes(pane_id, 0, b"\x1b]12;rgb:11/22/33\x07", &tx);
@@ -4265,6 +4380,7 @@ mod tests {
                 g: 0xf6,
                 b: 0xe3,
             }),
+            palette: [None; 256],
         });
 
         let result =
@@ -4294,6 +4410,7 @@ mod tests {
                 g: 0xf6,
                 b: 0xe3,
             }),
+            palette: [None; 256],
         });
 
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1b]11", &tx);
@@ -4324,6 +4441,7 @@ mod tests {
                 b: 0xe3,
             }),
             background: None,
+            palette: [None; 256],
         });
 
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1b]12", &tx);
@@ -4354,6 +4472,7 @@ mod tests {
                 g: 0xf6,
                 b: 0xe3,
             }),
+            palette: [None; 256],
         });
 
         let result =
@@ -4385,6 +4504,7 @@ mod tests {
                 g: 0x22,
                 b: 0x33,
             }),
+            palette: [None; 256],
         };
         pane.apply_host_terminal_theme(host_theme);
         {
@@ -4423,6 +4543,7 @@ mod tests {
                 g: 0x22,
                 b: 0x33,
             }),
+            palette: [None; 256],
         };
         pane.apply_host_terminal_theme(host_theme);
         {
@@ -4460,6 +4581,7 @@ mod tests {
                 g: 0x22,
                 b: 0x33,
             }),
+            palette: [None; 256],
         };
         pane.apply_host_terminal_theme(host_theme);
         {
@@ -4497,6 +4619,7 @@ mod tests {
                 g: 0x22,
                 b: 0x33,
             }),
+            palette: [None; 256],
         };
         pane.apply_host_terminal_theme(host_theme);
         {

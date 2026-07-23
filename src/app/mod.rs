@@ -15,6 +15,7 @@ pub(crate) mod control_plane_runtime;
 mod creation;
 mod ids;
 mod input;
+pub(crate) mod keybind_help;
 mod runtime;
 mod runtime_mutations;
 mod session;
@@ -159,11 +160,11 @@ pub struct App {
     pub(crate) config_reloaded_from_disk: bool,
     pub(crate) control_plane_service: Option<crate::connection::ConnectionService>,
     pub(crate) control_plane_jobs: Option<control_plane_runtime::ControlPlaneJobs>,
-    pub(crate) finder_discovery_job: Option<control_plane_runtime::FinderDiscoveryJob>,
-    pub(crate) finder_discovery_pending: bool,
+    pub(crate) control_plane_discovery_job: Option<control_plane_runtime::ControlPlaneDiscoveryJob>,
+    pub(crate) control_plane_discovery_pending: bool,
     pub(crate) client_owned_control_plane: bool,
     pub(crate) pending_client_control_plane: Option<crate::protocol::ClientControlPlaneOperation>,
-    pub(crate) pending_client_reconnect: Option<crate::control_plane::SessionRef>,
+    pub(crate) pending_client_reconnect: Option<crate::control_plane::ReconnectTarget>,
     prefix_input_source: Box<dyn crate::platform::PrefixInputSource>,
 }
 
@@ -381,7 +382,7 @@ pub(crate) fn resolved_workspace_discovery(
     config: &Config,
     session_name: &str,
     session_root: &std::path::Path,
-) -> (Vec<std::path::PathBuf>, usize, bool) {
+) -> (Vec<std::path::PathBuf>, usize) {
     let policy = config
         .sessions
         .get(session_name)
@@ -405,7 +406,6 @@ pub(crate) fn resolved_workspace_discovery(
     (
         roots,
         policy.max_depth.min(crate::workspace_discovery::MAX_DEPTH),
-        policy.zoxide || config.session.finder_zoxide,
     )
 }
 
@@ -590,7 +590,7 @@ impl App {
         let theme_runtime = theme_runtime_config(config, true);
         let (theme_palette, theme_name) = resolve_effective_theme(&theme_runtime, None);
 
-        let (workspace_discovery_roots, finder_max_depth, finder_zoxide) =
+        let (workspace_discovery_roots, control_plane_max_depth) =
             resolved_workspace_discovery(config, session_name, &session_root);
 
         let mut state = AppState {
@@ -646,10 +646,12 @@ impl App {
             }),
             keybind_help: state::KeybindHelpState { scroll: 0 },
             navigator: state::NavigatorState::default(),
-            control_plane: control_plane::ControlPlaneState::default(),
+            control_plane: control_plane::ControlPlaneState {
+                search_order: config.ui.command_palette.resolved_search_order(),
+                ..control_plane::ControlPlaneState::default()
+            },
             workspace_discovery_roots,
-            finder_max_depth,
-            finder_zoxide,
+            control_plane_max_depth,
             copy_mode: None,
             workspace_scroll: 0,
             explorer_scroll: 0,
@@ -768,7 +770,6 @@ impl App {
             plugin_command_logs: Vec::new(),
             next_plugin_command_log_id: 1,
             plugin_commands_in_flight: 0,
-            global_menu: state::MenuListState::new(0),
             host_terminal_theme: crate::terminal_theme::TerminalTheme::default(),
             session_dirty: false,
             terminal_runtime_shutdowns: Vec::new(),
@@ -883,8 +884,8 @@ impl App {
             config_reloaded_from_disk: false,
             control_plane_service,
             control_plane_jobs,
-            finder_discovery_job: None,
-            finder_discovery_pending: false,
+            control_plane_discovery_job: None,
+            control_plane_discovery_pending: false,
             client_owned_control_plane: false,
             pending_client_control_plane: None,
             pending_client_reconnect: None,
@@ -899,6 +900,7 @@ impl App {
         api_rx: tokio::sync::mpsc::UnboundedReceiver<crate::api::ApiRequestMessage>,
         event_hub: crate::api::EventHub,
         snapshot: &crate::persist::SessionSnapshot,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
         imports: &mut std::collections::HashMap<
             u32,
             crate::handoff_runtime::ImportedHandoffRuntime,
@@ -937,6 +939,7 @@ impl App {
         }
         app.state.terminals = terminals;
         app.terminal_runtimes = runtimes.into();
+        app.set_host_terminal_theme(host_terminal_theme);
         app.state.active = snapshot
             .active
             .filter(|&idx| idx < app.state.workspaces.len());
@@ -1496,11 +1499,10 @@ impl App {
             let session_name = active_session
                 .as_deref()
                 .unwrap_or(crate::session::DEFAULT_SESSION_NAME);
-            let (roots, max_depth, zoxide) =
+            let (roots, max_depth) =
                 resolved_workspace_discovery(config, session_name, &self.state.session_root);
             self.state.workspace_discovery_roots = roots;
-            self.state.finder_max_depth = max_depth;
-            self.state.finder_zoxide = zoxide;
+            self.state.control_plane_max_depth = max_depth;
         }
 
         if !invalid_section("ui") {
@@ -1535,6 +1537,8 @@ impl App {
                 self.state.workspaces_component = config.ui.components.workspaces.clone();
                 self.state.attention_component = config.ui.resolved_attention_component();
                 self.state.explorer_component = config.ui.components.explorer.clone();
+                self.state.control_plane.search_order =
+                    config.ui.command_palette.resolved_search_order();
                 self.state.mobile_width_threshold = config.ui.mobile_width_threshold;
                 // Re-clamp the live width to the new bounds. No source guard — bounds
                 // always apply, including to widths owned by Persisted or Manual.
@@ -1802,8 +1806,14 @@ impl App {
                         self.update_host_terminal_theme(kind, color);
                     }
                 }
+                crate::raw_input::RawInputEvent::HostPaletteColor { index, color } => {
+                    if apply_host_terminal_theme {
+                        self.update_host_terminal_palette(index, color);
+                    }
+                }
                 crate::raw_input::RawInputEvent::HostColorSchemeChanged(appearance) => {
                     if apply_host_terminal_theme {
+                        self.clear_host_terminal_palette();
                         self.set_host_terminal_appearance(appearance, true);
                     }
                 }
@@ -1861,9 +1871,6 @@ impl App {
             }
             Mode::KeybindHelp => {
                 input::handle_keybind_help_key(&mut self.state, key_event);
-            }
-            Mode::GlobalMenu => {
-                input::handle_global_menu_key(&mut self.state, key_event);
             }
             Mode::Onboarding => {
                 self.handle_onboarding_key(key_event);
@@ -1960,17 +1967,15 @@ root = {:?}
 [sessions.tao.workspaces]
 roots = [".", "./tools", {:?}]
 max_depth = 2
-zoxide = true
 "#,
             root.to_string_lossy(),
             outside.to_string_lossy(),
         ))
         .unwrap();
 
-        let (roots, depth, zoxide) = resolved_workspace_discovery(&config, "tao", &root);
+        let (roots, depth) = resolved_workspace_discovery(&config, "tao", &root);
         assert_eq!(roots, vec![root.clone(), tools]);
         assert_eq!(depth, 2);
-        assert!(zoxide);
 
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(outside).unwrap();
@@ -2101,7 +2106,6 @@ zoxide = true
             Mode::ConfirmClose,
             Mode::ConfirmRemoveWorktree,
             Mode::ContextMenu,
-            Mode::GlobalMenu,
             Mode::KeybindHelp,
         ] {
             assert!(mode.wants_ascii_input(), "{mode:?} should want ASCII");
@@ -3250,6 +3254,60 @@ density = "detailed"
     }
 
     #[test]
+    fn reload_config_preserves_duplicate_command_palette_order() {
+        let _guard = config_env_lock().lock().unwrap();
+        let path = temp_config_path("reload-config-duplicate-command-palette-order");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[ui.command_palette]\nsearch_order = [\"workspaces\", \"workspaces\", \"sessions\", \"connections\", \"commands\", \"axis\"]\n",
+        )
+        .unwrap();
+        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
+
+        let mut app = test_app();
+        let previous_order = app.state.control_plane.search_order.clone();
+        let report = app.reload_config();
+
+        assert_eq!(report.status, crate::config::ConfigReloadStatus::Partial);
+        assert_eq!(app.state.control_plane.search_order, previous_order);
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.contains("duplicate")
+                && diagnostic.contains("search_order")));
+
+        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn reload_config_preserves_missing_command_palette_order() {
+        let _guard = config_env_lock().lock().unwrap();
+        let path = temp_config_path("reload-config-missing-command-palette-order");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[ui.command_palette]\nsearch_order = [\"workspaces\", \"live_activity\", \"sessions\", \"connections\", \"commands\"]\n",
+        )
+        .unwrap();
+        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
+
+        let mut app = test_app();
+        let previous_order = app.state.control_plane.search_order.clone();
+        let report = app.reload_config();
+
+        assert_eq!(report.status, crate::config::ConfigReloadStatus::Partial);
+        assert_eq!(app.state.control_plane.search_order, previous_order);
+        assert!(report.diagnostics.iter().any(
+            |diagnostic| diagnostic.contains("missing") && diagnostic.contains("search_order")
+        ));
+
+        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn reload_config_preserves_invalid_terminal_section_but_applies_valid_ui() {
         let _guard = config_env_lock().lock().unwrap();
         let path = temp_config_path("reload-config-invalid-terminal-section");
@@ -3299,7 +3357,8 @@ density = "detailed"
             crate::config::ToastDelivery::Off
         );
 
-        app.save_toast_delivery(crate::config::ToastDelivery::Terminal);
+        app.save_toast_delivery(crate::config::ToastDelivery::Terminal)
+            .expect("toast delivery should save");
 
         assert_eq!(
             app.state.toast_config.delivery,
@@ -3324,7 +3383,8 @@ density = "detailed"
         let mut app = test_app();
         assert_eq!(app.state.agent_panel_sort, state::AgentPanelSort::Priority);
 
-        app.save_agent_panel_sort(state::AgentPanelSort::Spaces);
+        app.save_agent_panel_sort(state::AgentPanelSort::Spaces)
+            .expect("agent panel sort should save");
 
         assert_eq!(app.state.agent_panel_sort, state::AgentPanelSort::Spaces);
         let content = std::fs::read_to_string(&path).unwrap();
@@ -3347,7 +3407,8 @@ density = "detailed"
         assert!(!app.persist_pane_history);
         assert!(!app.state.pane_history_persistence);
 
-        app.save_pane_history_persistence(true);
+        app.save_pane_history_persistence(true)
+            .expect("pane history setting should save");
 
         assert!(app.persist_pane_history);
         assert!(app.state.pane_history_persistence);
@@ -3511,8 +3572,6 @@ density = "detailed"
             .map(|index| crate::api::schema::WorkspaceCandidate {
                 path: format!("/tmp/project-{index}"),
                 suggested_name: format!("project-{index}"),
-                source: crate::api::schema::WorkspaceCandidateSource::Directory,
-                rank: None,
             })
             .collect();
 
@@ -5158,6 +5217,31 @@ last_pane = "prefix+tab"
                 b: 0x56,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn route_client_input_consumes_host_palette_reply() {
+        let mut app = test_app();
+        let mut workspace = Workspace::test_new("test");
+        let focused = workspace.focused_pane_id().unwrap();
+        let (runtime, mut rx) = TerminalRuntime::test_with_channel_capacity(80, 24, 1);
+        workspace.tabs[0].runtimes.insert(focused, runtime);
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        app.route_client_input(b"\x1b]4;64;#123456\x07".to_vec());
+
+        assert_eq!(
+            app.state.host_terminal_theme.palette[64],
+            Some(crate::terminal_theme::RgbColor {
+                r: 0x12,
+                g: 0x34,
+                b: 0x56,
+            })
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

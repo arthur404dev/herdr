@@ -63,7 +63,6 @@ pub fn start_server(
         Some(ServerCapabilities {
             live_handoff: crate::platform::capabilities().live_handoff,
             detached_server_daemon: crate::platform::current_process_is_detached_server_daemon(),
-            workspace_candidates_zoxide: crate::workspace_discovery::ZOXIDE_SUPPORTED,
             methods: vec![
                 "workspace.create".into(),
                 "workspace.candidates".into(),
@@ -837,7 +836,6 @@ mod tests {
                 live_handoff: true,
                 detached_server_daemon: true,
                 methods: vec!["workspace.get".into()],
-                workspace_candidates_zoxide: true,
             }),
         );
 

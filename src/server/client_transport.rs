@@ -291,6 +291,7 @@ pub(crate) enum ServerEvent {
         render_encoding: RenderEncoding,
         keybindings: Option<Box<crate::config::LiveKeybindConfig>>,
         direct_attach_requested: bool,
+        provisional_reconnect: bool,
         writer: ClientWriter,
     },
     /// A client sent an input message.
@@ -341,16 +342,14 @@ pub(crate) enum ServerEvent {
     /// A reconnected client supplied the destination control-plane context.
     ClientReconnectArrived {
         client_id: u64,
-        connection: String,
-        session: String,
+        target: crate::control_plane::ReconnectTarget,
     },
     /// A client completed or failed a server-requested transport switch.
     ClientReconnectResult {
         client_id: u64,
         claimed_client_id: u64,
         epoch: u64,
-        connection: String,
-        session: String,
+        target: crate::control_plane::ReconnectTarget,
         error: Option<String>,
     },
     /// A thin client completed one client-owned Sessions operation.
@@ -519,6 +518,7 @@ pub(crate) fn handle_client_handshake(
         render_encoding,
         keybindings,
         direct_attach_requested,
+        provisional_reconnect,
         auto_forward_ports,
     ) = match hello {
         ClientMessage::Hello {
@@ -572,6 +572,7 @@ pub(crate) fn handle_client_handshake(
                 requested_encoding,
                 keybindings,
                 launch_mode == ClientLaunchMode::TerminalAttach,
+                launch_mode == ClientLaunchMode::ProvisionalReconnect,
                 auto_forward_ports,
             )
         }
@@ -652,6 +653,7 @@ pub(crate) fn handle_client_handshake(
         render_encoding,
         keybindings,
         direct_attach_requested,
+        provisional_reconnect,
         writer,
     });
 
@@ -806,26 +808,19 @@ fn client_read_loop(
                 }
             }
             ClientMessage::Detach => ServerEvent::ClientDetach { client_id },
-            ClientMessage::ReconnectArrived {
-                connection,
-                session,
-            } => ServerEvent::ClientReconnectArrived {
-                client_id,
-                connection,
-                session,
-            },
+            ClientMessage::ReconnectArrived { target } => {
+                ServerEvent::ClientReconnectArrived { client_id, target }
+            }
             ClientMessage::ReconnectResult {
                 client_id: claimed_client_id,
                 epoch,
-                connection,
-                session,
+                target,
                 error,
             } => ServerEvent::ClientReconnectResult {
                 client_id,
                 claimed_client_id,
                 epoch,
-                connection,
-                session,
+                target,
                 error,
             },
             ClientMessage::ControlPlaneResult {
@@ -1225,6 +1220,7 @@ new_tab = "ctrl+notakey"
                 render_encoding,
                 keybindings,
                 direct_attach_requested,
+                provisional_reconnect,
                 writer,
             } => {
                 assert_eq!(client_id, 42);
@@ -1233,6 +1229,7 @@ new_tab = "ctrl+notakey"
                 assert_eq!(render_encoding, RenderEncoding::TerminalAnsi);
                 assert!(keybindings.is_none());
                 assert!(!direct_attach_requested);
+                assert!(!provisional_reconnect);
                 drop(writer);
             }
             other => panic!("expected ClientConnected, got {other:?}"),

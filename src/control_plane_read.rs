@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::api::schema::{AgentInfo, AgentStatus, WorkspaceInfo};
 use crate::connection::ConnectionService;
 use crate::control_plane::{
-    AgentRef, HostCapabilities, HostRequest, HostResult, SessionCandidate, SessionRecord,
-    SessionRef, WorkspaceRef,
+    validate_session_catalog, AgentRef, HostCapabilities, HostRequest, HostResult,
+    SessionActivityProjection, SessionCandidate, SessionRecord, SessionRef,
+    SessionRuntimeProjection, SessionWorkspaceProjection, WorkspaceRef,
 };
 
 pub const MAX_CATALOG_ITEMS: usize = 4096;
@@ -50,7 +51,11 @@ fn host_actions(capabilities: &HostCapabilities) -> ControlPlaneCapabilities {
             focus: has_action(&capabilities.session, "focus"),
             stop: has_action(&capabilities.session, "stop"),
         },
-        runtime: Actions::NONE,
+        runtime: Actions {
+            inspect: has_action(&capabilities.session, "inspect"),
+            focus: has_action(&capabilities.session, "focus"),
+            stop: false,
+        },
     }
 }
 
@@ -110,13 +115,38 @@ pub struct AgentView {
     pub actions: Actions,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct ControlPlaneCatalog {
     pub connections: Vec<ConnectionView>,
     pub sessions: Vec<SessionView>,
     pub session_candidates: Vec<SessionCandidateView>,
     pub workspaces: Vec<WorkspaceView>,
     pub agents: Vec<AgentView>,
+    #[serde(default)]
+    pub(crate) runtime_snapshots: Vec<SessionRef>,
+}
+
+impl Serialize for ControlPlaneCatalog {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct as _;
+
+        let include_snapshots =
+            !serializer.is_human_readable() || !self.runtime_snapshots.is_empty();
+        let mut state = serializer
+            .serialize_struct("ControlPlaneCatalog", 5 + usize::from(include_snapshots))?;
+        state.serialize_field("connections", &self.connections)?;
+        state.serialize_field("sessions", &self.sessions)?;
+        state.serialize_field("session_candidates", &self.session_candidates)?;
+        state.serialize_field("workspaces", &self.workspaces)?;
+        state.serialize_field("agents", &self.agents)?;
+        if include_snapshots {
+            state.serialize_field("runtime_snapshots", &self.runtime_snapshots)?;
+        }
+        state.end()
+    }
 }
 
 impl ControlPlaneCatalog {
@@ -164,6 +194,22 @@ impl ControlPlaneCatalog {
                 },
             }
         }));
+        self.workspaces.retain(|item| {
+            item.id.connection != connection
+                || self.sessions.iter().any(|session| {
+                    session.id.connection == item.id.connection
+                        && session.id.session == item.id.session
+                })
+        });
+        self.agents.retain(|item| {
+            item.id.connection != connection
+                || self.sessions.iter().any(|session| {
+                    session.id.connection == item.id.connection
+                        && session.id.session == item.id.session
+                })
+        });
+        self.runtime_snapshots
+            .retain(|item| item.connection != connection);
         self.normalize();
     }
 
@@ -175,20 +221,115 @@ impl ControlPlaneCatalog {
         agents: Vec<AgentInfo>,
         capabilities: ControlPlaneCapabilities,
     ) {
-        self.workspaces
-            .retain(|item| item.id.connection != connection || item.id.session != session);
-        self.agents
-            .retain(|item| item.id.connection != connection || item.id.session != session);
-        self.workspaces.extend(
+        self.replace_runtime_views(
+            connection,
+            session,
             workspaces
                 .into_iter()
                 .map(|item| workspace_view(connection, session, item, capabilities.runtime)),
-        );
-        self.agents.extend(
             agents
                 .into_iter()
                 .map(|item| agent_view(connection, session, item, capabilities.runtime)),
         );
+    }
+
+    fn replace_projection(
+        &mut self,
+        projection: SessionRuntimeProjection,
+        capabilities: ControlPlaneCapabilities,
+    ) {
+        let connection = projection.session.connection;
+        let session = projection.session.session;
+        self.replace_runtime_views(
+            &connection,
+            &session,
+            projection.workspaces.into_iter().map(|item| {
+                workspace_projection_view(&connection, &session, item, capabilities.runtime)
+            }),
+            projection.activities.into_iter().map(|item| {
+                activity_projection_view(&connection, &session, item, capabilities.runtime)
+            }),
+        );
+        self.runtime_snapshots.push(SessionRef {
+            connection,
+            session,
+        });
+        self.normalize();
+    }
+
+    fn replace_runtime_views(
+        &mut self,
+        connection: &str,
+        session: &str,
+        workspaces: impl IntoIterator<Item = WorkspaceView>,
+        agents: impl IntoIterator<Item = AgentView>,
+    ) {
+        self.workspaces
+            .retain(|item| item.id.connection != connection || item.id.session != session);
+        self.agents
+            .retain(|item| item.id.connection != connection || item.id.session != session);
+        self.workspaces.extend(workspaces);
+        self.agents.extend(agents);
+        self.normalize();
+    }
+
+    fn merge_stale_from(&mut self, previous: &Self) {
+        for connection in &self.connections {
+            let disconnected = connection.health == Freshness::Disconnected;
+            if disconnected {
+                let missing: Vec<_> = previous
+                    .sessions
+                    .iter()
+                    .filter(|item| {
+                        item.id.connection == connection.id
+                            && !self.sessions.iter().any(|new| new.id == item.id)
+                    })
+                    .cloned()
+                    .collect();
+                for old in missing {
+                    let mut stale = old;
+                    stale.freshness = Freshness::Stale;
+                    stale.actions = Actions::NONE;
+                    self.sessions.push(stale);
+                }
+            }
+            for old in previous.workspaces.iter().filter(|item| {
+                item.id.connection == connection.id
+                    && (disconnected
+                        || (self.sessions.iter().any(|session| {
+                            session.id.connection == item.id.connection
+                                && session.id.session == item.id.session
+                        }) && !self.runtime_snapshots.iter().any(|snapshot| {
+                            snapshot.connection == item.id.connection
+                                && snapshot.session == item.id.session
+                        })))
+            }) {
+                if !self.workspaces.iter().any(|new| new.id == old.id) {
+                    let mut stale = old.clone();
+                    stale.freshness = Freshness::Stale;
+                    stale.actions = Actions::NONE;
+                    self.workspaces.push(stale);
+                }
+            }
+            for old in previous.agents.iter().filter(|item| {
+                item.id.connection == connection.id
+                    && (disconnected
+                        || (self.sessions.iter().any(|session| {
+                            session.id.connection == item.id.connection
+                                && session.id.session == item.id.session
+                        }) && !self.runtime_snapshots.iter().any(|snapshot| {
+                            snapshot.connection == item.id.connection
+                                && snapshot.session == item.id.session
+                        })))
+            }) {
+                if !self.agents.iter().any(|new| new.id == old.id) {
+                    let mut stale = old.clone();
+                    stale.freshness = Freshness::Stale;
+                    stale.actions = Actions::NONE;
+                    self.agents.push(stale);
+                }
+            }
+        }
         self.normalize();
     }
 
@@ -263,6 +404,10 @@ impl ControlPlaneCatalog {
             .sort_by(|a, b| key_agent(&a.id).cmp(&key_agent(&b.id)));
         self.agents.dedup_by(|a, b| a.id == b.id);
         self.agents.truncate(MAX_CATALOG_ITEMS);
+        self.runtime_snapshots
+            .sort_by(|a, b| key_session(a).cmp(&key_session(b)));
+        self.runtime_snapshots.dedup();
+        self.runtime_snapshots.truncate(MAX_CATALOG_ITEMS);
     }
 }
 
@@ -271,7 +416,104 @@ pub struct ControlPlaneClient {
     catalog: ControlPlaneCatalog,
 }
 
+fn select_session<I>(connection: &str, sessions: I) -> Option<SessionRef>
+where
+    I: IntoIterator<Item = (String, bool)>,
+{
+    let mut first = None;
+    for (session, running) in sessions {
+        if first.is_none() {
+            first = Some(session.clone());
+        }
+        if running {
+            return Some(SessionRef {
+                connection: connection.into(),
+                session,
+            });
+        }
+    }
+    first.map(|session| SessionRef {
+        connection: connection.into(),
+        session,
+    })
+}
+
+pub(crate) fn select_connection_session(
+    connection: &str,
+    sessions: &[SessionRecord],
+) -> Option<SessionRef> {
+    select_session(
+        connection,
+        sessions
+            .iter()
+            .map(|session| (session.reference.session.clone(), session.running)),
+    )
+}
+
+pub(crate) fn select_catalog_session(
+    connection: &str,
+    sessions: &[SessionView],
+) -> Option<SessionRef> {
+    select_session(
+        connection,
+        sessions
+            .iter()
+            .filter(|session| session.id.connection == connection)
+            .map(|session| (session.id.session.clone(), session.running)),
+    )
+}
+
+pub(crate) fn validate_session_created(result: HostResult, expected: &str) -> Result<(), String> {
+    match result {
+        HostResult::SessionCreated { session } if session.reference.session == expected => Ok(()),
+        HostResult::SessionCreated { session } => Err(format!(
+            "session create returned unexpected session {}",
+            session.reference.session
+        )),
+        _ => Err("session create returned an unexpected result".into()),
+    }
+}
+
+fn activate_connection_for_service(
+    service: &ConnectionService,
+    connection: &str,
+) -> Result<SessionRef, String> {
+    let host = service
+        .host_control(connection)
+        .map_err(|error| error.message)?;
+    let sessions = match host
+        .execute(HostRequest::SessionList {})
+        .map_err(|error| error.message)?
+    {
+        HostResult::SessionList { sessions, .. } => sessions,
+        _ => return Err("session list returned an unexpected result".into()),
+    };
+    if let Some(target) = select_connection_session(connection, &sessions) {
+        return Ok(target);
+    }
+
+    let session = service
+        .default_session(connection)
+        .map_err(|error| error.message)?;
+    validate_session_created(
+        host.execute(HostRequest::SessionCreate {
+            session: session.clone(),
+            root: None,
+        })
+        .map_err(|error| error.message)?,
+        &session,
+    )?;
+    Ok(SessionRef {
+        connection: connection.into(),
+        session,
+    })
+}
+
 impl ControlPlaneClient {
+    pub(crate) fn activate_connection(&self, connection: &str) -> Result<SessionRef, String> {
+        activate_connection_for_service(&self.service, connection)
+    }
+
     pub fn new(service: ConnectionService) -> Self {
         Self {
             service,
@@ -284,6 +526,7 @@ impl ControlPlaneClient {
     }
 
     pub fn refresh_sessions_only(&mut self) {
+        let previous = std::mem::take(&mut self.catalog);
         for connection in self.service.list() {
             let host = match self.service.host_control(&connection.name) {
                 Ok(host) => host,
@@ -309,13 +552,31 @@ impl ControlPlaneClient {
                     continue;
                 }
             };
-            self.catalog.replace_connection(
-                &connection.name,
-                sessions,
-                candidates,
-                host_actions(&host_capabilities),
-            );
+            let capabilities = host_actions(&host_capabilities);
+            self.catalog
+                .replace_connection(&connection.name, sessions, candidates, capabilities);
+            if has_action(&host_capabilities.session, "catalog") {
+                if let Ok(HostResult::SessionCatalog { sessions }) =
+                    host.execute(HostRequest::SessionCatalog {})
+                {
+                    if validate_session_catalog(&sessions).is_ok()
+                        && sessions.iter().all(|snapshot| {
+                            snapshot.session.connection == connection.name
+                                && self
+                                    .catalog
+                                    .sessions
+                                    .iter()
+                                    .any(|session| session.id == snapshot.session)
+                        })
+                    {
+                        for snapshot in sessions {
+                            self.catalog.replace_projection(snapshot, capabilities);
+                        }
+                    }
+                }
+            }
         }
+        self.catalog.merge_stale_from(&previous);
     }
 
     pub fn execute_session_action(
@@ -379,6 +640,48 @@ fn agent_view(connection: &str, session: &str, item: AgentInfo, actions: Actions
         },
         label,
         context,
+        state: item.agent_status,
+        freshness: Freshness::Fresh,
+        actions,
+    }
+}
+
+fn workspace_projection_view(
+    connection: &str,
+    session: &str,
+    item: SessionWorkspaceProjection,
+    actions: Actions,
+) -> WorkspaceView {
+    WorkspaceView {
+        id: WorkspaceRef {
+            connection: connection.into(),
+            session: session.into(),
+            workspace_id: item.workspace_id,
+        },
+        label: item.label,
+        agent_status: item.agent_status,
+        freshness: Freshness::Fresh,
+        actions,
+    }
+}
+
+fn activity_projection_view(
+    connection: &str,
+    session: &str,
+    item: SessionActivityProjection,
+    actions: Actions,
+) -> AgentView {
+    AgentView {
+        id: AgentRef {
+            connection: connection.into(),
+            session: session.into(),
+            workspace_id: item.workspace_id,
+            tab_id: item.tab_id,
+            pane_id: item.pane_id,
+            agent_id: item.agent_id,
+        },
+        label: item.label,
+        context: String::new(),
         state: item.agent_status,
         freshness: Freshness::Fresh,
         actions,
@@ -454,6 +757,67 @@ mod tests {
     }
 
     #[test]
+    fn empty_session_create_requires_matching_session_created_result() {
+        let record = session("main");
+        assert!(validate_session_created(
+            HostResult::SessionCreated {
+                session: record.clone(),
+            },
+            "main"
+        )
+        .is_ok());
+        assert!(
+            validate_session_created(HostResult::SessionCreated { session: record }, "other")
+                .is_err()
+        );
+        assert!(validate_session_created(
+            HostResult::SessionList {
+                sessions: Vec::new(),
+                candidates: Vec::new(),
+            },
+            "main"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn connection_activation_prefers_running_then_list_order() {
+        let stopped = SessionRecord {
+            reference: SessionRef {
+                connection: "remote".into(),
+                session: "first".into(),
+            },
+            running: false,
+            root: None,
+            configured: false,
+            root_conflict: false,
+        };
+        let running = SessionRecord {
+            reference: SessionRef {
+                connection: "remote".into(),
+                session: "second".into(),
+            },
+            running: true,
+            ..stopped.clone()
+        };
+        assert_eq!(
+            select_connection_session("remote", &[stopped.clone(), running]),
+            Some(SessionRef {
+                connection: "remote".into(),
+                session: "second".into()
+            })
+        );
+        assert_eq!(
+            select_connection_session("remote", &[stopped]),
+            Some(SessionRef {
+                connection: "remote".into(),
+                session: "first".into()
+            })
+        );
+        assert_eq!(select_connection_session("remote", &[]), None);
+    }
+
+    #[test]
     fn disconnect_preserves_known_runtime_as_stale() {
         let mut model = ControlPlaneCatalog::default();
         model.replace_connection("local", vec![session("main")], Vec::new(), capabilities());
@@ -468,6 +832,76 @@ mod tests {
         assert_eq!(model.connections[0].health, Freshness::Disconnected);
         assert_eq!(model.workspaces[0].label, "known");
         assert_eq!(model.workspaces[0].freshness, Freshness::Stale);
+    }
+
+    fn projection(session: &str, workspace: &str, label: &str) -> SessionRuntimeProjection {
+        SessionRuntimeProjection {
+            session: SessionRef {
+                connection: "local".into(),
+                session: session.into(),
+            },
+            workspaces: vec![SessionWorkspaceProjection {
+                workspace_id: workspace.into(),
+                label: label.into(),
+                focused: false,
+                agent_status: AgentStatus::Idle,
+            }],
+            activities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fresh_runtime_replaces_rows_and_missing_snapshot_retains_stale_inert_rows() {
+        let mut previous = ControlPlaneCatalog::default();
+        previous.replace_connection("local", vec![session("main")], Vec::new(), capabilities());
+        previous.replace_projection(projection("main", "old", "old"), capabilities());
+
+        let mut fresh = ControlPlaneCatalog::default();
+        fresh.replace_connection("local", vec![session("main")], Vec::new(), capabilities());
+        fresh.merge_stale_from(&previous);
+        assert_eq!(fresh.workspaces[0].label, "old");
+        assert_eq!(fresh.workspaces[0].freshness, Freshness::Stale);
+        assert_eq!(fresh.workspaces[0].actions, Actions::NONE);
+
+        fresh.replace_projection(projection("main", "new", "new"), capabilities());
+        fresh.merge_stale_from(&previous);
+        assert_eq!(fresh.workspaces.len(), 1);
+        assert_eq!(fresh.workspaces[0].label, "new");
+        assert_eq!(fresh.workspaces[0].freshness, Freshness::Fresh);
+    }
+
+    #[test]
+    fn empty_session_refresh_deletes_runtime_and_disconnect_preserves_it() {
+        let mut previous = ControlPlaneCatalog::default();
+        previous.replace_connection("local", vec![session("main")], Vec::new(), capabilities());
+        previous.replace_projection(projection("main", "w", "known"), capabilities());
+
+        let mut empty = ControlPlaneCatalog::default();
+        empty.replace_connection("local", Vec::new(), Vec::new(), capabilities());
+        empty.merge_stale_from(&previous);
+        assert!(empty.sessions.is_empty());
+        assert!(empty.workspaces.is_empty());
+
+        let mut disconnected = ControlPlaneCatalog::default();
+        disconnected.disconnect("local");
+        disconnected.merge_stale_from(&previous);
+        assert_eq!(disconnected.sessions[0].freshness, Freshness::Stale);
+        assert_eq!(disconnected.workspaces[0].freshness, Freshness::Stale);
+        assert_eq!(disconnected.workspaces[0].actions, Actions::NONE);
+    }
+
+    #[test]
+    fn duplicate_workspace_ids_across_sessions_remain_distinct() {
+        let mut model = ControlPlaneCatalog::default();
+        model.replace_connection(
+            "local",
+            vec![session("one"), session("two")],
+            Vec::new(),
+            capabilities(),
+        );
+        model.replace_projection(projection("one", "same", "one"), capabilities());
+        model.replace_projection(projection("two", "same", "two"), capabilities());
+        assert_eq!(model.workspaces.len(), 2);
     }
 
     #[test]

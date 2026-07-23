@@ -5,9 +5,7 @@ use ratatui::layout::Rect;
 
 use crate::{
     app::{
-        state::{
-            AppState, ContextMenuKind, ContextMenuState, MenuListState, Mode, NavigatorStateFilter,
-        },
+        state::{AppState, ContextMenuKind, ContextMenuState, Mode, NavigatorStateFilter},
         App,
     },
     input::TerminalKey,
@@ -94,11 +92,6 @@ pub(super) fn global_menu_actions(state: &AppState) -> Vec<GlobalMenuAction> {
     actions
 }
 
-pub(super) fn open_global_menu(state: &mut AppState) {
-    state.global_menu = MenuListState::new(0);
-    state.mode = Mode::GlobalMenu;
-}
-
 pub(super) fn open_keybind_help(state: &mut AppState) {
     state.keybind_help.scroll = 0;
     state.mode = Mode::KeybindHelp;
@@ -139,21 +132,6 @@ pub(super) fn apply_global_menu_action(state: &mut AppState, action: GlobalMenuA
             leave_modal(state);
         }
         GlobalMenuAction::Settings => super::settings::open_settings(state),
-    }
-}
-
-pub(crate) fn handle_global_menu_key(state: &mut AppState, key: KeyEvent) {
-    let actions = global_menu_actions(state);
-    match key.code {
-        KeyCode::Esc => leave_modal(state),
-        KeyCode::Up | KeyCode::Char('k') => state.global_menu.move_prev(),
-        KeyCode::Down | KeyCode::Char('j') => state.global_menu.move_next(actions.len()),
-        KeyCode::Enter => {
-            if let Some(action) = actions.get(state.global_menu.highlighted).copied() {
-                apply_global_menu_action(state, action);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -1262,21 +1240,6 @@ fn cancel_rename_modal(state: &mut AppState) {
     leave_modal(state);
 }
 
-impl AppState {
-    pub(super) fn global_menu_item_at(&self, col: u16, row: u16) -> Option<GlobalMenuAction> {
-        let rect = self.global_menu_rect();
-        if col <= rect.x
-            || col >= rect.x + rect.width.saturating_sub(1)
-            || row <= rect.y
-            || row >= rect.y + rect.height.saturating_sub(1)
-        {
-            return None;
-        }
-        let idx = (row - rect.y - 1) as usize;
-        global_menu_actions(self).get(idx).copied()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1284,7 +1247,7 @@ mod tests {
 
     use super::super::{capture_snapshot, state_with_workspaces};
     use super::*;
-    use crate::workspace::Workspace;
+    use crate::{app::state::MenuListState, workspace::Workspace};
 
     fn config_env_lock() -> &'static std::sync::Mutex<()> {
         crate::config::test_config_env_lock()

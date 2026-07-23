@@ -764,12 +764,16 @@ fn requested_session_context() -> Option<crate::control_plane::SessionRef> {
     context.validate().is_ok().then_some(context)
 }
 
-fn current_reconnect_target() -> crate::control_plane::SessionRef {
-    requested_session_context().unwrap_or_else(|| crate::control_plane::SessionRef {
-        connection: "local".to_owned(),
-        session: crate::session::active_name()
-            .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_owned()),
-    })
+fn current_reconnect_target() -> crate::control_plane::ReconnectTarget {
+    crate::control_plane::ReconnectTarget::session_only(requested_session_context().unwrap_or_else(
+        || {
+            crate::control_plane::SessionRef {
+                connection: "local".to_owned(),
+                session: crate::session::active_name()
+                    .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_owned()),
+            }
+        },
+    ))
 }
 
 fn read_server_message_with_timeout(
@@ -856,11 +860,38 @@ fn do_handshake(
     propagate_keybindings: Option<bool>,
     auto_forward_ports: bool,
 ) -> Result<(RenderEncoding, Option<crate::protocol::PortForwardLease>), ClientError> {
+    do_handshake_with_launch_mode(
+        stream,
+        cols,
+        rows,
+        cell_width_px,
+        cell_height_px,
+        requested_encoding,
+        if direct_attach_requested {
+            ClientLaunchMode::TerminalAttach
+        } else {
+            ClientLaunchMode::App
+        },
+        propagate_keybindings,
+        auto_forward_ports,
+    )
+}
+
+fn do_handshake_with_launch_mode(
+    stream: &mut LocalStream,
+    cols: u16,
+    rows: u16,
+    cell_width_px: u32,
+    cell_height_px: u32,
+    requested_encoding: RenderEncoding,
+    launch_mode: ClientLaunchMode,
+    propagate_keybindings: Option<bool>,
+    auto_forward_ports: bool,
+) -> Result<(RenderEncoding, Option<crate::protocol::PortForwardLease>), ClientError> {
     stream
         .set_nonblocking(false)
         .map_err(ClientError::ConnectionFailed)?;
 
-    // Send Hello.
     let hello = ClientMessage::Hello {
         version: PROTOCOL_VERSION,
         cols,
@@ -869,11 +900,7 @@ fn do_handshake(
         cell_height_px,
         requested_encoding,
         keybindings: requested_keybindings(propagate_keybindings),
-        launch_mode: if direct_attach_requested {
-            ClientLaunchMode::TerminalAttach
-        } else {
-            ClientLaunchMode::App
-        },
+        launch_mode,
         auto_forward_ports,
     };
     protocol::write_message(stream, &hello)
@@ -1076,19 +1103,11 @@ fn execute_control_plane_operation(
         )
         .map_err(|error| error.message)
         .and_then(|service| {
-            service
-                .default_session(&connection)
-                .map_err(|error| error.message)
+            crate::control_plane_read::ControlPlaneClient::new(service)
+                .activate_connection(&connection)
         });
         return match result {
-            Ok(session) => (
-                None,
-                Some(crate::control_plane::SessionRef {
-                    connection,
-                    session,
-                }),
-                None,
-            ),
+            Ok(target) => (None, Some(target), None),
             Err(error) => (None, None, Some(error)),
         };
     } else {
@@ -1103,7 +1122,7 @@ fn execute_control_plane_operation(
             ClientControlPlaneOperation::CreateSession {
                 connection,
                 session,
-                root: Some(_),
+                ..
             } => Some(crate::control_plane::SessionRef {
                 connection: connection.clone(),
                 session: session.clone(),
@@ -1122,9 +1141,14 @@ fn execute_control_plane_operation(
                         connection,
                         session: session.clone(),
                     },
-                    crate::control_plane::HostRequest::SessionCreate { session, root },
+                    crate::control_plane::HostRequest::SessionCreate {
+                        session: session.clone(),
+                        root,
+                    },
                 )
-                .map(|_| ()),
+                .and_then(|result| {
+                    crate::control_plane_read::validate_session_created(result, &session)
+                }),
             ClientControlPlaneOperation::StopSession(session) => client
                 .execute_session_action(
                     &session,
@@ -1185,6 +1209,27 @@ type ControlPlaneExecution = (
     Option<String>,
 );
 
+enum ControlPlaneCompletionAction {
+    PrepareReconnect(crate::control_plane::SessionRef),
+    Forward(ClientMessage),
+}
+
+fn control_plane_completion_action(
+    self_reset_in_progress: &mut bool,
+    reconnect_in_progress: &mut bool,
+    reconnect: Option<crate::control_plane::SessionRef>,
+    message: ClientMessage,
+) -> ControlPlaneCompletionAction {
+    if *self_reset_in_progress {
+        if let Some(target) = reconnect {
+            *reconnect_in_progress = true;
+            return ControlPlaneCompletionAction::PrepareReconnect(target);
+        }
+        *self_reset_in_progress = false;
+    }
+    ControlPlaneCompletionAction::Forward(message)
+}
+
 fn spawn_control_plane_worker(
     event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
 ) -> std::sync::mpsc::SyncSender<(u64, u64, u64, u64, ClientControlPlaneOperation)> {
@@ -1218,39 +1263,72 @@ fn spawn_control_plane_worker_with(
     tx
 }
 
+fn control_plane_result_message(
+    client_id: u64,
+    epoch: u64,
+    request_id: u64,
+    catalog: Option<crate::control_plane_read::ControlPlaneCatalog>,
+    reconnect: Option<crate::control_plane::SessionRef>,
+    error: Option<String>,
+) -> ClientMessage {
+    ClientMessage::ControlPlaneResult {
+        client_id,
+        epoch,
+        request_id,
+        catalog,
+        reconnect,
+        error,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectAttachmentAuthority {
+    ExistingOnly,
+    CurrentSessionResetMayStart,
+}
+
 fn prepare_reconnect_attachment(
-    connection: String,
-    session: String,
+    target: crate::control_plane::ReconnectTarget,
+    authority: ReconnectAttachmentAuthority,
     cols: u16,
     rows: u16,
     negotiated_encoding: RenderEncoding,
     max_frame_size: usize,
 ) -> ReconnectPreparation {
+    target
+        .validate()
+        .map_err(|_| ReconnectFailure::Other("invalid reconnect target".to_owned()))?;
     let service =
         crate::connection::ConnectionService::from_config(&crate::config::Config::load().config)
             .map_err(|error| error.message)?;
     let propagate_keybindings = service
-        .propagate_keybindings(&connection)
+        .propagate_keybindings(&target.session.connection)
         .map_err(|error| error.message)?;
-    let next_attachment = service
-        .begin_attachment(&connection, Some(&session))
-        .map_err(|error| error.message)?;
+    let next_attachment = match authority {
+        ReconnectAttachmentAuthority::ExistingOnly => {
+            service.begin_existing_reconnect_attachment(&target.session)
+        }
+        ReconnectAttachmentAuthority::CurrentSessionResetMayStart => {
+            service.begin_attachment(&target.session.connection, Some(&target.session.session))
+        }
+    }
+    .map_err(|error| error.message)?;
     let socket = next_attachment
         .socket()
         .ok_or_else(|| "new attachment has no client socket".to_string())?;
     let mut next_stream =
         crate::ipc::connect_local_stream(socket).map_err(|error| error.to_string())?;
-    let (_, port_forward_lease) = do_handshake(
+    let (_, port_forward_lease) = do_handshake_with_launch_mode(
         &mut next_stream,
         cols,
         rows,
         0,
         0,
         negotiated_encoding,
-        false,
+        ClientLaunchMode::ProvisionalReconnect,
         Some(propagate_keybindings),
         service
-            .auto_forward_ports(&connection)
+            .auto_forward_ports(&target.session.connection)
             .map_err(|error| error.message)?,
     )
     .map_err(|error| match error {
@@ -1263,10 +1341,7 @@ fn prepare_reconnect_attachment(
     let _ = port_forward_lease;
     write_to_server(
         &mut next_stream,
-        &ClientMessage::ReconnectArrived {
-            connection,
-            session,
-        },
+        &ClientMessage::ReconnectArrived { target },
     )
     .map_err(|error| error.to_string())?;
     let pending = await_reconnect_accepted(&mut next_stream, max_frame_size)?;
@@ -1336,8 +1411,7 @@ fn spawn_reconnect_preparation(
     source_generation: u64,
     client_id: u64,
     epoch: u64,
-    connection: String,
-    session: String,
+    target: crate::control_plane::ReconnectTarget,
     prepare: impl FnOnce() -> ReconnectPreparation + Send + 'static,
 ) {
     std::thread::spawn(move || {
@@ -1346,8 +1420,7 @@ fn spawn_reconnect_preparation(
             source_generation,
             client_id,
             epoch,
-            connection,
-            session,
+            target,
             result,
         });
     });
@@ -1371,8 +1444,7 @@ enum ClientLoopEvent {
         source_generation: u64,
         client_id: u64,
         epoch: u64,
-        connection: String,
-        session: String,
+        target: crate::control_plane::ReconnectTarget,
         result: ReconnectPreparation,
     },
     /// A client-owned Sessions operation completed off the event loop.
@@ -1772,8 +1844,7 @@ fn run_client_with_mode(
         write_to_server(
             &mut stream,
             &ClientMessage::ReconnectArrived {
-                connection: context.connection,
-                session: context.session,
+                target: crate::control_plane::ReconnectTarget::session_only(context),
             },
         )?;
         let max_frame_size = if kitty_graphics_enabled {
@@ -1922,14 +1993,14 @@ async fn run_client_loop(
     negotiated_encoding: RenderEncoding,
     attach_escape: Option<AttachEscapeState>,
     initial_pending: Vec<ServerMessage>,
-    reconnect_target: crate::control_plane::SessionRef,
+    reconnect_target: crate::control_plane::ReconnectTarget,
     #[cfg(unix)] mut port_forward_runtime: Option<crate::remote::port_forward::PortForwardRuntime>,
 ) -> Result<(), ClientError> {
     #[cfg(windows)]
     let _ = config.mouse_scroll_lines;
     let draw_host_cursor = attach_escape.is_none() && should_draw_host_cursor(config.host_cursor);
     #[cfg(unix)]
-    let is_remote_client = is_remote_client_process();
+    let mut is_remote_client = is_remote_client_process();
 
     let mut state = ClientState {
         blit_encoder: render_ansi::BlitEncoder::new(),
@@ -2229,21 +2300,19 @@ async fn run_client_loop(
                         reconnect_in_progress = true;
                         self_reset_in_progress = true;
                         self_reset_reconnect = true;
-                        let worker_connection = reconnect_target.connection.clone();
-                        let worker_session = reconnect_target.session.clone();
+                        let worker_target = reconnect_target.clone();
                         let (worker_cols, worker_rows) = state.reported_size;
                         spawn_reconnect_preparation(
                             event_tx.clone(),
                             transport_generation,
                             0,
                             0,
-                            reconnect_target.connection.clone(),
-                            reconnect_target.session.clone(),
+                            reconnect_target.clone(),
                             move || {
                                 prepare_live_handoff_reconnect(|| {
                                     prepare_reconnect_attachment(
-                                        worker_connection.clone(),
-                                        worker_session.clone(),
+                                        worker_target.clone(),
+                                        ReconnectAttachmentAuthority::ExistingOnly,
                                         worker_cols,
                                         worker_rows,
                                         negotiated_encoding,
@@ -2299,8 +2368,7 @@ async fn run_client_loop(
                     ServerMessage::Reconnect {
                         client_id,
                         epoch,
-                        connection,
-                        session,
+                        target,
                     } => {
                         #[cfg(unix)]
                         {
@@ -2312,8 +2380,7 @@ async fn run_client_loop(
                                 &ClientMessage::ReconnectResult {
                                     client_id,
                                     epoch,
-                                    connection,
-                                    session,
+                                    target,
                                     error: Some("another reconnect is already in progress".into()),
                                 },
                             )
@@ -2321,20 +2388,18 @@ async fn run_client_loop(
                             continue;
                         }
                         reconnect_in_progress = true;
-                        let worker_connection = connection.clone();
-                        let worker_session = session.clone();
+                        let worker_target = target.clone();
                         let (worker_cols, worker_rows) = state.reported_size;
                         spawn_reconnect_preparation(
                             event_tx.clone(),
                             transport_generation,
                             client_id,
                             epoch,
-                            connection,
-                            session,
+                            target,
                             move || {
                                 prepare_reconnect_attachment(
-                                    worker_connection,
-                                    worker_session,
+                                    worker_target,
+                                    ReconnectAttachmentAuthority::ExistingOnly,
                                     worker_cols,
                                     worker_rows,
                                     negotiated_encoding,
@@ -2439,8 +2504,7 @@ async fn run_client_loop(
                 source_generation,
                 client_id,
                 epoch,
-                connection,
-                session,
+                target,
                 result,
             } => {
                 reconnect_in_progress = false;
@@ -2469,8 +2533,7 @@ async fn run_client_loop(
                                     &ClientMessage::ReconnectResult {
                                         client_id,
                                         epoch,
-                                        connection,
-                                        session,
+                                        target,
                                         error: Some(error.to_string()),
                                     },
                                 )
@@ -2482,8 +2545,7 @@ async fn run_client_loop(
                             let result = ClientMessage::ReconnectResult {
                                 client_id,
                                 epoch,
-                                connection,
-                                session,
+                                target,
                                 error: None,
                             };
                             if let Err(error) = write_to_server(&mut write_stream, &result) {
@@ -2502,6 +2564,10 @@ async fn run_client_loop(
                         transport_generation = next_generation;
                         server_reader = next_reader;
                         write_stream = next_stream;
+                        #[cfg(unix)]
+                        {
+                            is_remote_client = next_attachment.is_remote();
+                        }
                         _attachment = Some(next_attachment);
                         #[cfg(unix)]
                         if resetting {
@@ -2539,8 +2605,7 @@ async fn run_client_loop(
                             &ClientMessage::ReconnectResult {
                                 client_id,
                                 epoch,
-                                connection,
-                                session,
+                                target,
                                 error: Some(error.to_string()),
                             },
                         )
@@ -2560,24 +2625,31 @@ async fn run_client_loop(
                 if generation != transport_generation {
                     continue;
                 }
-                if self_reset_in_progress {
-                    if let Some(target) = reconnect {
+                let completion = control_plane_completion_action(
+                    &mut self_reset_in_progress,
+                    &mut reconnect_in_progress,
+                    reconnect.clone(),
+                    control_plane_result_message(
+                        client_id, epoch, request_id, catalog, reconnect, error,
+                    ),
+                );
+                match completion {
+                    ControlPlaneCompletionAction::PrepareReconnect(target) => {
                         self_reset_reconnect = true;
-                        reconnect_in_progress = true;
                         let (worker_cols, worker_rows) = state.reported_size;
-                        let worker_connection = target.connection.clone();
-                        let worker_session = target.session.clone();
+                        let reconnect_target =
+                            crate::control_plane::ReconnectTarget::session_only(target);
+                        let worker_target = reconnect_target.clone();
                         spawn_reconnect_preparation(
                             event_tx.clone(),
                             transport_generation,
                             client_id,
                             epoch,
-                            target.connection,
-                            target.session,
+                            reconnect_target,
                             move || {
                                 prepare_reconnect_attachment(
-                                    worker_connection,
-                                    worker_session,
+                                    worker_target,
+                                    ReconnectAttachmentAuthority::CurrentSessionResetMayStart,
                                     worker_cols,
                                     worker_rows,
                                     negotiated_encoding,
@@ -2585,22 +2657,12 @@ async fn run_client_loop(
                                 )
                             },
                         );
-                        continue;
                     }
-                    self_reset_in_progress = false;
+                    ControlPlaneCompletionAction::Forward(message) => {
+                        write_to_server(&mut write_stream, &message)
+                            .map_err(ClientError::ConnectionLost)?;
+                    }
                 }
-                write_to_server(
-                    &mut write_stream,
-                    &ClientMessage::ControlPlaneResult {
-                        client_id,
-                        epoch,
-                        request_id,
-                        catalog,
-                        reconnect: None,
-                        error,
-                    },
-                )
-                .map_err(ClientError::ConnectionLost)?;
             }
             ClientLoopEvent::ServerDisconnected(generation) => {
                 if generation == transport_generation && !self_reset_in_progress {
@@ -2822,10 +2884,6 @@ fn write_to_server_with_timeout(
 fn client_remote_image_paste_key(
     config: &crate::config::Config,
 ) -> Option<(crossterm::event::KeyCode, crossterm::event::KeyModifiers)> {
-    if !is_remote_client_process() {
-        return None;
-    }
-
     match config.remote_image_paste_key() {
         Ok(key) => key,
         Err(diagnostic) => {
@@ -3275,7 +3333,7 @@ mod tests {
     use super::*;
     use interprocess::local_socket::traits::Listener as _;
     use std::ffi::OsString;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
 
     fn local_stream_pair(name: &str) -> (LocalStream, LocalStream, std::path::PathBuf) {
         let nanos = std::time::SystemTime::now()
@@ -3291,8 +3349,7 @@ mod tests {
     }
 
     fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+        crate::config::test_config_env_lock()
     }
 
     fn restore_env_var(key: &str, value: Option<OsString>) {
@@ -3351,6 +3408,10 @@ mod tests {
     #[test]
     fn named_attach_reports_connection_and_session_context() {
         let _lock = env_lock().lock().unwrap();
+        let _local_session = EnvVarGuard::remove(crate::session::SESSION_ENV_VAR);
+        let _socket = EnvVarGuard::remove(crate::api::SOCKET_PATH_ENV_VAR);
+        let _client_socket =
+            EnvVarGuard::remove(crate::server::socket_paths::CLIENT_SOCKET_PATH_ENV_VAR);
         let _connection = EnvVarGuard::set(crate::remote::CONNECTION_CONTEXT_ENV_VAR, "dev");
         let _session = EnvVarGuard::set(crate::remote::SESSION_CONTEXT_ENV_VAR, "review");
         let expected = crate::control_plane::SessionRef {
@@ -3358,7 +3419,10 @@ mod tests {
             session: "review".into(),
         };
         assert_eq!(requested_session_context(), Some(expected.clone()));
-        assert_eq!(current_reconnect_target(), expected);
+        assert_eq!(
+            current_reconnect_target(),
+            crate::control_plane::ReconnectTarget::session_only(expected)
+        );
     }
 
     #[test]
@@ -3366,14 +3430,47 @@ mod tests {
         let _lock = env_lock().lock().unwrap();
         let _connection = EnvVarGuard::remove(crate::remote::CONNECTION_CONTEXT_ENV_VAR);
         let _remote_session = EnvVarGuard::remove(crate::remote::SESSION_CONTEXT_ENV_VAR);
+        let _socket = EnvVarGuard::remove(crate::api::SOCKET_PATH_ENV_VAR);
+        let _client_socket =
+            EnvVarGuard::remove(crate::server::socket_paths::CLIENT_SOCKET_PATH_ENV_VAR);
         let _local_session = EnvVarGuard::set(crate::session::SESSION_ENV_VAR, "work");
         assert_eq!(
             current_reconnect_target(),
-            crate::control_plane::SessionRef {
+            crate::control_plane::ReconnectTarget::session_only(crate::control_plane::SessionRef {
                 connection: "local".into(),
                 session: "work".into(),
-            }
+            })
         );
+    }
+
+    #[test]
+    fn reconnect_start_authority_is_explicit() {
+        assert_ne!(
+            ReconnectAttachmentAuthority::ExistingOnly,
+            ReconnectAttachmentAuthority::CurrentSessionResetMayStart
+        );
+    }
+
+    #[test]
+    fn invalid_reconnect_target_is_rejected_before_attachment() {
+        let error = match prepare_reconnect_attachment(
+            crate::control_plane::ReconnectTarget {
+                session: crate::control_plane::SessionRef {
+                    connection: "local".into(),
+                    session: "work".into(),
+                },
+                workspace_id: Some("".into()),
+            },
+            ReconnectAttachmentAuthority::ExistingOnly,
+            80,
+            24,
+            RenderEncoding::SemanticFrame,
+            MAX_FRAME_SIZE,
+        ) {
+            Ok(_) => panic!("invalid target should fail"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "invalid reconnect target");
     }
 
     #[test]
@@ -3419,18 +3516,17 @@ mod tests {
     async fn slow_reconnect_preparation_does_not_block_client_events() {
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        spawn_reconnect_preparation(
-            event_tx.clone(),
-            7,
-            1,
-            2,
-            "slow".into(),
-            "work".into(),
-            move || {
-                release_rx.recv().unwrap();
-                Err("slow attachment failed".into())
+        let target = crate::control_plane::ReconnectTarget {
+            session: crate::control_plane::SessionRef {
+                connection: "slow".into(),
+                session: "work".into(),
             },
-        );
+            workspace_id: Some("workspace-1".into()),
+        };
+        spawn_reconnect_preparation(event_tx.clone(), 7, 1, 2, target.clone(), move || {
+            release_rx.recv().unwrap();
+            Err("slow attachment failed".into())
+        });
 
         event_tx.send(ClientLoopEvent::Timer).await.unwrap();
         assert!(matches!(
@@ -3447,9 +3543,10 @@ mod tests {
                 .unwrap(),
             Some(ClientLoopEvent::ReconnectPrepared {
                 source_generation: 7,
+                target: prepared_target,
                 result: Err(_),
                 ..
-            })
+            }) if prepared_target == target
         ));
     }
 
@@ -3485,6 +3582,76 @@ mod tests {
                 request_id: 3,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn completion_branch_forwards_reconnect_when_not_resetting() {
+        let target = crate::control_plane::SessionRef {
+            connection: "remote".into(),
+            session: "work".into(),
+        };
+        let message = control_plane_result_message(7, 8, 9, None, Some(target.clone()), None);
+        let mut resetting = false;
+        let mut reconnecting = false;
+
+        let action = control_plane_completion_action(
+            &mut resetting,
+            &mut reconnecting,
+            Some(target.clone()),
+            message,
+        );
+
+        assert!(matches!(
+            action,
+            ControlPlaneCompletionAction::Forward(ClientMessage::ControlPlaneResult {
+                reconnect: Some(actual),
+                ..
+            }) if actual == target
+        ));
+    }
+
+    #[test]
+    fn completion_branch_starts_reconnect_during_reset() {
+        let target = crate::control_plane::SessionRef {
+            connection: "remote".into(),
+            session: "work".into(),
+        };
+        let mut resetting = true;
+        let mut reconnecting = false;
+
+        let action = control_plane_completion_action(
+            &mut resetting,
+            &mut reconnecting,
+            Some(target.clone()),
+            control_plane_result_message(7, 8, 9, None, Some(target.clone()), None),
+        );
+
+        assert!(matches!(
+            action,
+            ControlPlaneCompletionAction::PrepareReconnect(actual) if actual == target
+        ));
+        assert!(reconnecting);
+        assert!(resetting);
+    }
+
+    #[test]
+    fn control_plane_completion_keeps_reconnect_target_in_outgoing_result() {
+        let target = crate::control_plane::SessionRef {
+            connection: "remote".into(),
+            session: "work".into(),
+        };
+        let message = control_plane_result_message(7, 8, 9, None, Some(target.clone()), None);
+        assert!(matches!(
+            message,
+            ClientMessage::ControlPlaneResult {
+                client_id: 7,
+                epoch: 8,
+                request_id: 9,
+                reconnect: Some(actual),
+                error: None,
+                ..
+            } if actual == target
         ));
     }
 
@@ -3612,6 +3779,19 @@ mod tests {
         assert!(should_draw_host_cursor(
             crate::config::HostCursorModeConfig::Drawn
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_image_paste_key_loads_before_a_dynamic_remote_switch() {
+        let _guard = env_lock().lock().unwrap();
+        let _remote_mode = EnvVarGuard::remove(crate::remote::REMOTE_KEYBINDINGS_ENV_VAR);
+        let config = crate::config::Config::default();
+
+        assert_eq!(
+            client_remote_image_paste_key(&config),
+            Some(crate::config::parse_key_combo("ctrl+v").unwrap())
+        );
     }
 
     #[cfg(unix)]
@@ -4026,8 +4206,12 @@ mod tests {
             write_to_server(
                 &mut next_client,
                 &ClientMessage::ReconnectArrived {
-                    connection: "local".into(),
-                    session: "test".into(),
+                    target: crate::control_plane::ReconnectTarget::session_only(
+                        crate::control_plane::SessionRef {
+                            connection: "local".into(),
+                            session: "test".into(),
+                        },
+                    ),
                 },
             )
             .map_err(|error| error.to_string())?;
@@ -4080,10 +4264,12 @@ mod tests {
                 RenderEncoding::SemanticFrame,
                 None,
                 Vec::new(),
-                crate::control_plane::SessionRef {
-                    connection: "local".into(),
-                    session: "test".into(),
-                },
+                crate::control_plane::ReconnectTarget::session_only(
+                    crate::control_plane::SessionRef {
+                        connection: "local".into(),
+                        session: "test".into(),
+                    },
+                ),
                 None,
             ));
 

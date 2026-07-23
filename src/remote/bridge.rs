@@ -52,6 +52,7 @@ impl StdioBridge {
         local_socket: PathBuf,
         session_name: String,
         gateway: Option<GatewayForward>,
+        require_running: bool,
     ) -> io::Result<Self> {
         let _ = std::fs::remove_file(&local_socket);
         let listener = UnixListener::bind(&local_socket)?;
@@ -83,6 +84,7 @@ impl StdioBridge {
                             &remote_axis,
                             &session_name,
                             gateway,
+                            require_running,
                             &thread_state,
                         ) {
                             if !thread_stop.load(Ordering::Acquire) {
@@ -259,6 +261,7 @@ pub(super) fn bridge_command_process(
     remote_axis: &str,
     session_name: &str,
     gateway: Option<GatewayForward>,
+    require_running: bool,
 ) -> Command {
     let mut command = match transport {
         BridgeTransport::OpenSsh {
@@ -299,7 +302,7 @@ pub(super) fn bridge_command_process(
             command
         }
     };
-    command.arg(bridge_command(remote_axis, session_name));
+    command.arg(bridge_command(remote_axis, session_name, require_running));
     command
 }
 
@@ -309,6 +312,7 @@ fn bridge_connection(
     remote_axis: &str,
     session_name: &str,
     gateway: Option<GatewayForward>,
+    require_running: bool,
     bridge_state: &Mutex<BridgeState>,
 ) -> io::Result<()> {
     let mut child_gateway = gateway;
@@ -318,6 +322,7 @@ fn bridge_connection(
             remote_axis,
             session_name,
             child_gateway,
+            require_running,
             bridge_state,
         )?
         else {
@@ -438,9 +443,16 @@ fn spawn_bridge_child(
     remote_axis: &str,
     session_name: &str,
     gateway: Option<GatewayForward>,
+    require_running: bool,
     bridge_state: &Mutex<BridgeState>,
 ) -> io::Result<Option<std::process::Child>> {
-    let mut command = bridge_command_process(transport, remote_axis, session_name, gateway);
+    let mut command = bridge_command_process(
+        transport,
+        remote_axis,
+        session_name,
+        gateway,
+        require_running,
+    );
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -761,6 +773,7 @@ mod tests {
                     local_port: 41_001,
                     remote_port: 42_002,
                 }),
+                false,
                 &worker_state,
             )
         });
@@ -822,6 +835,7 @@ mod tests {
                     local_port,
                     remote_port: 42_002,
                 }),
+                false,
                 &worker_state,
             )
         });
@@ -880,6 +894,7 @@ mod tests {
                     local_port: 41_001,
                     remote_port: 42_002,
                 }),
+                false,
                 &worker_state,
             )
         });

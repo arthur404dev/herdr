@@ -19,7 +19,7 @@ use super::WheelRouting;
 use super::{
     modal::{
         apply_global_menu_action, confirm_close_cancel, global_menu_actions, leave_modal,
-        modal_action_from_buttons, open_global_menu, open_new_tab_dialog, ModalAction,
+        modal_action_from_buttons, open_new_tab_dialog, ModalAction,
     },
     settings::SettingsAction,
     ScrollbarClickTarget, TAB_DRAG_THRESHOLD, WORKSPACE_DRAG_THRESHOLD,
@@ -62,6 +62,7 @@ pub(super) enum MouseAction {
         menu: ContextMenuState,
         idx: usize,
     },
+    OpenControlPlane,
 }
 
 enum MobileMouseResult {
@@ -189,8 +190,8 @@ impl AppState {
                 Mode::Terminal
                     | Mode::Navigate
                     | Mode::Resize
-                    | Mode::GlobalMenu
                     | Mode::KeybindHelp
+                    | Mode::ControlPlane
             );
         let launcher = self.global_launcher_rect();
         let launcher_hit = launcher_enabled
@@ -199,33 +200,8 @@ impl AppState {
             && mouse.row >= launcher.y
             && mouse.row < launcher.y + launcher.height;
 
-        if matches!(mouse.kind, MouseEventKind::Moved) && self.mode == Mode::GlobalMenu {
-            let actions = global_menu_actions(self);
-            let hovered = self
-                .global_menu_item_at(mouse.column, mouse.row)
-                .and_then(|action| actions.iter().position(|item| *item == action));
-            self.global_menu.hover(hovered);
-            return None;
-        }
-
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) && launcher_hit {
-            if self.mode == Mode::GlobalMenu {
-                leave_modal(self);
-            } else {
-                open_global_menu(self);
-            }
-            return None;
-        }
-
-        if self.mode == Mode::GlobalMenu {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                if let Some(action) = self.global_menu_item_at(mouse.column, mouse.row) {
-                    apply_global_menu_action(self, action);
-                } else {
-                    leave_modal(self);
-                }
-            }
-            return None;
+            return Some(MouseAction::OpenControlPlane);
         }
 
         if self.mode == Mode::KeybindHelp {

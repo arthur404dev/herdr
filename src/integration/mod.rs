@@ -22,10 +22,10 @@ pub(crate) use types::{IntegrationRecommendation, IntegrationStatus, Integration
 
 const PI_EXTENSION_INSTALL_NAME: &str = "axis-agent-state.ts";
 const PI_EXTENSION_ASSET: &str = include_str!("assets/pi/axis-agent-state.ts");
-const PI_INTEGRATION_VERSION: u32 = 5;
+const PI_INTEGRATION_VERSION: u32 = 7;
 const OMP_EXTENSION_INSTALL_NAME: &str = "axis-omp-agent-state.ts";
 const OMP_EXTENSION_ASSET: &str = include_str!("assets/omp/axis-agent-state.ts");
-const OMP_INTEGRATION_VERSION: u32 = 4;
+const OMP_INTEGRATION_VERSION: u32 = 7;
 const CLAUDE_HOOK_INSTALL_NAME: &str = if cfg!(windows) {
     "axis-agent-state.ps1"
 } else {
@@ -58,7 +58,7 @@ const KIMI_HOOK_ASSET: &str = if cfg!(windows) {
 } else {
     include_str!("assets/kimi/axis-agent-state.sh")
 };
-const KIMI_INTEGRATION_VERSION: u32 = 4;
+const KIMI_INTEGRATION_VERSION: u32 = 6;
 const KIMI_CONFIG_BLOCK_BEGIN: &str = "# >>> axis kimi integration";
 const KIMI_CONFIG_BLOCK_END: &str = "# <<< axis kimi integration";
 const KIMI_MIN_VERSION: &str = "0.14.0";
@@ -140,10 +140,10 @@ const DROID_REMOVED_LIFECYCLE_HOOK_EVENTS: [(&str, &str); 9] = [
 ];
 const OPENCODE_PLUGIN_INSTALL_NAME: &str = "axis-agent-state.js";
 const OPENCODE_PLUGIN_ASSET: &str = include_str!("assets/opencode/axis-agent-state.js");
-const OPENCODE_INTEGRATION_VERSION: u32 = 8;
+const OPENCODE_INTEGRATION_VERSION: u32 = 10;
 const KILO_PLUGIN_INSTALL_NAME: &str = "axis-agent-state.js";
 const KILO_PLUGIN_ASSET: &str = include_str!("assets/kilo/axis-agent-state.js");
-const KILO_INTEGRATION_VERSION: u32 = 2;
+const KILO_INTEGRATION_VERSION: u32 = 4;
 const HERMES_PLUGIN_INSTALL_NAME: &str = "axis-agent-state";
 const HERMES_PLUGIN_MANIFEST_INSTALL_NAME: &str = "plugin.yaml";
 const HERMES_PLUGIN_INIT_INSTALL_NAME: &str = "__init__.py";

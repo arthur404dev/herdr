@@ -4082,6 +4082,7 @@
           "type": "string"
         },
         "WorkspaceCandidatesParams": {
+          "additionalProperties": false,
           "properties": {
             "limit": {
               "format": "uint",
@@ -4105,10 +4106,6 @@
                 "type": "string"
               },
               "type": "array"
-            },
-            "zoxide": {
-              "default": false,
-              "type": "boolean"
             }
           },
           "type": "object"
@@ -9919,6 +9916,7 @@
           ]
         },
         "ServerCapabilities": {
+          "additionalProperties": false,
           "properties": {
             "detached_server_daemon": {
               "default": false,
@@ -9933,10 +9931,6 @@
                 "type": "string"
               },
               "type": "array"
-            },
-            "workspace_candidates_zoxide": {
-              "default": false,
-              "type": "boolean"
             }
           },
           "required": [
@@ -10080,33 +10074,15 @@
             "path": {
               "type": "string"
             },
-            "rank": {
-              "format": "double",
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "source": {
-              "$ref": "#/schemas/success_response/$defs/WorkspaceCandidateSource"
-            },
             "suggested_name": {
               "type": "string"
             }
           },
           "required": [
             "path",
-            "suggested_name",
-            "source"
+            "suggested_name"
           ],
           "type": "object"
-        },
-        "WorkspaceCandidateSource": {
-          "enum": [
-            "directory",
-            "zoxide"
-          ],
-          "type": "string"
         },
         "WorkspaceInfo": {
           "properties": {

@@ -690,6 +690,20 @@ fn scroll_changed_subscription_event_round_trips() {
 }
 
 #[test]
+fn workspace_candidates_rejects_removed_zoxide_parameter() {
+    let request = serde_json::json!({
+        "id": "req_candidates",
+        "method": "workspace.candidates",
+        "params": {"roots": ["/projects"], "zoxide": true}
+    });
+    assert!(serde_json::from_value::<Request>(request).is_err());
+
+    let schema = protocol_schema_document();
+    let params = &schema["schemas"]["request"]["$defs"]["WorkspaceCandidatesParams"];
+    assert!(params["properties"].get("zoxide").is_none());
+}
+
+#[test]
 fn success_response_round_trips() {
     let response = SuccessResponse {
         id: "req_1".into(),
@@ -700,7 +714,6 @@ fn success_response_round_trips() {
                 live_handoff: true,
                 detached_server_daemon: true,
                 methods: vec!["workspace.get".into()],
-                workspace_candidates_zoxide: true,
             }),
         },
     };
@@ -721,7 +734,6 @@ fn success_response_encoding_keeps_id_and_tagged_result() {
                 live_handoff: true,
                 detached_server_daemon: true,
                 methods: vec!["workspace.get".into()],
-                workspace_candidates_zoxide: true,
             }),
         },
     };
@@ -737,8 +749,7 @@ fn success_response_encoding_keeps_id_and_tagged_result() {
                 "capabilities": {
                     "live_handoff": true,
                     "detached_server_daemon": true,
-                    "methods": ["workspace.get"],
-                    "workspace_candidates_zoxide": true
+                    "methods": ["workspace.get"]
                 }
             }
         })

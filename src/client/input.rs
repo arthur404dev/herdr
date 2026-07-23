@@ -76,13 +76,8 @@ fn unix_stdin_reader_loop(
         match reader.read(&mut scratch) {
             Ok(0) => break,
             Ok(n) => {
-                for data in framer.push(&scratch[..n]) {
-                    if event_tx
-                        .blocking_send(ClientLoopEvent::StdinInput(data))
-                        .is_err()
-                    {
-                        return;
-                    }
+                if send_stdin_chunks(&event_tx, framer.push(&scratch[..n])).is_err() {
+                    return;
                 }
 
                 let timeout_ms = idle_flush_timeout_ms(
@@ -93,28 +88,17 @@ fn unix_stdin_reader_loop(
                     let had_pending = framer.has_pending_input();
                     let chunks = framer.flush_timeout();
                     let held_escape = had_pending && chunks.is_empty();
-                    for data in chunks {
-                        if event_tx
-                            .blocking_send(ClientLoopEvent::StdinInput(data))
-                            .is_err()
-                        {
-                            return;
-                        }
+                    if send_stdin_chunks(&event_tx, chunks).is_err() {
+                        return;
                     }
                     if held_escape
                         && stdin_read_ready(
                             &reader,
                             crate::raw_input::RAW_INPUT_IDLE_FLUSH_TIMEOUT_MS,
                         ) == Some(false)
+                        && send_stdin_chunks(&event_tx, framer.flush_timeout()).is_err()
                     {
-                        for data in framer.flush_timeout() {
-                            if event_tx
-                                .blocking_send(ClientLoopEvent::StdinInput(data))
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
+                        return;
                     }
                 }
             }
@@ -126,6 +110,36 @@ fn unix_stdin_reader_loop(
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn send_stdin_chunks(
+    event_tx: &mpsc::Sender<ClientLoopEvent>,
+    chunks: Vec<Vec<u8>>,
+) -> Result<(), ()> {
+    let mut palette_replies = Vec::new();
+    for chunk in chunks {
+        if crate::raw_input::is_host_palette_reply(&chunk) {
+            palette_replies.extend(chunk);
+            continue;
+        }
+        if !palette_replies.is_empty() {
+            event_tx
+                .blocking_send(ClientLoopEvent::StdinInput(std::mem::take(
+                    &mut palette_replies,
+                )))
+                .map_err(|_| ())?;
+        }
+        event_tx
+            .blocking_send(ClientLoopEvent::StdinInput(chunk))
+            .map_err(|_| ())?;
+    }
+    if !palette_replies.is_empty() {
+        event_tx
+            .blocking_send(ClientLoopEvent::StdinInput(palette_replies))
+            .map_err(|_| ())?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -333,6 +347,7 @@ fn windows_client_input_event_from_raw(
             Some(crate::protocol::ClientInputEvent::FocusLost)
         }
         crate::raw_input::RawInputEvent::HostDefaultColor { .. }
+        | crate::raw_input::RawInputEvent::HostPaletteColor { .. }
         | crate::raw_input::RawInputEvent::HostColorSchemeChanged(_)
         | crate::raw_input::RawInputEvent::Unsupported => None,
     }
@@ -383,6 +398,25 @@ mod tests {
     // Here we test the event type construction.
 
     use super::*;
+
+    #[test]
+    fn palette_chunks_are_batched_without_merging_other_input() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let first = b"\x1b]4;16;#112233\x07".to_vec();
+        let second = b"\x1b]4;64;#445566\x07".to_vec();
+
+        send_stdin_chunks(&tx, vec![first.clone(), second.clone(), b"a".to_vec()]).unwrap();
+
+        let ClientLoopEvent::StdinInput(data) = rx.try_recv().unwrap() else {
+            panic!("expected stdin input");
+        };
+        assert_eq!(data, [first, second].concat());
+        let ClientLoopEvent::StdinInput(data) = rx.try_recv().unwrap() else {
+            panic!("expected stdin input");
+        };
+        assert_eq!(data, b"a");
+        assert!(rx.try_recv().is_err());
+    }
 
     #[cfg(unix)]
     #[test]

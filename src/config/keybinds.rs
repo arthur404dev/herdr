@@ -277,6 +277,52 @@ impl IndexedKeybind {
 }
 
 #[derive(Debug, Clone)]
+pub struct CommandPaletteKeybind {
+    pub query: String,
+    pub bindings: ActionKeybinds,
+}
+
+pub(crate) const MAX_COMMAND_PALETTE_QUERY_CHARS: usize = 256;
+
+pub(crate) fn validate_command_palette_query(query: &str) -> Result<(), String> {
+    if query.chars().count() > MAX_COMMAND_PALETTE_QUERY_CHARS {
+        return Err(format!(
+            "command palette query must be at most {MAX_COMMAND_PALETTE_QUERY_CHARS} characters"
+        ));
+    }
+    if query.chars().any(char::is_control) {
+        return Err("command palette query cannot contain control characters".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn command_palette_binding_path(query: &str) -> String {
+    format!("keys.command_palette.{}", toml::Value::String(query.into()))
+}
+
+pub(crate) fn binding_config_values(value: &BindingConfig) -> Vec<String> {
+    value.values().into_iter().map(str::to_string).collect()
+}
+
+pub(crate) fn validate_action_binding(raw: &str) -> Result<(), String> {
+    match parse_binding_string(raw) {
+        Some(ParsedBinding::Single(_)) => Ok(()),
+        Some(ParsedBinding::Range(_)) => {
+            Err("range keybinding is only valid for indexed actions".into())
+        }
+        None => Err(format!("invalid keybinding: {raw:?}")),
+    }
+}
+
+pub(crate) fn action_binding_value(bindings: &ActionKeybinds) -> BindingConfig {
+    match bindings.labels().as_slice() {
+        [] => BindingConfig::empty(),
+        [value] => BindingConfig::one(value.clone()),
+        values => BindingConfig::Many(values.to_vec()),
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct CustomCommandKeybind {
     pub bindings: ActionKeybinds,
     pub label: String,
@@ -310,7 +356,7 @@ pub struct Keybinds {
     pub close_workspace: ActionKeybinds,
     pub workspace_picker: ActionKeybinds,
     pub goto: ActionKeybinds,
-    pub finder: ActionKeybinds,
+    pub command_palette: Vec<CommandPaletteKeybind>,
     pub detach: ActionKeybinds,
     pub reload_config: ActionKeybinds,
     pub open_notification_target: ActionKeybinds,
@@ -347,6 +393,17 @@ pub struct Keybinds {
     pub resize_mode: ActionKeybinds,
     pub toggle_sidebar: ActionKeybinds,
     pub custom_commands: Vec<CustomCommandKeybind>,
+}
+
+impl Keybinds {
+    pub fn command_palette_binding(&self, query: &str) -> &ActionKeybinds {
+        &self
+            .command_palette
+            .iter()
+            .find(|binding| binding.query == query)
+            .expect("default command palette binding must exist")
+            .bindings
+    }
 }
 
 impl Default for Keybinds {
@@ -473,7 +530,7 @@ impl Config {
             close_workspace: empty_action!(),
             workspace_picker: empty_action!(),
             goto: empty_action!(),
-            finder: empty_action!(),
+            command_palette: Vec::new(),
             detach: empty_action!(),
             reload_config: empty_action!(),
             open_notification_target: empty_action!(),
@@ -596,7 +653,6 @@ impl Config {
             apply_action!(keybinds.close_workspace, close_workspace, source);
             apply_action!(keybinds.workspace_picker, workspace_picker, source);
             apply_action!(keybinds.goto, goto, source);
-            apply_action!(keybinds.finder, finder, source);
             apply_action!(keybinds.detach, detach, source);
             apply_action!(keybinds.reload_config, reload_config, source);
             apply_action!(
@@ -686,6 +742,33 @@ impl Config {
                     &mut registry,
                     &mut diagnostics,
                 );
+            }
+        }
+
+        // Palette query bindings are compiled after every static/custom action so
+        // a user entry cannot silently steal an existing physical binding.
+        for source in [BindingSource::Default, BindingSource::User] {
+            for (query, configured) in &self.keys.command_palette {
+                let query_source = if self.keys.command_palette_user_queries.contains(query) {
+                    BindingSource::User
+                } else {
+                    BindingSource::Default
+                };
+                if query_source != source {
+                    continue;
+                }
+                let field = command_palette_binding_path(query);
+                let bindings = parse_action_bindings(
+                    &field,
+                    configured,
+                    &mut registry,
+                    &mut diagnostics,
+                    BindingSource::User,
+                );
+                keybinds.command_palette.push(CommandPaletteKeybind {
+                    query: query.clone(),
+                    bindings,
+                });
             }
         }
 
@@ -1543,86 +1626,133 @@ next_tab = "prefix+n"
     }
 
     #[test]
-    fn finder_defaults_and_legacy_control_plane_alias_work() {
+    fn palette_defaults_compile_without_conflicting_with_settings() {
         let config = Config::default();
+        let diagnostics = config.collect_diagnostics();
         let kb = config.keybinds();
-        assert_eq!(
-            binding_triggers(&kb.finder),
-            vec![BindingTrigger::Prefix((
-                KeyCode::Char('f'),
-                KeyModifiers::empty()
-            ))]
-        );
-        assert_eq!(
-            binding_triggers(&kb.settings),
-            vec![BindingTrigger::Prefix((
-                KeyCode::Char('s'),
-                KeyModifiers::SHIFT
-            ))]
-        );
-
-        assert_eq!(
-            binding_triggers(&kb.workspace_picker),
-            vec![BindingTrigger::Prefix((
-                KeyCode::Char('w'),
-                KeyModifiers::empty()
-            ))]
-        );
-
-        let mut config = Config::default();
-        config.keys.goto = crate::config::BindingConfig::one("prefix+f");
-        config.keys.user_fields.insert("goto");
-        let (_, _, _, kb) = config.validated_keybinds();
-        assert!(kb.finder.bindings.is_empty());
-        assert!(!kb.workspace_picker.bindings.is_empty());
-
-        let config: Config = toml::from_str(
-            r#"
-[keys]
-control_plane = "prefix+w"
-"#,
-        )
-        .expect("legacy control_plane key");
-        let kb = config.keybinds();
-        assert!(!kb.finder.bindings.is_empty());
-        assert!(kb.workspace_picker.bindings.is_empty());
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        for (query, key) in [("", 'f'), (":", 's')] {
+            let binding = kb
+                .command_palette
+                .iter()
+                .find(|binding| binding.query == query)
+                .unwrap();
+            assert_eq!(
+                binding_triggers(&binding.bindings),
+                vec![BindingTrigger::Prefix((
+                    KeyCode::Char(key),
+                    KeyModifiers::empty()
+                ))]
+            );
+        }
     }
 
     #[test]
-    fn legacy_palette_and_sessions_keys_parse_but_do_not_bind() {
+    fn palette_query_conflict_is_reported_clearly() {
         let config: Config = toml::from_str(
-            r#"
-[keys]
-palette = "prefix+p"
-sessions = "prefix+s"
+            r#"[keys.command_palette]
+":" = "prefix+alt+y"
+":work" = "prefix+alt+y"
 "#,
         )
         .unwrap();
-        let kb = config.keybinds();
-        assert_eq!(
-            binding_triggers(&kb.finder),
-            vec![BindingTrigger::Prefix((
-                KeyCode::Char('f'),
-                KeyModifiers::empty()
-            ))]
+        let diagnostics = config.collect_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diag| {
+                diag.contains("kept keys.command_palette.\":\"")
+                    && diag.contains("disabled keys.command_palette.\":work\"")
+            }),
+            "{diagnostics:?}"
         );
-        assert_eq!(
-            binding_triggers(&kb.previous_tab),
-            vec![BindingTrigger::Prefix((KeyCode::Left, KeyModifiers::SHIFT))]
+        assert!(config
+            .keybinds()
+            .command_palette
+            .iter()
+            .find(|binding| binding.query == ":work")
+            .unwrap()
+            .bindings
+            .bindings
+            .is_empty());
+    }
+
+    #[test]
+    fn custom_query_cannot_steal_a_later_sorted_default_query_binding() {
+        let config: Config = toml::from_str(
+            r#"[keys.command_palette]
+".work" = "prefix+s"
+"#,
+        )
+        .unwrap();
+        let diagnostics = config.collect_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.contains("kept keys.command_palette.\":\"")
+                    && diagnostic.contains("disabled keys.command_palette.\".work\"")
+            }),
+            "{diagnostics:?}"
         );
     }
 
     #[test]
-    fn custom_prefix_preserves_default_finder_binding() {
-        let config: Config = toml::from_str(
-            r#"
-[keys]
-prefix = "ctrl+a"
+    fn palette_bindings_conflict_with_static_and_custom_commands() {
+        for (content, kept, disabled) in [
+            (
+                r#"[keys]
+new_tab = "prefix+f"
 "#,
-        )
-        .unwrap();
+                "keys.new_tab",
+                "keys.command_palette.\"\"",
+            ),
+            (
+                r#"[keys]
+new_tab = "prefix+alt+y"
+[keys.command_palette]
+"api" = "prefix+alt+y"
+"#,
+                "keys.new_tab",
+                "keys.command_palette.\"api\"",
+            ),
+            (
+                r#"[keys]
+workspace_picker = "prefix+alt+w"
+[keys.command_palette]
+"workspaces" = "prefix+alt+w"
+"#,
+                "keys.workspace_picker",
+                "keys.command_palette.\"workspaces\"",
+            ),
+            (
+                r#"[keys.command_palette]
+"api" = "prefix+alt+u"
+[[keys.command]]
+name = "tool"
+key = "prefix+alt+u"
+command = "echo tool"
+"#,
+                "keys.command[0].key",
+                "keys.command_palette.\"api\"",
+            ),
+        ] {
+            let config: Config = toml::from_str(content).unwrap();
+            let diagnostics = config.collect_diagnostics();
+            assert!(
+                diagnostics.iter().any(|diagnostic| {
+                    diagnostic.contains(kept)
+                        && diagnostic.contains(&format!("disabled {disabled}"))
+                }),
+                "{diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_prefix_preserves_default_palette_bindings() {
+        let config: Config = toml::from_str("[keys]\nprefix = \"ctrl+a\"\n").unwrap();
         let (_, _, _, kb) = config.validated_keybinds();
-        assert!(!kb.finder.bindings.is_empty());
+        assert!(kb
+            .command_palette
+            .iter()
+            .all(|binding| !binding.bindings.bindings.is_empty()));
     }
 
     #[test]
@@ -2124,7 +2254,13 @@ switch_tab = "prefix+?"
             vec![BindingTrigger::Prefix((KeyCode::Left, KeyModifiers::SHIFT))]
         );
         assert_eq!(
-            binding_triggers(&kb.finder),
+            binding_triggers(
+                &kb.command_palette
+                    .iter()
+                    .find(|binding| binding.query.is_empty())
+                    .unwrap()
+                    .bindings,
+            ),
             vec![BindingTrigger::Prefix((
                 KeyCode::Char('f'),
                 KeyModifiers::empty()

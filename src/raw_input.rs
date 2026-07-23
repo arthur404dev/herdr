@@ -96,7 +96,8 @@ use tokio::sync::mpsc;
 
 use crate::input::{parse_terminal_key_sequence, TerminalKey};
 use crate::terminal_theme::{
-    parse_default_color_response, DefaultColorKind, HostAppearance, RgbColor,
+    parse_default_color_response, parse_palette_color_response, DefaultColorKind, HostAppearance,
+    RgbColor,
 };
 
 const ESC: u8 = 0x1b;
@@ -117,6 +118,10 @@ pub enum RawInputEvent {
     OuterFocusLost,
     HostDefaultColor {
         kind: DefaultColorKind,
+        color: RgbColor,
+    },
+    HostPaletteColor {
+        index: u8,
         color: RgbColor,
     },
     HostColorSchemeChanged(HostAppearance),
@@ -421,6 +426,14 @@ fn plausible_control_string_tail(family: ControlStringFamily, buffer: &[u8]) -> 
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn is_host_palette_reply(bytes: &[u8]) -> bool {
+    matches!(
+        extract_one_event(bytes),
+        Some((RawInputEvent::HostPaletteColor { .. }, consumed)) if consumed == bytes.len()
+    )
+}
+
 pub(crate) fn events_require_host_surface_redraw(
     events: &[RawInputEvent],
     redraw_on_focus_gained: bool,
@@ -598,6 +611,9 @@ fn extract_one_event(buffer: &[u8]) -> Option<(RawInputEvent, usize)> {
         if let Some((kind, color)) = parse_default_color_response(seq) {
             return Some((RawInputEvent::HostDefaultColor { kind, color }, seq_len));
         }
+        if let Some((index, color)) = parse_palette_color_response(seq) {
+            return Some((RawInputEvent::HostPaletteColor { index, color }, seq_len));
+        }
 
         match seq {
             "\x1b[I" => return Some((RawInputEvent::OuterFocusGained, seq_len)),
@@ -660,7 +676,8 @@ fn starts_with_incomplete_default_color_response(buffer: &[u8]) -> bool {
         Some(ControlString::Incomplete {
             family: ControlStringFamily::Osc
         })
-    ) && matches!(buffer.get(..5), Some(b"\x1b]10;" | b"\x1b]11;"))
+    ) && (matches!(buffer.get(..5), Some(b"\x1b]10;" | b"\x1b]11;"))
+        || buffer.starts_with(b"\x1b]4;"))
 }
 
 fn starts_with_incomplete_host_color_scheme_report(buffer: &[u8]) -> bool {
@@ -1086,6 +1103,54 @@ mod tests {
                 b: 0x33
             }
         );
+    }
+
+    #[test]
+    fn parses_host_palette_color_responses() {
+        let (RawInputEvent::HostPaletteColor { index, color }, consumed) =
+            extract_one_event(b"\x1b]4;64;rgb:1111/2222/3333\x1b\\").unwrap()
+        else {
+            panic!("expected host palette response");
+        };
+        assert_eq!(consumed, 27);
+        assert_eq!(index, 64);
+        assert_eq!(
+            color,
+            RgbColor {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33,
+            }
+        );
+
+        let (RawInputEvent::HostPaletteColor { index, color }, _) =
+            extract_one_event(b"\x1b]4;223;#abcdef\x07").unwrap()
+        else {
+            panic!("expected host palette response");
+        };
+        assert_eq!(index, 223);
+        assert_eq!(
+            color,
+            RgbColor {
+                r: 0xab,
+                g: 0xcd,
+                b: 0xef,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_host_palette_color_responses() {
+        for input in [
+            b"\x1b]4;256;#123456\x07".as_slice(),
+            b"\x1b]4;x;#123456\x07".as_slice(),
+            b"\x1b]4;1;invalid\x07".as_slice(),
+        ] {
+            assert!(matches!(
+                extract_one_event(input),
+                Some((RawInputEvent::Unsupported, _))
+            ));
+        }
     }
 
     #[test]

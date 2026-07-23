@@ -223,6 +223,7 @@ pub struct HeadlessServer {
     client_listener: LocalListener,
     client_socket_path: PathBuf,
     client_socket_identity: SocketFileIdentity,
+    reconnect_session: String,
     clients: HashMap<u64, ClientConnection>,
     #[cfg(unix)]
     tcp_gateway: Option<crate::server::tcp_gateway::TcpGateway>,
@@ -230,7 +231,8 @@ pub struct HeadlessServer {
     port_forward_clients: std::collections::HashSet<u64>,
     pending_browser_opens: HashMap<u64, PendingBrowserOpen>,
     next_browser_open_request_id: u64,
-    finder_discovery_jobs: HashMap<u64, crate::app::control_plane_runtime::FinderDiscoveryJob>,
+    control_plane_discovery_jobs:
+        HashMap<u64, crate::app::control_plane_runtime::ControlPlaneDiscoveryJob>,
     #[cfg(unix)]
     next_client_id: u64,
     /// The client currently driving the shared pane runtime size, theme, and input keybindings.
@@ -501,6 +503,8 @@ impl HeadlessServer {
             client_listener: listener,
             client_socket_path: client_path,
             client_socket_identity,
+            reconnect_session: crate::session::active_name()
+                .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_owned()),
             clients: HashMap::new(),
             #[cfg(unix)]
             tcp_gateway,
@@ -508,7 +512,7 @@ impl HeadlessServer {
             port_forward_clients: std::collections::HashSet::new(),
             pending_browser_opens: HashMap::new(),
             next_browser_open_request_id: 0,
-            finder_discovery_jobs: HashMap::new(),
+            control_plane_discovery_jobs: HashMap::new(),
             #[cfg(unix)]
             next_client_id: 1,
             foreground_client_id: None,
@@ -686,7 +690,9 @@ impl HeadlessServer {
 
             match event {
                 LoopEvent::Timer => {
-                    if self.app.poll_control_plane_jobs() || self.poll_client_finder_discoveries() {
+                    if self.app.poll_control_plane_jobs()
+                        || self.poll_client_control_plane_discoveries()
+                    {
                         needs_render = true;
                         needs_full_render = true;
                     }
@@ -1016,7 +1022,7 @@ impl HeadlessServer {
         if !self
             .clients
             .get(&client_id)
-            .is_some_and(ClientConnection::is_full_app_client)
+            .is_some_and(ClientConnection::has_app_surface)
         {
             return None;
         }
@@ -1305,6 +1311,7 @@ impl HeadlessServer {
             .collect();
         let manifest = crate::server::handoff::manifest_for(
             snapshot,
+            self.app.state.host_terminal_theme,
             panes,
             params.expected_protocol,
             params.expected_version,
@@ -3084,8 +3091,8 @@ impl HeadlessServer {
             .and_then(|client| client.surface.as_ref())
             .and_then(ClientSurfaceState::active_workspace_id)
             .map(str::to_owned);
-        if let Some(job) = self.finder_discovery_jobs.remove(&client_id) {
-            self.app.finder_discovery_job = Some(job);
+        if let Some(job) = self.control_plane_discovery_jobs.remove(&client_id) {
+            self.app.control_plane_discovery_job = Some(job);
         }
         let mut detached = false;
         let mut deferred_changed = false;
@@ -3104,10 +3111,10 @@ impl HeadlessServer {
             }
             deferred_changed |= this.handle_deferred_requests_headless();
         });
-        if let Some(job) = self.app.finder_discovery_job.take() {
-            self.finder_discovery_jobs.insert(client_id, job);
+        if let Some(job) = self.app.control_plane_discovery_job.take() {
+            self.control_plane_discovery_jobs.insert(client_id, job);
         }
-        self.app.finder_discovery_pending = false;
+        self.app.control_plane_discovery_pending = false;
         self.send_pending_client_control_plane(client_id);
         if let Some(target) = self.app.pending_client_reconnect.take() {
             let epoch = self
@@ -3126,8 +3133,7 @@ impl HeadlessServer {
                 ServerMessage::Reconnect {
                     client_id,
                     epoch,
-                    connection: target.connection,
-                    session: target.session,
+                    target,
                 },
             );
         }
@@ -3175,9 +3181,9 @@ impl HeadlessServer {
         foreground_changed || theme_changed || interaction || deferred_changed
     }
 
-    fn poll_client_finder_discoveries(&mut self) -> bool {
+    fn poll_client_control_plane_discoveries(&mut self) -> bool {
         let ready = self
-            .finder_discovery_jobs
+            .control_plane_discovery_jobs
             .iter()
             .filter_map(|(client_id, job)| match job.result.try_recv() {
                 Ok(candidates) => Some((*client_id, candidates)),
@@ -3187,7 +3193,7 @@ impl HeadlessServer {
             .collect::<Vec<_>>();
         let mut changed = false;
         for (client_id, candidates) in ready {
-            if let Some(job) = self.finder_discovery_jobs.remove(&client_id) {
+            if let Some(job) = self.control_plane_discovery_jobs.remove(&client_id) {
                 let _ = job.worker.join();
             }
             let Some(surface) = self
@@ -3335,7 +3341,8 @@ impl HeadlessServer {
                 this.app.apply_control_plane_catalog(catalog);
             }
             if let Some(target) = reconnect {
-                this.app.pending_client_reconnect = Some(target);
+                this.app.pending_client_reconnect =
+                    Some(crate::control_plane::ReconnectTarget::session_only(target));
                 this.app.close_control_plane();
             }
         });
@@ -3365,8 +3372,7 @@ impl HeadlessServer {
                 ServerMessage::Reconnect {
                     client_id,
                     epoch: reconnect_epoch,
-                    connection: target.connection,
-                    session: target.session,
+                    target,
                 },
             );
         }
@@ -3375,6 +3381,26 @@ impl HeadlessServer {
 
     fn handle_server_event(&mut self, ev: ServerEvent) -> bool {
         if self.handoff_in_progress && Self::ignore_client_event_during_handoff(&ev) {
+            return false;
+        }
+        let provisional_client_id = match &ev {
+            ServerEvent::ClientInput { client_id, .. }
+            | ServerEvent::ClientInputEvents { client_id, .. }
+            | ServerEvent::ClientClipboardImage { client_id, .. }
+            | ServerEvent::ClientAttachTerminal { client_id, .. }
+            | ServerEvent::ClientObserveTerminal { client_id, .. }
+            | ServerEvent::ClientControlTerminal { client_id, .. }
+            | ServerEvent::ClientAttachScroll { client_id, .. }
+            | ServerEvent::ClientResize { client_id, .. }
+            | ServerEvent::ClientReconnectResult { client_id, .. }
+            | ServerEvent::ClientControlPlaneResult { client_id, .. } => Some(*client_id),
+            _ => None,
+        };
+        if provisional_client_id.is_some_and(|client_id| {
+            self.clients
+                .get(&client_id)
+                .is_some_and(|client| client.provisional_reconnect)
+        }) {
             return false;
         }
 
@@ -3389,6 +3415,7 @@ impl HeadlessServer {
                 writer,
                 render_encoding,
                 direct_attach_requested,
+                provisional_reconnect,
             } => {
                 if self.handoff_in_progress {
                     if let Ok(message) =
@@ -3408,7 +3435,9 @@ impl HeadlessServer {
                     }
                     return false;
                 }
-                let first_app_client = !direct_attach_requested && self.app_client_count() == 0;
+                let first_app_client = !direct_attach_requested
+                    && !provisional_reconnect
+                    && self.app_client_count() == 0;
                 info!(
                     client_id,
                     cols,
@@ -3418,7 +3447,11 @@ impl HeadlessServer {
                     ?render_encoding,
                     "client connected"
                 );
-                let last_activity = self.allocate_activity_stamp();
+                let last_activity = if provisional_reconnect {
+                    0
+                } else {
+                    self.allocate_activity_stamp()
+                };
                 let mut connection = ClientConnection::new_with_mode(
                     ClientConnectionMode::App,
                     keybindings,
@@ -3432,12 +3465,16 @@ impl HeadlessServer {
                     last_activity,
                     render_encoding,
                     direct_attach_requested,
+                    provisional_reconnect,
                     Some(writer),
                 );
                 if !direct_attach_requested {
                     connection.surface = Some(ClientSurfaceState::new(&self.app.state));
                 }
                 self.clients.insert(client_id, connection);
+                if provisional_reconnect {
+                    return true;
+                }
                 #[cfg(unix)]
                 if self
                     .tcp_gateway
@@ -3652,27 +3689,90 @@ impl HeadlessServer {
                 self.resize_app_client_workspace_to_client(client_id, true);
                 true
             }
-            ServerEvent::ClientReconnectArrived {
-                client_id,
-                connection,
-                session,
-            } => {
-                let target = crate::control_plane::SessionRef {
-                    connection,
-                    session,
+            ServerEvent::ClientReconnectArrived { client_id, target } => {
+                let reject = |this: &mut Self, error: &str| {
+                    this.send_to_client(
+                        client_id,
+                        ServerMessage::ReconnectAccepted {
+                            error: Some(error.into()),
+                        },
+                    );
                 };
-                let _ = self.with_app_client_surface(client_id, |this| {
-                    this.app.state.control_plane.current_connection =
-                        Some(target.connection.clone());
-                    this.app.state.control_plane.current_session = Some(target.clone());
-                    this.app.state.control_plane.reconnect_retry_target = None;
-                    this.app.state.control_plane.error = None;
-                });
+                if !self
+                    .clients
+                    .get(&client_id)
+                    .is_some_and(|client| client.provisional_reconnect)
+                {
+                    reject(self, "reconnect client was not provisional");
+                    return true;
+                }
+                if target.validate().is_err() {
+                    reject(self, "invalid reconnect target");
+                    return true;
+                }
+                if self.reconnect_session != target.session.session {
+                    reject(self, "reconnect target does not match destination session");
+                    return true;
+                }
+                let workspace_id = target.workspace_id.clone();
+                if workspace_id.is_none() {
+                    let active_workspace_id = self.app_state_active_workspace_id();
+                    let selected_workspace_id = self.selected_workspace_id();
+                    if let Some(surface) = self
+                        .clients
+                        .get_mut(&client_id)
+                        .and_then(|client| client.surface.as_mut())
+                    {
+                        surface.active_workspace_id = active_workspace_id;
+                        surface.selected_workspace_id = selected_workspace_id;
+                    }
+                }
+                let applied = self
+                    .with_app_client_surface(client_id, |this| {
+                        if let Some(workspace_id) = workspace_id.as_deref() {
+                            this.app
+                                .focus_workspace_by_id(workspace_id)
+                                .map_err(|_| "reconnect workspace was not found")?;
+                        } else if let Some(workspace_id) = this
+                            .app
+                            .state
+                            .active
+                            .and_then(|index| this.app.state.workspaces.get(index))
+                            .map(|workspace| workspace.id.clone())
+                        {
+                            let _ = this.app.renew_workspace_lifecycle(
+                                &workspace_id,
+                                crate::workspace_lifecycle::unix_now(),
+                                "client_attach",
+                            );
+                        }
+                        this.app.state.control_plane.current_connection =
+                            Some(target.session.connection.clone());
+                        this.app.state.control_plane.current_session = Some(target.session.clone());
+                        this.app.state.control_plane.reconnect_retry_target = None;
+                        this.app.state.control_plane.error = None;
+                        Ok(())
+                    })
+                    .unwrap_or(Err("reconnect client surface is unavailable"));
+                if let Err(error) = applied {
+                    reject(self, error);
+                    return true;
+                }
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client.provisional_reconnect = false;
+                    if workspace_id.is_some() {
+                        if let Some(surface) = client.surface.as_mut() {
+                            surface.workspace_claimed = true;
+                        }
+                    }
+                }
                 self.promote_client_to_foreground(client_id);
+                self.resize_app_client_workspace_to_client(client_id, true);
                 info!(
                     client_id,
-                    connection = target.connection,
-                    session = target.session,
+                    connection = target.session.connection,
+                    session = target.session.session,
+                    workspace_id = target.workspace_id.as_deref().unwrap_or(""),
                     "client reconnect arrived"
                 );
                 self.send_to_client(client_id, ServerMessage::ReconnectAccepted { error: None });
@@ -3682,14 +3782,13 @@ impl HeadlessServer {
                 client_id,
                 claimed_client_id,
                 epoch,
-                connection,
-                session,
+                target,
                 error,
             } => {
-                let target = crate::control_plane::SessionRef {
-                    connection,
-                    session,
-                };
+                if target.validate().is_err() {
+                    warn!(client_id, "ignored invalid reconnect result target");
+                    return false;
+                }
                 let accepted = claimed_client_id == client_id
                     && self.clients.get(&client_id).is_some_and(|client| {
                         client.surface.as_ref().is_some_and(|surface| {
@@ -3706,8 +3805,8 @@ impl HeadlessServer {
                 }
                 info!(
                     client_id,
-                    connection = target.connection,
-                    session = target.session,
+                    connection = target.session.connection,
+                    session = target.session.session,
                     ?error,
                     "client reconnect result received"
                 );
@@ -3725,8 +3824,8 @@ impl HeadlessServer {
                         });
                     } else {
                         this.app.state.control_plane.current_connection =
-                            Some(target.connection.clone());
-                        this.app.state.control_plane.current_session = Some(target);
+                            Some(target.session.connection.clone());
+                        this.app.state.control_plane.current_session = Some(target.session);
                         this.app.state.control_plane.reconnect_retry_target = None;
                         this.app.state.control_plane.error = None;
                     }
@@ -4096,10 +4195,12 @@ impl HeadlessServer {
                         .unwrap_or_else(|_| "{}".into())
                     } else if let Some(client_id) = self.foreground_client_id {
                         info!(client_id, connection, session, "test reconnect requested");
-                        let target = crate::control_plane::SessionRef {
-                            connection: connection.to_owned(),
-                            session: session.to_owned(),
-                        };
+                        let target = crate::control_plane::ReconnectTarget::session_only(
+                            crate::control_plane::SessionRef {
+                                connection: connection.to_owned(),
+                                session: session.to_owned(),
+                            },
+                        );
                         let epoch = self
                             .clients
                             .get_mut(&client_id)
@@ -4116,8 +4217,7 @@ impl HeadlessServer {
                             ServerMessage::Reconnect {
                                 client_id,
                                 epoch,
-                                connection: target.connection,
-                                session: target.session,
+                                target,
                             },
                         );
                         serde_json::to_string(&api::schema::SuccessResponse {
@@ -5558,11 +5658,10 @@ fn seed_startup_workspace_if_empty(app: &mut app::App, config: &config::Config) 
     }
 
     app.state.session_root.clone_from(&cwd);
-    let (roots, max_depth, zoxide) =
+    let (roots, max_depth) =
         app::resolved_workspace_discovery(config, session_name, &app.state.session_root);
     app.state.workspace_discovery_roots = roots;
-    app.state.finder_max_depth = max_depth;
-    app.state.finder_zoxide = zoxide;
+    app.state.control_plane_max_depth = max_depth;
     match app.create_workspace_with_options(cwd.clone(), true) {
         Ok(_) => {
             info!(cwd = %cwd.display(), "created startup workspace");
@@ -5589,6 +5688,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let event_hub = api::EventHub::default();
 
+    let host_terminal_theme = received.manifest.host_terminal_theme;
     let mut imports = HashMap::new();
     for (pane, fd) in received.manifest.panes.into_iter().zip(received.fds) {
         let pane_id = pane.pane_id;
@@ -5613,6 +5713,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             api_rx,
             event_hub.clone(),
             &received.manifest.snapshot,
+            host_terminal_theme,
             &mut imports,
         )?;
         app.state.local_sound_playback = false;
@@ -5829,6 +5930,7 @@ mod tests {
             client_listener: listener,
             client_socket_path: socket_path,
             client_socket_identity,
+            reconnect_session: crate::session::DEFAULT_SESSION_NAME.to_owned(),
             clients: HashMap::new(),
             #[cfg(unix)]
             tcp_gateway: None,
@@ -5836,7 +5938,7 @@ mod tests {
             port_forward_clients: std::collections::HashSet::new(),
             pending_browser_opens: HashMap::new(),
             next_browser_open_request_id: 0,
-            finder_discovery_jobs: HashMap::new(),
+            control_plane_discovery_jobs: HashMap::new(),
             #[cfg(unix)]
             next_client_id: 1,
             foreground_client_id: None,
@@ -6042,10 +6144,12 @@ mod tests {
         let mut server = test_headless_server();
         let (first_control, _) = connect_test_app_client(&mut server, 1, 80, 24);
         let (second_control, _) = connect_test_app_client(&mut server, 2, 80, 24);
-        server.app.pending_client_reconnect = Some(crate::control_plane::SessionRef {
-            connection: "remote".into(),
-            session: "work".into(),
-        });
+        server.app.pending_client_reconnect = Some(
+            crate::control_plane::ReconnectTarget::session_only(crate::control_plane::SessionRef {
+                connection: "remote".into(),
+                session: "work".into(),
+            }),
+        );
 
         server.handle_client_input_events(1, Vec::new());
 
@@ -6055,8 +6159,12 @@ mod tests {
             ServerMessage::Reconnect {
                 client_id: 1,
                 epoch: 1,
-                connection: "remote".into(),
-                session: "work".into(),
+                target: crate::control_plane::ReconnectTarget::session_only(
+                    crate::control_plane::SessionRef {
+                        connection: "remote".into(),
+                        session: "work".into(),
+                    },
+                ),
             }
         );
         assert!(second_control.try_recv().is_err());
@@ -6064,21 +6172,19 @@ mod tests {
     }
 
     #[test]
-    fn finder_discovery_result_reaches_attached_client_surface() {
+    fn control_plane_discovery_result_reaches_attached_client_surface() {
         let mut server = test_headless_server();
         connect_test_app_client(&mut server, 1, 80, 24);
         let candidate = crate::api::schema::WorkspaceCandidate {
             path: "/tmp/project".into(),
             suggested_name: "project".into(),
-            source: crate::api::schema::WorkspaceCandidateSource::Directory,
-            rank: None,
         };
         let (sender, result) = std::sync::mpsc::sync_channel(1);
         let output = candidate.clone();
         let worker = std::thread::spawn(move || sender.send(vec![output]).unwrap());
-        server.finder_discovery_jobs.insert(
+        server.control_plane_discovery_jobs.insert(
             1,
-            crate::app::control_plane_runtime::FinderDiscoveryJob { result, worker },
+            crate::app::control_plane_runtime::ControlPlaneDiscoveryJob { result, worker },
         );
         let surface = server
             .clients
@@ -6090,7 +6196,7 @@ mod tests {
         surface.mode = crate::app::Mode::ControlPlane;
         surface.control_plane.loading = true;
 
-        while !server.poll_client_finder_discoveries() {
+        while !server.poll_client_control_plane_discoveries() {
             std::thread::yield_now();
         }
         let state = &server.clients[&1].surface.as_ref().unwrap().control_plane;
@@ -6304,9 +6410,12 @@ mod tests {
     fn reconnect_failure_is_visible_and_retryable() {
         let mut server = test_headless_server();
         connect_test_app_client(&mut server, 1, 80, 24);
-        let target = crate::control_plane::SessionRef {
-            connection: "remote".into(),
-            session: "work".into(),
+        let target = crate::control_plane::ReconnectTarget {
+            session: crate::control_plane::SessionRef {
+                connection: "remote".into(),
+                session: "work".into(),
+            },
+            workspace_id: Some("workspace-1".into()),
         };
         let surface = server
             .clients
@@ -6323,8 +6432,7 @@ mod tests {
                 client_id: 1,
                 claimed_client_id: 1,
                 epoch: 4,
-                connection: target.connection.clone(),
-                session: target.session.clone(),
+                target: target.clone(),
                 error: Some("connection refused".into()),
             })
         );
@@ -6340,9 +6448,12 @@ mod tests {
         let mut server = test_headless_server();
         connect_test_app_client(&mut server, 1, 80, 24);
         connect_test_app_client(&mut server, 2, 80, 24);
-        let target = crate::control_plane::SessionRef {
-            connection: "remote".into(),
-            session: "work".into(),
+        let target = crate::control_plane::ReconnectTarget {
+            session: crate::control_plane::SessionRef {
+                connection: "remote".into(),
+                session: "work".into(),
+            },
+            workspace_id: Some("workspace-1".into()),
         };
         let surface = server
             .clients
@@ -6359,8 +6470,7 @@ mod tests {
                 client_id: 1,
                 claimed_client_id: 1,
                 epoch: 2,
-                connection: target.connection.clone(),
-                session: target.session.clone(),
+                target: target.clone(),
                 error: None,
             })
         );
@@ -6372,7 +6482,7 @@ mod tests {
                 .unwrap()
                 .control_plane
                 .current_session,
-            Some(target)
+            Some(target.session)
         );
         let other = server.clients[&2]
             .surface
@@ -6630,11 +6740,394 @@ mod tests {
         assert!(server.app.listener_snapshot_query_demand_until.is_none());
     }
 
+    #[test]
+    fn provisional_reconnect_connection_and_drop_leave_destination_state_unchanged() {
+        let mut server = workspace_test_server(&["w1", "w2"]);
+        let workspace_id = server.app.state.workspaces[0].id.clone();
+        connect_test_app_client(&mut server, 1, 80, 24);
+        let foreground = server.foreground_client_id;
+        let active = server.app.state.active;
+        let selected = server.app.state.selected;
+        let existing_surface = {
+            let surface = server.clients[&1].surface.as_ref().unwrap();
+            (
+                surface.active_workspace_id.clone(),
+                surface.selected_workspace_id.clone(),
+                surface.workspace_claimed,
+            )
+        };
+        let lifecycle = crate::workspace_lifecycle::state(
+            &workspace_id,
+            crate::workspace_lifecycle::unix_now(),
+        );
+        let geometry = server
+            .workspace_geometries
+            .get(&workspace_id)
+            .map(|geometry| {
+                (
+                    geometry.owner_client_id,
+                    geometry.terminal_size,
+                    geometry.cell_size,
+                )
+            });
+        let next_activity_stamp = server.next_activity_stamp;
+
+        connect_test_provisional_client(&mut server, 2, 120, 50);
+        assert!(!server.handle_server_event(ServerEvent::ClientResize {
+            client_id: 2,
+            cols: 140,
+            rows: 60,
+            cell_width_px: 10,
+            cell_height_px: 20,
+        }));
+
+        assert_eq!(server.foreground_client_id, foreground);
+        assert_eq!(
+            (server.app.state.active, server.app.state.selected),
+            (active, selected)
+        );
+        assert_eq!(
+            {
+                let surface = server.clients[&1].surface.as_ref().unwrap();
+                (
+                    surface.active_workspace_id.clone(),
+                    surface.selected_workspace_id.clone(),
+                    surface.workspace_claimed,
+                )
+            },
+            existing_surface
+        );
+        assert_eq!(
+            crate::workspace_lifecycle::state(
+                &workspace_id,
+                crate::workspace_lifecycle::unix_now(),
+            ),
+            lifecycle
+        );
+        assert_eq!(
+            server
+                .workspace_geometries
+                .get(&workspace_id)
+                .map(|geometry| {
+                    (
+                        geometry.owner_client_id,
+                        geometry.terminal_size,
+                        geometry.cell_size,
+                    )
+                }),
+            geometry
+        );
+        assert_eq!(server.next_activity_stamp, next_activity_stamp);
+        assert_eq!(
+            render_targets(&server.clients, server.foreground_client_id).len(),
+            1
+        );
+
+        assert!(server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 2 }));
+        assert_eq!(server.foreground_client_id, foreground);
+        assert_eq!(
+            (server.app.state.active, server.app.state.selected),
+            (active, selected)
+        );
+        assert_eq!(server.next_activity_stamp, next_activity_stamp);
+        assert_eq!(
+            server
+                .workspace_geometries
+                .get(&workspace_id)
+                .map(|geometry| {
+                    (
+                        geometry.owner_client_id,
+                        geometry.terminal_size,
+                        geometry.cell_size,
+                    )
+                }),
+            geometry
+        );
+        crate::workspace_lifecycle::remove(&workspace_id);
+        shutdown_test_runtimes(&mut server);
+    }
+
+    #[test]
+    fn session_only_reconnect_acceptance_promotes_renews_and_resizes_once() {
+        let mut server = workspace_test_server(&["w1", "w2"]);
+        connect_test_app_client(&mut server, 1, 80, 24);
+        let (control, _) = connect_test_provisional_client(&mut server, 2, 120, 40);
+        server.app.state.switch_workspace(1);
+        let workspace_id = server.app.state.workspaces[1].id.clone();
+        let now = crate::workspace_lifecycle::unix_now();
+        let mut lifecycle = crate::workspace_lifecycle::WorkspaceLifecycle::new(
+            now.saturating_sub(100),
+            crate::workspace_lifecycle::LifecyclePolicy::default(),
+        );
+        lifecycle.phase = crate::workspace_lifecycle::LifecyclePhase::Idle;
+        crate::workspace_lifecycle::restore(&workspace_id, lifecycle);
+        let next_activity_stamp = server.next_activity_stamp;
+        let target =
+            crate::control_plane::ReconnectTarget::session_only(crate::control_plane::SessionRef {
+                connection: "presentation-alias".into(),
+                session: server.reconnect_session.clone(),
+            });
+
+        assert!(
+            server.handle_server_event(ServerEvent::ClientReconnectArrived {
+                client_id: 2,
+                target,
+            })
+        );
+
+        assert_eq!(
+            read_server_message(control.recv().expect("reconnect accepted")),
+            ServerMessage::ReconnectAccepted { error: None }
+        );
+        assert_eq!(server.foreground_client_id, Some(2));
+        assert!(!server.clients[&2].provisional_reconnect);
+        assert_eq!(server.next_activity_stamp, next_activity_stamp + 1);
+        assert_eq!(
+            client_active_workspace_id(&server, 2),
+            Some(workspace_id.clone())
+        );
+        assert_eq!(
+            server
+                .workspace_geometries
+                .get(&workspace_id)
+                .map(|geometry| (geometry.owner_client_id, geometry.terminal_size)),
+            Some((2, (120, 40)))
+        );
+        let renewed = crate::workspace_lifecycle::state(&workspace_id, now);
+        assert_eq!(
+            renewed.phase,
+            crate::workspace_lifecycle::LifecyclePhase::Active
+        );
+        assert!(renewed.last_activity_unix >= now);
+        crate::workspace_lifecycle::remove(&workspace_id);
+        shutdown_test_runtimes(&mut server);
+    }
+
+    #[test]
+    fn reconnect_arrival_focuses_exact_workspace_only_for_arriving_client() {
+        let mut server = workspace_test_server(&["w1", "w2"]);
+        let w1 = server.app.state.workspaces[0].id.clone();
+        let w2 = server.app.state.workspaces[1].id.clone();
+        let (first_control, _) = connect_test_provisional_client(&mut server, 1, 80, 24);
+        connect_test_app_client(&mut server, 2, 90, 30);
+        let runtime_session = server.reconnect_session.clone();
+        let target = crate::control_plane::ReconnectTarget {
+            session: crate::control_plane::SessionRef {
+                connection: "presentation-alias".into(),
+                session: runtime_session,
+            },
+            workspace_id: Some(w2.clone()),
+        };
+
+        assert!(
+            server.handle_server_event(ServerEvent::ClientReconnectArrived {
+                client_id: 1,
+                target: target.clone(),
+            })
+        );
+        assert_eq!(
+            read_server_message(first_control.recv().expect("reconnect accepted")),
+            ServerMessage::ReconnectAccepted { error: None }
+        );
+        assert_eq!(client_active_workspace_id(&server, 1), Some(w2));
+        assert_eq!(client_active_workspace_id(&server, 2), Some(w1.clone()));
+        assert_eq!(server.app_state_active_workspace_id(), Some(w1));
+        assert!(
+            server.clients[&1]
+                .surface
+                .as_ref()
+                .unwrap()
+                .workspace_claimed
+        );
+        assert_eq!(
+            server.clients[&1]
+                .surface
+                .as_ref()
+                .unwrap()
+                .control_plane
+                .current_session,
+            Some(target.session)
+        );
+        shutdown_test_runtimes(&mut server);
+    }
+
+    #[test]
+    fn reconnect_arrival_rejections_preserve_client_and_global_state() {
+        let mut server = workspace_test_server(&["w1", "w2"]);
+        let w2 = server.app.state.workspaces[1].id.clone();
+        let (control, _) = connect_test_provisional_client(&mut server, 1, 80, 24);
+        connect_test_app_client(&mut server, 2, 90, 30);
+        server.app.state.switch_workspace(1);
+        server.app.state.control_plane.current_connection = Some("global-before".into());
+        server.app.state.control_plane.current_session = Some(crate::control_plane::SessionRef {
+            connection: "global-before".into(),
+            session: "global-before".into(),
+        });
+        let runtime_session = server.reconnect_session.clone();
+        let session = crate::control_plane::SessionRef {
+            connection: "presentation-alias".into(),
+            session: runtime_session,
+        };
+        let snapshot = {
+            let surface = server.clients[&1].surface.as_ref().unwrap();
+            (
+                surface.active_workspace_id.clone(),
+                surface.selected_workspace_id.clone(),
+                surface.workspace_claimed,
+                surface.control_plane.current_connection.clone(),
+                surface.control_plane.current_session.clone(),
+                server.app.state.active,
+                server.app.state.selected,
+                server.app.state.session_dirty,
+                server.app.state.control_plane.current_connection.clone(),
+                server.app.state.control_plane.current_session.clone(),
+            )
+        };
+
+        let rejections = [
+            (
+                crate::control_plane::ReconnectTarget::session_only(
+                    crate::control_plane::SessionRef {
+                        connection: "alias".into(),
+                        session: "bad/session".into(),
+                    },
+                ),
+                "invalid reconnect target",
+            ),
+            (
+                crate::control_plane::ReconnectTarget::session_only(
+                    crate::control_plane::SessionRef {
+                        connection: "alias".into(),
+                        session: "different".into(),
+                    },
+                ),
+                "reconnect target does not match destination session",
+            ),
+            (
+                crate::control_plane::ReconnectTarget {
+                    session: session.clone(),
+                    workspace_id: Some("missing".into()),
+                },
+                "reconnect workspace was not found",
+            ),
+        ];
+        for (target, expected_error) in rejections {
+            assert!(
+                server.handle_server_event(ServerEvent::ClientReconnectArrived {
+                    client_id: 1,
+                    target,
+                })
+            );
+            assert_eq!(
+                read_server_message(control.recv().expect("destination rejection")),
+                ServerMessage::ReconnectAccepted {
+                    error: Some(expected_error.into())
+                }
+            );
+            let surface = server.clients[&1].surface.as_ref().unwrap();
+            assert_eq!(
+                (
+                    surface.active_workspace_id.clone(),
+                    surface.selected_workspace_id.clone(),
+                    surface.workspace_claimed,
+                    surface.control_plane.current_connection.clone(),
+                    surface.control_plane.current_session.clone(),
+                    server.app.state.active,
+                    server.app.state.selected,
+                    server.app.state.session_dirty,
+                    server.app.state.control_plane.current_connection.clone(),
+                    server.app.state.control_plane.current_session.clone(),
+                ),
+                snapshot
+            );
+        }
+
+        let now = crate::workspace_lifecycle::unix_now();
+        let lifecycle = crate::workspace_lifecycle::WorkspaceLifecycle {
+            phase: crate::workspace_lifecycle::LifecyclePhase::Collecting,
+            last_activity_unix: now,
+            deadline_unix: Some(now),
+            pinned: false,
+            explicit_pin: None,
+            preservation_reason: None,
+            retry_count: 0,
+        };
+        crate::workspace_lifecycle::restore(&w2, lifecycle.clone());
+        let permit = std::sync::Arc::new(crate::workspace_lifecycle::CollectionPermit::pending());
+        assert!(crate::workspace_lifecycle::claim_collection(
+            &w2, &permit, &lifecycle, now,
+        ));
+        server
+            .app
+            .workspace_collections_in_flight
+            .insert(w2.clone(), permit);
+
+        assert!(
+            server.handle_server_event(ServerEvent::ClientReconnectArrived {
+                client_id: 1,
+                target: crate::control_plane::ReconnectTarget {
+                    session,
+                    workspace_id: Some(w2.clone()),
+                },
+            })
+        );
+        assert_eq!(
+            read_server_message(control.recv().expect("collection rejection")),
+            ServerMessage::ReconnectAccepted {
+                error: Some("reconnect workspace was not found".into())
+            }
+        );
+        let surface = server.clients[&1].surface.as_ref().unwrap();
+        assert_eq!(
+            (
+                surface.active_workspace_id.clone(),
+                surface.selected_workspace_id.clone(),
+                surface.workspace_claimed,
+                surface.control_plane.current_connection.clone(),
+                surface.control_plane.current_session.clone(),
+                server.app.state.active,
+                server.app.state.selected,
+                server.app.state.session_dirty,
+                server.app.state.control_plane.current_connection.clone(),
+                server.app.state.control_plane.current_session.clone(),
+            ),
+            snapshot
+        );
+        assert_eq!(crate::workspace_lifecycle::state(&w2, now), lifecycle);
+        crate::workspace_lifecycle::remove(&w2);
+        shutdown_test_runtimes(&mut server);
+    }
+
     fn connect_test_app_client(
         server: &mut HeadlessServer,
         client_id: u64,
         cols: u16,
         rows: u16,
+    ) -> (
+        std::sync::mpsc::Receiver<Vec<u8>>,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
+        connect_test_client(server, client_id, cols, rows, false)
+    }
+
+    fn connect_test_provisional_client(
+        server: &mut HeadlessServer,
+        client_id: u64,
+        cols: u16,
+        rows: u16,
+    ) -> (
+        std::sync::mpsc::Receiver<Vec<u8>>,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
+        connect_test_client(server, client_id, cols, rows, true)
+    }
+
+    fn connect_test_client(
+        server: &mut HeadlessServer,
+        client_id: u64,
+        cols: u16,
+        rows: u16,
+        provisional_reconnect: bool,
     ) -> (
         std::sync::mpsc::Receiver<Vec<u8>>,
         std::sync::mpsc::Receiver<Vec<u8>>,
@@ -6649,6 +7142,7 @@ mod tests {
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            provisional_reconnect,
             writer,
         }));
         (control_rx, render_rx)
@@ -6968,6 +7462,7 @@ mod tests {
                 render_encoding: RenderEncoding::SemanticFrame,
                 keybindings: None,
                 direct_attach_requested: true,
+                provisional_reconnect: false,
                 writer,
             }));
         }
@@ -7004,6 +7499,7 @@ mod tests {
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: true,
+            provisional_reconnect: false,
             writer,
         }));
         assert!(
@@ -7103,6 +7599,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_keybindings)),
             direct_attach_requested: false,
+            provisional_reconnect: false,
             writer: writer_a,
         }));
         assert_eq!(
@@ -7127,6 +7624,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            provisional_reconnect: false,
             writer: writer_b,
         }));
         assert_eq!(
@@ -7167,6 +7665,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_keybindings)),
             direct_attach_requested: false,
+            provisional_reconnect: false,
             writer: writer_a,
         }));
         assert_eq!(server.app.state.config_diagnostic, without_keybindings);
@@ -7180,6 +7679,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            provisional_reconnect: false,
             writer: writer_b,
         }));
         assert_eq!(
@@ -7223,6 +7723,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_keybindings)),
             direct_attach_requested: false,
+            provisional_reconnect: false,
             writer,
         }));
         let _ = server.with_app_client_surface(1, |server| {
@@ -7302,6 +7803,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_config.live_keybinds().unwrap())),
             direct_attach_requested: false,
+            provisional_reconnect: false,
             writer: writer_a,
         }));
         let _ = server.with_app_client_surface(1, |server| {
@@ -7324,6 +7826,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            provisional_reconnect: false,
             writer: writer_b,
         }));
         assert_eq!(
@@ -7358,6 +7861,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            provisional_reconnect: false,
             writer,
         }));
         assert!(server.clients.contains_key(&7));
@@ -7423,6 +7927,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            provisional_reconnect: false,
             writer,
         }));
         control_rx
@@ -7725,6 +8230,7 @@ next_tab = ""
             render_encoding,
             keybindings: None,
             direct_attach_requested: false,
+            provisional_reconnect: false,
             writer,
         }));
 
@@ -7759,6 +8265,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            provisional_reconnect: false,
             writer,
         }));
 
@@ -7792,6 +8299,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            provisional_reconnect: false,
             writer,
         }));
         assert!(server.has_app_client());
@@ -7837,6 +8345,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            provisional_reconnect: false,
             writer,
         }));
         assert!(
@@ -8197,6 +8706,7 @@ next_tab = ""
                 g: 20,
                 b: 20,
             }),
+            palette: [None; 256],
         };
         server
             .app
@@ -8250,6 +8760,7 @@ next_tab = ""
                 g: 20,
                 b: 20,
             }),
+            palette: [None; 256],
         };
         server
             .app
@@ -8314,6 +8825,7 @@ next_tab = ""
                 g: 20,
                 b: 20,
             }),
+            palette: [None; 256],
         };
         server
             .app
@@ -8749,6 +9261,7 @@ next_tab = ""
                         g: 0x22,
                         b: 0x33,
                     }),
+                    palette: [None; 256],
                 },
                 None,
                 1,
@@ -8772,6 +9285,7 @@ next_tab = ""
                         g: 0xee,
                         b: 0xff,
                     }),
+                    palette: [None; 256],
                 },
                 None,
                 2,
@@ -8819,6 +9333,7 @@ next_tab = ""
                 g: 0x50,
                 b: 0x60,
             }),
+            palette: [None; 256],
         };
         server.clients.insert(
             1,
@@ -8869,6 +9384,7 @@ next_tab = ""
                 crate::terminal_theme::TerminalTheme {
                     foreground: None,
                     background: Some(crate::terminal_theme::RgbColor { r: 0, g: 0, b: 0 }),
+                    palette: [None; 256],
                 },
                 None,
                 1,
@@ -8888,6 +9404,7 @@ next_tab = ""
                         g: 255,
                         b: 255,
                     }),
+                    palette: [None; 256],
                 },
                 None,
                 2,
@@ -8917,6 +9434,7 @@ next_tab = ""
                 g: 0x50,
                 b: 0x60,
             }),
+            palette: [None; 256],
         };
         server.app.state.host_terminal_theme = initial_theme;
         server.clients.insert(
@@ -9416,6 +9934,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            provisional_reconnect: false,
             writer,
         }));
         assert!(

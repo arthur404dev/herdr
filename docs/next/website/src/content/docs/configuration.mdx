@@ -58,7 +58,7 @@ Reload a running server after editing `config.toml`:
 axis server reload-config
 ```
 
-You can also open the global menu in Axis and choose `reload config`.
+In the desktop UI, open the Axis palette and choose `Reload config`.
 
 Reload applies most UI settings without restarting panes. Startup-only settings still need a restart.
 
@@ -137,9 +137,6 @@ A small keybinding override looks like this:
 [keys]
 prefix = "ctrl+b"
 goto = "prefix+g"
-finder = "prefix+f"
-palette = "prefix+p"
-sessions = "prefix+s"
 settings = "prefix+shift+s"
 new_tab = "prefix+c"
 next_tab = "prefix+n"
@@ -150,7 +147,7 @@ navigate_pane_down = "ctrl+j"
 split_horizontal = "prefix+minus"
 ```
 
-The legacy `control_plane` key remains an alias for `finder`.
+`[keys.command_palette]` maps an exact initial query to one binding string or a list of bindings. The empty query opens **All**; `":"` opens the default Sessions scope. Set a query to `""` to disable it, or remove its override in the in-Axis editor to restore a built-in default. The older `finder`, `palette`, `sessions`, and `control_plane` action fields remain compatibility aliases.
 
 The default keymap is prefix-first and avoids direct shortcuts that can steal input from shells, editors, tmux, or terminal apps. Common defaults include:
 
@@ -159,9 +156,6 @@ The default keymap is prefix-first and avoids direct shortcuts that can steal in
 detach = "prefix+q"
 workspace_picker = "prefix+w"
 goto = "prefix+g"
-finder = "prefix+f"
-palette = "prefix+p"
-sessions = "prefix+s"
 settings = "prefix+shift+s"
 new_workspace = "prefix+shift+n"
 new_worktree = "prefix+shift+g"
@@ -336,6 +330,31 @@ accent = "cyan"
 ```
 
 `workbench` is the default preset, including when `ui.preset` is omitted. Explicit values override the preset: section and component tables merge field by field, while a `components` array replaces that section's default list.
+
+Command-palette query bindings can open any exact search directly:
+
+```toml
+[keys.command_palette]
+"" = "prefix+p"                    # All
+":" = "prefix+s"                   # Sessions
+":review" = ["prefix+r", "ctrl+alt+r"]
+"@theme" = "prefix+t"              # Axis settings/tools
+"#axis" = ""                       # explicitly disabled
+```
+
+Values use the normal keybinding string or list syntax. Scope tokens are `>` Connections, `:` Sessions, `#` Workspaces, `*` Live Activity, `;` Commands, and `@` Axis. Text after a token is the initial filter. Queries without a scope token search All. A non-default session result is scoped to its own session when `scope_non_default_sessions` is enabled (the default).
+
+Open **Axis → Settings → Input & keybindings → Command palette bindings** to add, capture, disable, reset, delete, or atomically apply these entries without leaving Axis. Reset removes an override for a built-in query; delete removes a custom query.
+
+The All command-palette search uses this configurable group priority:
+
+```toml
+[ui.command_palette]
+search_order = ["workspaces", "live_activity", "sessions", "connections", "commands", "axis"]
+scope_non_default_sessions = true
+```
+
+`search_order` only affects grouped All results; scoped tabs and their order do not change. Each of the six values must appear exactly once. Unknown values produce the normal TOML/serde diagnostic.
 
 The resolved Workbench shape is:
 
@@ -567,15 +586,13 @@ Selecting a directory candidate creates a normal persisted session rooted there.
 [discovery.workspaces]
 roots = ["."]
 max_depth = 4
-zoxide = false
 
 [sessions.tao.workspaces]
 roots = [".", "./tools"]
 max_depth = 3
-zoxide = true
 ```
 
-A per-session workspace section replaces the global workspace discovery settings. Zoxide is optional ranking only: matching entries inside the resolved roots appear before filesystem candidates, and Axis falls back to directory discovery if zoxide is unavailable. The older `[session] finder_zoxide` setting remains compatible.
+A per-session workspace section replaces the global workspace discovery settings. Configured root order is authoritative. Within each root, Git repositories and worktrees appear first, followed by shallower directories, then stable name and path ordering.
 
 ## Agent session restore
 

@@ -745,6 +745,76 @@ fn live_handoff_preserves_pane_process_io() {
 }
 
 #[test]
+fn live_handoff_preserves_alternate_screen_until_application_exit() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("axis.sock");
+    let script = base.join("alternate-screen.sh");
+    fs::create_dir_all(&base).unwrap();
+    fs::write(
+        &script,
+        "printf '\\033[?1049hALT-HANDOFF-SCREEN\\n'\nIFS= read -r line\nprintf '\\033[?1049lPRIMARY-AFTER-ALT:%s\\n' \"$line\"\n",
+    )
+    .unwrap();
+
+    let spawned = spawn_server(&config_home, &runtime_dir, &api_socket);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    register_runtime_dir(&runtime_dir);
+
+    let created = request(
+        &api_socket,
+        serde_json::json!({
+            "id": "test:workspace:create",
+            "method": "workspace.create",
+            "params": {"cwd": "/tmp", "focus": true}
+        }),
+    );
+    let pane_id = created["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({
+            "id": "test:pane:run",
+            "method": "pane.send_input",
+            "params": {
+                "pane_id": pane_id,
+                "text": format!("sh {}", script.display()),
+                "keys": ["Enter"]
+            }
+        }),
+    ));
+    wait_for_output(&api_socket, &pane_id, "ALT-HANDOFF-SCREEN");
+
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
+    ));
+    drop(spawned);
+    wait_for_api(&api_socket, Duration::from_secs(10));
+    wait_for_output(&api_socket, &pane_id, "ALT-HANDOFF-SCREEN");
+
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({
+            "id": "test:pane:exit-alternate",
+            "method": "pane.send_input",
+            "params": {"pane_id": pane_id, "text": "done", "keys": ["Enter"]}
+        }),
+    ));
+    wait_for_output(&api_socket, &pane_id, "PRIMARY-AFTER-ALT:done");
+
+    let _ = request(
+        &api_socket,
+        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
+    );
+    cleanup_test_base(&base);
+}
+
+#[test]
 fn live_handoff_preserves_keyboard_protocol_for_client_input() {
     let _lock = test_lock();
     let base = unique_test_dir();

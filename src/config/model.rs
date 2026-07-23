@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 use crossterm::event::KeyModifiers;
 use serde::{de, Deserialize, Deserializer, Serialize};
@@ -250,8 +253,6 @@ pub struct SessionConfig {
     /// Resume supported AI-agent panes into their native conversation sessions
     /// when restoring a Axis session. Default: true.
     pub resume_agents_on_restore: bool,
-    /// Rank prefix+f directory candidates with zoxide when available. Default: false.
-    pub finder_zoxide: bool,
 }
 
 impl Default for SessionConfig {
@@ -259,7 +260,6 @@ impl Default for SessionConfig {
         Self {
             restore_on_start: true,
             resume_agents_on_restore: true,
-            finder_zoxide: false,
         }
     }
 }
@@ -285,7 +285,6 @@ impl Default for SessionDiscoveryConfig {
 pub struct WorkspaceDiscoveryConfig {
     pub roots: Vec<String>,
     pub max_depth: usize,
-    pub zoxide: bool,
 }
 
 impl Default for WorkspaceDiscoveryConfig {
@@ -293,7 +292,6 @@ impl Default for WorkspaceDiscoveryConfig {
         Self {
             roots: vec![".".into()],
             max_depth: crate::workspace_discovery::MAX_DEPTH,
-            zoxide: false,
         }
     }
 }
@@ -461,8 +459,8 @@ pub struct KeysConfig {
     pub workspace_picker: BindingConfig,
     /// Open the session navigator. Default: "prefix+g"
     pub goto: BindingConfig,
-    /// Open the command palette. Default: "prefix+f"
-    pub finder: BindingConfig,
+    /// Open the command palette with exact initial queries.
+    pub command_palette: BTreeMap<String, BindingConfig>,
     /// Move workspace selection up in navigate mode. Default: "up".
     pub navigate_workspace_up: BindingConfig,
     /// Move workspace selection down in navigate mode. Default: "down".
@@ -555,6 +553,8 @@ pub struct KeysConfig {
     pub command: Vec<CommandKeybindConfig>,
     #[serde(skip_serializing)]
     pub(crate) user_fields: BTreeSet<&'static str>,
+    #[serde(skip_serializing)]
+    pub(crate) command_palette_user_queries: BTreeSet<String>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -582,16 +582,8 @@ pub(crate) struct KeysConfigOverlay {
     workspace_picker: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     goto: Option<BindingConfig>,
-    #[serde(alias = "control_plane", skip_serializing_if = "Option::is_none")]
-    finder: Option<BindingConfig>,
-    /// Legacy; silently ignored.
-    #[allow(dead_code)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    palette: Option<BindingConfig>,
-    /// Legacy; silently ignored.
-    #[allow(dead_code)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sessions: Option<BindingConfig>,
+    command_palette: Option<BTreeMap<String, BindingConfig>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     navigate_workspace_up: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -710,7 +702,13 @@ impl<'de> Deserialize<'de> for KeysConfig {
         apply_field!(close_workspace);
         apply_field!(workspace_picker);
         apply_field!(goto);
-        apply_field!(finder);
+        if let Some(command_palette) = input.command_palette {
+            for query in command_palette.keys() {
+                super::validate_command_palette_query(query).map_err(de::Error::custom)?;
+            }
+            keys.command_palette_user_queries = command_palette.keys().cloned().collect();
+            keys.command_palette.extend(command_palette);
+        }
         apply_field!(navigate_workspace_up);
         apply_field!(navigate_workspace_down);
         apply_field!(navigate_pane_left);
@@ -765,6 +763,10 @@ impl KeysConfig {
         self.user_fields.contains(field)
     }
 
+    pub(crate) fn command_palette_query_is_user_configured(&self, query: &str) -> bool {
+        self.command_palette_user_queries.contains(query)
+    }
+
     pub(crate) fn local_profile(&self, keybinds: &Keybinds) -> KeysConfigOverlay {
         let mut profile = KeysConfigOverlay::default();
 
@@ -809,7 +811,21 @@ impl KeysConfig {
         copy_effective_action_field!(close_workspace, keybinds.close_workspace);
         copy_effective_action_field!(workspace_picker, keybinds.workspace_picker);
         copy_effective_action_field!(goto, keybinds.goto);
-        copy_effective_action_field!(finder, keybinds.finder);
+        profile.command_palette = Some(
+            self.command_palette
+                .keys()
+                .map(|query| {
+                    let value = keybinds
+                        .command_palette
+                        .iter()
+                        .find(|binding| &binding.query == query)
+                        .map_or_else(BindingConfig::empty, |binding| {
+                            super::keybinds::action_binding_value(&binding.bindings)
+                        });
+                    (query.clone(), value)
+                })
+                .collect(),
+        );
         copy_effective_action_field!(navigate_workspace_up, keybinds.navigate.workspace_up);
         copy_effective_action_field!(navigate_workspace_down, keybinds.navigate.workspace_down);
         copy_effective_action_field!(navigate_pane_left, keybinds.navigate.pane_left);
@@ -1114,6 +1130,86 @@ impl Default for ExplorerComponentConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandPaletteSearchGroup {
+    Workspaces,
+    LiveActivity,
+    Sessions,
+    Connections,
+    Commands,
+    Axis,
+}
+
+impl CommandPaletteSearchGroup {
+    pub const ALL: [Self; 6] = [
+        Self::Workspaces,
+        Self::LiveActivity,
+        Self::Sessions,
+        Self::Connections,
+        Self::Commands,
+        Self::Axis,
+    ];
+}
+
+fn default_command_palette_search_order() -> Vec<CommandPaletteSearchGroup> {
+    CommandPaletteSearchGroup::ALL.to_vec()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommandPaletteConfig {
+    /// Group priority for the All search. Every group must appear exactly once.
+    pub search_order: Vec<CommandPaletteSearchGroup>,
+    /// Scope All results to the active session when it is not the connection default.
+    pub scope_non_default_sessions: bool,
+}
+
+impl Default for CommandPaletteConfig {
+    fn default() -> Self {
+        Self {
+            search_order: default_command_palette_search_order(),
+            scope_non_default_sessions: true,
+        }
+    }
+}
+
+impl CommandPaletteConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        let expected = CommandPaletteSearchGroup::ALL;
+        let duplicate = self.search_order.iter().find(|group| {
+            self.search_order
+                .iter()
+                .filter(|candidate| candidate == group)
+                .count()
+                > 1
+        });
+        if let Some(group) = duplicate {
+            return Err(format!(
+                "ui.command_palette.search_order contains duplicate {:?}; list each group exactly once: workspaces, live_activity, sessions, connections, commands, axis",
+                group
+            ));
+        }
+        let missing: Vec<_> = expected
+            .into_iter()
+            .filter(|group| !self.search_order.contains(group))
+            .collect();
+        if !missing.is_empty() || self.search_order.len() != expected.len() {
+            return Err(format!(
+                "ui.command_palette.search_order is missing {:?}; list each group exactly once: workspaces, live_activity, sessions, connections, commands, axis",
+                missing
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn resolved_search_order(&self) -> Vec<CommandPaletteSearchGroup> {
+        self.validate()
+            .map(|_| self.search_order.clone())
+            .unwrap_or_else(|_| default_command_palette_search_order())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 #[serde(default)]
 pub struct UiComponentsConfig {
@@ -1129,6 +1225,7 @@ pub struct UiComponentsConfig {
 #[serde(default)]
 pub struct UiConfig {
     pub preset: UiPreset,
+    pub command_palette: CommandPaletteConfig,
     #[serde(
         default = "default_top_bar_config",
         deserialize_with = "deserialize_top_bar_config"
@@ -1298,7 +1395,10 @@ impl Default for KeysConfig {
             close_workspace: BindingConfig::one("prefix+shift+d"),
             workspace_picker: BindingConfig::one("prefix+w"),
             goto: BindingConfig::one("prefix+g"),
-            finder: BindingConfig::one("prefix+f"),
+            command_palette: BTreeMap::from([
+                (String::new(), BindingConfig::one("prefix+f")),
+                (":".into(), BindingConfig::one("prefix+s")),
+            ]),
             navigate_workspace_up: BindingConfig::one("up"),
             navigate_workspace_down: BindingConfig::one("down"),
             navigate_pane_left: BindingConfig::one("h"),
@@ -1344,6 +1444,7 @@ impl Default for KeysConfig {
             indexed: IndexedKeysConfig::default(),
             command: Vec::new(),
             user_fields: BTreeSet::new(),
+            command_palette_user_queries: BTreeSet::new(),
         }
     }
 }
@@ -1360,6 +1461,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             preset: UiPreset::Workbench,
+            command_palette: CommandPaletteConfig::default(),
             top_bar: default_top_bar_config(),
             bottom_bar: default_bottom_bar_config(),
             left_sidebar: default_left_sidebar_config(),
@@ -1594,18 +1696,51 @@ new_cwd = "~/Projects"
         let default_config = Config::default();
         assert!(default_config.session.restore_on_start);
         assert!(default_config.session.resume_agents_on_restore);
-        assert!(!default_config.session.finder_zoxide);
 
         let toml = r#"
 [session]
 restore_on_start = false
 resume_agents_on_restore = false
-finder_zoxide = true
 "#;
         let config: Config = toml::from_str(toml).unwrap();
         assert!(!config.session.restore_on_start);
         assert!(!config.session.resume_agents_on_restore);
-        assert!(config.session.finder_zoxide);
+    }
+
+    #[test]
+    fn command_palette_defaults_merge_string_list_and_disable_entries() {
+        let config: Config = toml::from_str(
+            r#"[keys.command_palette]
+":" = ["prefix+y", "ctrl+alt+s"]
+"@" = "prefix+a"
+"" = ""
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.keys.command_palette[""], BindingConfig::empty());
+        assert_eq!(
+            config.keys.command_palette[":"],
+            BindingConfig::Many(vec!["prefix+y".into(), "ctrl+alt+s".into()])
+        );
+        assert_eq!(
+            config.keys.command_palette["@"],
+            BindingConfig::one("prefix+a")
+        );
+        assert!(config.keys.command_palette_query_is_user_configured(""));
+        assert!(config.keys.command_palette_query_is_user_configured(":"));
+        assert!(config.keys.command_palette_query_is_user_configured("@"));
+    }
+
+    #[test]
+    fn command_palette_query_validation_rejects_control_and_oversized_keys() {
+        let control = "[keys.command_palette]\n\"\\u0001\" = \"prefix+x\"\n";
+        assert!(toml::from_str::<Config>(control).is_err());
+        let long = "x".repeat(crate::config::keybinds::MAX_COMMAND_PALETTE_QUERY_CHARS + 1);
+        let content = format!(
+            "[keys.command_palette]\n{} = \"prefix+x\"\n",
+            toml::Value::String(long)
+        );
+        assert!(toml::from_str::<Config>(&content).is_err());
     }
 
     #[test]
@@ -1618,7 +1753,6 @@ root = "~/Workspace/work/tao"
 [sessions.tao.workspaces]
 roots = [".", "./tools"]
 max_depth = 3
-zoxide = true
 
 [discovery.sessions]
 roots = ["~/Workspace/work"]
@@ -1636,7 +1770,6 @@ max_depth = 4
         let workspaces = tao.workspaces.as_ref().unwrap();
         assert_eq!(workspaces.roots, [".", "./tools"]);
         assert_eq!(workspaces.max_depth, 3);
-        assert!(workspaces.zoxide);
         assert_eq!(config.discovery.sessions.roots, ["~/Workspace/work"]);
         assert_eq!(config.discovery.sessions.max_depth, 1);
         assert_eq!(config.discovery.workspaces.roots, ["."]);
@@ -2438,5 +2571,59 @@ scrollback_lines = 12345
 "#;
         let config: Config = toml::from_str(toml).unwrap();
         assert_eq!(config.advanced.scrollback_limit_bytes, 12345);
+    }
+
+    #[test]
+    fn command_palette_search_order_defaults_and_validates() {
+        let config = Config::default();
+        assert_eq!(
+            config.ui.command_palette.search_order,
+            CommandPaletteSearchGroup::ALL
+        );
+        assert!(config.ui.command_palette.scope_non_default_sessions);
+        let custom: Config = toml::from_str(
+            r#"[ui.command_palette]
+search_order = ["axis", "commands", "connections", "sessions", "live_activity", "workspaces"]
+scope_non_default_sessions = false
+"#,
+        )
+        .unwrap();
+        assert!(custom.ui.command_palette.validate().is_ok());
+        assert!(!custom.ui.command_palette.scope_non_default_sessions);
+        assert_eq!(
+            custom.ui.command_palette.resolved_search_order()[0],
+            CommandPaletteSearchGroup::Axis
+        );
+
+        let duplicate: Config = toml::from_str(
+            r#"[ui.command_palette]
+search_order = ["workspaces", "workspaces", "sessions", "connections", "commands", "axis"]
+"#,
+        )
+        .unwrap();
+        let diagnostic = duplicate
+            .collect_diagnostics()
+            .into_iter()
+            .find(|diagnostic| diagnostic.contains("search_order"))
+            .expect("search order diagnostic");
+        assert!(diagnostic.contains("exactly once"));
+        assert_eq!(
+            duplicate.ui.command_palette.resolved_search_order(),
+            CommandPaletteSearchGroup::ALL
+        );
+
+        let missing: Config = toml::from_str(
+            r#"[ui.command_palette]
+search_order = ["workspaces", "live_activity", "sessions", "connections", "commands"]
+"#,
+        )
+        .unwrap();
+        assert!(missing
+            .collect_diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.contains("missing")));
+        let round_trip = toml::to_string(&custom.ui.command_palette).unwrap();
+        let round_trip: CommandPaletteConfig = toml::from_str(&round_trip).unwrap();
+        assert_eq!(round_trip, custom.ui.command_palette);
     }
 }

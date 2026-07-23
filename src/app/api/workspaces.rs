@@ -10,6 +10,12 @@ use crate::app::App;
 
 use super::responses::{encode_error, encode_success};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceFocusError {
+    NotFound,
+    CollectionClaimed,
+}
+
 impl App {
     pub(super) fn handle_workspace_list(&mut self, id: String) -> String {
         encode_success(
@@ -84,22 +90,36 @@ impl App {
         }
     }
 
-    pub(super) fn handle_workspace_focus(&mut self, id: String, target: WorkspaceTarget) -> String {
-        let Some(index) = self.parse_workspace_id(&target.workspace_id) else {
-            return workspace_not_found(id, &target.workspace_id);
-        };
-        if self.state.workspaces.get(index).is_none() {
-            return workspace_not_found(id, &target.workspace_id);
-        }
+    pub(crate) fn focus_workspace_by_id(
+        &mut self,
+        workspace_id: &str,
+    ) -> Result<usize, WorkspaceFocusError> {
+        let index = self
+            .parse_workspace_id(workspace_id)
+            .filter(|&index| self.state.workspaces.get(index).is_some())
+            .ok_or(WorkspaceFocusError::NotFound)?;
         let workspace_id = self.state.workspaces[index].id.clone();
         if !self.renew_workspace_lifecycle(&workspace_id, unix_now(), "workspace_focus") {
-            return encode_error(
-                id,
-                "workspace_collection_claimed",
-                "workspace collection has already started",
-            );
+            return Err(WorkspaceFocusError::CollectionClaimed);
         }
         self.state.switch_workspace(index);
+        Ok(index)
+    }
+
+    pub(super) fn handle_workspace_focus(&mut self, id: String, target: WorkspaceTarget) -> String {
+        let index = match self.focus_workspace_by_id(&target.workspace_id) {
+            Ok(index) => index,
+            Err(WorkspaceFocusError::NotFound) => {
+                return workspace_not_found(id, &target.workspace_id)
+            }
+            Err(WorkspaceFocusError::CollectionClaimed) => {
+                return encode_error(
+                    id,
+                    "workspace_collection_claimed",
+                    "workspace collection has already started",
+                )
+            }
+        };
 
         encode_success(
             id,

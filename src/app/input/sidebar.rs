@@ -281,39 +281,6 @@ impl AppState {
         labels
     }
 
-    pub(crate) fn global_menu_rect(&self) -> Rect {
-        let screen = self.screen_rect();
-        let launcher = self.global_launcher_rect();
-        let labels = self.global_menu_labels();
-        let content_width = labels
-            .iter()
-            .map(|label| {
-                let badge_width = if self.global_menu_item_has_badge(label) {
-                    2
-                } else {
-                    0
-                };
-                label.chars().count() as u16 + badge_width
-            })
-            .max()
-            .unwrap_or(8)
-            .saturating_add(2);
-        let menu_w = content_width.saturating_add(2).min(screen.width.max(1));
-        let menu_h = (labels.len() as u16 + 2).min(screen.height.max(1));
-        let max_x = screen.x + screen.width.saturating_sub(menu_w);
-        let desired_x = launcher.x + launcher.width.saturating_sub(menu_w);
-        let x = desired_x.min(max_x);
-        let y = if launcher.y >= menu_h {
-            launcher.y - menu_h
-        } else {
-            launcher
-                .y
-                .saturating_add(launcher.height)
-                .min(screen.y + screen.height.saturating_sub(menu_h))
-        };
-        Rect::new(x, y, menu_w, menu_h)
-    }
-
     pub(super) fn on_sidebar_divider(&self, col: u16, row: u16) -> bool {
         if self.sidebar_collapsed {
             return false;
@@ -616,7 +583,7 @@ mod tests {
     };
 
     #[test]
-    fn clicking_launcher_opens_global_menu() {
+    fn clicking_launcher_opens_axis_control_plane() {
         let mut app = app_for_mouse_test();
         let rect = app.state.global_launcher_rect();
 
@@ -626,84 +593,29 @@ mod tests {
             rect.y,
         ));
 
-        assert_eq!(app.state.mode, Mode::GlobalMenu);
+        assert_eq!(app.state.mode, Mode::ControlPlane);
+        assert_eq!(
+            app.state.control_plane.section,
+            crate::app::control_plane::ControlPlaneSection::Axis
+        );
     }
 
     #[test]
-    fn hovering_global_menu_updates_highlight() {
+    fn clicking_launcher_toggles_open_control_plane() {
         let mut app = app_for_mouse_test();
-        let launcher = app.state.global_launcher_rect();
+        let rect = app.state.global_launcher_rect();
+        let click = mouse(MouseEventKind::Down(MouseButton::Left), rect.x, rect.y);
+
+        app.handle_mouse(click);
+        assert_eq!(app.state.mode, Mode::ControlPlane);
+
+        let rect = app.state.global_launcher_rect();
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
-            launcher.x,
-            launcher.y,
+            rect.x + rect.width.saturating_sub(1),
+            rect.y,
         ));
-
-        let menu = app.state.global_menu_rect();
-        app.handle_mouse(mouse(MouseEventKind::Moved, menu.x + 2, menu.y + 2));
-
-        assert_eq!(app.state.global_menu.highlighted, 1);
-    }
-
-    #[test]
-    fn clicking_keybinds_menu_item_opens_help() {
-        let mut app = app_for_mouse_test();
-        let launcher = app.state.global_launcher_rect();
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            launcher.x,
-            launcher.y,
-        ));
-
-        let menu = app.state.global_menu_rect();
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            menu.x + 2,
-            menu.y + 2,
-        ));
-
-        assert_eq!(app.state.mode, Mode::KeybindHelp);
-    }
-
-    #[test]
-    fn clicking_settings_menu_item_opens_settings() {
-        let mut app = app_for_mouse_test();
-        let launcher = app.state.global_launcher_rect();
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            launcher.x,
-            launcher.y,
-        ));
-
-        let menu = app.state.global_menu_rect();
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            menu.x + 2,
-            menu.y + 1,
-        ));
-
-        assert_eq!(app.state.mode, Mode::Settings);
-    }
-
-    #[test]
-    fn clicking_reload_config_menu_item_requests_reload() {
-        let mut app = app_for_mouse_test();
-        let launcher = app.state.global_launcher_rect();
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            launcher.x,
-            launcher.y,
-        ));
-
-        let menu = app.state.global_menu_rect();
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            menu.x + 2,
-            menu.y + 3,
-        ));
-
-        assert!(app.state.request_reload_config);
-        assert_eq!(app.state.mode, Mode::Navigate);
+        assert_eq!(app.state.mode, Mode::Terminal);
     }
 
     #[test]
@@ -730,35 +642,6 @@ mod tests {
             ]
         );
         assert!(!app.state.should_quit);
-    }
-
-    #[test]
-    fn persistence_mode_menu_surfaces_detach_action() {
-        let mut app = app_for_mouse_test();
-        app.state.detach_exits = false;
-
-        let launcher = app.state.global_launcher_rect();
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            launcher.x,
-            launcher.y,
-        ));
-
-        assert_eq!(
-            app.state.global_menu_labels(),
-            vec!["settings", "keybinds", "reload config", "detach"]
-        );
-
-        let menu = app.state.global_menu_rect();
-        app.handle_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            menu.x + 2,
-            menu.y + 4,
-        ));
-
-        assert!(app.state.detach_requested);
-        assert!(!app.state.should_quit);
-        assert_ne!(app.state.mode, Mode::GlobalMenu);
     }
 
     #[test]
@@ -2384,7 +2267,7 @@ mod tests {
             launcher.x,
             launcher.y,
         ));
-        assert_eq!(app.state.mode, Mode::GlobalMenu);
+        assert_eq!(app.state.mode, Mode::ControlPlane);
     }
 
     #[test]

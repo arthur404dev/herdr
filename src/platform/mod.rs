@@ -668,37 +668,6 @@ pub fn current_process_is_detached_server_daemon() -> bool {
 }
 
 #[cfg(unix)]
-pub(crate) fn isolate_command_process_group(command: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn isolate_command_process_group(_command: &mut std::process::Command) {}
-
-#[cfg(unix)]
-pub(crate) fn kill_command_process_group(child: &mut std::process::Child) {
-    let pid = child.id() as libc::pid_t;
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
-    }
-    let _ = child.kill();
-}
-
-#[cfg(windows)]
-pub(crate) fn kill_command_process_group(child: &mut std::process::Child) {
-    let _ = child.kill();
-}
-
-#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardCommand {
     pub program: &'static str,
