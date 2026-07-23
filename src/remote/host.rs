@@ -767,7 +767,7 @@ pub(super) fn helper_command(helper: HelperCommand<'_>) -> String {
             "{axis} --session {} remote-client-bridge --require-running --check",
             shell_quote(session)
         ),
-        HelperCommand::FleetUpdate => "axis fleet-update-helper".to_string(),
+        HelperCommand::FleetUpdate => "AXIS=$(command -v axis 2>/dev/null) || AXIS=; if [ -z \"$AXIS\" ]; then for AXIS in \"${HOME:-}/.local/bin/axis\" \"${HOME:-}/.cargo/bin/axis\"; do [ -x \"$AXIS\" ] && break; AXIS=; done; fi; if [ -z \"$AXIS\" ]; then printf '%s\\n' 'Axis executable not found' >&2; exit 127; fi; exec \"$AXIS\" fleet-update-helper".to_string(),
     }
 }
 
@@ -874,10 +874,15 @@ pub(super) fn execute_helper_command(
     }
     if !status.success() {
         let kind = classify_helper_failure(&stderr);
-        return Err(TransportError::new(
-            kind,
-            format!("remote helper failed with {status}"),
-        ));
+        let mut message = format!("remote helper failed with {status}");
+        if kind == TransportErrorKind::HelperFailure {
+            let detail = helper_stderr_detail(&stderr);
+            if !detail.is_empty() {
+                message.push_str(": ");
+                message.push_str(&detail);
+            }
+        }
+        return Err(TransportError::new(kind, message));
     }
     Ok(Output {
         status,
@@ -933,6 +938,38 @@ pub(super) fn classify_helper_failure(stderr: &[u8]) -> TransportErrorKind {
         TransportErrorKind::Connection
     } else {
         TransportErrorKind::HelperFailure
+    }
+}
+
+const MAX_HELPER_STDERR_DETAIL_BYTES: usize = 1024;
+
+fn helper_stderr_detail(stderr: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
+    let mut detail = stderr
+        .split_whitespace()
+        .map(|word| {
+            let lower = word.to_ascii_lowercase();
+            if ["secret", "token", "password", "authorization", "private"]
+                .iter()
+                .any(|marker| lower.contains(marker))
+            {
+                "[redacted]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let end = (0..=detail.len().min(MAX_HELPER_STDERR_DETAIL_BYTES))
+        .rev()
+        .find(|&index| detail.is_char_boundary(index))
+        .unwrap_or(0);
+    detail.truncate(end);
+    let detail = detail.trim();
+    if stderr.len() > MAX_HELPER_STDERR_DETAIL_BYTES {
+        format!("{detail}… [truncated]")
+    } else {
+        detail.to_string()
     }
 }
 

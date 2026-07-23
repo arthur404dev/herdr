@@ -2256,6 +2256,7 @@ pub(crate) fn serve_fleet_update_helper(
                 use std::os::unix::fs::PermissionsExt as _;
                 fs::set_permissions(&paths.stage, fs::Permissions::from_mode(0o755))?;
             }
+            drop(file);
             let (version, protocol) = binary_identity(&paths.stage).map_err(io::Error::other)?;
             serde_json::to_vec(&serde_json::json!({"sha256": crate::checksum::file_sha256(&paths.stage)?, "version": version, "protocol": protocol})).map_err(io::Error::other)?
         }

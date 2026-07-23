@@ -66,7 +66,10 @@ impl ClientLaunchContext {
 }
 
 fn should_reexec_after_handoff(error: &ClientError, launch: &ClientLaunchContext) -> bool {
-    matches!(error, ClientError::LiveHandoffProtocolMismatch(_)) && !launch.reexec_attempted
+    matches!(
+        error,
+        ClientError::LiveHandoffReexec(_) | ClientError::LiveHandoffProtocolMismatch(_)
+    ) && !launch.reexec_attempted
 }
 
 // ---------------------------------------------------------------------------
@@ -259,6 +262,8 @@ pub enum ClientError {
     ServerShutdown { reason: Option<String> },
     /// A bounded live-handoff reconnect did not succeed.
     LiveHandoffFailed(String),
+    /// A live handoff requires restarting from the captured installed executable.
+    LiveHandoffReexec(String),
     /// A typed live-handoff reconnect reached a server with an incompatible wire protocol.
     LiveHandoffProtocolMismatch(String),
     /// Lost connection to the server.
@@ -316,6 +321,9 @@ impl std::fmt::Display for ClientError {
                         crate::session::local_attach_command()
                     )
                 }
+            }
+            ClientError::LiveHandoffReexec(reason) => {
+                write!(f, "live server handoff requires a client restart: {reason}")
             }
             ClientError::LiveHandoffProtocolMismatch(error) => write!(
                 f,
@@ -756,16 +764,40 @@ fn requested_auto_forward_ports(config: &crate::config::Config) -> bool {
         })
 }
 
-fn requested_session_context() -> Option<crate::control_plane::SessionRef> {
-    let context = crate::control_plane::SessionRef {
-        connection: std::env::var(crate::remote::CONNECTION_CONTEXT_ENV_VAR).ok()?,
-        session: std::env::var(crate::remote::SESSION_CONTEXT_ENV_VAR).ok()?,
-    };
-    context.validate().is_ok().then_some(context)
+fn initial_launch_mode(
+    direct_attach_requested: bool,
+    requested_context: Option<&crate::control_plane::SessionRef>,
+) -> ClientLaunchMode {
+    if direct_attach_requested {
+        ClientLaunchMode::TerminalAttach
+    } else if requested_context.is_some() {
+        ClientLaunchMode::ProvisionalReconnect
+    } else {
+        ClientLaunchMode::App
+    }
 }
 
-fn current_reconnect_target() -> crate::control_plane::ReconnectTarget {
-    crate::control_plane::ReconnectTarget::session_only(requested_session_context().unwrap_or_else(
+fn requested_session_context() -> io::Result<Option<crate::control_plane::SessionRef>> {
+    let connection = std::env::var(crate::remote::CONNECTION_CONTEXT_ENV_VAR).ok();
+    let session = std::env::var(crate::remote::SESSION_CONTEXT_ENV_VAR).ok();
+    let context = match (connection, session) {
+        (None, None) => return Ok(None),
+        (Some(connection), Some(session)) => crate::control_plane::SessionRef {
+            connection,
+            session,
+        },
+        _ => return Err(io::Error::other("incomplete Axis reconnect context")),
+    };
+    context
+        .validate()
+        .map_err(|_| io::Error::other("invalid Axis reconnect context"))?;
+    Ok(Some(context))
+}
+
+fn current_reconnect_target(
+    requested_context: Option<&crate::control_plane::SessionRef>,
+) -> crate::control_plane::ReconnectTarget {
+    crate::control_plane::ReconnectTarget::session_only(requested_context.cloned().unwrap_or_else(
         || {
             crate::control_plane::SessionRef {
                 connection: "local".to_owned(),
@@ -1032,13 +1064,16 @@ fn spawn_server_reader(
 #[derive(Debug, PartialEq, Eq)]
 enum ReconnectFailure {
     IncompatibleProtocol(String),
+    ReexecEligible(String),
     Other(String),
 }
 
 impl std::fmt::Display for ReconnectFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::IncompatibleProtocol(error) | Self::Other(error) => f.write_str(error),
+            Self::IncompatibleProtocol(error)
+            | Self::ReexecEligible(error)
+            | Self::Other(error) => f.write_str(error),
         }
     }
 }
@@ -1335,6 +1370,10 @@ fn prepare_reconnect_attachment(
         ClientError::HandshakeRejected { version, error } => {
             classify_reconnect_handshake_rejection(version, error)
         }
+        ClientError::ConnectionLost(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            ReconnectFailure::ReexecEligible(error.to_string())
+        }
+        ClientError::Protocol(error) => ReconnectFailure::ReexecEligible(error.to_string()),
         error => ReconnectFailure::Other(error.to_string()),
     })?;
     #[cfg(not(unix))]
@@ -1773,6 +1812,8 @@ fn run_client_with_mode(
     let redraw_on_focus_gained = loaded_config.config.ui.redraw_on_focus_gained;
     let host_cursor = loaded_config.config.ui.host_cursor;
     let direct_attach_requested = attach_request.is_some();
+    let requested_context = requested_session_context()?;
+    let launch_mode = initial_launch_mode(direct_attach_requested, requested_context.as_ref());
     #[cfg(unix)]
     let remote_image_paste_key = client_remote_image_paste_key(&loaded_config.config);
     let kitty_graphics_enabled =
@@ -1808,14 +1849,14 @@ fn run_client_with_mode(
         current_terminal_geometry(kitty_graphics_enabled);
 
     // Perform handshake while the stream is still in blocking mode.
-    let (negotiated_encoding, port_forward_lease) = match do_handshake(
+    let (negotiated_encoding, port_forward_lease) = match do_handshake_with_launch_mode(
         &mut stream,
         cols,
         rows,
         cell_width_px,
         cell_height_px,
         requested_encoding,
-        direct_attach_requested,
+        launch_mode,
         None,
         auto_forward_ports,
     ) {
@@ -1838,8 +1879,7 @@ fn run_client_with_mode(
             })
     });
 
-    let requested_context = requested_session_context();
-    let reconnect_target = current_reconnect_target();
+    let reconnect_target = current_reconnect_target(requested_context.as_ref());
     let initial_pending = if let Some(context) = requested_context {
         write_to_server(
             &mut stream,
@@ -1936,7 +1976,10 @@ fn run_client_with_mode(
         rt.shutdown_timeout(Duration::from_millis(100));
         crate::logging::shutdown("client");
 
-        if matches!(err, ClientError::LiveHandoffProtocolMismatch(_)) {
+        if matches!(
+            err,
+            ClientError::LiveHandoffReexec(_) | ClientError::LiveHandoffProtocolMismatch(_)
+        ) {
             if let Some(launch) = launch {
                 if should_reexec_after_handoff(&err, &launch) {
                     let exec_error = crate::platform::exec_staged_client(
@@ -2583,6 +2626,11 @@ async fn run_client_loop(
                         }
                         self_reset_in_progress = false;
                         self_reset_reconnect = false;
+                        if resetting {
+                            return Err(ClientError::LiveHandoffReexec(
+                                "replacement server accepted the reconnect".to_owned(),
+                            ));
+                        }
                         state.blit_encoder = render_ansi::BlitEncoder::new();
                         #[cfg(unix)]
                         {
@@ -2595,6 +2643,9 @@ async fn run_client_loop(
                     }
                     Err(ReconnectFailure::IncompatibleProtocol(error)) if resetting => {
                         return Err(ClientError::LiveHandoffProtocolMismatch(error));
+                    }
+                    Err(ReconnectFailure::ReexecEligible(error)) if resetting => {
+                        return Err(ClientError::LiveHandoffReexec(error));
                     }
                     Err(error) if resetting => {
                         return Err(ClientError::LiveHandoffFailed(error.to_string()));
@@ -3418,10 +3469,21 @@ mod tests {
             connection: "dev".into(),
             session: "review".into(),
         };
-        assert_eq!(requested_session_context(), Some(expected.clone()));
+        assert_eq!(requested_session_context().unwrap(), Some(expected.clone()));
         assert_eq!(
-            current_reconnect_target(),
+            current_reconnect_target(Some(&expected)),
             crate::control_plane::ReconnectTarget::session_only(expected)
+        );
+    }
+
+    #[test]
+    fn incomplete_context_is_rejected_before_handshake() {
+        let _lock = env_lock().lock().unwrap();
+        let _connection = EnvVarGuard::set(crate::remote::CONNECTION_CONTEXT_ENV_VAR, "dev");
+        let _session = EnvVarGuard::remove(crate::remote::SESSION_CONTEXT_ENV_VAR);
+        assert_eq!(
+            requested_session_context().unwrap_err().to_string(),
+            "incomplete Axis reconnect context"
         );
     }
 
@@ -3435,7 +3497,7 @@ mod tests {
             EnvVarGuard::remove(crate::server::socket_paths::CLIENT_SOCKET_PATH_ENV_VAR);
         let _local_session = EnvVarGuard::set(crate::session::SESSION_ENV_VAR, "work");
         assert_eq!(
-            current_reconnect_target(),
+            current_reconnect_target(None),
             crate::control_plane::ReconnectTarget::session_only(crate::control_plane::SessionRef {
                 connection: "local".into(),
                 session: "work".into(),
@@ -4273,7 +4335,7 @@ mod tests {
                 None,
             ));
 
-        assert!(matches!(result, Err(ClientError::ServerShutdown { .. })));
+        assert!(matches!(result, Err(ClientError::LiveHandoffReexec(_))));
         assert!(marker.exists(), "replacement must signal bridge release");
         for _ in 0..100 {
             if old_closed.load(Ordering::Acquire) {
@@ -4327,6 +4389,25 @@ mod tests {
     }
 
     #[test]
+    fn live_handoff_framing_failure_stops_retrying_for_reexec() {
+        let mut attempts = 0;
+        let result = retry_live_handoff_reconnect::<()>(
+            3,
+            || {
+                attempts += 1;
+                Err(ReconnectFailure::ReexecEligible("unexpected eof".into()))
+            },
+            |_| {},
+        );
+
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            result,
+            Err(ReconnectFailure::ReexecEligible("unexpected eof".into()))
+        );
+    }
+
+    #[test]
     fn live_handoff_protocol_mismatch_stops_retrying_for_reexec() {
         let mut attempts = 0;
         let result = retry_live_handoff_reconnect::<()>(
@@ -4376,7 +4457,79 @@ mod tests {
     }
 
     #[test]
-    fn staged_client_reexec_requires_typed_handoff_mismatch_and_is_one_shot() {
+    fn contextual_attach_sends_provisional_hello_before_exact_target() {
+        let context = crate::control_plane::SessionRef {
+            connection: "remote".into(),
+            session: "work".into(),
+        };
+        let target = crate::control_plane::ReconnectTarget::session_only(context.clone());
+        let (mut client, mut server, path) = local_stream_pair("contextual-attach-hello");
+        let expected_target = target.clone();
+        let recorder = std::thread::spawn(move || {
+            let hello: ClientMessage = protocol::read_message(&mut server, MAX_FRAME_SIZE).unwrap();
+            assert!(matches!(
+                hello,
+                ClientMessage::Hello {
+                    launch_mode: ClientLaunchMode::ProvisionalReconnect,
+                    ..
+                }
+            ));
+            protocol::write_message(
+                &mut server,
+                &ServerMessage::Welcome {
+                    version: PROTOCOL_VERSION,
+                    encoding: RenderEncoding::SemanticFrame,
+                    error: None,
+                    port_forward: None,
+                },
+            )
+            .unwrap();
+            let arrived: ClientMessage =
+                protocol::read_message(&mut server, MAX_FRAME_SIZE).unwrap();
+            assert_eq!(
+                arrived,
+                ClientMessage::ReconnectArrived {
+                    target: expected_target
+                }
+            );
+        });
+
+        do_handshake_with_launch_mode(
+            &mut client,
+            80,
+            24,
+            0,
+            0,
+            RenderEncoding::SemanticFrame,
+            initial_launch_mode(false, Some(&context)),
+            Some(false),
+            false,
+        )
+        .unwrap();
+        write_to_server(&mut client, &ClientMessage::ReconnectArrived { target }).unwrap();
+        recorder.join().unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn initial_launch_mode_preserves_attach_precedence() {
+        let context = crate::control_plane::SessionRef {
+            connection: "remote".into(),
+            session: "work".into(),
+        };
+        assert_eq!(
+            initial_launch_mode(false, Some(&context)),
+            ClientLaunchMode::ProvisionalReconnect
+        );
+        assert_eq!(
+            initial_launch_mode(true, Some(&context)),
+            ClientLaunchMode::TerminalAttach
+        );
+        assert_eq!(initial_launch_mode(false, None), ClientLaunchMode::App);
+    }
+
+    #[test]
+    fn staged_client_reexec_requires_live_handoff_and_is_one_shot() {
         let mut launch = ClientLaunchContext {
             executable: "/opt/axis/bin/axis".into(),
             args: ["axis", "client", "--session", "secret-value"]
@@ -4385,12 +4538,14 @@ mod tests {
                 .collect(),
             reexec_attempted: false,
         };
+        let handoff_reconnect = ClientError::LiveHandoffReexec("accepted".into());
         let handoff_mismatch = ClientError::LiveHandoffProtocolMismatch("wire 20".into());
         let ordinary_mismatch = ClientError::HandshakeRejected {
             version: 20,
             error: "wire 20".into(),
         };
 
+        assert!(should_reexec_after_handoff(&handoff_reconnect, &launch));
         assert!(should_reexec_after_handoff(&handoff_mismatch, &launch));
         assert!(!should_reexec_after_handoff(&ordinary_mismatch, &launch));
         assert_eq!(
@@ -4401,6 +4556,7 @@ mod tests {
         assert_eq!(launch.args[3], "secret-value");
 
         launch.reexec_attempted = true;
+        assert!(!should_reexec_after_handoff(&handoff_reconnect, &launch));
         assert!(!should_reexec_after_handoff(&handoff_mismatch, &launch));
     }
 

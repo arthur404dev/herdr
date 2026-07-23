@@ -496,11 +496,7 @@ fn require_remote_server_running_at(
 ) -> io::Result<()> {
     let status = crate::api::read_runtime_status_at(api_socket, Duration::from_millis(500))?
         .ok_or_else(|| io::Error::other("remote target session is not running"))?;
-    if status.protocol != Some(CURRENT_PROTOCOL) {
-        return Err(io::Error::other(
-            "remote target session uses an incompatible server protocol",
-        ));
-    }
+    require_remote_server_identity(status.version.as_deref(), status.protocol)?;
     if !status
         .capabilities
         .as_ref()
@@ -518,6 +514,22 @@ fn require_remote_server_running_at(
                 format!("remote target session is not accepting clients: {error}"),
             )
         })
+}
+
+fn require_remote_server_identity(version: Option<&str>, protocol: Option<u32>) -> io::Result<()> {
+    if protocol != Some(CURRENT_PROTOCOL) {
+        return Err(io::Error::other(
+            "remote target session uses an incompatible server protocol; update Axis on the remote host",
+        ));
+    }
+    let expected = crate::build_info::version();
+    if version != Some(expected.as_str()) {
+        return Err(io::Error::other(format!(
+            "remote target session runs Axis {}, but this client requires Axis {expected}; update Axis on the remote host before reconnecting",
+            version.unwrap_or("unknown")
+        )));
+    }
+    Ok(())
 }
 
 fn ensure_remote_server_running() -> io::Result<()> {
@@ -1045,7 +1057,7 @@ mod tests {
         );
         assert_eq!(
             helper_command(HelperCommand::FleetUpdate),
-            "axis fleet-update-helper"
+            "AXIS=$(command -v axis 2>/dev/null) || AXIS=; if [ -z \"$AXIS\" ]; then for AXIS in \"${HOME:-}/.local/bin/axis\" \"${HOME:-}/.cargo/bin/axis\"; do [ -x \"$AXIS\" ] && break; AXIS=; done; fi; if [ -z \"$AXIS\" ]; then printf '%s\\n' 'Axis executable not found' >&2; exit 127; fi; exec \"$AXIS\" fleet-update-helper"
         );
         assert_eq!(
             helper_command(HelperCommand::RequireRunning {
@@ -1062,6 +1074,43 @@ mod tests {
             bridge_command("'/opt/axis bin/axis'", "work session", true),
             "exec '/opt/axis bin/axis' --session 'work session' remote-client-bridge --require-running"
         );
+    }
+
+    #[test]
+    fn fleet_helper_command_uses_fixed_resolution_order() {
+        let root = std::env::temp_dir().join(format!("axis-fleet-command-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let path_bin = root.join("path");
+        let local = root.join(".local/bin");
+        let cargo = root.join(".cargo/bin");
+        for directory in [&path_bin, &local, &cargo] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        for (directory, label) in [(&path_bin, "path"), (&local, "local"), (&cargo, "cargo")] {
+            let axis = directory.join("axis");
+            fs::write(&axis, format!("#!/bin/sh\nprintf {label}")).unwrap();
+            fs::set_permissions(&axis, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let run = |path: &std::path::Path| {
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(helper_command(HelperCommand::FleetUpdate))
+                .env("PATH", path)
+                .env("HOME", &root)
+                .output()
+                .unwrap()
+        };
+        assert_eq!(run(&path_bin).stdout, b"path");
+        fs::remove_file(path_bin.join("axis")).unwrap();
+        assert_eq!(run(&path_bin).stdout, b"local");
+        fs::remove_file(local.join("axis")).unwrap();
+        assert_eq!(run(&path_bin).stdout, b"cargo");
+        fs::remove_file(cargo.join("axis")).unwrap();
+        let missing = run(&path_bin);
+        assert_eq!(missing.status.code(), Some(127));
+        assert_eq!(missing.stderr, b"Axis executable not found\n");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1119,6 +1168,14 @@ mod tests {
             openssh.get_args().last().unwrap(),
             "exec axis --session work remote-client-bridge --require-running",
         );
+    }
+
+    #[test]
+    fn require_running_rejects_server_version_mismatch() {
+        let error =
+            require_remote_server_identity(Some("0.0.0"), Some(CURRENT_PROTOCOL)).unwrap_err();
+        assert!(error.to_string().contains("update Axis on the remote host"));
+        assert!(error.to_string().contains(&crate::build_info::version()));
     }
 
     #[test]
@@ -1212,6 +1269,33 @@ mod tests {
             assert_eq!(error.kind, expected);
             assert!(!error.to_string().contains("private"));
         }
+    }
+
+    #[test]
+    fn helper_failure_includes_bounded_stderr() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("printf 'useful helper detail' >&2; exit 2");
+        let error = execute_helper_command(command, b"", HelperControl::default()).unwrap_err();
+        assert!(error.to_string().contains("useful helper detail"));
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("head -c 2048 /dev/zero | tr '\\0' x >&2; exit 2");
+        let error = execute_helper_command(command, b"", HelperControl::default()).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("[truncated]"));
+        assert!(message.len() < 1200);
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("printf 'helper secret-token detail' >&2; exit 2");
+        let error = execute_helper_command(command, b"", HelperControl::default()).unwrap_err();
+        assert!(error.to_string().contains("[redacted]"));
+        assert!(!error.to_string().contains("secret-token"));
     }
 
     #[test]
