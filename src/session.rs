@@ -226,6 +226,27 @@ pub enum CreateSessionError {
     Internal(String),
 }
 
+#[derive(Debug)]
+pub enum StartSessionError {
+    NotFound(String),
+    AlreadyRunning(String),
+    Timeout(String),
+    Unavailable(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for StartSessionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(message)
+            | Self::AlreadyRunning(message)
+            | Self::Timeout(message)
+            | Self::Unavailable(message)
+            | Self::Internal(message) => formatter.write_str(message),
+        }
+    }
+}
+
 impl std::fmt::Display for CreateSessionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -321,41 +342,14 @@ pub fn create_session(
         return Err(CreateSessionError::Internal(err.to_string()));
     }
 
-    let result = (|| {
-        let exe =
-            std::env::current_exe().map_err(|err| CreateSessionError::Internal(err.to_string()))?;
-        let mut command = Command::new(exe);
-        command
-            .arg("--session")
-            .arg(name.unwrap_or(DEFAULT_SESSION_NAME))
-            .arg("server")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .env(crate::server::autodetect::STARTUP_CWD_ENV_VAR, &root)
-            .env_remove(crate::api::SOCKET_PATH_ENV_VAR)
-            .env_remove("AXIS_CLIENT_SOCKET_PATH");
-        match name {
-            Some(name) => command.env(SESSION_ENV_VAR, name),
-            None => command.env_remove(SESSION_ENV_VAR),
-        };
-        crate::platform::launch_managed_server_daemon(command, &client_socket_path_for(name))
-            .map_err(|err| CreateSessionError::Unavailable(err.to_string()))?;
-
-        let socket = api_socket_path_for(name);
-        let deadline = Instant::now() + START_WAIT_TIMEOUT;
-        while Instant::now() < deadline {
-            if is_running_at(&socket) {
-                return Ok(session_info(name));
-            }
-            std::thread::sleep(STOP_WAIT_POLL.min(time_until(deadline)));
+    let result = launch_session(name, &root).map_err(|error| match error {
+        StartSessionError::Timeout(message) => CreateSessionError::Timeout(message),
+        StartSessionError::Unavailable(message) => CreateSessionError::Unavailable(message),
+        StartSessionError::Internal(message) => CreateSessionError::Internal(message),
+        StartSessionError::NotFound(_) | StartSessionError::AlreadyRunning(_) => {
+            CreateSessionError::Internal("new session became invalid before launch".into())
         }
-        Err(CreateSessionError::Timeout(format!(
-            "session {} did not start within {}ms",
-            name.unwrap_or(DEFAULT_SESSION_NAME),
-            START_WAIT_TIMEOUT.as_millis()
-        )))
-    })();
+    });
     if matches!(
         &result,
         Err(CreateSessionError::Unavailable(_) | CreateSessionError::Internal(_))
@@ -364,6 +358,97 @@ pub fn create_session(
         let _ = std::fs::remove_dir(&dir);
     }
     result
+}
+
+pub fn start_existing_session(name: Option<&str>) -> Result<SessionInfo, StartSessionError> {
+    start_existing_session_with(name, |command, socket| {
+        crate::platform::launch_managed_server_daemon(command, socket)
+            .map_err(|err| StartSessionError::Unavailable(err.to_string()))
+    })
+}
+
+fn start_existing_session_with<T>(
+    name: Option<&str>,
+    launch: impl FnOnce(Command, &Path) -> Result<T, StartSessionError>,
+) -> Result<SessionInfo, StartSessionError> {
+    if let Some(name) = name {
+        validate_name(name).map_err(StartSessionError::Unavailable)?;
+    }
+    if !session_exists(name) {
+        return Err(StartSessionError::NotFound(format!(
+            "session {} was not found",
+            name.unwrap_or(DEFAULT_SESSION_NAME)
+        )));
+    }
+    if session_info(name).running {
+        return Err(StartSessionError::AlreadyRunning(format!(
+            "session {} is already running",
+            name.unwrap_or(DEFAULT_SESSION_NAME)
+        )));
+    }
+    let root = stored_root(name).ok_or_else(|| {
+        StartSessionError::Unavailable(format!(
+            "session {} has no saved root",
+            name.unwrap_or(DEFAULT_SESSION_NAME)
+        ))
+    })?;
+    let root = std::fs::canonicalize(&root).map_err(|err| {
+        StartSessionError::Unavailable(format!("cannot resolve session root: {err}"))
+    })?;
+    if !root.is_dir() {
+        return Err(StartSessionError::Unavailable(
+            "session root is not a directory".into(),
+        ));
+    }
+    launch_session_with(name, &root, |command| {
+        launch(command, &client_socket_path_for(name))
+    })
+}
+
+fn launch_session(name: Option<&str>, root: &Path) -> Result<SessionInfo, StartSessionError> {
+    launch_session_with(name, root, |command| {
+        crate::platform::launch_managed_server_daemon(command, &client_socket_path_for(name))
+            .map_err(|err| StartSessionError::Unavailable(err.to_string()))
+    })
+}
+
+fn launch_session_with<T>(
+    name: Option<&str>,
+    root: &Path,
+    launch: impl FnOnce(Command) -> Result<T, StartSessionError>,
+) -> Result<SessionInfo, StartSessionError> {
+    let exe =
+        std::env::current_exe().map_err(|err| StartSessionError::Internal(err.to_string()))?;
+    let mut command = Command::new(exe);
+    command
+        .arg("--session")
+        .arg(name.unwrap_or(DEFAULT_SESSION_NAME))
+        .arg("server")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env(crate::server::autodetect::STARTUP_CWD_ENV_VAR, root)
+        .env_remove(crate::api::SOCKET_PATH_ENV_VAR)
+        .env_remove("AXIS_CLIENT_SOCKET_PATH");
+    match name {
+        Some(name) => command.env(SESSION_ENV_VAR, name),
+        None => command.env_remove(SESSION_ENV_VAR),
+    };
+    let _launch = launch(command)?;
+
+    let socket = api_socket_path_for(name);
+    let deadline = Instant::now() + START_WAIT_TIMEOUT;
+    while Instant::now() < deadline {
+        if is_running_at(&socket) {
+            return Ok(session_info(name));
+        }
+        std::thread::sleep(STOP_WAIT_POLL.min(time_until(deadline)));
+    }
+    Err(StartSessionError::Timeout(format!(
+        "session {} did not start within {}ms",
+        name.unwrap_or(DEFAULT_SESSION_NAME),
+        START_WAIT_TIMEOUT.as_millis()
+    )))
 }
 
 pub fn session_info(name: Option<&str>) -> SessionInfo {
@@ -667,6 +752,64 @@ mod tests {
         let client = crate::ipc::connect_local_stream(&path).unwrap();
         let server = listener.accept().unwrap();
         (client, server, path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_stopped_session_starts_without_deleting_saved_state() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let base = unique_test_path("start-existing");
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let previous = std::env::var_os("XDG_CONFIG_HOME");
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &base) };
+        let name = "saved";
+        let dir = data_dir_for(Some(name));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("session.json"), "saved state").unwrap();
+        store_root(Some(name), &root).unwrap();
+
+        let info = start_existing_session_with(Some(name), |_command, _client_socket| {
+            crate::ipc::bind_local_listener(&api_socket_path_for(Some(name)))
+                .map_err(|error| StartSessionError::Unavailable(error.to_string()))
+        })
+        .unwrap();
+
+        assert!(info.running);
+        assert_eq!(
+            stored_root(Some(name)),
+            Some(std::fs::canonicalize(&root).unwrap())
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("session.json")).unwrap(),
+            "saved state"
+        );
+        match previous {
+            Some(value) => unsafe { std::env::set_var("XDG_CONFIG_HOME", value) },
+            None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn create_existing_session_still_returns_already_exists() {
+        let _guard = env_lock().lock().unwrap();
+        let base =
+            std::env::temp_dir().join(format!("axis-create-existing-{}", std::process::id()));
+        let previous = std::env::var_os("XDG_CONFIG_HOME");
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &base) };
+        std::fs::create_dir_all(data_dir_for(Some("saved"))).unwrap();
+
+        assert!(matches!(
+            create_session(Some("saved"), None),
+            Err(CreateSessionError::AlreadyExists(_))
+        ));
+
+        match previous {
+            Some(value) => unsafe { std::env::set_var("XDG_CONFIG_HOME", value) },
+            None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

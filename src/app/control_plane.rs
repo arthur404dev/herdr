@@ -313,6 +313,7 @@ pub(crate) enum ControlPlaneRequest {
     CreateWorkspace {
         root: String,
     },
+    StartSession(SessionRef),
     Stop(ControlPlaneTarget),
     ResetSession(SessionRef),
     DeleteConnection(String),

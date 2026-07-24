@@ -51,6 +51,7 @@ fn host_actions(capabilities: &HostCapabilities) -> ControlPlaneCapabilities {
             focus: has_action(&capabilities.session, "focus"),
             stop: has_action(&capabilities.session, "stop"),
         },
+        session_start: has_action(&capabilities.session, "start"),
         runtime: Actions {
             inspect: has_action(&capabilities.session, "inspect"),
             focus: has_action(&capabilities.session, "focus"),
@@ -63,6 +64,7 @@ fn host_actions(capabilities: &HostCapabilities) -> ControlPlaneCapabilities {
 pub struct ControlPlaneCapabilities {
     pub connection: Actions,
     pub session: Actions,
+    pub session_start: bool,
     pub runtime: Actions,
 }
 
@@ -189,7 +191,12 @@ impl ControlPlaneCatalog {
                 root_conflict,
                 freshness: Freshness::Fresh,
                 actions: Actions {
-                    focus: (running || configured) && !root_conflict && capabilities.session.focus,
+                    focus: !root_conflict
+                        && if running {
+                            capabilities.session.focus
+                        } else {
+                            capabilities.session_start
+                        },
                     ..capabilities.session
                 },
             }
@@ -463,6 +470,21 @@ pub(crate) fn select_catalog_session(
     )
 }
 
+pub(crate) fn validate_session_started(result: HostResult, expected: &str) -> Result<(), String> {
+    match result {
+        HostResult::SessionStarted { session }
+            if session.reference.session == expected && session.running =>
+        {
+            Ok(())
+        }
+        HostResult::SessionStarted { session } => Err(format!(
+            "session start returned unexpected session {}",
+            session.reference.session
+        )),
+        _ => Err("session start returned an unexpected result".into()),
+    }
+}
+
 pub(crate) fn validate_session_created(result: HostResult, expected: &str) -> Result<(), String> {
     match result {
         HostResult::SessionCreated { session } if session.reference.session == expected => Ok(()),
@@ -586,6 +608,7 @@ impl ControlPlaneClient {
     ) -> Result<HostResult, String> {
         let valid_target = match &action {
             HostRequest::SessionCreate { session: name, .. }
+            | HostRequest::SessionStart { session: name }
             | HostRequest::SessionInspect { session: name }
             | HostRequest::SessionStop { session: name }
             | HostRequest::SessionReset { session: name }
@@ -721,6 +744,7 @@ mod tests {
                 focus: true,
                 stop: true,
             },
+            session_start: true,
             runtime: Actions {
                 inspect: true,
                 focus: true,
@@ -754,6 +778,65 @@ mod tests {
             agent_status: AgentStatus::Idle,
             worktree: None,
         }
+    }
+
+    #[test]
+    fn persisted_unconfigured_stopped_session_is_focusable_when_start_is_supported() {
+        let mut record = session("saved");
+        record.running = false;
+        record.configured = false;
+        let mut model = ControlPlaneCatalog::default();
+        model.replace_connection("local", vec![record], Vec::new(), capabilities());
+
+        assert!(model.sessions[0].actions.focus);
+    }
+
+    #[test]
+    fn stopped_session_requires_start_capability_and_no_root_conflict() {
+        let mut record = session("saved");
+        record.running = false;
+        let mut no_start = capabilities();
+        no_start.session_start = false;
+        let mut model = ControlPlaneCatalog::default();
+        model.replace_connection("local", vec![record.clone()], Vec::new(), no_start);
+        assert!(!model.sessions[0].actions.focus);
+
+        record.root_conflict = true;
+        model.replace_connection("local", vec![record], Vec::new(), capabilities());
+        assert!(!model.sessions[0].actions.focus);
+    }
+
+    #[test]
+    fn session_start_requires_exact_running_confirmation() {
+        let record = session("main");
+        assert!(validate_session_started(
+            HostResult::SessionStarted {
+                session: record.clone(),
+            },
+            "main"
+        )
+        .is_ok());
+        assert!(validate_session_started(
+            HostResult::SessionStarted {
+                session: SessionRecord {
+                    running: false,
+                    ..record.clone()
+                },
+            },
+            "main"
+        )
+        .is_err());
+        assert!(
+            validate_session_started(HostResult::SessionStarted { session: record }, "other")
+                .is_err()
+        );
+        assert!(validate_session_started(
+            HostResult::SessionCreated {
+                session: session("main")
+            },
+            "main"
+        )
+        .is_err());
     }
 
     #[test]
@@ -939,6 +1022,7 @@ mod tests {
                 stop: false,
             },
             session: Actions::NONE,
+            session_start: false,
             runtime: Actions {
                 inspect: true,
                 focus: false,

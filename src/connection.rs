@@ -912,6 +912,15 @@ fn record(name: &str, config: &ConnectionConfig) -> ConnectionRecord {
 }
 
 fn validate_host_local_result(result: &HostResult) -> Result<(), ConnectionError> {
+    if let HostResult::SessionStarted { session } = result {
+        if session.reference.connection != "local"
+            || crate::session::validate_name(&session.reference.session).is_err()
+            || !session.running
+        {
+            return Err(protocol_error("host returned an invalid started session"));
+        }
+        return Ok(());
+    }
     let HostResult::SessionCatalog { sessions } = result else {
         return Ok(());
     };
@@ -958,7 +967,9 @@ fn rewrite_result_connection(mut result: HostResult, connection: &str) -> HostRe
                 session.session.connection = connection.into();
             }
         }
-        HostResult::SessionCreated { session } | HostResult::SessionInspected { session } => {
+        HostResult::SessionCreated { session }
+        | HostResult::SessionStarted { session }
+        | HostResult::SessionInspected { session } => {
             session.reference.connection = connection.into();
         }
         HostResult::SessionStopped { session, .. }

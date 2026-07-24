@@ -14,7 +14,7 @@ use crate::app::control_plane::{ControlPlaneRequest, ControlPlaneTarget};
 use crate::app::{App, Mode};
 use crate::control_plane::{HostRequest, ReconnectTarget, SessionRef};
 use crate::control_plane_read::{
-    validate_session_created, ControlPlaneCatalog, ControlPlaneClient,
+    validate_session_created, validate_session_started, ControlPlaneCatalog, ControlPlaneClient,
 };
 use crate::protocol::ClientControlPlaneOperation;
 
@@ -133,6 +133,7 @@ impl RealControlPlaneJobExecutor {
                 connection: connection.clone(),
                 session: session.clone(),
             }),
+            ControlPlaneRequest::StartSession(session) => Some(session.clone()),
             _ => None,
         };
         let result = match request {
@@ -154,6 +155,15 @@ impl RealControlPlaneJobExecutor {
                     },
                 )
                 .and_then(|result| validate_session_created(result, &session)),
+            ControlPlaneRequest::StartSession(session) => self
+                .client
+                .execute_session_action(
+                    &session,
+                    HostRequest::SessionStart {
+                        session: session.session.clone(),
+                    },
+                )
+                .and_then(|result| validate_session_started(result, &session.session)),
             ControlPlaneRequest::Stop(ControlPlaneTarget::Session(session)) => self
                 .client
                 .execute_session_action(
@@ -879,6 +889,7 @@ impl App {
                     focus: false,
                     stop: false,
                 },
+                session_start: false,
                 runtime: crate::control_plane_read::Actions {
                     inspect: true,
                     focus: true,
@@ -1441,11 +1452,7 @@ impl App {
                             && candidate.freshness
                                 == crate::control_plane_read::Freshness::Fresh =>
                     {
-                        ControlPlaneRequest::CreateSession {
-                            connection: session.connection,
-                            session: session.session,
-                            root: candidate.root.clone(),
-                        }
+                        ControlPlaneRequest::StartSession(session)
                     }
                     Some(_) => {
                         self.state.control_plane.error = Some(
@@ -1530,6 +1537,9 @@ impl App {
                     Some(crate::control_plane::ReconnectTarget::session_only(session));
                 self.close_control_plane();
                 return;
+            }
+            ControlPlaneRequest::StartSession(session) => {
+                ClientControlPlaneOperation::StartSession(session)
             }
             ControlPlaneRequest::Focus(ControlPlaneTarget::SessionDirectory {
                 connection,
@@ -3089,20 +3099,55 @@ components = ["explorer"]
                 },
             });
         app.state.control_plane.request = Some(ControlPlaneRequest::Focus(
-            ControlPlaneTarget::Session(session),
+            ControlPlaneTarget::Session(session.clone()),
         ));
 
         app.run_control_plane_request();
 
         assert_eq!(
             app.pending_client_control_plane,
-            Some(ClientControlPlaneOperation::CreateSession {
-                connection: "remote".into(),
-                session: "stopped".into(),
-                root: None,
-            })
+            Some(ClientControlPlaneOperation::StartSession(session))
         );
         assert!(app.pending_client_reconnect.is_none());
+    }
+
+    #[test]
+    fn running_session_focus_reconnects_directly_without_start() {
+        let session = SessionRef {
+            connection: "remote".into(),
+            session: "running".into(),
+        };
+        let mut app = test_app();
+        app.client_owned_control_plane = true;
+        app.state.mode = Mode::ControlPlane;
+        app.state
+            .control_plane
+            .catalog
+            .sessions
+            .push(crate::control_plane_read::SessionView {
+                id: session.clone(),
+                running: true,
+                configured: false,
+                root: None,
+                root_conflict: false,
+                freshness: crate::control_plane_read::Freshness::Fresh,
+                actions: crate::control_plane_read::Actions {
+                    inspect: true,
+                    focus: true,
+                    stop: true,
+                },
+            });
+        app.state.control_plane.request = Some(ControlPlaneRequest::Focus(
+            ControlPlaneTarget::Session(session.clone()),
+        ));
+
+        app.run_control_plane_request();
+
+        assert!(app.pending_client_control_plane.is_none());
+        assert_eq!(
+            app.pending_client_reconnect,
+            Some(crate::control_plane::ReconnectTarget::session_only(session))
+        );
     }
 
     #[test]
@@ -3141,6 +3186,56 @@ components = ["explorer"]
         assert!(app.pending_client_reconnect.is_none());
         assert_eq!(app.state.mode, Mode::ControlPlane);
         assert!(app.state.control_plane.error.is_some());
+    }
+
+    #[test]
+    fn exact_session_started_result_reconnects_and_failure_stays_visible() {
+        let target = SessionRef {
+            connection: "remote".into(),
+            session: "stopped".into(),
+        };
+        let mut app = test_app();
+        app.state.mode = Mode::ControlPlane;
+        app.control_plane_jobs = Some(ControlPlaneJobs::with_executor(BlockingExecutor {
+            started: mpsc::sync_channel(1).0,
+            gate: Arc::new((Mutex::new(true), Condvar::new())),
+            output: None,
+        }));
+        let jobs = app.control_plane_jobs.as_mut().unwrap();
+        jobs.open = true;
+        jobs.ready.push_back(ControlPlaneJobResult {
+            generation: 0,
+            kind: ControlPlaneResultKind::Mutation,
+            changed: true,
+            catalog: None,
+            reconnect: Some(target.clone()),
+            error: Some(None),
+        });
+        app.poll_control_plane_jobs();
+        assert_eq!(
+            app.pending_client_reconnect,
+            Some(crate::control_plane::ReconnectTarget::session_only(target))
+        );
+
+        app.pending_client_reconnect = None;
+        app.state.mode = Mode::ControlPlane;
+        let jobs = app.control_plane_jobs.as_mut().unwrap();
+        jobs.open = true;
+        jobs.ready.push_back(ControlPlaneJobResult {
+            generation: 0,
+            kind: ControlPlaneResultKind::Mutation,
+            changed: false,
+            catalog: None,
+            reconnect: None,
+            error: Some(Some("session start returned an unexpected result".into())),
+        });
+        app.poll_control_plane_jobs();
+        assert!(app.pending_client_reconnect.is_none());
+        assert_eq!(
+            app.state.control_plane.error.as_deref(),
+            Some("session start returned an unexpected result")
+        );
+        assert_eq!(app.state.mode, Mode::ControlPlane);
     }
 
     #[test]

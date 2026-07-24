@@ -1162,6 +1162,7 @@ fn execute_control_plane_operation(
                 connection: connection.clone(),
                 session: session.clone(),
             }),
+            ClientControlPlaneOperation::StartSession(session) => Some(session.clone()),
             _ => None,
         };
         let result = match operation {
@@ -1183,6 +1184,16 @@ fn execute_control_plane_operation(
                 )
                 .and_then(|result| {
                     crate::control_plane_read::validate_session_created(result, &session)
+                }),
+            ClientControlPlaneOperation::StartSession(session) => client
+                .execute_session_action(
+                    &session,
+                    crate::control_plane::HostRequest::SessionStart {
+                        session: session.session.clone(),
+                    },
+                )
+                .and_then(|result| {
+                    crate::control_plane_read::validate_session_started(result, &session.session)
                 }),
             ClientControlPlaneOperation::StopSession(session) => client
                 .execute_session_action(

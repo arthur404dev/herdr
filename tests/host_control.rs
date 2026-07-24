@@ -223,7 +223,7 @@ fn host_control_subprocess_covers_session_lifecycle_and_idempotency() {
     );
     assert_eq!(
         status["result"]["capabilities"]["session"],
-        serde_json::json!(["inspect", "focus", "stop", "reset", "catalog"])
+        serde_json::json!(["inspect", "focus", "start", "stop", "reset", "catalog"])
     );
 
     let created = exchange(

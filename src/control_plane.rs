@@ -241,6 +241,8 @@ pub enum HostRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root: Option<String>,
     },
+    #[serde(rename = "session.start")]
+    SessionStart { session: String },
     #[serde(rename = "session.inspect")]
     SessionInspect { session: String },
     #[serde(rename = "session.stop")]
@@ -270,7 +272,8 @@ impl HostControlRequest {
                 }
                 Ok(())
             }
-            HostRequest::SessionInspect { session }
+            HostRequest::SessionStart { session }
+            | HostRequest::SessionInspect { session }
             | HostRequest::SessionStop { session }
             | HostRequest::SessionReset { session }
             | HostRequest::SessionDelete { session } => validate_name(session),
@@ -322,6 +325,9 @@ pub enum HostResult {
         sessions: Vec<SessionRuntimeProjection>,
     },
     SessionCreated {
+        session: SessionRecord,
+    },
+    SessionStarted {
         session: SessionRecord,
     },
     SessionInspected {
@@ -634,6 +640,15 @@ const CREATE_ERRORS: &[ControlErrorCode] = &[
     ControlErrorCode::InternalError,
 ];
 #[allow(dead_code)] // Executable control-plane contract consumed by tests and downstream clients.
+const START_ERRORS: &[ControlErrorCode] = &[
+    ControlErrorCode::Validation,
+    ControlErrorCode::NotFound,
+    ControlErrorCode::Conflict,
+    ControlErrorCode::Unavailable,
+    ControlErrorCode::Timeout,
+    ControlErrorCode::InternalError,
+];
+#[allow(dead_code)] // Executable control-plane contract consumed by tests and downstream clients.
 const INSPECT_ERRORS: &[ControlErrorCode] = &[
     ControlErrorCode::Validation,
     ControlErrorCode::NotFound,
@@ -718,6 +733,15 @@ pub const HOST_METHOD_CONTRACTS: &[MethodContract] = &[
         CREATE_ERRORS,
         NonIdempotent,
         "starts one named runtime"
+    ),
+    contract!(
+        "session.start",
+        "session: name/ref",
+        "existing stopped session with a saved root",
+        "running session record",
+        START_ERRORS,
+        NonIdempotent,
+        "starts the exact existing session; preserves saved state"
     ),
     contract!(
         "session.inspect",
@@ -1269,6 +1293,7 @@ target = "dev.mesh"
             "host.status",
             "session.list",
             "session.create",
+            "session.start",
             "session.inspect",
             "session.stop",
             "session.reset",
@@ -1361,7 +1386,7 @@ target = "dev.mesh"
         }
         assert!(!schema.contains("Space"));
         assert!(!schema.contains("\"space_id\""));
-        assert_eq!(HOST_METHOD_CONTRACTS.len(), 7);
+        assert_eq!(HOST_METHOD_CONTRACTS.len(), 8);
         assert_eq!(RUNTIME_METHOD_CONTRACTS.len(), 19);
         for contract in HOST_METHOD_CONTRACTS.iter().chain(RUNTIME_METHOD_CONTRACTS) {
             assert!(
@@ -1419,6 +1444,7 @@ target = "dev.mesh"
                 ],
             );
         }
+        assert_errors(HOST_METHOD_CONTRACTS, &["session.start"], START_ERRORS);
         assert_errors(
             HOST_METHOD_CONTRACTS,
             &["host.status"],
@@ -1527,6 +1553,10 @@ target = "dev.mesh"
                 },
             )
             .validate(),
+            Err(ControlErrorCode::Validation)
+        );
+        assert_eq!(
+            host(1, "r", HostRequest::SessionStart { session: "".into() },).validate(),
             Err(ControlErrorCode::Validation)
         );
     }

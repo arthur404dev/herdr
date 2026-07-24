@@ -47,6 +47,7 @@ impl HostControl {
                     session: vec![
                         "inspect".into(),
                         "focus".into(),
+                        "start".into(),
                         "stop".into(),
                         "reset".into(),
                         "catalog".into(),
@@ -79,6 +80,14 @@ impl HostControl {
                         session: record(info),
                     })
                     .map_err(create_error)
+            }
+            HostRequest::SessionStart { session } => {
+                let target = target(&session)?;
+                crate::session::start_existing_session(target.as_deref())
+                    .map(|info| HostResult::SessionStarted {
+                        session: record(info),
+                    })
+                    .map_err(start_error)
             }
             HostRequest::SessionInspect { session } => {
                 let target = target(&session)?;
@@ -192,11 +201,24 @@ fn known_method(method: &str) -> bool {
             | "session.list"
             | "session.catalog"
             | "session.create"
+            | "session.start"
             | "session.inspect"
             | "session.stop"
             | "session.reset"
             | "session.delete"
     )
+}
+
+fn start_error(error: crate::session::StartSessionError) -> (ControlErrorCode, String) {
+    use crate::session::StartSessionError;
+    let code = match error {
+        StartSessionError::NotFound(_) => ControlErrorCode::NotFound,
+        StartSessionError::AlreadyRunning(_) => ControlErrorCode::Conflict,
+        StartSessionError::Timeout(_) => ControlErrorCode::Timeout,
+        StartSessionError::Unavailable(_) => ControlErrorCode::Unavailable,
+        StartSessionError::Internal(_) => ControlErrorCode::InternalError,
+    };
+    (code, error.to_string())
 }
 
 fn target(session: &str) -> Result<Option<String>, (ControlErrorCode, String)> {

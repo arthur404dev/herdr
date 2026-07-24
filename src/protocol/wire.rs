@@ -456,6 +456,7 @@ pub enum ClientControlPlaneOperation {
         propagate_keybindings: bool,
         auto_forward_ports: bool,
     },
+    StartSession(SessionRef),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
