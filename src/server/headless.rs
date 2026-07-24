@@ -1382,6 +1382,10 @@ impl HeadlessServer {
             return Err(err);
         }
 
+        // Clients were disconnected above, so their gateway leases and relay workers are
+        // already gone. Release the deterministic session port before the replacement
+        // constructs its gateway; otherwise every live handoff leaves forwarding disabled.
+        let restore_tcp_gateway = self.tcp_gateway.take().is_some();
         if let Some(api_server) = &self.api_server {
             let _ = api_server.remove_socket_file_if_owned();
         } else {
@@ -1390,7 +1394,7 @@ impl HeadlessServer {
         let _ = remove_socket_file_if_owned(&self.client_socket_path, &self.client_socket_identity);
         if let Err(err) = crate::server::handoff::wait_ready(&mut stream) {
             crate::server::handoff::cleanup_failed_import(&import_launch);
-            match self.wait_then_restore_public_sockets_after_failed_handoff() {
+            match self.wait_then_restore_public_sockets_after_failed_handoff(restore_tcp_gateway) {
                 Ok(()) => {
                     self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
                 }
@@ -1407,7 +1411,7 @@ impl HeadlessServer {
         }
         if let Err(err) = crate::server::handoff::report_committed(&mut stream) {
             crate::server::handoff::cleanup_failed_import(&import_launch);
-            match self.wait_then_restore_public_sockets_after_failed_handoff() {
+            match self.wait_then_restore_public_sockets_after_failed_handoff(restore_tcp_gateway) {
                 Ok(()) => {
                     self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
                 }
@@ -1458,7 +1462,10 @@ impl HeadlessServer {
     }
 
     #[cfg(unix)]
-    fn restore_public_sockets_after_failed_handoff(&mut self) -> io::Result<()> {
+    fn restore_public_sockets_after_failed_handoff(
+        &mut self,
+        restore_tcp_gateway: bool,
+    ) -> io::Result<()> {
         let api_tx = self
             .api_tx
             .clone()
@@ -1476,14 +1483,28 @@ impl HeadlessServer {
         self.client_listener = listener;
         self.client_socket_path = client_path;
         self.client_socket_identity = client_socket_identity;
+        if restore_tcp_gateway {
+            match crate::server::tcp_gateway::TcpGateway::start(
+                &self.reconnect_session,
+                self.server_event_tx.clone(),
+            ) {
+                Ok(gateway) => self.tcp_gateway = Some(gateway),
+                Err(error) => {
+                    warn!(%error, "failed to restore automatic port forwarding after handoff rollback")
+                }
+            }
+        }
         Ok(())
     }
 
     #[cfg(unix)]
-    fn wait_then_restore_public_sockets_after_failed_handoff(&mut self) -> io::Result<()> {
+    fn wait_then_restore_public_sockets_after_failed_handoff(
+        &mut self,
+        restore_tcp_gateway: bool,
+    ) -> io::Result<()> {
         let timeout = crate::server::handoff::COMMIT_TIMEOUT + Duration::from_secs(2);
         wait_for_old_public_sockets_to_close(timeout)?;
-        self.restore_public_sockets_after_failed_handoff()
+        self.restore_public_sockets_after_failed_handoff(restore_tcp_gateway)
     }
 
     #[cfg(unix)]
@@ -5750,6 +5771,11 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             Some(api_tx.clone()),
             Some(api_server),
         )?;
+        if std::env::var("AXIS_TEST_HANDOFF_IMPORT_FAIL").as_deref() == Ok("after_gateway_bind") {
+            return Err(io::Error::other(
+                "test handoff import failure after gateway bind",
+            ));
+        }
         crate::server::handoff::report_ready(&mut received.stream)?;
         crate::server::handoff::wait_committed(&mut received.stream)?;
         server.app.assume_handoff_ownership();

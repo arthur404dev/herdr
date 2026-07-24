@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use sha2::{Digest, Sha256};
 use support::{
     cleanup_test_base, client_handshake, register_runtime_dir, register_spawned_axis_pid,
     send_input, unregister_spawned_axis_pid, wait_for_disconnect, wait_for_socket,
@@ -396,6 +397,33 @@ fn unused_local_port() -> u16 {
         .port()
 }
 
+fn gateway_port_for_session(session: &str) -> u16 {
+    let digest = Sha256::digest(session.as_bytes());
+    40_000 + u16::from_be_bytes([digest[0], digest[1]]) % 5_000
+}
+
+fn unused_gateway_session(label: &str) -> (String, u16) {
+    for attempt in 0..1000 {
+        let session = format!("{label}-{}-{attempt}", std::process::id());
+        let port = gateway_port_for_session(&session);
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return (session, port);
+        }
+    }
+    panic!("no gateway test port available");
+}
+
+fn wait_for_tcp_listener(port: u16, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("tcp listener on port {port} did not become available");
+}
+
 fn wait_for_http_contains(port: u16, needle: &str, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     let mut last_response = String::new();
@@ -550,6 +578,36 @@ fn live_handoff_preserves_named_session_socket_paths() {
         !config_home.join("axis-dev/axis.sock").exists(),
         "named handoff unexpectedly bound the default session API socket"
     );
+
+    let _ = request(
+        &api_socket,
+        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
+    );
+    cleanup_test_base(&base);
+}
+
+#[test]
+fn live_handoff_rebinds_tcp_gateway_listener() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let (session, gateway_port) = unused_gateway_session("gateway-handoff");
+    let session_dir = config_home.join("axis-dev/sessions").join(&session);
+    let api_socket = session_dir.join("axis.sock");
+
+    let spawned = spawn_named_session_server(&config_home, &runtime_dir, &session);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    register_runtime_dir(&runtime_dir);
+    wait_for_tcp_listener(gateway_port, Duration::from_secs(5));
+
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
+    ));
+    drop(spawned);
+    wait_for_api(&api_socket, Duration::from_secs(10));
+    wait_for_tcp_listener(gateway_port, Duration::from_secs(5));
 
     let _ = request(
         &api_socket,
@@ -1472,14 +1530,20 @@ fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {
     let marker = base.join("child.pid");
     let received_marker = base.join("received");
 
+    let (session, gateway_port) =
+        unused_gateway_session(&format!("gateway-rollback-{failure_point}"));
     let spawned = spawn_server_with_env(
         &config_home,
         &runtime_dir,
         &api_socket,
-        &[("AXIS_TEST_HANDOFF_IMPORT_FAIL", failure_point)],
+        &[
+            ("AXIS_TEST_HANDOFF_IMPORT_FAIL", failure_point),
+            ("AXIS_SESSION", &session),
+        ],
     );
     wait_for_socket(&api_socket, Duration::from_secs(10));
     register_runtime_dir(&runtime_dir);
+    wait_for_tcp_listener(gateway_port, Duration::from_secs(5));
 
     let created = request(
         &api_socket,
@@ -1520,6 +1584,7 @@ fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {
     );
     wait_for_api(&api_socket, Duration::from_secs(10));
     wait_for_socket(&client_socket, Duration::from_secs(5));
+    wait_for_tcp_listener(gateway_port, Duration::from_secs(5));
     assert_eq!(unsafe { libc::kill(child_pid as libc::pid_t, 0) }, 0);
 
     assert_ok(request(
@@ -1535,7 +1600,13 @@ fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {
         &format!("got:{failure_point}"),
         Duration::from_secs(5),
     );
-    let log = fs::read_to_string(config_home.join("axis-dev/axis-server.log")).unwrap();
+    let log = fs::read_to_string(
+        config_home
+            .join("axis-dev/sessions")
+            .join(&session)
+            .join("axis-server.log"),
+    )
+    .unwrap();
     assert!(
         !log.contains("event=\"shutdown_request\" cause=\"handoff\""),
         "rolled-back handoff must not claim committed shutdown: {log}"
@@ -1552,4 +1623,9 @@ fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {
 #[test]
 fn live_handoff_after_restored_failure_rolls_back_old_server() {
     live_handoff_import_failure_rolls_back_old_server_at("after_restored");
+}
+
+#[test]
+fn live_handoff_after_gateway_bind_failure_restores_old_server() {
+    live_handoff_import_failure_rolls_back_old_server_at("after_gateway_bind");
 }
