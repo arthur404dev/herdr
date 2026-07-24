@@ -895,7 +895,7 @@ impl App {
         self.state.control_plane.clamp();
     }
 
-    fn start_control_plane_discovery(&mut self) {
+    pub(crate) fn start_control_plane_discovery(&mut self) {
         if self.control_plane_discovery_job.is_some() {
             self.control_plane_discovery_pending = true;
             self.state.control_plane.loading = true;

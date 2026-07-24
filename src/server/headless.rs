@@ -233,6 +233,7 @@ pub struct HeadlessServer {
     next_browser_open_request_id: u64,
     control_plane_discovery_jobs:
         HashMap<u64, crate::app::control_plane_runtime::ControlPlaneDiscoveryJob>,
+    control_plane_discovery_pending: std::collections::HashSet<u64>,
     #[cfg(unix)]
     next_client_id: u64,
     /// The client currently driving the shared pane runtime size, theme, and input keybindings.
@@ -513,6 +514,7 @@ impl HeadlessServer {
             pending_browser_opens: HashMap::new(),
             next_browser_open_request_id: 0,
             control_plane_discovery_jobs: HashMap::new(),
+            control_plane_discovery_pending: std::collections::HashSet::new(),
             #[cfg(unix)]
             next_client_id: 1,
             foreground_client_id: None,
@@ -1675,6 +1677,7 @@ impl HeadlessServer {
             gateway.revoke_client(client_id);
         }
         self.port_forward_clients.remove(&client_id);
+        self.control_plane_discovery_pending.remove(&client_id);
         let removed = self.clients.remove(&client_id);
         self.notify_workspace_geometry_owner_disconnect(client_id);
         if let Some(removed) = removed {
@@ -3114,7 +3117,10 @@ impl HeadlessServer {
         if let Some(job) = self.app.control_plane_discovery_job.take() {
             self.control_plane_discovery_jobs.insert(client_id, job);
         }
-        self.app.control_plane_discovery_pending = false;
+        if self.app.control_plane_discovery_pending {
+            self.control_plane_discovery_pending.insert(client_id);
+            self.app.control_plane_discovery_pending = false;
+        }
         self.send_pending_client_control_plane(client_id);
         if let Some(target) = self.app.pending_client_reconnect.take() {
             let epoch = self
@@ -3204,10 +3210,20 @@ impl HeadlessServer {
                 continue;
             };
             surface.control_plane.candidates = candidates;
+            let restart = self.control_plane_discovery_pending.remove(&client_id)
+                && surface.mode == crate::app::Mode::ControlPlane;
             if surface.mode == crate::app::Mode::ControlPlane {
-                surface.control_plane.loading = false;
+                surface.control_plane.loading = restart;
                 surface.control_plane.clamp();
                 changed = true;
+            }
+            if restart {
+                let _ = self.with_app_client_surface(client_id, |this| {
+                    this.app.start_control_plane_discovery();
+                });
+                if let Some(job) = self.app.control_plane_discovery_job.take() {
+                    self.control_plane_discovery_jobs.insert(client_id, job);
+                }
             }
         }
         changed
@@ -5939,6 +5955,7 @@ mod tests {
             pending_browser_opens: HashMap::new(),
             next_browser_open_request_id: 0,
             control_plane_discovery_jobs: HashMap::new(),
+            control_plane_discovery_pending: std::collections::HashSet::new(),
             #[cfg(unix)]
             next_client_id: 1,
             foreground_client_id: None,
@@ -6202,6 +6219,70 @@ mod tests {
         let state = &server.clients[&1].surface.as_ref().unwrap().control_plane;
         assert_eq!(state.candidates, vec![candidate]);
         assert!(!state.loading);
+        shutdown_test_runtimes(&mut server);
+    }
+
+    #[test]
+    fn queued_control_plane_refresh_restarts_client_discovery() {
+        let mut server = test_headless_server();
+        connect_test_app_client(&mut server, 1, 80, 24);
+        let root =
+            std::env::temp_dir().join(format!("axis-refresh-discovery-{}", std::process::id()));
+        let project = root.join("moved-project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        server.app.state.workspace_discovery_roots = vec![root.clone()];
+        server.app.state.control_plane_max_depth = 1;
+
+        let (sender, result) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || sender.send(Vec::new()).unwrap());
+        server.control_plane_discovery_jobs.insert(
+            1,
+            crate::app::control_plane_runtime::ControlPlaneDiscoveryJob { result, worker },
+        );
+        let surface = server
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap();
+        surface.mode = crate::app::Mode::ControlPlane;
+        surface.control_plane.section = crate::app::control_plane::ControlPlaneSection::Workspaces;
+        surface.control_plane.loading = true;
+        server.handle_client_input_events(
+            1,
+            vec![crate::raw_input::RawInputEvent::Key(
+                crate::input::TerminalKey::new(
+                    crossterm::event::KeyCode::Char('r'),
+                    crossterm::event::KeyModifiers::CONTROL,
+                ),
+            )],
+        );
+        assert!(server.control_plane_discovery_pending.contains(&1));
+
+        while !server.poll_client_control_plane_discoveries() {
+            std::thread::yield_now();
+        }
+        assert!(server.control_plane_discovery_jobs.contains_key(&1));
+        assert!(
+            server.clients[&1]
+                .surface
+                .as_ref()
+                .unwrap()
+                .control_plane
+                .loading
+        );
+
+        while !server.poll_client_control_plane_discoveries() {
+            std::thread::yield_now();
+        }
+        let state = &server.clients[&1].surface.as_ref().unwrap().control_plane;
+        assert!(state
+            .candidates
+            .iter()
+            .any(|candidate| candidate.path == project.to_string_lossy()));
+        assert!(!state.loading);
+        std::fs::remove_dir_all(root).unwrap();
         shutdown_test_runtimes(&mut server);
     }
 
