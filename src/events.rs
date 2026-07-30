@@ -10,8 +10,39 @@ use crate::layout::PaneId;
 use crate::workspace::{GitStatusCacheEntry, WorkspaceGitStatus};
 
 #[derive(Debug)]
+pub enum DeferredWorktreeOutcome {
+    Created {
+        workspace: Box<crate::api::schema::WorkspaceInfo>,
+        tab: crate::api::schema::TabInfo,
+        root_pane: Box<crate::api::schema::PaneInfo>,
+        worktree: crate::api::schema::WorktreeInfo,
+    },
+    Removed {
+        workspace_id: String,
+        path: String,
+        forced: bool,
+    },
+}
+
+#[derive(Debug)]
+pub struct DeferredWorktreeError {
+    pub code: String,
+    pub message: String,
+}
+
+pub type DeferredWorktreeResponse = Result<DeferredWorktreeOutcome, DeferredWorktreeError>;
+
+#[derive(Debug)]
+pub enum DeferredWorktreeResponder {
+    Api {
+        id: String,
+        respond_to: std::sync::mpsc::Sender<String>,
+    },
+    Link(std::sync::mpsc::Sender<DeferredWorktreeResponse>),
+}
+
+#[derive(Debug)]
 pub struct ApiWorktreeAddRequest {
-    pub id: String,
     pub operation_id: u64,
     pub checkout_key: std::path::PathBuf,
     pub source_workspace_id: Option<String>,
@@ -22,7 +53,7 @@ pub struct ApiWorktreeAddRequest {
     pub repo_name: String,
     pub label: Option<String>,
     pub focus: bool,
-    pub respond_to: std::sync::mpsc::Sender<String>,
+    pub responder: DeferredWorktreeResponder,
 }
 
 #[derive(Debug)]
@@ -34,10 +65,9 @@ pub struct WorktreeAddResult {
 
 #[derive(Debug)]
 pub struct ApiWorktreeRemoveRequest {
-    pub id: String,
     pub operation_id: u64,
     pub checkout_key: std::path::PathBuf,
-    pub respond_to: std::sync::mpsc::Sender<String>,
+    pub responder: DeferredWorktreeResponder,
 }
 
 #[derive(Debug)]
@@ -169,7 +199,6 @@ pub enum AppEvent {
         snapshots: Vec<(PaneId, crate::platform::PaneProcessSnapshot)>,
     },
     /// TCP listener subscription demand changed; wake the runtime reconciler.
-    PaneTcpListenerDemandChanged,
     /// Bounded authoritative pane TCP listener observations.
     PaneTcpListenerSnapshotsRefreshed {
         snapshots: Vec<(PaneId, crate::platform::PaneTcpListenerSnapshot)>,

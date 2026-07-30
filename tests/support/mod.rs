@@ -472,7 +472,7 @@ fn cleanup_servers_with_missing_runtime_dir() -> std::io::Result<()> {
     }
 
     for pid in iter_worktree_server_pids()? {
-        let Some(runtime_dir) = process_runtime_dir(pid)? else {
+        let Ok(Some(runtime_dir)) = process_runtime_dir(pid) else {
             continue;
         };
 
@@ -602,12 +602,14 @@ fn runtime_dir_owner_alive(runtime_dir: &Path) -> bool {
     process_exists(owner_pid)
 }
 
-fn current_checkout_root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
-
 fn is_test_axis_binary(path: &Path) -> bool {
-    path.ends_with("target/debug/axis") && path.starts_with(current_checkout_root())
+    let Ok(actual) = path.canonicalize() else {
+        return false;
+    };
+    let Ok(expected) = Path::new(env!("CARGO_BIN_EXE_axis")).canonicalize() else {
+        return false;
+    };
+    actual == expected
 }
 
 extern "C" fn run_atexit_cleanup() {
@@ -730,12 +732,17 @@ mod tests {
     }
 
     #[test]
-    fn test_binary_matcher_accepts_current_checkout_debug_binary() {
-        let binary = current_checkout_root().join("target/debug/axis");
+    fn test_binary_matcher_accepts_symlink_to_exact_test_binary() {
+        let base = unique_missing_runtime_dir("binary-symlink");
+        fs::create_dir_all(&base).unwrap();
+        let symlink = base.join("axis");
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_axis"), &symlink).unwrap();
+
         assert!(
-            is_test_axis_binary(&binary),
-            "current checkout debug binary should be considered test-owned"
+            is_test_axis_binary(&symlink),
+            "a symlink to the exact test binary should be considered test-owned"
         );
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

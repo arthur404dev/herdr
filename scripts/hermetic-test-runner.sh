@@ -39,6 +39,5 @@ for name in $(env | sed -n 's/^\(AXIS_[A-Za-z0-9_]*\)=.*/\1/p'); do
 done
 unset DBUS_SESSION_BUS_ADDRESS
 export AXIS_SOCKET_PATH="$sandbox/runtime/axis.sock"
-export AXIS_CLIENT_SOCKET_PATH="$sandbox/runtime/axis-client.sock"
 
 "$@"

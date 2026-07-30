@@ -32,6 +32,15 @@ pub(crate) const MAX_ALTERNATE_SCREEN_REPLAY_BYTES_PER_PANE: usize = 32 * 1024;
 pub(crate) const COMMIT_TIMEOUT: Duration = READY_TIMEOUT;
 
 #[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UpdateHandoffContext {
+    pub transaction_id: String,
+    pub staged_object_id: String,
+    pub owner_attachment_id: Vec<u8>,
+    pub ownership_epoch: u64,
+}
+
+#[cfg(unix)]
 #[derive(Serialize, Deserialize)]
 pub(crate) struct HandoffManifest {
     pub version: u32,
@@ -43,6 +52,16 @@ pub(crate) struct HandoffManifest {
     #[serde(default)]
     pub host_terminal_theme: crate::terminal_theme::TerminalTheme,
     pub panes: Vec<crate::handoff_runtime::HandoffRuntimeState>,
+    #[serde(default)]
+    pub link_server_instance_id: [u8; 16],
+    #[serde(default)]
+    pub link_process_epoch: [u8; 16],
+    #[serde(default)]
+    pub link_reconnect_context_id: String,
+    #[serde(default)]
+    pub link_transferable_nonces: Vec<Vec<u8>>,
+    #[serde(default)]
+    pub update: Option<UpdateHandoffContext>,
 }
 
 #[cfg(unix)]
@@ -59,30 +78,21 @@ pub(crate) fn handoff_socket_path() -> PathBuf {
 
 #[cfg(unix)]
 pub(crate) fn spawn_handoff_import(
-    import_exe: Option<&Path>,
     socket_path: &Path,
     token: &str,
 ) -> io::Result<crate::platform::ManagedDaemonLaunch> {
-    let fallback_exe;
-    let exe = if let Some(import_exe) = import_exe {
-        import_exe
-    } else {
-        fallback_exe = std::env::current_exe().map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!("failed to determine axis executable path: {err}"),
-            )
-        })?;
-        &fallback_exe
-    };
+    let exe = std::env::current_exe().map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("failed to determine axis executable path: {err}"),
+        )
+    })?;
     let session = crate::session::active_name();
-    let session_arg = (crate::api::socket_path()
-        == crate::session::api_socket_path_for(session.as_deref())
-        && crate::server::socket_paths::client_socket_path()
-            == crate::session::client_socket_path_for(session.as_deref()))
+    let session_arg = (crate::api::link_socket_path()
+        == crate::session::api_socket_path_for(session.as_deref()))
     .then(|| session.unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_owned()));
     let ownership_identity = socket_path.with_extension("owner");
-    let mut command = Command::new(exe);
+    let mut command = Command::new(&exe);
     if let Some(session) = session_arg {
         command.arg("--session").arg(session);
     }
@@ -106,6 +116,110 @@ pub(crate) fn spawn_handoff_import(
             )
         },
     )
+}
+
+#[cfg(unix)]
+pub(crate) fn spawn_handoff_import_from_verified_path(
+    executable: std::fs::File,
+    executable_path: &Path,
+    socket_path: &Path,
+    token: &str,
+) -> io::Result<(crate::platform::ManagedDaemonLaunch, std::fs::File)> {
+    let session = crate::session::active_name();
+    let session_arg = (crate::api::link_socket_path()
+        == crate::session::api_socket_path_for(session.as_deref()))
+    .then(|| session.unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_owned()));
+    let ownership_identity = socket_path.with_extension("owner");
+    let mut command = Command::new(executable_path);
+    if let Some(session) = session_arg {
+        command.arg("--session").arg(session);
+    }
+    command
+        .arg("server")
+        .arg("--handoff-import")
+        .arg(socket_path)
+        .arg(token)
+        .arg(&ownership_identity)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let launch =
+        crate::platform::launch_managed_handoff_import_daemon(command, &ownership_identity)
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "failed to launch verified update candidate at {}: {error}",
+                        executable_path.display()
+                    ),
+                )
+            })?;
+    Ok((launch, executable))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_launched_executable_digest(
+    pid: u32,
+    expected_sha256: &[u8],
+) -> io::Result<()> {
+    use sha2::{Digest, Sha256};
+    let executable = std::fs::File::open(format!("/proc/{pid}/exe"))?;
+    let mut reader = io::BufReader::new(executable);
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    if hasher.finalize().as_slice() != expected_sha256 {
+        return Err(io::Error::other(
+            "launched update executable digest mismatch",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn verify_launched_executable_digest(
+    pid: u32,
+    expected_sha256: &[u8],
+) -> io::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut bytes = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let length =
+        unsafe { libc::proc_pidpath(pid as i32, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
+    if length <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    bytes.truncate(length as usize);
+    let executable = std::fs::File::open(std::path::PathBuf::from(std::ffi::OsString::from_vec(
+        bytes,
+    )))?;
+    let mut reader = io::BufReader::new(executable);
+    let mut hasher = Sha256::new();
+    io::copy(&mut reader, &mut hasher)?;
+    if hasher.finalize().as_slice() != expected_sha256 {
+        return Err(io::Error::other(
+            "launched update executable digest mismatch",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn verify_launched_executable_digest(
+    _pid: u32,
+    _expected_sha256: &[u8],
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "verified update launch is unsupported on this platform",
+    ))
 }
 
 #[cfg(unix)]
@@ -218,22 +332,21 @@ pub(crate) fn report_committed(stream: &mut UnixStream) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn wait_owned_ack(stream: &mut UnixStream) {
-    if let Err(err) = stream.set_read_timeout(Some(OWNED_ACK_TIMEOUT)) {
-        warn!(err = %err, "failed to set handoff ownership ack timeout");
-        return;
+pub(crate) fn wait_owned_result(stream: &mut UnixStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(OWNED_ACK_TIMEOUT))?;
+    let owned = read_line_unbuffered(&mut *stream)?;
+    if owned.trim_end() != "owned" {
+        return Err(io::Error::other(
+            "handoff import sent invalid ownership acknowledgment",
+        ));
     }
-    match read_line_unbuffered(&mut *stream) {
-        Ok(owned) if owned.trim_end() == "owned" => {}
-        Ok(other) => {
-            warn!(
-                response = %other.trim_end(),
-                "handoff import sent unexpected ownership ack after commit"
-            );
-        }
-        Err(err) => {
-            warn!(err = %err, "handoff import ownership ack was not received after commit");
-        }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn wait_owned_ack(stream: &mut UnixStream) {
+    if let Err(err) = wait_owned_result(stream) {
+        warn!(err = %err, "handoff import ownership ack was not received after commit");
     }
 }
 
@@ -253,14 +366,33 @@ pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHan
             manifest.version
         )));
     }
-    if manifest
-        .expected_protocol
-        .is_some_and(|protocol| protocol != crate::protocol::PROTOCOL_VERSION)
+    let invalid_update = manifest.update.as_ref().is_some_and(|update| {
+        update.transaction_id.is_empty()
+            || update.transaction_id.len() > 256
+            || update.staged_object_id.is_empty()
+            || update.staged_object_id.len() > 4096
+            || update.owner_attachment_id.len() != 16
+            || update.ownership_epoch == 0
+    });
+    if manifest.link_server_instance_id == [0; 16]
+        || manifest.link_process_epoch == [0; 16]
+        || manifest.link_reconnect_context_id.is_empty()
+        || manifest.link_reconnect_context_id.len() > 4096
+        || manifest.link_transferable_nonces.len() > 64
+        || invalid_update
     {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "handoff Axis Link reconnect authority is invalid",
+        ));
+    }
+    if manifest.expected_protocol.is_some_and(|protocol| {
+        protocol != crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR
+    }) {
         return Err(io::Error::other(format!(
             "handoff expected protocol {}, but this server speaks protocol {}",
             manifest.expected_protocol.unwrap_or_default(),
-            crate::protocol::PROTOCOL_VERSION
+            crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR
         )));
     }
     if manifest
@@ -317,19 +449,49 @@ pub(crate) fn manifest_for(
     snapshot: crate::persist::SessionSnapshot,
     host_terminal_theme: crate::terminal_theme::TerminalTheme,
     panes: Vec<crate::handoff_runtime::HandoffRuntimeState>,
+    link_server_instance_id: [u8; 16],
+    link_process_epoch: [u8; 16],
+    link_reconnect_context_id: String,
+    link_transferable_nonces: Vec<Vec<u8>>,
     expected_protocol: Option<u32>,
     expected_version: Option<String>,
 ) -> HandoffManifest {
     HandoffManifest {
         version: HANDOFF_VERSION,
         source_version: crate::build_info::version(),
-        source_protocol: crate::protocol::PROTOCOL_VERSION,
+        source_protocol: crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR,
         expected_version,
         expected_protocol,
         snapshot,
         host_terminal_theme,
         panes,
+        link_server_instance_id,
+        link_process_epoch,
+        link_reconnect_context_id,
+        link_transferable_nonces,
+        update: None,
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn manifest_for_update(
+    mut manifest: HandoffManifest,
+    update: UpdateHandoffContext,
+) -> io::Result<HandoffManifest> {
+    if update.transaction_id.is_empty()
+        || update.transaction_id.len() > 256
+        || update.staged_object_id.is_empty()
+        || update.staged_object_id.len() > 4096
+        || update.owner_attachment_id.len() != 16
+        || update.ownership_epoch == 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid update handoff context",
+        ));
+    }
+    manifest.update = Some(update);
+    Ok(manifest)
 }
 
 #[cfg(unix)]
@@ -484,6 +646,15 @@ pub(crate) fn log_import_result(panes: usize) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_owned_ack_is_strict() {
+        for (reply, accepted) in [("owned\n", true), ("ready\n", false)] {
+            let (mut source, mut replacement) = UnixStream::pair().unwrap();
+            std::thread::spawn(move || replacement.write_all(reply.as_bytes()).unwrap());
+            assert_eq!(wait_owned_result(&mut source).is_ok(), accepted);
+        }
+    }
 
     #[test]
     fn v1_import_is_rejected_before_source_socket_commit() {

@@ -1,0 +1,20 @@
+{
+  "attachmentId": "IiIiIiIiIiIiIiIiIiIiIg==",
+  "messageId": "2",
+  "priority": "PRIORITY_RESPONSE_STATE",
+  "protocolMajor": 1,
+  "request": {
+    "arguments": {
+      "paneNeighbor": {
+        "direction": "DIRECTION_LEFT",
+        "target": {
+          "paneId": "pane-7"
+        }
+      }
+    },
+    "deadlineMs": 5000,
+    "operation": "OPERATION_PANE_NEIGHBOR",
+    "requestId": "33"
+  },
+  "serverInstanceId": "EREREREREREREREREREREQ=="
+}

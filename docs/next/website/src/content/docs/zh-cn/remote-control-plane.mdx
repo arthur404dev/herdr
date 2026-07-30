@@ -1,0 +1,187 @@
+---
+title: 远程控制平面
+description: 配置主机、管理会话与工作区，并治理工作区进程。
+---
+
+Axis 始终使用 **工作区（workspace）** 表示项目容器，而不用“空间（space）”。一个会话包含多个工作区；一个工作区包含标签页、窗格和智能体。
+
+服务器 API 是权威来源。TUI 和公开 CLI 都是同一套运行时契约的客户端，因此自动化可以直接使用 JSON 输出和 API 方法，无需复刻 TUI 状态。
+
+## 配置连接
+
+连接是 `~/.config/axis/config.toml` 中有名称、有类型的记录。Axis 拒绝未知字段和命令模板。以下示例特意不包含密码、令牌、私钥或内联凭据；身份验证由 OpenSSH 和 NetBird 在 Axis 之外处理。
+
+Axis 始终提供内置的 `local` 连接，它使用默认本地会话，无需配置，并在控制平面中排在第一位。可以在它旁边添加命名远程连接：
+
+```toml
+[connections.dev]
+type = "remote"
+transport = "openssh"
+target = "dev-host"
+default_session = "main"
+propagate_keybindings = true
+
+[connections.mesh]
+type = "remote"
+transport = "netbird"
+target = "mesh-host"
+default_session = "main"
+```
+
+`openssh` 通过你的 OpenSSH 配置解析 `target`。`netbird` 要求目标是可达的 NetBird 对等节点名称，并使用 NetBird 原生 SSH 传输。命名远程连接默认传播来源客户端的按键绑定，使切换会话时保持操作习惯。设置 `propagate_keybindings = false`（或使用 `axis connection add ... --keybindings server`）可改用目标服务器的绑定。远程完整应用客户端默认映射窗格的回环监听器；启动时传入 `--no-port-map-loopback` 可禁用。浏览器请求只路由到拥有调用方窗格和工作区的那个前台 FullApp 附加实例；该所有者不可用或发生变化时会安全失败。远程平台不支持或本地端口绑定冲突不会导致致命错误。两种传输都只调用固定的 `axis __bootstrap probe --format axis-bootstrap-v1` 启动器操作。当它报告 Link 服务器缺失或不兼容时，Axis 在本地获取并验证已签名的发布元数据，然后调用固定的 `axis __bootstrap install` 操作（操作系统、架构和通道均为封闭枚举），并且只在 stdin 上传输有界的签名信封和产物帧。兼容的对等端跳过引导，继续执行 Link 上传、暂存和激活。这里没有远程 shell 安装器、目标路径、可执行文件覆盖或仅凭校验和授权的机制。首次安装目前要求主机预装经过审计的 `axis` 启动器；当前软件包尚未提供独立的稳定启动器，因此没有 `axis` 的主机会返回“不支持”，而不会通过 shell 下载。NetBird 命令也是固定的 Axis 操作，而不是可配置命令模板。更新运行中的兼容服务器时会执行交接；如果传输无法安全交接，Axis 会报告能力不受支持，而不会隐式停止进程。附加前先检查记录：
+
+```bash
+axis connection list
+axis connection show dev --json
+axis connection check dev --timeout 5000 --json
+axis connection attach dev
+axis connection attach mesh --session review
+```
+
+内置本地连接不需要传输或目标，也不能删除。远程记录两者都必需。配置会实时重载；无效连接配置会按整个节拒绝，而不会部分应用。
+
+## 管理会话
+
+跨主机操作时使用规范的 `connection/session` 名称。命令支持 `--connection` 时，两种写法等价。
+
+```bash
+axis session list --connection dev --json
+axis session create dev/review
+axis session create dev/experiment --root ~/Workspace/experiments/experiment
+axis session inspect dev/review --json
+axis session attach dev/review
+axis session stop dev/review
+axis session delete dev/review --force
+```
+
+如果会话已存在，create 会报告冲突。stop 和 delete 是幂等的。交互式 delete 会请求确认；无人值守的自动化必须显式传入 `--force`。`axis session list` 这类普通本地形式使用进程内会话编排。对选定运行中会话的操作使用类型化 Axis Link 请求，同时保持既有的人类可读和 JSON 输出格式。
+
+远程 status、stop、handoff 和 attach 操作针对明确选定的命名会话，而不是隐式默认服务器。附加已有远程服务器前，Axis 会验证服务器报告的持久所有权；它拒绝非持久目标，而不会悄悄附加到可能随登录作用域消失的服务器。请交互运行以批准安全交接或重启。
+
+旧式临时附加仍受支持：
+
+```bash
+axis --remote dev-host
+axis --remote ssh://dev-host:2222 --session review
+```
+
+一次性 OpenSSH 目标使用 `--remote`。需要验证、NetBird、可重复的会话操作或控制平面时使用命名连接。现有远程按键绑定、交接和 `--no-session` 行为不变。
+
+## 命令面板
+
+按 `prefix+p`（默认前缀：`ctrl+b`）打开命令面板。移动选择时搜索会持续生效：即使选中某行后，输入可打印字符和 Backspace 仍会继续过滤。**全部**视图按组显示命令、连接、会话、工作区、实时活动和 Axis 目标及其数量；**命令**只显示可运行命令组。可用 `[ui.command_palette].search_order` 配置“全部”中的组优先级；默认依次为工作区、实时活动、会话、连接、命令、Axis。它只改变“全部”的结果顺序，不改变标签页或限定范围的分区。标签页还包括**连接**、**会话**、**工作区**、**实时活动**和 **Axis**。查询以范围标记开头可限定范围：`>` 连接、`:` 会话、`#` 工作区、`*` 活动、`;` 命令、`@` Axis 偏好设置和工具。标记不参与过滤；删除标记会返回**全部**。
+
+**Axis** 范围把偏好设置和工具保留在同一个可搜索面板中：主题、声音提醒、通知弹窗、窗格标签、会话恢复、按键绑定、集成、实验、配置重载、发布说明和分离。布尔偏好可就地切换；主题和通知选项会打开子面板，按键绑定则保持可搜索的只读状态。集成状态和已有安装操作原地显示。这些目标也包含在**全部**中，因此全局搜索无需离开面板。
+
+用上下键或点击一行移动选择，搜索目标不会丢失。普通 `a` 仍是搜索文本；按 `Ctrl+N` 创建、`Ctrl+R` 刷新、`Ctrl+A` 打开所选行的操作面板、`Ctrl+?` 查看帮助。其他行操作位于操作面板中；Enter 打开所选目标或执行操作，Esc 关闭面板（有操作面板时先关闭它）。页脚和面板显示相同的上下文操作与按键；鼠标用户可以直接点击可见标签。
+
+`prefix+p` 过去用于选择上一个标签页。此次有意迁移将其保留给面板；上一个标签页现在是 `prefix+shift+left`。面板入口是 `[keys.command_palette]` 下的查询绑定：内置空查询打开“全部”，`:` 打开“会话”。值可为一个绑定字符串或列表；`""` 禁用入口。范围标记为 `>` 连接、`:` 会话、`#` 工作区、`*` 实时活动、`;` 命令、`@` Axis。可在 **Axis → 设置 → 输入与按键绑定 → 命令面板绑定**中配置、捕获、重置或删除绑定。
+
+## 发现并打开工作区
+
+按 `prefix+f`（默认前缀：`ctrl+b`）在当前会话中查找工作区、目录和实时活动。它默认打开**全部**：已打开工作区以实心标记排在最前，随后是从会话已解析工作区根目录得到的目录候选项，最后是实时活动。会话根目录独立于工作区持久化；新工作区默认继承它。Nerd Font 图标区分各实体类型。输入内容进行模糊过滤，然后按 Enter 聚焦已打开的工作区或活动，或在所选目录创建工作区。“工作区”和“实时活动”标签页限定同一组结果。`[discovery.workspaces]` 控制默认根目录和深度；配置的会话可以用 `[sessions.<name>.workspaces]` 替换这些默认值。配置的根目录顺序具有权威性；每个根目录内，Git 仓库和 worktree 排在普通目录之前，之后按深度、名称和路径排序。活动结果使用有效的人类可读标签以及工作区和标签页上下文，而不是内部终端 ID。
+
+`prefix+s` 在**会话**范围打开面板，把连接、运行中或已配置的会话以及发现的会话目录合并为一个可模糊搜索的列表，同时保留各范围标签页。对停止的会话按 Enter 会启动它，并且只在主机确认预期会话后切换；失败和根目录冲突会让面板保持打开。工作区行会省略 `unknown` 智能体状态，但仍显示新鲜度（`online`、`stale` 或 `disconnected`）和有意义的智能体状态。在每台主机上配置持久命名环境和有界目录发现：
+
+```toml
+[sessions.tao]
+root = "~/Workspace/work/tao"
+
+[sessions.daloopa]
+root = "~/Workspace/work/daloopa"
+
+[discovery.sessions]
+roots = ["~/Workspace/work"]
+max_depth = 1
+
+[discovery.workspaces]
+roots = ["."]
+max_depth = 4
+
+[sessions.tao.workspaces]
+roots = [".", "./tools"]
+max_depth = 3
+```
+
+已持久化和已配置的会话停止后仍可见，并在选中时启动；Axis 不会急切启动它们。会话发现根目录下的子目录会作为候选项出现，选中后成为普通持久化会话。创建和刷新无需离开搜索（`Ctrl+N`、`Ctrl+R`）；停止、删除等操作位于所选行的操作面板（`Ctrl+A`）。按 `Ctrl+?` 查看上下文操作参考。鼠标用户可选择行和对应页脚操作。
+
+在“会话”中，`+` 添加远程连接，`Ctrl+N` 在选中或当前连接上创建会话。同一连接操作也公开提供：
+
+```bash
+axis connection add build-host --transport netbird --target developer@build-host.example
+```
+
+控制平面使用实时公开快照，并报告加载中、已断开和变更结果，而不让 TUI 运行时成为权威。默认桌面和移动界面始终显示活动连接与会话：本地工作显示 `● local · default`，远程工作显示 `◆ connection · session`。设置已移至 `prefix+shift+s`。
+
+工作区发现是有界且显式的：
+
+```bash
+axis workspace candidates --root ~/Projects --max-depth 3 --limit 50 --json
+axis workspace create --cwd ~/Projects/example --label example
+```
+
+API 要求目录根。CLI 未提供 `--root` 时默认使用当前目录。发现过程受根目录数、深度、遍历工作量、耗时和候选数限制。客户端使用工作区发现前应检查 `capabilities.methods`。
+
+`axis catalog --json` 返回机器客户端使用的连接/会话组合目录。工作区、标签页、窗格、智能体、资源和生命周期操作继续通过固定类型化操作保持 CLI/Axis Link 对等。
+
+## 工作区进程所有权
+
+在支持委托式 systemd 用户 cgroup v2 的 Linux 主机上，Axis 把普通窗格进程及其正常后代放入一个聚合工作区组，并为各窗格创建子 scope。这样可提供有界用量报告和隔离停止：
+
+```bash
+axis workspace resources <workspace_id>
+axis workspace stop <workspace_id>
+```
+
+可选的每工作区限制默认禁用：
+
+```toml
+[resources]
+enabled = true
+memory_high = 1073741824
+memory_max = 2147483648
+cpu_quota = 200
+tasks_max = 512
+idle_timeout = 86400 # 发出警告前的空闲秒数
+grace = 3600         # 收集前的警告秒数
+pinning = false      # 固定所有工作区，阻止自动收集
+```
+
+各值分别是字节、CPU 百分比（1–10000）、任务数和秒数。限制和生命周期时长必须大于零；`memory_high` 不得超过 `memory_max`。重载会立即应用变更后的限制（删除的限制变为 `max`）和生命周期时间。`pinning` 只为新工作区和没有显式固定选择的记录设置默认值。`workspace pin` 和 `workspace unpin` 持久化每工作区选择，配置重载或删除该设置都不会覆盖。`enabled` 只控制限制和自动生命周期收集。在受支持的 systemd/cgroup-v2 主机上，即使 `enabled = false`，Axis 仍把普通窗格进程放入工作区组，因此归因、测量和隔离式显式停止仍可用。
+
+能力字段会如实报告测量、强制限制和停止是否受支持。不支持的主机保持正常 PTY 行为并报告原因，而不会声称已经强制限制。主动逃离 Axis 所有权的进程（如特权 `sudo` 后代、Docker 容器或系统服务）不计入聚合统计，也不会被停止。Axis 从不按进程名扫描或终止进程，也不清理 Docker 镜像或卷。
+
+## 空闲收集与逃生机制
+
+未固定的工作区按以下状态推进：
+
+```text
+active → idle → warning → eligible → collecting → stopped
+```
+
+活动和权威的活动智能体会续期资格。警告会在收集前提供宽限期。注册表和计时器都有界，重启恢复是确定性的；逾期恢复会依次发出每个中间转换。自动收集只针对 Axis 拥有的工作区进程组，并且仅在 `[resources].enabled = true` 时运行。
+
+维护者可运行隔离的实时集成测试 `just live-governance-test`。它使用仓库测试二进制、唯一的临时用户单元、封闭的 XDG/socket 路径和 Zig 0.15.2；绝不调用已安装的 Axis。
+
+恢复后，Axis 会对完整工作区集合协调一次。空的已拥有孤儿组会被删除。若某个非空组没有恢复的所有权元数据，Axis 绝不会盲目终止它：只有当前委托根和确切的实时工作区身份验证所有权后，Axis 才会把它作为保留的孤儿警告/Attention 接管，并允许操作员请求显式停止；否则保持不动。
+
+```bash
+axis workspace pin <workspace_id>
+axis workspace unpin <workspace_id>
+axis workspace extend <workspace_id> --for 3600
+axis workspace collect <workspace_id>
+```
+
+pin 阻止自动收集；unpin 恢复资格；extend 延后截止时间；collect 只在符合资格且安全时请求收集。显式 `workspace stop` 是独立操作，会有意覆盖 pin。
+
+自动收集前，Axis 会执行一次新的安全失败式 Git 检查。脏文件、未跟踪文件、未推送/领先或未知状态都会被保留并以 Attention 提示。收集只停止进程：绝不删除源文件、仓库、worktree、分支、镜像或卷。
+
+## 故障排查与离线安全
+
+- `axis connection check <name> --json` 可区分配置、传输、协议和远程主机故障。
+- `axis workspace resources <id>` 会如实报告支持情况和放置错误。
+- 维护或长时间闲置前固定工作区或延长期限。
+- 如果 Git 保护阻止收集，请自行检查并提交、stash 或推送；Axis 不会修改检出。
+- 远程主机拒绝某个方法时升级两端。客户端应使用公布的方法，并容忍未知响应字段。
+
+**每日离线安全快照不属于 Axis。** 请使用自己的备份工具或定时文件系统快照来恢复源代码和仓库。Axis 会话快照只恢复运行时形态和元数据；它们不是项目文件备份，也不能替代离线副本。

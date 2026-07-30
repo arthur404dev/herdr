@@ -10,20 +10,24 @@ use std::collections::BTreeMap;
 use std::env;
 #[cfg(not(windows))]
 use std::fs;
+#[cfg(all(not(windows), test))]
+use std::io::Write;
 #[cfg(not(windows))]
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 #[cfg(not(windows))]
-use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(not(windows))]
 use std::time::{Duration, Instant};
 
 #[cfg(not(windows))]
-use crate::remote::{MAX_FLEET_HEADER_BYTES, MAX_FLEET_PAYLOAD_BYTES};
+use base64::Engine as _;
 #[cfg(not(windows))]
-use interprocess::local_socket::traits::Stream as _;
+use prost::Message as _;
 use serde::{Deserialize, Deserializer};
+#[cfg(not(windows))]
+use sha2::{Digest as _, Sha256};
 
 const STABLE_UPDATE_MANIFEST_URL: &str = "https://axis.dev/latest.json";
 const PREVIEW_UPDATE_MANIFEST_URL: &str = "https://axis.dev/preview.json";
@@ -39,9 +43,9 @@ const DEFAULT_FAKE_UPDATE_NOTES_VERSION: &str = "0.3.0";
 #[cfg(not(windows))]
 const SERVER_STOP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(not(windows))]
-const SERVER_HANDOFF_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_UPDATE_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(not(windows))]
-const SERVER_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const UPDATE_CUTOVER_TIMEOUT: Duration = Duration::from_secs(60);
 fn fake_release_notes_body(version: &str) -> String {
     let notes_version = env::var(FAKE_UPDATE_NOTES_VERSION_ENV)
         .ok()
@@ -125,6 +129,8 @@ impl UpdateChannel {
 struct AssetRef {
     url: String,
     sha256: Option<String>,
+    size: Option<u64>,
+    signed_manifest: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for AssetRef {
@@ -137,6 +143,8 @@ impl<'de> Deserialize<'de> for AssetRef {
             serde_json::Value::String(url) if !url.trim().is_empty() => Ok(Self {
                 url: url.trim().to_string(),
                 sha256: None,
+                size: None,
+                signed_manifest: None,
             }),
             serde_json::Value::Object(mut object) => {
                 let url = object
@@ -146,12 +154,18 @@ impl<'de> Deserialize<'de> for AssetRef {
                 let sha256 = object
                     .remove("sha256")
                     .and_then(|value| value.as_str().map(str::to_string));
+                let size = object.remove("size").and_then(|value| value.as_u64());
+                let signed_manifest = object
+                    .remove("signed_manifest")
+                    .and_then(|value| value.as_str().map(str::to_string));
                 if url.trim().is_empty() {
                     return Err(serde::de::Error::custom("asset url must not be empty"));
                 }
                 Ok(Self {
                     url: url.trim().to_string(),
                     sha256: sha256.filter(|value| !value.trim().is_empty()),
+                    size,
+                    signed_manifest: signed_manifest.filter(|value| !value.trim().is_empty()),
                 })
             }
             _ => Err(serde::de::Error::custom(
@@ -272,7 +286,30 @@ struct ReleaseInfo {
     #[cfg(not(windows))]
     target_protocol: Option<u32>,
     download_url: String,
+    #[cfg_attr(
+        windows,
+        expect(
+            dead_code,
+            reason = "Windows signed activation is fail-closed before artifact use"
+        )
+    )]
     sha256: Option<String>,
+    #[cfg_attr(
+        windows,
+        expect(
+            dead_code,
+            reason = "Windows signed activation is fail-closed before artifact use"
+        )
+    )]
+    asset_size: Option<u64>,
+    #[cfg_attr(
+        windows,
+        expect(
+            dead_code,
+            reason = "Windows signed activation is fail-closed before artifact use"
+        )
+    )]
+    signed_manifest: Option<String>,
     notes_body: String,
 }
 
@@ -365,14 +402,16 @@ fn release_info_from_manifest(manifest: &UpdateManifest) -> Result<Option<Releas
 
     Ok(Some(ReleaseInfo {
         identity: latest.to_string(),
-        version: latest,
+        version: latest.clone(),
         channel: UpdateChannel::Stable,
-        build_id: None,
+        build_id: Some(latest.to_string()),
         commit: None,
         #[cfg(not(windows))]
         target_protocol: manifest.protocol,
         download_url,
         sha256: asset.sha256.clone(),
+        asset_size: asset.size,
+        signed_manifest: asset.signed_manifest.clone(),
         notes_body,
     }))
 }
@@ -458,6 +497,8 @@ fn release_info_from_preview_manifest(
         target_protocol: Some(manifest.protocol),
         download_url,
         sha256: asset.sha256.clone(),
+        asset_size: asset.size,
+        signed_manifest: asset.signed_manifest.clone(),
         notes_body,
     }))
 }
@@ -534,139 +575,433 @@ fn check_homebrew_latest() -> Result<Option<Version>, String> {
 // ---------------------------------------------------------------------------
 
 #[cfg(not(windows))]
-struct DownloadedUpdate {
-    current_exe: PathBuf,
-    tmp_path: Option<PathBuf>,
+#[derive(Debug)]
+struct SignedHostedAsset {
+    signed: crate::protocol::axis_link_v1::generated::SignedUpdateManifest,
+    manifest: crate::protocol::axis_link_v1::generated::UpdateManifest,
+    sha256: [u8; 32],
+    size: u64,
 }
 
 #[cfg(not(windows))]
-impl Drop for DownloadedUpdate {
+pub(crate) struct DownloadedArtifact {
+    pub(crate) path: PathBuf,
+}
+
+#[cfg(not(windows))]
+impl DownloadedArtifact {
+    fn reopen(&self) -> Result<fs::File, String> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.path)
+            .map_err(|error| format!("cannot securely reopen downloaded artifact: {error}"))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| format!("cannot inspect downloaded artifact: {error}"))?;
+        if !metadata.file_type().is_file()
+            || metadata.permissions().mode() & 0o077 != 0
+            || metadata.len() == 0
+            || metadata.len() > MAX_UPDATE_ARTIFACT_BYTES
+        {
+            return Err("downloaded artifact is not a bounded regular file".into());
+        }
+        Ok(file)
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for DownloadedArtifact {
     fn drop(&mut self) {
-        if let Some(tmp_path) = self.tmp_path.take() {
-            let _ = fs::remove_file(tmp_path);
-        }
+        let _ = fs::remove_file(&self.path);
     }
 }
 
-/// Download a release to a prepared executable temp file without touching the running server.
 #[cfg(not(windows))]
-fn download_update(release: &ReleaseInfo) -> Result<DownloadedUpdate, String> {
-    let current_exe = env::current_exe().map_err(|e| format!("can't find current binary: {e}"))?;
+pub(crate) struct RemoteBootstrapPayload {
+    pub(crate) envelope: Vec<u8>,
+    pub(crate) artifact: DownloadedArtifact,
+    pub(crate) target_os: &'static str,
+    pub(crate) target_arch: &'static str,
+    pub(crate) channel: &'static str,
+}
 
-    let parent = current_exe.parent().ok_or("can't find binary directory")?;
-
-    // Check write permissions early
-    let test_path = parent.join(".axis-write-test");
-    if let Err(e) = fs::write(&test_path, b"") {
-        let _ = fs::remove_file(&test_path);
-        return Err(format!(
-            "install directory not writable: {} ({}). Try running with appropriate permissions.",
-            parent.display(),
-            e
-        ));
+#[cfg(not(windows))]
+impl RemoteBootstrapPayload {
+    pub(crate) fn write_framed(&self, output: &mut impl std::io::Write) -> io::Result<()> {
+        let envelope_len = u32::try_from(self.envelope.len())
+            .map_err(|_| io::Error::other("signed bootstrap envelope exceeds u32"))?;
+        output.write_all(&envelope_len.to_be_bytes())?;
+        output.write_all(&self.envelope)?;
+        let mut artifact = self.artifact.reopen().map_err(io::Error::other)?;
+        let artifact_len = u32::try_from(artifact.metadata()?.len())
+            .map_err(|_| io::Error::other("bootstrap artifact exceeds u32"))?;
+        output.write_all(&artifact_len.to_be_bytes())?;
+        io::copy(&mut artifact, output)?;
+        Ok(())
     }
-    let _ = fs::remove_file(&test_path);
+}
 
-    // Unique temp file (avoids races with concurrent instances)
-    let tmp_path = parent.join(format!(".axis-update-{}.tmp", std::process::id()));
-
-    // Download the exact asset URL (pinned to the release we checked)
-    let status = Command::new("curl")
-        .args(["-sfL", "--max-time", "120", "-o"])
-        .arg(&tmp_path)
-        .arg(&release.download_url)
-        .status()
-        .map_err(|e| format!("download failed: {e}"))?;
-
-    if !status.success() {
-        let _ = fs::remove_file(&tmp_path);
-        return Err("download failed".into());
+#[cfg(not(windows))]
+fn preflight_signed_asset_for_target(
+    release: &ReleaseInfo,
+    expected_os: &str,
+    expected_arch: &str,
+    expected_target_triple: &str,
+) -> Result<SignedHostedAsset, String> {
+    use crate::protocol::axis_link_v1::generated::{
+        TargetArch, TargetOs, UpdateChannel as WireChannel,
+    };
+    let url = release.download_url.trim();
+    if !url.starts_with("https://") || url.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return Err("self-update asset requires a nonempty HTTPS url".into());
     }
-
-    if let Some(expected) = &release.sha256 {
-        if let Err(e) = crate::checksum::verify_sha256(&tmp_path, expected) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "downloaded update checksum verification failed: {e}"
-            ));
-        }
-        tracing::info!(sha256 = %expected, "downloaded update checksum verified");
+    let size = release
+        .asset_size
+        .ok_or("self-update asset is missing exact size")?;
+    if !(1..=MAX_UPDATE_ARTIFACT_BYTES).contains(&size) {
+        return Err("self-update asset size must be 1..=256MiB".into());
     }
-
-    // Make executable
-    #[cfg(unix)]
+    let digest = release
+        .sha256
+        .as_deref()
+        .ok_or("self-update asset is missing sha256")?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("chmod failed: {e}"));
-        }
+        return Err("self-update asset sha256 must be lowercase 32-byte hex".into());
     }
-
-    Ok(DownloadedUpdate {
-        current_exe,
-        tmp_path: Some(tmp_path),
+    let mut sha256 = [0; 32];
+    for (index, pair) in digest.as_bytes().chunks_exact(2).enumerate() {
+        let hex = |byte| {
+            if byte <= b'9' {
+                byte - b'0'
+            } else {
+                byte - b'a' + 10
+            }
+        };
+        sha256[index] = hex(pair[0]) * 16 + hex(pair[1]);
+    }
+    let encoded = release
+        .signed_manifest
+        .as_deref()
+        .ok_or("self-update asset is missing signed manifest")?;
+    if encoded.is_empty() || encoded.len() > 22_016 {
+        return Err("signed update manifest envelope exceeds limit".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|error| format!("invalid signed update manifest base64: {error}"))?;
+    if bytes.is_empty()
+        || bytes.len() > 16_512
+        || base64::engine::general_purpose::STANDARD.encode(&bytes) != encoded
+    {
+        return Err("signed update manifest base64 is not canonical or bounded".into());
+    }
+    let signed =
+        crate::protocol::axis_link_v1::generated::SignedUpdateManifest::decode(bytes.as_slice())
+            .map_err(|error| format!("invalid signed update manifest protobuf: {error}"))?;
+    let mut ids = std::collections::BTreeSet::new();
+    if signed.encode_to_vec() != bytes
+        || signed.manifest_protobuf.is_empty()
+        || signed.manifest_protobuf.len() > 16_384
+        || !(1..=2).contains(&signed.signatures.len())
+        || signed.signatures.iter().any(|signature| {
+            signature.key_id.is_empty()
+                || signature.key_id.len() > 128
+                || !signature
+                    .key_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-:".contains(&byte))
+                || signature.signature.len() != 64
+                || !ids.insert(signature.key_id.as_str())
+        })
+    {
+        return Err("signed update manifest protobuf is not deterministic or bounded".into());
+    }
+    let manifest = crate::protocol::axis_link_v1::generated::UpdateManifest::decode(
+        signed.manifest_protobuf.as_slice(),
+    )
+    .map_err(|error| format!("invalid update manifest protobuf: {error}"))?;
+    if manifest.encode_to_vec() != signed.manifest_protobuf {
+        return Err("update manifest protobuf is not deterministic".into());
+    }
+    let target_os = match expected_os {
+        "linux" => TargetOs::Linux,
+        "macos" => TargetOs::Macos,
+        _ => TargetOs::Unspecified,
+    };
+    let target_arch = match expected_arch {
+        "x86_64" => TargetArch::X8664,
+        "aarch64" => TargetArch::Aarch64,
+        _ => TargetArch::Unspecified,
+    };
+    let channel = match release.channel {
+        UpdateChannel::Stable => WireChannel::Stable,
+        UpdateChannel::Preview => WireChannel::Preview,
+    };
+    let protocol = crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "system clock is before Unix epoch")?
+        .as_secs();
+    if manifest.size != size
+        || manifest.sha256.as_slice() != sha256
+        || manifest.version != release.label()
+        || manifest.build_id != release.build_id.as_deref().unwrap_or_default()
+        || manifest.channel != channel as i32
+        || manifest.target_triple != expected_target_triple
+        || manifest.target_os != target_os as i32
+        || manifest.target_arch != target_arch as i32
+        || manifest.protocol_major_min != protocol
+        || manifest.protocol_major_max != protocol
+        || manifest.protocol_minor_max != 0
+        || manifest.created_unix_seconds == 0
+        || manifest.created_unix_seconds > now
+        || manifest.expires_unix_seconds <= now
+        || manifest.expires_unix_seconds <= manifest.created_unix_seconds
+        || manifest.anti_rollback_sequence == 0
+        || !signed
+            .signatures
+            .iter()
+            .any(|signature| signature.key_id == manifest.key_id)
+    {
+        return Err(
+            "signed update manifest does not exactly match the selected release and current target"
+                .into(),
+        );
+    }
+    Ok(SignedHostedAsset {
+        signed,
+        manifest,
+        sha256,
+        size,
     })
 }
 
 #[cfg(not(windows))]
-fn install_downloaded_update(mut update: DownloadedUpdate) -> Result<(), String> {
-    let tmp_path = update
-        .tmp_path
-        .take()
-        .ok_or("downloaded update temp file is missing")?;
-
-    // Atomic replace — rename over the current binary.
-    // On Linux, the running process keeps its fd to the old inode.
-    // Next launch picks up the new file.
-    if let Err(e) = fs::rename(&tmp_path, &update.current_exe) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to replace binary: {e}"));
-    }
-
-    Ok(())
+fn preflight_signed_asset(release: &ReleaseInfo) -> Result<SignedHostedAsset, String> {
+    let (os, arch) = platform_target();
+    preflight_signed_asset_for_target(release, os, arch, crate::build_info::TARGET_TRIPLE)
 }
 
-#[cfg(windows)]
-fn install_windows_update_with_installer(channel: UpdateChannel) -> Result<(), String> {
-    let status = Command::new("powershell")
+#[cfg(not(windows))]
+fn download_signed_artifact(
+    release: &ReleaseInfo,
+    asset: &SignedHostedAsset,
+) -> Result<DownloadedArtifact, String> {
+    let path = env::temp_dir().join(format!(
+        "axis-update-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|error| format!("cannot create private update artifact: {error}"))?;
+    let status = Command::new("curl")
         .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            "irm https://axis.dev/install.ps1 | iex",
+            "-sfL",
+            "--max-time",
+            "120",
+            "--max-filesize",
+            &asset.size.to_string(),
+            "--output",
         ])
-        .env("AXIS_CHANNEL", channel.as_str())
-        // Drop any inherited PSModulePath. When axis is launched from
-        // PowerShell 7, its Core module paths come first and Windows
-        // PowerShell 5.1 (this `powershell`) fails to autoload cmdlets like
-        // Get-FileHash. Removing it lets 5.1 compute its own default path.
-        // See PowerShell/PowerShell#8635.
-        .env_remove("PSModulePath")
+        .arg(&path)
+        .arg(&release.download_url)
         .status()
-        .map_err(|err| format!("failed to run Windows installer: {err}"))?;
-
+        .map_err(|error| format!("download failed: {error}"))?;
     if !status.success() {
-        return Err(format!("Windows installer failed with status {status}"));
+        let _ = fs::remove_file(&path);
+        return Err("download failed".into());
     }
-
-    Ok(())
+    let downloaded = DownloadedArtifact { path };
+    let mut file = downloaded.reopen()?;
+    let mut hash = Sha256::new();
+    let mut count = 0u64;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("cannot read downloaded artifact: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        count = count
+            .checked_add(read as u64)
+            .ok_or("downloaded artifact size overflow")?;
+        if count > asset.size {
+            return Err("downloaded artifact has trailing or oversized data".into());
+        }
+        hash.update(&buffer[..read]);
+    }
+    if count != asset.size {
+        return Err("downloaded artifact is shorter than its manifest size".into());
+    }
+    if <[u8; 32]>::from(hash.finalize()) != asset.sha256 {
+        return Err("downloaded artifact digest mismatch".into());
+    }
+    Ok(downloaded)
 }
 
-#[cfg(windows)]
-fn windows_installed_axis_exe_path() -> Result<PathBuf, String> {
-    if let Some(install_dir) = env::var_os("AXIS_INSTALL_DIR").filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(install_dir).join("axis.exe"));
-    }
-
-    let local_app_data =
-        env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set; cannot locate Axis install")?;
-    Ok(PathBuf::from(local_app_data)
-        .join("Programs")
-        .join("Axis")
-        .join("bin")
-        .join("axis.exe"))
+#[cfg(not(windows))]
+pub(crate) fn prepare_remote_bootstrap_payload(
+    os: &str,
+    arch: &str,
+) -> Result<RemoteBootstrapPayload, String> {
+    let target_triple = match (os, arch) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        _ => return Err(format!("unsupported remote bootstrap target: {os}-{arch}")),
+    };
+    let asset_key = format!("{os}-{arch}");
+    let (release, target_os, target_arch, channel) = if crate::build_info::is_preview() {
+        let manifest = fetch_preview_manifest()?;
+        let build_id = crate::build_info::build_id()
+            .ok_or("preview client has no build id for signed remote bootstrap")?;
+        let build = if manifest.build_id == build_id {
+            None
+        } else {
+            Some(manifest.builds.get(build_id).ok_or_else(|| {
+                format!("preview manifest does not contain current build {build_id}")
+            })?)
+        };
+        let asset = build
+            .map(|build| &build.assets)
+            .unwrap_or(&manifest.assets)
+            .get(&asset_key)
+            .ok_or_else(|| format!("no {asset_key} asset for preview build {build_id}"))?;
+        let protocol = build.map_or(manifest.protocol, |build| build.protocol);
+        (
+            ReleaseInfo {
+                version: Version::parse(crate::build_info::BASE_VERSION)
+                    .ok_or("invalid current preview base version")?,
+                identity: preview_display_version(crate::build_info::BASE_VERSION, build_id),
+                channel: UpdateChannel::Preview,
+                build_id: Some(build_id.to_string()),
+                commit: None,
+                target_protocol: Some(protocol),
+                download_url: asset.url.clone(),
+                sha256: asset.sha256.clone(),
+                asset_size: asset.size,
+                signed_manifest: asset.signed_manifest.clone(),
+                notes_body: String::new(),
+            },
+            match os {
+                "linux" => "TARGET_OS_LINUX",
+                "macos" => "TARGET_OS_MACOS",
+                _ => unreachable!(),
+            },
+            match arch {
+                "x86_64" => "TARGET_ARCH_X86_64",
+                "aarch64" => "TARGET_ARCH_AARCH64",
+                _ => unreachable!(),
+            },
+            "UPDATE_CHANNEL_PREVIEW",
+        )
+    } else {
+        #[derive(Deserialize)]
+        struct ArchivedRelease {
+            protocol: Option<u32>,
+            assets: BTreeMap<String, AssetRef>,
+        }
+        let manifest = fetch_update_manifest()?;
+        let version = crate::build_info::version();
+        let (protocol, assets) = if manifest.version.trim_start_matches('v') == version {
+            (manifest.protocol, &manifest.assets)
+        } else {
+            let archived: ArchivedRelease =
+                serde_json::from_value(manifest.releases.get(&version).cloned().ok_or_else(
+                    || format!("stable manifest does not contain current release {version}"),
+                )?)
+                .map_err(|error| format!("invalid archived release metadata: {error}"))?;
+            let asset = archived
+                .assets
+                .get(&asset_key)
+                .cloned()
+                .ok_or_else(|| format!("no {asset_key} asset for stable release {version}"))?;
+            let release = ReleaseInfo {
+                version: Version::parse(&version).ok_or("invalid current stable version")?,
+                identity: version.clone(),
+                channel: UpdateChannel::Stable,
+                build_id: Some(version.clone()),
+                commit: None,
+                target_protocol: archived.protocol,
+                download_url: asset.url,
+                sha256: asset.sha256,
+                asset_size: asset.size,
+                signed_manifest: asset.signed_manifest,
+                notes_body: String::new(),
+            };
+            let signed = preflight_signed_asset_for_target(&release, os, arch, target_triple)?;
+            let envelope = signed.signed.encode_to_vec();
+            let artifact = download_signed_artifact(&release, &signed)?;
+            return Ok(RemoteBootstrapPayload {
+                envelope,
+                artifact,
+                target_os: match os {
+                    "linux" => "TARGET_OS_LINUX",
+                    "macos" => "TARGET_OS_MACOS",
+                    _ => unreachable!(),
+                },
+                target_arch: match arch {
+                    "x86_64" => "TARGET_ARCH_X86_64",
+                    "aarch64" => "TARGET_ARCH_AARCH64",
+                    _ => unreachable!(),
+                },
+                channel: "UPDATE_CHANNEL_STABLE",
+            });
+        };
+        let asset = assets
+            .get(&asset_key)
+            .ok_or_else(|| format!("no {asset_key} asset for stable release {version}"))?;
+        (
+            ReleaseInfo {
+                version: Version::parse(&version).ok_or("invalid current stable version")?,
+                identity: version.clone(),
+                channel: UpdateChannel::Stable,
+                build_id: Some(version),
+                commit: None,
+                target_protocol: protocol,
+                download_url: asset.url.clone(),
+                sha256: asset.sha256.clone(),
+                asset_size: asset.size,
+                signed_manifest: asset.signed_manifest.clone(),
+                notes_body: String::new(),
+            },
+            match os {
+                "linux" => "TARGET_OS_LINUX",
+                "macos" => "TARGET_OS_MACOS",
+                _ => unreachable!(),
+            },
+            match arch {
+                "x86_64" => "TARGET_ARCH_X86_64",
+                "aarch64" => "TARGET_ARCH_AARCH64",
+                _ => unreachable!(),
+            },
+            "UPDATE_CHANNEL_STABLE",
+        )
+    };
+    let signed = preflight_signed_asset_for_target(&release, os, arch, target_triple)?;
+    let envelope = signed.signed.encode_to_vec();
+    let artifact = download_signed_artifact(&release, &signed)?;
+    Ok(RemoteBootstrapPayload {
+        envelope,
+        artifact,
+        target_os,
+        target_arch,
+        channel,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -682,22 +1017,27 @@ fn running_inside_axis() -> bool {
 }
 
 #[cfg(not(windows))]
-fn client_protocol_server_is_running_at(socket_path: &Path) -> bool {
-    if !socket_path.exists() {
-        return false;
+fn protocol_ranges_overlap(
+    left: &crate::protocol::axis_link_v1::generated::ProductIdentity,
+    right: &crate::protocol::axis_link_v1::generated::ProductIdentity,
+) -> bool {
+    left.protocol_major_min <= right.protocol_major_max
+        && right.protocol_major_min <= left.protocol_major_max
+}
+
+#[cfg(not(windows))]
+fn release_product(
+    release: &ReleaseInfo,
+) -> crate::protocol::axis_link_v1::generated::ProductIdentity {
+    let protocol = release.target_protocol.unwrap_or(1);
+    crate::protocol::axis_link_v1::generated::ProductIdentity {
+        version: release.label().to_string(),
+        build_id: release.build_id.clone().unwrap_or_default(),
+        channel: release.channel.as_str().to_string(),
+        protocol_major_min: protocol,
+        protocol_major_max: protocol,
+        ..Default::default()
     }
-
-    crate::ipc::connect_local_stream(socket_path).is_ok()
-}
-
-#[cfg(not(windows))]
-fn client_protocol_server_is_running() -> bool {
-    client_protocol_server_is_running_at(&crate::server::socket_paths::client_socket_path())
-}
-
-#[cfg(not(windows))]
-fn version_label(version: Option<&str>) -> &str {
-    version.unwrap_or("unknown")
 }
 
 #[cfg(not(windows))]
@@ -705,37 +1045,14 @@ fn update_requires_server_restart(
     server: &crate::api::RuntimeStatus,
     release: &ReleaseInfo,
 ) -> bool {
-    match (server.protocol, release.target_protocol) {
-        (Some(server_protocol), Some(target_protocol)) => server_protocol != target_protocol,
-        _ => true,
-    }
+    !protocol_ranges_overlap(&server.product, &release_product(release))
 }
 
-#[cfg(not(windows))]
-fn server_supports_live_handoff(server: &crate::api::RuntimeStatus) -> bool {
-    server
-        .capabilities
-        .as_ref()
-        .is_some_and(|capabilities| capabilities.live_handoff)
-}
-
-#[cfg(not(windows))]
-fn parse_stop_old_servers_after_update_response(input: &str, default_yes: bool) -> Option<bool> {
-    let trimmed = input.trim().to_ascii_lowercase();
-    match trimmed.as_str() {
-        "" => Some(default_yes),
-        "y" | "yes" => Some(true),
-        "n" | "no" => Some(false),
-        _ => None,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg(not(windows))]
 struct RunningServerUpdatePlan {
     target: RunningUpdateTarget,
     server: crate::api::RuntimeStatus,
-    requires_server_restart: bool,
 }
 
 #[cfg(not(windows))]
@@ -747,1055 +1064,278 @@ impl RunningServerUpdatePlan {
     fn socket_path(&self) -> &Path {
         &self.target.socket_path
     }
+}
 
-    fn stop_command(&self) -> String {
-        self.target.stop_command.clone()
-    }
+#[derive(Debug, Clone, PartialEq)]
+#[cfg(not(windows))]
+enum RunningServerUpdatePlans {
+    Compatible(Vec<RunningServerUpdatePlan>),
+    BootstrapNeeded(Vec<String>),
+}
 
-    fn attach_command(&self) -> Option<String> {
-        self.target.attach_command.clone()
-    }
-
-    fn target_noun(&self) -> &'static str {
-        if self.target.attach_command.is_some() {
-            "session"
-        } else {
-            "server"
+#[cfg(not(windows))]
+fn plan_running_server_updates(release: &ReleaseInfo) -> Result<RunningServerUpdatePlans, String> {
+    let mut plans = Vec::new();
+    let mut bootstrap = Vec::new();
+    for target in running_update_targets()? {
+        match crate::api::read_runtime_status_at(&target.socket_path, SERVER_STOP_RESPONSE_TIMEOUT)
+        {
+            Ok(Some(server)) if !update_requires_server_restart(&server, release) => {
+                plans.push(RunningServerUpdatePlan { target, server });
+            }
+            Ok(Some(_)) | Ok(None) => bootstrap.push(target.label),
+            Err(error) => bootstrap.push(format!("{} ({error})", target.label)),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(not(windows))]
-struct RunningServerUpdateDecision {
-    plan: RunningServerUpdatePlan,
-    action: RunningServerUpdateAction,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(not(windows))]
-enum RunningServerUpdateAction {
-    None,
-    LiveHandoff,
-    StopOldServer,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(not(windows))]
-enum RunningServerUpdateOutcome {
-    RestartDeferred,
-    Stopped,
-    LiveHandoffComplete,
-    FailedHandoffOldServerKept,
-    FailedHandoffOldServerStopped,
-    FailedHandoffNoServer,
-    FailedHandoffUnknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(not(windows))]
-struct RunningSessionUpdateOutcome {
-    session_label: String,
-    target_noun: &'static str,
-    stop_command: String,
-    attach_command: Option<String>,
-    server_version: Option<String>,
-    outcome: RunningServerUpdateOutcome,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(not(windows))]
-enum FailedHandoffServerState {
-    UpdatedServerRunning,
-    OldServerRunning(crate::api::RuntimeStatus),
-    NoServerResponding,
-    Unknown(String),
-}
-
-#[cfg(not(windows))]
-fn plan_running_server_updates(
-    release: &ReleaseInfo,
-) -> Result<Vec<RunningServerUpdatePlan>, String> {
-    let targets = running_update_targets()?;
-    let mut plans = Vec::new();
-
-    for target in targets {
-        let server = match crate::api::read_runtime_status_at(
-            &target.socket_path,
-            SERVER_STOP_RESPONSE_TIMEOUT,
-        )
-        .map_err(|err| {
-            format!(
-                "failed to read status for axis target {} at {}: {err}. stop it with `{}` and run `axis update` again",
-                target.label,
-                target.socket_path.display(),
-                target.stop_command
-            )
-        })? {
-            Some(server) => server,
-            None if target.must_be_running => {
-                return Err(format!(
-                        "axis target {} looked running, but its status API did not respond at {}. stop it with `{}` and run `axis update` again",
-                    target.label,
-                    target.socket_path.display(),
-                    target.stop_command
-                ));
-            }
-            None if client_protocol_server_is_running_at(&target.client_socket_path) => {
-                return Err(format!(
-                    "axis target {} has a client socket, but its status API did not respond at {}. stop it with `{}` and run `axis update` again",
-                    target.label,
-                    target.socket_path.display(),
-                    target.stop_command
-                ));
-            }
-            None => continue,
-        };
-
-        plans.push(RunningServerUpdatePlan {
-            requires_server_restart: update_requires_server_restart(&server, release),
-            server,
-            target,
-        });
+    if bootstrap.is_empty() && !plans.is_empty() {
+        Ok(RunningServerUpdatePlans::Compatible(plans))
+    } else {
+        Ok(RunningServerUpdatePlans::BootstrapNeeded(bootstrap))
     }
-
-    if plans.is_empty() && target_client_protocol_server_is_running()? {
-        return Err(format!(
-            "a axis server is listening, but its status API is unavailable; try `{}`, or stop the old server process manually, then run `axis update` again",
-            crate::session::local_stop_command()
-        ));
-    }
-
-    Ok(plans)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg(not(windows))]
 struct RunningUpdateTarget {
-    name: Option<String>,
     label: String,
-    stop_command: String,
-    attach_command: Option<String>,
     socket_path: PathBuf,
-    client_socket_path: PathBuf,
-    must_be_running: bool,
 }
 
 #[cfg(not(windows))]
 fn running_update_targets() -> Result<Vec<RunningUpdateTarget>, String> {
     if crate::session::explicit_session_requested() {
         return Ok(vec![RunningUpdateTarget {
-            name: crate::session::active_name(),
             label: crate::session::active_name()
                 .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_string()),
-            stop_command: crate::session::local_stop_command(),
-            attach_command: Some(crate::session::local_attach_command()),
-            socket_path: crate::api::socket_path(),
-            client_socket_path: crate::server::socket_paths::client_socket_path(),
-            must_be_running: false,
+            socket_path: crate::api::link_socket_path(),
         }]);
     }
 
     if let Some(socket_path) = std::env::var_os(crate::api::SOCKET_PATH_ENV_VAR) {
         let socket_path = PathBuf::from(socket_path);
         return Ok(vec![RunningUpdateTarget {
-            name: None,
             label: socket_path.display().to_string(),
-            stop_command: format!(
-                "{}={} axis server stop",
-                crate::api::SOCKET_PATH_ENV_VAR,
-                socket_path.display()
-            ),
-            attach_command: None,
-            client_socket_path: crate::server::socket_paths::client_socket_path_from_overrides(
-                Some(&socket_path.to_string_lossy()),
-                None,
-            ),
             socket_path,
-            must_be_running: false,
         }]);
     }
 
     let sessions = crate::session::list_sessions()
         .map_err(|err| format!("failed to list axis sessions: {err}"))?;
-    Ok(sessions
+    const MAX_UPDATE_TARGETS: usize = 64;
+    let mut seen = std::collections::BTreeSet::new();
+    let targets: Vec<_> = sessions
         .into_iter()
-        .map(|session| RunningUpdateTarget {
-            name: if session.default {
-                None
-            } else {
-                Some(session.name.clone())
-            },
-            stop_command: crate::session::stop_command_for(if session.default {
-                None
-            } else {
-                Some(&session.name)
-            }),
-            attach_command: Some(if session.default {
-                "axis".to_string()
-            } else {
-                format!("axis session attach {}", session.name)
-            }),
-            label: session.name.clone(),
-            client_socket_path: crate::session::client_socket_path_for(if session.default {
-                None
-            } else {
-                Some(&session.name)
-            }),
-            socket_path: PathBuf::from(session.socket_path),
-            must_be_running: session.running,
+        .filter_map(|session| {
+            let socket_path = PathBuf::from(session.socket_path);
+            seen.insert(socket_path.clone())
+                .then_some(RunningUpdateTarget {
+                    label: session.name,
+                    socket_path,
+                })
         })
-        .collect())
+        .collect();
+    if targets.len() > MAX_UPDATE_TARGETS {
+        return Err(format!(
+            "too many running Axis sessions (maximum {MAX_UPDATE_TARGETS})"
+        ));
+    }
+    Ok(targets)
 }
 
-#[cfg(not(windows))]
-fn target_client_protocol_server_is_running() -> Result<bool, String> {
-    if crate::session::explicit_session_requested()
-        || std::env::var_os(crate::api::SOCKET_PATH_ENV_VAR).is_some()
-    {
-        return Ok(client_protocol_server_is_running());
-    }
-
-    let sessions = crate::session::list_sessions()
-        .map_err(|err| format!("failed to list axis sessions: {err}"))?;
-    Ok(sessions.into_iter().any(|session| {
-        let client_socket = crate::session::client_socket_path_for(if session.default {
-            None
-        } else {
-            Some(&session.name)
-        });
-        client_protocol_server_is_running_at(&client_socket)
-    }))
-}
-
-pub(crate) const UPDATE_USAGE: &str = "usage: axis update [--handoff]\n       axis update --target <local|connection> [--target <local|connection> ...] [--source <binary>]";
-
-#[cfg(not(windows))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FleetUpdateOptions {
-    pub(crate) source: PathBuf,
-    pub(crate) targets: Vec<String>,
-}
-
-#[cfg(not(windows))]
-pub(crate) fn parse_fleet_update_args(
-    args: &[String],
-) -> Result<Option<FleetUpdateOptions>, String> {
-    if !args
-        .iter()
-        .any(|arg| arg == "--target" || arg == "--source")
-    {
-        return Ok(None);
-    }
-    let mut source = None;
-    let mut targets = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--source" => {
-                index += 1;
-                source = args.get(index).map(PathBuf::from);
-                if source.is_none() {
-                    return Err("--source requires a binary path".into());
-                }
-            }
-            "--target" => {
-                index += 1;
-                let target = args
-                    .get(index)
-                    .ok_or("--target requires local or an SSH target")?;
-                if target.is_empty() || target.starts_with('-') {
-                    return Err(
-                        "fleet targets must be non-empty and must not start with '-'".into(),
-                    );
-                }
-                targets.push(target.clone());
-            }
-            "--handoff" => {}
-            arg => return Err(format!("unknown fleet update option: {arg}")),
-        }
-        index += 1;
-    }
-    if targets.is_empty() {
-        return Err("fleet update requires at least one explicit --target".into());
-    }
-    let mut unique_targets = std::collections::BTreeSet::new();
-    for target in &targets {
-        if target != "local" && target.chars().any(char::is_whitespace) {
-            return Err(format!(
-                "invalid fleet target {target:?}: whitespace is not allowed"
-            ));
-        }
-        if !unique_targets.insert(target) {
-            return Err(format!("duplicate fleet target: {target}"));
-        }
-    }
-    let source = source
-        .map(Ok)
-        .unwrap_or_else(env::current_exe)
-        .map_err(|err| format!("cannot resolve update source: {err}"))?;
-    let source = fs::canonicalize(source)
-        .map_err(|err| format!("cannot resolve update source binary: {err}"))?;
-    if !source
-        .metadata()
-        .map_err(|err| format!("cannot inspect update source binary: {err}"))?
-        .is_file()
-    {
-        return Err("update source must be a regular file".into());
-    }
-    Ok(Some(FleetUpdateOptions { source, targets }))
-}
+pub(crate) const UPDATE_USAGE: &str = "usage: axis update";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct SelfUpdateOptions {
-    pub(crate) live_handoff: bool,
-}
+pub(crate) struct SelfUpdateOptions;
 
 pub(crate) fn parse_self_update_args(args: &[String]) -> Result<SelfUpdateOptions, String> {
-    let mut options = SelfUpdateOptions::default();
-    for arg in args {
-        match arg.as_str() {
-            "--handoff" => options.live_handoff = true,
-            "--help" | "-h" => return Err(UPDATE_USAGE.to_string()),
-            _ => return Err(format!("unknown update option: {arg}")),
-        }
-    }
-    Ok(options)
-}
-
-#[cfg(not(windows))]
-fn prompt_to_stop_old_servers_before_update(
-    plans: &[RunningServerUpdatePlan],
-    release: &ReleaseInfo,
-) -> Result<bool, String> {
-    if !io::stdin().is_terminal() {
-        return Err(
-            "one or more Axis sessions must stop for this update. Stop running Axis sessions when ready, then run `axis update` again from an interactive terminal."
-                .to_string(),
-        );
-    }
-
-    eprintln!(
-        "Running sessions that must stop to use {}:",
-        release.label()
-    );
-    for plan in plans {
-        eprintln!(
-            "  {}: server v{}",
-            plan.label(),
-            version_label(plan.server.version.as_deref())
-        );
-    }
-    eprintln!();
-    eprintln!("If you choose no, these sessions keep using the old server until you stop them.");
-    eprintln!("Stop the old server after installing? Stopping exits pane processes.");
-
-    loop {
-        eprint!("stop after installing? [y/N] ");
-        io::stderr()
-            .flush()
-            .map_err(|e| format!("failed to flush prompt: {e}"))?;
-
-        let mut input = String::new();
-        let read = io::stdin()
-            .read_line(&mut input)
-            .map_err(|e| format!("failed to read prompt response: {e}"))?;
-        if read == 0 {
-            return Ok(false);
-        }
-
-        match input.trim().to_ascii_lowercase().as_str() {
-            "y" | "yes" => return Ok(true),
-            "" | "n" | "no" => return Ok(false),
-            _ => eprintln!("please answer y or n"),
-        }
+    match args {
+        [] => Ok(SelfUpdateOptions),
+        [arg] if arg == "--help" || arg == "-h" => Err(UPDATE_USAGE.to_string()),
+        [arg, ..] => Err(format!("unknown update option: {arg}")),
     }
 }
 
 #[cfg(not(windows))]
-fn confirm_running_server_update_action(
-    plans: Vec<RunningServerUpdatePlan>,
-    release: &ReleaseInfo,
-    options: SelfUpdateOptions,
-) -> Result<Vec<RunningServerUpdateDecision>, String> {
-    if plans.is_empty() {
-        return Ok(Vec::new());
+fn update_arguments(
+    request: crate::protocol::axis_link_v1::generated::UpdateRequest,
+) -> crate::protocol::axis_link_v1::generated::OperationArguments {
+    crate::protocol::axis_link_v1::generated::OperationArguments {
+        value: Some(
+            crate::protocol::axis_link_v1::generated::operation_arguments::Value::Update(request),
+        ),
     }
+}
 
-    print_running_session_update_summary(&plans, release, options);
-
-    if !options.live_handoff {
-        return Ok(plans
-            .into_iter()
-            .map(|plan| RunningServerUpdateDecision {
-                plan,
-                action: RunningServerUpdateAction::None,
-            })
-            .collect());
+#[cfg(not(windows))]
+fn status_from_snapshot(
+    snapshot: crate::protocol::axis_link_v1::generated::Snapshot,
+) -> Result<
+    (
+        u64,
+        crate::protocol::axis_link_v1::generated::UpdateStatusState,
+    ),
+    String,
+> {
+    match snapshot.value {
+        Some(crate::protocol::axis_link_v1::generated::snapshot::Value::UpdateStatus(status)) => {
+            Ok((snapshot.revision, status))
+        }
+        _ => Err("UPDATE_STATUS subscription returned the wrong domain payload".into()),
     }
+}
 
-    let handoff_unsupported_requiring_update: Vec<&RunningServerUpdatePlan> = plans
-        .iter()
-        .filter(|plan| !server_supports_live_handoff(&plan.server) && plan.requires_server_restart)
-        .collect();
+#[cfg(not(windows))]
+fn product_matches_manifest(
+    product: Option<&crate::protocol::axis_link_v1::generated::ProductIdentity>,
+    manifest: &crate::protocol::axis_link_v1::generated::UpdateManifest,
+    channel: UpdateChannel,
+) -> bool {
+    product.is_some_and(|product| {
+        product.version == manifest.version
+            && product.build_id == manifest.build_id
+            && product.target_triple == manifest.target_triple
+            && product.channel == channel.as_str()
+            && product.protocol_major_min == manifest.protocol_major_min
+            && product.protocol_major_max == manifest.protocol_major_max
+            && product.protocol_minor_max == manifest.protocol_minor_max
+    })
+}
 
-    let stop_unsupported = if handoff_unsupported_requiring_update.is_empty() {
-        false
-    } else {
-        let owned: Vec<RunningServerUpdatePlan> = handoff_unsupported_requiring_update
+#[cfg(not(windows))]
+fn update_status_complete(
+    status: &crate::protocol::axis_link_v1::generated::UpdateStatusState,
+    transaction_id: &str,
+    sequence: u64,
+    channel: UpdateChannel,
+) -> bool {
+    status
+        .active
+        .as_ref()
+        .is_none_or(|active| active.transaction_id != transaction_id)
+        && status
+            .activated_sequences
             .iter()
-            .map(|plan| (*plan).clone())
-            .collect();
-        prompt_to_stop_old_servers_before_update(&owned, release)?
-    };
-
-    let mut decisions = Vec::new();
-    for plan in plans {
-        let action = if server_supports_live_handoff(&plan.server) {
-            RunningServerUpdateAction::LiveHandoff
-        } else if !server_supports_live_handoff(&plan.server)
-            && plan.requires_server_restart
-            && stop_unsupported
-        {
-            RunningServerUpdateAction::StopOldServer
-        } else {
-            RunningServerUpdateAction::None
-        };
-        decisions.push(RunningServerUpdateDecision { plan, action });
-    }
-
-    Ok(decisions)
+            .any(|entry| entry.channel == channel.as_str() && entry.highest_sequence >= sequence)
 }
 
 #[cfg(not(windows))]
-fn target_group_nouns(plans: &[&RunningServerUpdatePlan]) -> (&'static str, &'static str) {
-    let all_sessions = plans.iter().all(|plan| plan.target_noun() == "session");
-    let all_servers = plans.iter().all(|plan| plan.target_noun() == "server");
-    if all_sessions {
-        ("session", "sessions")
-    } else if all_servers {
-        ("server", "servers")
-    } else {
-        ("target", "targets")
-    }
-}
-
-#[cfg(not(windows))]
-fn prompt_to_complete_plain_update(
-    decisions: &[RunningServerUpdateDecision],
-    release: &ReleaseInfo,
-) -> Result<bool, String> {
-    if decisions.is_empty() {
-        return Ok(true);
-    }
-
-    if !io::stdin().is_terminal() {
-        return Ok(false);
-    }
-
-    let plans: Vec<&RunningServerUpdatePlan> =
-        decisions.iter().map(|decision| &decision.plan).collect();
-    let (singular, plural) = target_group_nouns(&plans);
-    let noun = if plans.len() == 1 { singular } else { plural };
-    eprintln!(
-        "To complete the update, Axis must stop {} running {}.",
-        plans.len(),
-        noun
-    );
-    eprintln!("This stops active pane processes, including shells, dev servers, and tests.");
-    for plan in plans {
-        eprintln!(
-            "  {} {}: server v{}",
-            plan.target_noun(),
-            plan.label(),
-            version_label(plan.server.version.as_deref())
-        );
-    }
-
-    loop {
-        eprint!(
-            "Stop running {} and install {} now? [y/N] ",
-            noun,
-            release.label()
-        );
-        io::stderr()
-            .flush()
-            .map_err(|e| format!("failed to flush prompt: {e}"))?;
-
-        let mut input = String::new();
-        let read = io::stdin()
-            .read_line(&mut input)
-            .map_err(|e| format!("failed to read prompt response: {e}"))?;
-        if read == 0 {
-            return Ok(false);
-        }
-
-        if let Some(answer) = parse_stop_old_servers_after_update_response(&input, false) {
-            return Ok(answer);
-        }
-        eprintln!("please answer y or n");
-    }
-}
-
-#[cfg(not(windows))]
-fn mark_plain_update_stop_decisions(
-    decisions: Vec<RunningServerUpdateDecision>,
-) -> Vec<RunningServerUpdateDecision> {
-    decisions
-        .into_iter()
-        .map(|mut decision| {
-            decision.action = RunningServerUpdateAction::StopOldServer;
-            decision
-        })
-        .collect()
-}
-
-#[cfg(not(windows))]
-fn print_running_session_update_summary(
-    plans: &[RunningServerUpdatePlan],
-    release: &ReleaseInfo,
-    options: SelfUpdateOptions,
-) {
-    eprintln!("running axis targets:");
-    for plan in plans {
-        if options.live_handoff {
-            let capability = if server_supports_live_handoff(&plan.server) {
-                "handoff supported"
-            } else {
-                "too old for handoff"
-            };
-            eprintln!(
-                "  {}: server v{} ({})",
-                plan.label(),
-                version_label(plan.server.version.as_deref()),
-                capability
-            );
-        } else {
-            eprintln!(
-                "  {}: server v{}",
-                plan.label(),
-                version_label(plan.server.version.as_deref())
-            );
-        }
-    }
-    eprintln!("  update: {}", release.label());
-    eprintln!();
-}
-
-#[cfg(not(windows))]
-fn live_handoff_running_server_for_update(
+fn cutover_running_server(
     plan: &RunningServerUpdatePlan,
-    release: &ReleaseInfo,
-    updated_exe: &Path,
+    artifact: &DownloadedArtifact,
+    signed: &SignedHostedAsset,
+    channel: UpdateChannel,
 ) -> Result<(), String> {
-    eprintln!(
-        "asking {} {} to hand off live panes to the updated server...",
-        plan.target_noun(),
-        plan.label()
-    );
-    live_handoff_server_via_api_for_update_at(plan.socket_path(), updated_exe, release)?;
-    wait_for_server_handoff_at(plan.socket_path(), SERVER_HANDOFF_CONFIRM_TIMEOUT, release)?;
-    eprintln!(
-        "live handoff complete for {} {}; pane processes should still be running.",
-        plan.target_noun(),
-        plan.label()
-    );
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn runtime_matches_release(status: &crate::api::RuntimeStatus, release: &ReleaseInfo) -> bool {
-    let protocol_matches = release
-        .target_protocol
-        .is_none_or(|protocol| status.protocol == Some(protocol));
-    let version_matches = status.version.as_deref() == Some(release.label());
-    protocol_matches && version_matches
-}
-
-#[cfg(not(windows))]
-fn classify_failed_live_handoff_state_at(
-    socket_path: &Path,
-    release: &ReleaseInfo,
-) -> FailedHandoffServerState {
-    match crate::api::read_runtime_status_at(socket_path, SERVER_STOP_RESPONSE_TIMEOUT) {
-        Ok(Some(status)) if runtime_matches_release(&status, release) => {
-            FailedHandoffServerState::UpdatedServerRunning
-        }
-        Ok(Some(status)) => FailedHandoffServerState::OldServerRunning(status),
-        Ok(None) => FailedHandoffServerState::NoServerResponding,
-        Err(err) => FailedHandoffServerState::Unknown(err.to_string()),
-    }
-}
-
-#[cfg(not(windows))]
-fn prompt_to_stop_old_server_after_failed_handoff(
-    plan: &RunningServerUpdatePlan,
-    release: &ReleaseInfo,
-    status: &crate::api::RuntimeStatus,
-) -> Result<bool, String> {
-    eprintln!(
-        "live handoff failed, but {} {} is still running with your panes.",
-        plan.target_noun(),
-        plan.label()
-    );
-    eprintln!("  server: v{}", version_label(status.version.as_deref()));
-    eprintln!("  installed: {}", release.label());
-    eprintln!(
-        "you can keep using the old server, or stop it now so the next `axis` start uses {}.",
-        release.label()
-    );
-    eprintln!("stopping the old server will exit its pane processes.");
-
-    if !io::stdin().is_terminal() {
-        eprintln!(
-            "not stopping the old server from a non-interactive update; run `{}` when you are ready.",
-            plan.stop_command()
-        );
-        return Ok(false);
-    }
-
-    loop {
-        eprint!("stop the old server now? [y/N] ");
-        io::stderr()
-            .flush()
-            .map_err(|e| format!("failed to flush prompt: {e}"))?;
-
-        let mut input = String::new();
-        let read = io::stdin()
-            .read_line(&mut input)
-            .map_err(|e| format!("failed to read prompt response: {e}"))?;
-        if read == 0 {
-            return Ok(false);
-        }
-
-        match input.trim().to_ascii_lowercase().as_str() {
-            "y" | "yes" => return Ok(true),
-            "" | "n" | "no" => return Ok(false),
-            _ => eprintln!("please answer y or n"),
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn recover_failed_live_handoff_for_update(
-    plan: &RunningServerUpdatePlan,
-    release: &ReleaseInfo,
-    error: &str,
-) -> Result<RunningServerUpdateOutcome, String> {
-    eprintln!(
-        "live handoff failed for {} {}: {error}",
-        plan.target_noun(),
-        plan.label()
-    );
-
-    match classify_failed_live_handoff_state_at(plan.socket_path(), release) {
-        FailedHandoffServerState::UpdatedServerRunning => {
-            eprintln!(
-                "the updated server is running for {} {}.",
-                plan.target_noun(),
-                plan.label()
-            );
-            Ok(RunningServerUpdateOutcome::LiveHandoffComplete)
-        }
-        FailedHandoffServerState::OldServerRunning(status) => {
-            if prompt_to_stop_old_server_after_failed_handoff(plan, release, &status)? {
-                stop_running_server_for_update(plan)?;
-                Ok(RunningServerUpdateOutcome::FailedHandoffOldServerStopped)
-            } else {
-                Ok(RunningServerUpdateOutcome::FailedHandoffOldServerKept)
-            }
-        }
-        FailedHandoffServerState::NoServerResponding => {
-            if let Some(command) = plan.attach_command() {
-                eprintln!(
-                    "no axis server is responding for session {}. the binary was updated; run `{command}` to start {}.",
-                    plan.label(),
-                    release.label()
-                );
-            } else {
-                eprintln!(
-                    "no axis server is responding at {}. the binary was updated; restart with the same socket override to use {}.",
-                    plan.socket_path().display(),
-                    release.label()
-                );
-            }
-            Ok(RunningServerUpdateOutcome::FailedHandoffNoServer)
-        }
-        FailedHandoffServerState::Unknown(status_error) => {
-            eprintln!(
-                "axis could not determine server state for {} {} after the failed handoff: {status_error}",
-                plan.target_noun(),
-                plan.label()
-            );
-            eprintln!("{}", reconnect_or_stop_guidance(plan));
-            Ok(RunningServerUpdateOutcome::FailedHandoffUnknown)
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn reconnect_or_stop_guidance(plan: &RunningServerUpdatePlan) -> String {
-    if let Some(command) = plan.attach_command() {
-        format!(
-            "if `{command}` does not reconnect cleanly, stop the old server with `{}` and run `{command}` again.",
-            plan.stop_command()
-        )
-    } else {
-        format!(
-            "if reconnecting with the same socket override does not work, stop the old server with `{}`.",
-            plan.stop_command()
-        )
-    }
-}
-
-#[cfg(not(windows))]
-fn stop_server_via_api_at(socket_path: &Path, timeout: Duration) -> Result<(), String> {
-    use crate::api::schema::{EmptyParams, Method};
-
-    send_server_update_method_at(
-        socket_path,
-        timeout,
-        "update:server:stop",
-        Method::ServerStop(EmptyParams::default()),
-        "server stop",
-    )
-}
-
-#[cfg(not(windows))]
-fn send_server_update_method_at(
-    socket_path: &Path,
-    timeout: Duration,
-    request_id: &str,
-    method: crate::api::schema::Method,
-    error_prefix: &str,
-) -> Result<(), String> {
-    use crate::api::schema::Request;
-
-    let request = Request {
-        id: request_id.into(),
-        method,
+    use crate::protocol::axis_link_v1::generated::{
+        operation_result, Domain, OperationCode, UpdateChannel as WireChannel, UpdateRequest,
     };
-
-    let mut stream = crate::ipc::connect_local_stream(socket_path)
-        .map_err(|e| format!("failed to connect to running server: {e}"))?;
-    stream
-        .set_send_timeout(Some(timeout))
-        .map_err(|e| format!("failed to set {error_prefix} write timeout: {e}"))?;
-    stream
-        .set_recv_timeout(Some(timeout))
-        .map_err(|e| format!("failed to set {error_prefix} read timeout: {e}"))?;
-    stream
-        .write_all(
-            serde_json::to_string(&request)
-                .map_err(|e| e.to_string())?
-                .as_bytes(),
+    let wire_channel = match channel {
+        UpdateChannel::Stable => WireChannel::Stable,
+        UpdateChannel::Preview => WireChannel::Preview,
+    } as i32;
+    let mut client =
+        crate::protocol::axis_link_v1::automation_client::AutomationClient::connect_at(
+            plan.socket_path(),
         )
-        .map_err(|e| format!("failed to send {error_prefix} request: {e}"))?;
-    stream
-        .write_all(b"\n")
-        .map_err(|e| format!("failed to finish {error_prefix} request: {e}"))?;
-    stream
-        .flush()
-        .map_err(|e| format!("failed to flush {error_prefix} request: {e}"))?;
-
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let read = reader
-        .read_line(&mut line)
-        .map_err(|e| format!("failed to read {error_prefix} response: {e}"))?;
-    if read == 0 || line.trim().is_empty() {
-        return Err(format!("empty {error_prefix} response"));
-    }
-    let response: serde_json::Value =
-        serde_json::from_str(&line).map_err(|e| format!("invalid server response: {e}"))?;
-    if let Some(error) = response.get("error") {
-        return Err(format!("{error_prefix} failed: {error}"));
-    }
-
-    Ok(())
-}
-
-#[cfg(all(test, unix))]
-fn live_handoff_server_via_api_at(socket_path: &Path, timeout: Duration) -> Result<(), String> {
-    use crate::api::schema::{Method, ServerLiveHandoffParams};
-
-    let params = ServerLiveHandoffParams::default();
-
-    send_server_update_method_at(
-        socket_path,
-        timeout,
-        "update:server:live-handoff",
-        Method::ServerLiveHandoff(params),
-        "server live handoff",
-    )
-}
-
-#[cfg(not(windows))]
-fn live_handoff_server_via_api_for_release_at(
-    socket_path: &Path,
-    timeout: Duration,
-    updated_exe: &Path,
-    release: &ReleaseInfo,
-) -> Result<(), String> {
-    use crate::api::schema::{Method, ServerLiveHandoffParams};
-
-    let params = ServerLiveHandoffParams {
-        import_exe: Some(updated_exe.display().to_string()),
-        expected_protocol: release.target_protocol,
-        expected_version: Some(release.label().to_string()),
+        .map_err(|error| format!("connect failed: {error}"))?;
+    let mut file = artifact.reopen()?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| format!("cannot rewind artifact: {error}"))?;
+    client
+        .upload_update_artifact(signed.signed.clone(), &mut file, UPDATE_CUTOVER_TIMEOUT)
+        .map_err(|error| format!("artifact upload failed: {error}"))?;
+    let staged = client
+        .request(
+            OperationCode::OperationUpdateStage,
+            update_arguments(UpdateRequest {
+                channel: Some(wire_channel),
+                ..Default::default()
+            }),
+            Duration::from_secs(30),
+        )
+        .map_err(|error| format!("UPDATE_STAGE failed: {error}"))?;
+    let Some(operation_result::Value::StagedObject(staged)) = staged.value else {
+        return Err("UPDATE_STAGE returned no staged object".into());
     };
-
-    send_server_update_method_at(
-        socket_path,
-        timeout,
-        "update:server:live-handoff",
-        Method::ServerLiveHandoff(params),
-        "server live handoff",
-    )
-}
-
-#[cfg(not(windows))]
-fn live_handoff_server_via_api_for_update_at(
-    socket_path: &Path,
-    updated_exe: &Path,
-    release: &ReleaseInfo,
-) -> Result<(), String> {
-    live_handoff_server_via_api_for_release_at(
-        socket_path,
-        crate::api::client::HANDOFF_API_IO_TIMEOUT,
-        updated_exe,
-        release,
-    )
-}
-
-#[cfg(not(windows))]
-fn server_shutdown_confirmed_at(socket_path: &Path) -> Result<bool, String> {
-    if !socket_path.exists() {
-        return Ok(true);
+    if staged.object_id.is_empty()
+        || !staged.finalized
+        || staged.declared_size != signed.size
+        || staged.received_size != signed.size
+        || staged.sha256.as_slice() != signed.sha256
+    {
+        return Err("UPDATE_STAGE returned an inexact finalized object".into());
     }
-
-    match crate::ipc::connect_local_stream(socket_path) {
-        Ok(_) => Ok(false),
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::NotFound
-                    | io::ErrorKind::TimedOut
-            ) =>
-        {
-            Ok(true)
-        }
-        Err(err) => Err(format!(
-            "failed to confirm whether the old server stopped on {}: {err}",
-            socket_path.display()
-        )),
+    let activated = client
+        .request(
+            OperationCode::OperationUpdateActivateRequest,
+            update_arguments(UpdateRequest {
+                staged_object_id: Some(staged.object_id.clone()),
+                anti_rollback_sequence: Some(signed.manifest.anti_rollback_sequence),
+                channel: Some(wire_channel),
+            }),
+            Duration::from_secs(30),
+        )
+        .map_err(|error| format!("UPDATE_ACTIVATE_REQUEST failed: {error}"))?;
+    let Some(operation_result::Value::UpdateTransaction(transaction)) = activated.value else {
+        return Err("UPDATE_ACTIVATE_REQUEST returned no transaction".into());
+    };
+    if transaction.transaction_id.is_empty()
+        || transaction.staged_object_id != staged.object_id
+        || transaction.signed_manifest.as_ref() != Some(&signed.signed)
+    {
+        return Err("UPDATE_ACTIVATE_REQUEST returned an inexact transaction".into());
     }
-}
-
-#[cfg(not(windows))]
-fn wait_for_server_shutdown_at(socket_path: &Path, timeout: Duration) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + UPDATE_CUTOVER_TIMEOUT;
+    let mut revision = 0;
     loop {
-        if server_shutdown_confirmed_at(socket_path)? {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("update cutover did not complete within 60 seconds".into());
+        }
+        let snapshot = client
+            .subscribe(Domain::UpdateStatus, revision, remaining)
+            .map_err(|error| format!("UPDATE_STATUS failed during drain/reconnect: {error}"))?;
+        let (next_revision, status) = status_from_snapshot(snapshot)?;
+        revision = next_revision;
+        if update_status_complete(
+            &status,
+            &transaction.transaction_id,
+            signed.manifest.anti_rollback_sequence,
+            channel,
+        ) && product_matches_manifest(
+            client.server_hello().product.as_ref(),
+            &signed.manifest,
+            channel,
+        ) {
             return Ok(());
         }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "shutdown was requested, but the old server is still responding on {} after {} seconds",
-                socket_path.display(),
-                timeout.as_secs()
-            ));
-        }
-        std::thread::sleep(SERVER_SHUTDOWN_POLL_INTERVAL);
     }
 }
 
 #[cfg(not(windows))]
-fn stop_running_server_for_update(plan: &RunningServerUpdatePlan) -> Result<(), String> {
-    eprintln!("stopping axis {} {}...", plan.target_noun(), plan.label());
-    stop_server_via_api_at(plan.socket_path(), SERVER_STOP_RESPONSE_TIMEOUT)?;
-    wait_for_server_shutdown_at(plan.socket_path(), SERVER_HANDOFF_CONFIRM_TIMEOUT)?;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn wait_for_server_handoff_at(
-    socket_path: &Path,
-    timeout: Duration,
-    release: &ReleaseInfo,
+fn cutover_running_servers(
+    plans: &[RunningServerUpdatePlan],
+    artifact: &DownloadedArtifact,
+    signed: &SignedHostedAsset,
+    channel: UpdateChannel,
 ) -> Result<(), String> {
-    wait_for_running_server_protocol_at(
-        socket_path,
-        timeout,
-        release.target_protocol,
-        Some(release.label()),
-    )
-}
-
-#[cfg(not(windows))]
-fn wait_for_running_server_protocol_at(
-    socket_path: &Path,
-    timeout: Duration,
-    expected_protocol: Option<u32>,
-    expected_version: Option<&str>,
-) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(status) =
-            crate::api::read_runtime_status_at(socket_path, SERVER_STOP_RESPONSE_TIMEOUT)
-                .map_err(|e| format!("failed to read server status after handoff: {e}"))?
-        {
-            let protocol_matches =
-                expected_protocol.is_none_or(|protocol| status.protocol == Some(protocol));
-            let version_matches =
-                expected_version.is_none_or(|version| status.version.as_deref() == Some(version));
-            if protocol_matches && version_matches {
-                return Ok(());
-            }
+    let mut failures = Vec::new();
+    for plan in plans {
+        if let Err(error) = cutover_running_server(plan, artifact, signed, channel) {
+            failures.push(format!("{}: {error}", plan.label()));
         }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "live handoff was requested, but no compatible server responded on {} after {} seconds",
-                socket_path.display(),
-                timeout.as_secs()
-            ));
-        }
-        std::thread::sleep(SERVER_SHUTDOWN_POLL_INTERVAL);
     }
-}
-
-#[cfg(not(windows))]
-fn apply_running_session_update_decisions(
-    release: &ReleaseInfo,
-    updated_exe: &Path,
-    decisions: Vec<RunningServerUpdateDecision>,
-) -> Result<Vec<RunningSessionUpdateOutcome>, String> {
-    let mut outcomes = Vec::new();
-
-    for decision in decisions {
-        let outcome = match decision.action {
-            RunningServerUpdateAction::None => RunningServerUpdateOutcome::RestartDeferred,
-            RunningServerUpdateAction::StopOldServer => {
-                stop_running_server_for_update(&decision.plan)?;
-                RunningServerUpdateOutcome::Stopped
-            }
-            RunningServerUpdateAction::LiveHandoff => {
-                match live_handoff_running_server_for_update(&decision.plan, release, updated_exe) {
-                    Ok(()) => RunningServerUpdateOutcome::LiveHandoffComplete,
-                    Err(err) => {
-                        recover_failed_live_handoff_for_update(&decision.plan, release, &err)?
-                    }
-                }
-            }
-        };
-
-        let stop_command = decision.plan.stop_command();
-        outcomes.push(RunningSessionUpdateOutcome {
-            session_label: decision.plan.label().to_string(),
-            target_noun: decision.plan.target_noun(),
-            stop_command,
-            attach_command: decision.plan.attach_command(),
-            server_version: decision.plan.server.version.clone(),
-            outcome,
-        });
-    }
-
-    Ok(outcomes)
-}
-
-#[cfg(not(windows))]
-fn print_running_session_update_outcomes(
-    outcomes: &[RunningSessionUpdateOutcome],
-    release: &ReleaseInfo,
-) {
-    if outcomes.is_empty() {
-        eprintln!("run axis again.");
-        return;
-    }
-
-    for outcome in outcomes {
-        match outcome.outcome {
-            RunningServerUpdateOutcome::LiveHandoffComplete => {
-                if let Some(command) = &outcome.attach_command {
-                    eprintln!(
-                        "session {} was replaced; reconnect clients with `{command}`.",
-                        outcome.session_label
-                    );
-                } else {
-                    eprintln!(
-                        "server {} was replaced; reconnect using the same socket override.",
-                        outcome.session_label
-                    );
-                }
-            }
-            RunningServerUpdateOutcome::RestartDeferred => {
-                eprintln!(
-                    "{} {} kept running.",
-                    outcome.target_noun, outcome.session_label
-                );
-                eprintln!("Stopping exits active pane processes.");
-                match &outcome.attach_command {
-                    Some(command) => eprintln!(
-                        "Run `{}`, then run `{command}` when ready to use {}.",
-                        outcome.stop_command,
-                        release.label()
-                    ),
-                    None => eprintln!(
-                        "Run `{}`, then restart Axis with the same socket override when ready to use {}.",
-                        outcome.stop_command,
-                        release.label()
-                    ),
-                }
-            }
-            RunningServerUpdateOutcome::Stopped
-            | RunningServerUpdateOutcome::FailedHandoffOldServerStopped
-            | RunningServerUpdateOutcome::FailedHandoffNoServer => {
-                if let Some(command) = &outcome.attach_command {
-                    eprintln!(
-                        "session {} is stopped; run `{command}` again.",
-                        outcome.session_label
-                    );
-                } else {
-                    eprintln!(
-                        "server {} is stopped; restart it with the same socket override.",
-                        outcome.session_label
-                    );
-                }
-            }
-            RunningServerUpdateOutcome::FailedHandoffOldServerKept => {
-                eprintln!(
-                    "{} {} is still running server v{}.",
-                    outcome.target_noun,
-                    outcome.session_label,
-                    version_label(outcome.server_version.as_deref())
-                );
-                eprintln!(
-                    "{}",
-                    crate::session::restart_after_update_guidance(
-                        &outcome.stop_command,
-                        outcome.attach_command.as_deref()
-                    )
-                );
-            }
-            RunningServerUpdateOutcome::FailedHandoffUnknown => {
-                if let Some(command) = &outcome.attach_command {
-                    eprintln!(
-                        "session {} state is unclear; run `{command}`, or stop the old server with `{}` if reconnect fails.",
-                        outcome.session_label, outcome.stop_command
-                    );
-                } else {
-                    eprintln!(
-                        "server {} state is unclear; reconnect with the same socket override, or stop it with `{}` if reconnect fails.",
-                        outcome.session_label, outcome.stop_command
-                    );
-                }
-            }
-        }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "running-session update failed:\n  {}",
+            failures.join("\n  ")
+        ))
     }
 }
 
 // ---------------------------------------------------------------------------
+// Installation manager detection// ---------------------------------------------------------------------------
 // Installation manager detection
 // ---------------------------------------------------------------------------
 
@@ -1891,7 +1431,7 @@ fn preview_channel_rejection_for_exe_path(path: &Path) -> Option<&'static str> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 pub(crate) fn is_package_manager_managed_exe_path(path: &Path) -> bool {
     is_homebrew_managed_exe_path_following_links(path)
         || is_mise_managed_exe_path_following_links(path)
@@ -2019,781 +1559,6 @@ fn homebrew_cellar_keg_root(path: &Path) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 /// Manual self-update command (`axis update`).
-#[cfg(not(windows))]
-#[derive(Debug)]
-struct FleetTarget {
-    name: String,
-    operation_id: String,
-    executable: PathBuf,
-    stage: PathBuf,
-    rollback: PathBuf,
-    server_running: bool,
-    old_version: Option<String>,
-    old_protocol: Option<u64>,
-}
-
-#[cfg(not(windows))]
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case")]
-enum FleetHelperRequest {
-    Discover {
-        operation_id: String,
-    },
-    Stage {
-        operation_id: String,
-        payload_bytes: u64,
-    },
-    Activate {
-        operation_id: String,
-    },
-    LiveHandoff {
-        operation_id: String,
-        version: String,
-        protocol: u64,
-    },
-    Probe {
-        server: bool,
-    },
-    ReverseHandoff {
-        operation_id: String,
-        version: String,
-        protocol: u64,
-    },
-    Cleanup {
-        operation_id: String,
-    },
-}
-
-#[cfg(not(windows))]
-struct FleetHelperPaths {
-    executable: PathBuf,
-    stage: PathBuf,
-    rollback: PathBuf,
-    rollback_temp: PathBuf,
-    rollback_backup: PathBuf,
-}
-
-#[cfg(not(windows))]
-fn validate_fleet_operation_id(id: &str) -> io::Result<()> {
-    if id.is_empty()
-        || id.len() > 64
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid fleet operation ID",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn fleet_helper_paths(executable: PathBuf, operation_id: &str) -> io::Result<FleetHelperPaths> {
-    validate_fleet_operation_id(operation_id)?;
-    let executable = fs::canonicalize(executable)?;
-    let parent = executable
-        .parent()
-        .ok_or_else(|| io::Error::other("Axis executable has no parent"))?
-        .to_owned();
-    Ok(FleetHelperPaths {
-        executable,
-        stage: parent.join(format!(".axis-fleet-stage-{operation_id}")),
-        rollback: parent.join(".axis-fleet-rollback"),
-        rollback_temp: parent.join(format!(".axis-fleet-rollback-{operation_id}.tmp")),
-        rollback_backup: parent.join(format!(".axis-fleet-rollback-{operation_id}.bak")),
-    })
-}
-
-#[cfg(not(windows))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RollbackStep {
-    Copy,
-    Permissions,
-    SyncFile,
-    Checksum,
-    Rename,
-    SyncDirectory,
-}
-
-#[cfg(not(windows))]
-fn prepare_rollback_with(
-    paths: &FleetHelperPaths,
-    mut inject: impl FnMut(RollbackStep) -> io::Result<()>,
-) -> io::Result<()> {
-    let parent = paths
-        .executable
-        .parent()
-        .ok_or_else(|| io::Error::other("Axis executable has no parent"))?;
-    let _ = fs::remove_file(&paths.rollback_temp);
-    let _ = fs::remove_file(&paths.rollback_backup);
-    let result = (|| {
-        let mut temporary = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&paths.rollback_temp)?;
-        inject(RollbackStep::Copy)?;
-        io::copy(&mut fs::File::open(&paths.executable)?, &mut temporary)?;
-        inject(RollbackStep::Permissions)?;
-        fs::set_permissions(
-            &paths.rollback_temp,
-            fs::metadata(&paths.executable)?.permissions(),
-        )?;
-        inject(RollbackStep::SyncFile)?;
-        temporary.sync_all()?;
-        inject(RollbackStep::Checksum)?;
-        if crate::checksum::file_sha256(&paths.executable)?
-            != crate::checksum::file_sha256(&paths.rollback_temp)?
-        {
-            return Err(io::Error::other("rollback copy verification failed"));
-        }
-        let had_rollback = paths.rollback.exists();
-        if had_rollback {
-            fs::hard_link(&paths.rollback, &paths.rollback_backup)?;
-        }
-        inject(RollbackStep::Rename)?;
-        fs::rename(&paths.rollback_temp, &paths.rollback)?;
-        if let Err(error) =
-            inject(RollbackStep::SyncDirectory).and_then(|_| fs::File::open(parent)?.sync_all())
-        {
-            if had_rollback {
-                fs::rename(&paths.rollback_backup, &paths.rollback)?;
-            } else {
-                fs::remove_file(&paths.rollback)?;
-            }
-            let _ = fs::File::open(parent).and_then(|directory| directory.sync_all());
-            return Err(error);
-        }
-        let _ = fs::remove_file(&paths.rollback_backup);
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&paths.rollback_temp);
-        let _ = fs::remove_file(&paths.rollback_backup);
-    }
-    result
-}
-
-#[cfg(not(windows))]
-fn copy_fleet_payload(
-    reader: &mut impl io::BufRead,
-    writer: &mut impl Write,
-    payload_bytes: u64,
-) -> io::Result<()> {
-    if payload_bytes > MAX_FLEET_PAYLOAD_BYTES as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "fleet payload is too large",
-        ));
-    }
-    let copied = io::copy(&mut io::Read::take(&mut *reader, payload_bytes), writer)?;
-    let mut trailing = [0_u8; 1];
-    if copied != payload_bytes || reader.read(&mut trailing)? != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "fleet payload length does not match request",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-pub(crate) fn serve_fleet_update_helper(
-    mut reader: impl io::BufRead,
-    mut writer: impl Write,
-) -> io::Result<()> {
-    let mut header = Vec::new();
-    let read = io::BufRead::read_until(
-        &mut io::Read::take(&mut reader, (MAX_FLEET_HEADER_BYTES + 1) as u64),
-        b'\n',
-        &mut header,
-    )?;
-    if read == 0 || header.last() != Some(&b'\n') || read > MAX_FLEET_HEADER_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "fleet helper header is missing a newline or too large",
-        ));
-    }
-    let request: FleetHelperRequest = serde_json::from_slice(&header[..header.len() - 1])
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let current_exe = env::current_exe()?;
-    let run = |executable: &Path, args: &[&str]| -> io::Result<Vec<u8>> {
-        let output = Command::new(executable).args(args).output()?;
-        if !output.status.success() {
-            return Err(io::Error::other("Axis helper command failed"));
-        }
-        Ok(output.stdout)
-    };
-    let output = match request {
-        FleetHelperRequest::Discover { operation_id } => {
-            let paths = fleet_helper_paths(current_exe, &operation_id)?;
-            let status = run(&paths.executable, &["status", "server", "--json"])?;
-            let status: serde_json::Value =
-                serde_json::from_slice(&status).map_err(io::Error::other)?;
-            serde_json::to_vec(&serde_json::json!({
-                "executable": paths.executable,
-                "stage": paths.stage,
-                "rollback": paths.rollback,
-                "status": status,
-            }))
-            .map_err(io::Error::other)?
-        }
-        FleetHelperRequest::Stage {
-            operation_id,
-            payload_bytes,
-        } => {
-            let paths = fleet_helper_paths(current_exe, &operation_id)?;
-            let mut file = fs::File::create(&paths.stage)?;
-            if let Err(error) = copy_fleet_payload(&mut reader, &mut file, payload_bytes) {
-                drop(file);
-                let _ = fs::remove_file(&paths.stage);
-                return Err(error);
-            }
-            file.sync_all()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                fs::set_permissions(&paths.stage, fs::Permissions::from_mode(0o755))?;
-            }
-            drop(file);
-            let (version, protocol) = binary_identity(&paths.stage).map_err(io::Error::other)?;
-            serde_json::to_vec(&serde_json::json!({"sha256": crate::checksum::file_sha256(&paths.stage)?, "version": version, "protocol": protocol})).map_err(io::Error::other)?
-        }
-        FleetHelperRequest::Activate { operation_id } => {
-            let paths = fleet_helper_paths(current_exe, &operation_id)?;
-            prepare_rollback_with(&paths, |_| Ok(()))?;
-            fs::rename(&paths.stage, &paths.executable)?;
-            b"{}".to_vec()
-        }
-        FleetHelperRequest::LiveHandoff {
-            operation_id,
-            version,
-            protocol,
-        } => {
-            let paths = fleet_helper_paths(current_exe, &operation_id)?;
-            let executable = paths
-                .executable
-                .to_str()
-                .ok_or_else(|| io::Error::other("Axis path is not UTF-8"))?;
-            run(
-                &paths.executable,
-                &[
-                    "server",
-                    "live-handoff",
-                    "--import-exe",
-                    executable,
-                    "--expected-protocol",
-                    &protocol.to_string(),
-                    "--expected-version",
-                    &version,
-                ],
-            )?
-        }
-        FleetHelperRequest::Probe { server } => run(
-            &fs::canonicalize(current_exe)?,
-            &["status", if server { "server" } else { "client" }, "--json"],
-        )?,
-        FleetHelperRequest::ReverseHandoff {
-            operation_id,
-            version,
-            protocol,
-        } => {
-            let paths = fleet_helper_paths(current_exe, &operation_id)?;
-            let rollback = paths
-                .rollback
-                .to_str()
-                .ok_or_else(|| io::Error::other("Axis path is not UTF-8"))?;
-            run(
-                &paths.executable,
-                &[
-                    "server",
-                    "live-handoff",
-                    "--import-exe",
-                    rollback,
-                    "--expected-protocol",
-                    &protocol.to_string(),
-                    "--expected-version",
-                    &version,
-                ],
-            )?
-        }
-        FleetHelperRequest::Cleanup { operation_id } => {
-            let paths = fleet_helper_paths(current_exe, &operation_id)?;
-            for path in [paths.stage, paths.rollback_temp, paths.rollback_backup] {
-                if let Err(error) = fs::remove_file(path) {
-                    if error.kind() != io::ErrorKind::NotFound {
-                        return Err(error);
-                    }
-                }
-            }
-            b"{}".to_vec()
-        }
-    };
-    writer.write_all(&output)
-}
-
-#[cfg(not(windows))]
-fn fleet_remote(
-    service: &crate::connection::ConnectionService,
-    target: &str,
-    request: &FleetHelperRequest,
-    payload: &[u8],
-) -> Result<std::process::Output, String> {
-    let mut input = serde_json::to_vec(request).map_err(|error| error.to_string())?;
-    input.push(b'\n');
-    input.extend_from_slice(payload);
-    service
-        .execute_fleet_helper(target, &input)
-        .map_err(|error| error.message)
-}
-
-#[cfg(not(windows))]
-fn binary_identity(path: &Path) -> Result<(String, u64), String> {
-    let output = Command::new(path)
-        .args(["status", "client", "--json"])
-        .output()
-        .map_err(|err| format!("failed to inspect {}: {err}", path.display()))?;
-    if !output.status.success() {
-        return Err(format!("{} is not a working Axis binary", path.display()));
-    }
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|err| format!("invalid Axis identity from {}: {err}", path.display()))?;
-    let version = value
-        .get("version")
-        .and_then(|v| v.as_str())
-        .ok_or("staged binary omitted version")?;
-    let protocol = value
-        .get("protocol")
-        .and_then(|v| v.as_u64())
-        .ok_or("staged binary omitted protocol")?;
-    Ok((version.to_string(), protocol))
-}
-
-#[cfg(not(windows))]
-fn discover_fleet_target(
-    service: &crate::connection::ConnectionService,
-    name: &str,
-) -> Result<FleetTarget, String> {
-    let operation_id = std::process::id().to_string();
-    if name == "local" {
-        let executable = fs::canonicalize(env::current_exe().map_err(|err| err.to_string())?)
-            .map_err(|err| format!("cannot resolve local Axis binary: {err}"))?;
-        let parent = executable
-            .parent()
-            .ok_or("local Axis binary has no parent")?;
-        let status = Command::new(&executable)
-            .args(["status", "server", "--json"])
-            .output()
-            .map_err(|err| format!("cannot discover local server: {err}"))?;
-        if !status.status.success() {
-            return Err(format!(
-                "cannot discover local server: status command exited {}",
-                status.status
-            ));
-        }
-        let value: serde_json::Value = serde_json::from_slice(&status.stdout)
-            .map_err(|err| format!("local server returned invalid status: {err}"))?;
-        return Ok(FleetTarget {
-            name: name.into(),
-            operation_id: operation_id.clone(),
-            stage: parent.join(format!(".axis-fleet-stage-{operation_id}")),
-            rollback: parent.join(".axis-fleet-rollback"),
-            executable,
-            server_running: value
-                .get("running")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            old_version: value
-                .get("version")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            old_protocol: value.get("protocol").and_then(|v| v.as_u64()),
-        });
-    }
-    let output = fleet_remote(
-        service,
-        name,
-        &FleetHelperRequest::Discover {
-            operation_id: operation_id.clone(),
-        },
-        &[],
-    )?;
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|err| format!("target {name} returned invalid discovery: {err}"))?;
-    let path = |field| {
-        value
-            .get(field)
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from)
-            .ok_or_else(|| format!("target {name} omitted {field}"))
-    };
-    let executable = path("executable")?;
-    let stage = path("stage")?;
-    let rollback = path("rollback")?;
-    if !executable.is_absolute() || !stage.is_absolute() || !rollback.is_absolute() {
-        return Err(format!("target {name} returned a non-absolute fleet path"));
-    }
-    let status = value
-        .get("status")
-        .ok_or_else(|| format!("target {name} omitted status"))?;
-    Ok(FleetTarget {
-        name: name.into(),
-        operation_id,
-        stage,
-        rollback,
-        executable,
-        server_running: status
-            .get("running")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        old_version: status
-            .get("version")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        old_protocol: status.get("protocol").and_then(|v| v.as_u64()),
-    })
-}
-
-#[cfg(not(windows))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FleetServerTransition {
-    None,
-    LiveHandoff,
-}
-
-#[cfg(not(windows))]
-fn fleet_server_transition(target: &FleetTarget) -> FleetServerTransition {
-    if target.server_running {
-        FleetServerTransition::LiveHandoff
-    } else {
-        FleetServerTransition::None
-    }
-}
-
-#[cfg(not(windows))]
-fn reverse_handoff_is_authoritative(target: &FleetTarget) -> bool {
-    target.server_running && target.old_version.is_some() && target.old_protocol.is_some()
-}
-
-#[cfg(not(windows))]
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-struct FleetStagedIdentity {
-    sha256: String,
-    version: String,
-    protocol: u64,
-}
-
-#[cfg(not(windows))]
-trait FleetExecutor {
-    fn discover(&mut self, name: &str) -> Result<FleetTarget, String>;
-    fn stage(&mut self, target: &FleetTarget) -> Result<FleetStagedIdentity, String>;
-    fn activate(
-        &mut self,
-        target: &FleetTarget,
-        version: &str,
-        protocol: u64,
-    ) -> Result<(), String>;
-    fn verify(&mut self, target: &FleetTarget) -> Result<serde_json::Value, String>;
-    fn reverse_handoff(&mut self, target: &FleetTarget) -> Result<(), String>;
-    fn cleanup(&mut self, target: &FleetTarget);
-}
-
-#[cfg(not(windows))]
-struct SystemFleetExecutor<'a> {
-    service: &'a crate::connection::ConnectionService,
-    source: &'a Path,
-    source_bytes: &'a [u8],
-}
-
-#[cfg(not(windows))]
-impl FleetExecutor for SystemFleetExecutor<'_> {
-    fn discover(&mut self, name: &str) -> Result<FleetTarget, String> {
-        discover_fleet_target(self.service, name)
-    }
-
-    fn stage(&mut self, target: &FleetTarget) -> Result<FleetStagedIdentity, String> {
-        if target.name == "local" {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::copy(self.source, &target.stage)
-                .map_err(|err| format!("failed to stage local binary: {err}"))?;
-            fs::set_permissions(&target.stage, fs::Permissions::from_mode(0o755))
-                .map_err(|err| err.to_string())?;
-            let sha256 =
-                crate::checksum::file_sha256(&target.stage).map_err(|err| err.to_string())?;
-            let (version, protocol) = binary_identity(&target.stage)?;
-            return Ok(FleetStagedIdentity {
-                sha256,
-                version,
-                protocol,
-            });
-        }
-        let output = fleet_remote(
-            self.service,
-            &target.name,
-            &FleetHelperRequest::Stage {
-                operation_id: target.operation_id.clone(),
-                payload_bytes: self.source_bytes.len() as u64,
-            },
-            self.source_bytes,
-        )?;
-        serde_json::from_slice(&output.stdout).map_err(|error| {
-            format!(
-                "target {} returned invalid staged identity: {error}",
-                target.name
-            )
-        })
-    }
-
-    fn activate(
-        &mut self,
-        target: &FleetTarget,
-        version: &str,
-        protocol: u64,
-    ) -> Result<(), String> {
-        let executable = target
-            .executable
-            .to_str()
-            .ok_or("target executable path is not UTF-8")?;
-        if target.name == "local" {
-            let paths = fleet_helper_paths(target.executable.clone(), &target.operation_id)
-                .map_err(|err| err.to_string())?;
-            prepare_rollback_with(&paths, |_| Ok(())).map_err(|err| err.to_string())?;
-            fs::rename(&target.stage, &target.executable).map_err(|err| err.to_string())?;
-            if fleet_server_transition(target) == FleetServerTransition::LiveHandoff {
-                let success = Command::new(&target.executable)
-                    .args([
-                        "server",
-                        "live-handoff",
-                        "--import-exe",
-                        executable,
-                        "--expected-protocol",
-                        &protocol.to_string(),
-                        "--expected-version",
-                        version,
-                    ])
-                    .status()
-                    .map_err(|err| err.to_string())?
-                    .success();
-                if !success {
-                    return Err("live handoff failed".into());
-                }
-            }
-            return Ok(());
-        }
-        fleet_remote(
-            self.service,
-            &target.name,
-            &FleetHelperRequest::Activate {
-                operation_id: target.operation_id.clone(),
-            },
-            &[],
-        )?;
-        if fleet_server_transition(target) == FleetServerTransition::LiveHandoff {
-            fleet_remote(
-                self.service,
-                &target.name,
-                &FleetHelperRequest::LiveHandoff {
-                    operation_id: target.operation_id.clone(),
-                    version: version.into(),
-                    protocol,
-                },
-                &[],
-            )?;
-        }
-        Ok(())
-    }
-
-    fn verify(&mut self, target: &FleetTarget) -> Result<serde_json::Value, String> {
-        let args = if target.server_running {
-            ["status", "server", "--json"]
-        } else {
-            ["status", "client", "--json"]
-        };
-        let output = if target.name == "local" {
-            Command::new(&target.executable)
-                .args(args)
-                .output()
-                .map_err(|err| err.to_string())?
-        } else {
-            fleet_remote(
-                self.service,
-                &target.name,
-                &FleetHelperRequest::Probe {
-                    server: target.server_running,
-                },
-                &[],
-            )?
-        };
-        serde_json::from_slice(&output.stdout).map_err(|err| format!("invalid status: {err}"))
-    }
-
-    fn reverse_handoff(&mut self, target: &FleetTarget) -> Result<(), String> {
-        let rollback = target
-            .rollback
-            .to_str()
-            .ok_or("target rollback path is not UTF-8")?;
-        let old_version = target
-            .old_version
-            .as_deref()
-            .ok_or("old version unavailable")?;
-        let old_protocol = target
-            .old_protocol
-            .ok_or("old protocol unavailable")?
-            .to_string();
-        if target.name == "local" {
-            let success = Command::new(&target.executable)
-                .args([
-                    "server",
-                    "live-handoff",
-                    "--import-exe",
-                    rollback,
-                    "--expected-protocol",
-                    &old_protocol,
-                    "--expected-version",
-                    old_version,
-                ])
-                .status()
-                .map_err(|err| err.to_string())?
-                .success();
-            return success
-                .then_some(())
-                .ok_or_else(|| "reverse handoff failed".into());
-        }
-        fleet_remote(
-            self.service,
-            &target.name,
-            &FleetHelperRequest::ReverseHandoff {
-                operation_id: target.operation_id.clone(),
-                version: old_version.into(),
-                protocol: target.old_protocol.ok_or("old protocol unavailable")?,
-            },
-            &[],
-        )
-        .map(|_| ())
-    }
-
-    fn cleanup(&mut self, target: &FleetTarget) {
-        if target.name == "local" {
-            let _ = fs::remove_file(&target.stage);
-        } else {
-            let _ = fleet_remote(
-                self.service,
-                &target.name,
-                &FleetHelperRequest::Cleanup {
-                    operation_id: target.operation_id.clone(),
-                },
-                &[],
-            );
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn run_fleet_update(
-    names: &[String],
-    version: &str,
-    protocol: u64,
-    expected_sha: &str,
-    executor: &mut impl FleetExecutor,
-) -> Result<(), String> {
-    let mut targets = Vec::with_capacity(names.len());
-    for name in names {
-        targets.push(executor.discover(name)?);
-    }
-
-    for (staged, target) in targets.iter().enumerate() {
-        let identity = match executor.stage(target) {
-            Ok(identity) => identity,
-            Err(error) => {
-                for target in &targets[..=staged] {
-                    executor.cleanup(target);
-                }
-                return Err(error);
-            }
-        };
-        if identity.sha256 != expected_sha
-            || identity.version != version
-            || identity.protocol != protocol
-        {
-            for target in &targets[..=staged] {
-                executor.cleanup(target);
-            }
-            return Err(format!(
-                "target {} staged binary identity verification failed; no host was activated",
-                target.name
-            ));
-        }
-    }
-
-    for (index, target) in targets.iter().enumerate() {
-        if let Err(error) = executor.activate(target, version, protocol) {
-            for target in &targets[index + 1..] {
-                executor.cleanup(target);
-            }
-            return Err(format!("activation state for {} is indeterminate: {error}; later targets were not activated and no destructive fallback was attempted", target.name));
-        }
-        let value = match executor.verify(target) {
-            Ok(value) => value,
-            Err(error) => {
-                for target in &targets[index + 1..] {
-                    executor.cleanup(target);
-                }
-                return Err(format!("activation state for {} is indeterminate after handoff: {error}; rollback was not attempted", target.name));
-            }
-        };
-        let verified = value.get("version").and_then(|v| v.as_str()) == Some(version)
-            && value.get("protocol").and_then(|v| v.as_u64()) == Some(protocol)
-            && (!target.server_running
-                || value.get("running").and_then(|v| v.as_bool()) == Some(true));
-        if !verified {
-            let rolled_back = reverse_handoff_is_authoritative(target)
-                && executor.reverse_handoff(target).is_ok();
-            for target in &targets[index + 1..] {
-                executor.cleanup(target);
-            }
-            if rolled_back {
-                return Err(format!("{} failed committed verification and was reverse-handed off to its rollback binary; later targets were not activated", target.name));
-            }
-            return Err(format!("{} failed committed verification; rollback is preserved at {} and later targets were not activated", target.name, target.rollback.display()));
-        }
-        eprintln!("activated {version} on {}", target.name);
-    }
-    for target in &targets {
-        executor.cleanup(target);
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-pub(crate) fn fleet_update(options: FleetUpdateOptions) -> Result<(), String> {
-    if running_inside_axis() {
-        crate::platform::launch_transient_update(&env::args_os().collect::<Vec<_>>())
-            .map_err(|err| format!("cannot delegate fleet update outside Axis: {err}"))?;
-        eprintln!("fleet update delegated to a transient user service");
-        return Ok(());
-    }
-    let (version, protocol) = binary_identity(&options.source)?;
-    let loaded = crate::config::Config::load();
-    let service = crate::connection::ConnectionService::from_config(&loaded.config)
-        .map_err(|error| error.message)?;
-    let source_bytes =
-        fs::read(&options.source).map_err(|error| format!("cannot read source binary: {error}"))?;
-    let expected_sha = crate::checksum::file_sha256(&options.source)
-        .map_err(|err| format!("cannot checksum source binary: {err}"))?;
-    run_fleet_update(
-        &options.targets,
-        &version,
-        protocol,
-        &expected_sha,
-        &mut SystemFleetExecutor {
-            service: &service,
-            source: &options.source,
-            source_bytes: &source_bytes,
-        },
-    )
-}
-
 pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
     let channel = UpdateChannel::configured();
     #[cfg(windows)]
@@ -2862,68 +1627,39 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
     #[cfg(windows)]
     {
         let _ = options;
-
-        eprintln!(
-            "installing {} with the Windows installer...",
-            release.label()
-        );
-        if let Some(sha256) = &release.sha256 {
-            tracing::debug!(sha256 = %sha256, "selected Windows update asset has checksum");
-        }
-        install_windows_update_with_installer(channel)?;
-        let updated_exe = windows_installed_axis_exe_path()?;
-        eprintln!("installed {}", release.label());
-        print_outdated_integration_notice_with_updated_binary(&updated_exe);
-        eprintln!(
-            "Restart any running Axis sessions to use {}.",
-            release.label()
-        );
+        let _ = release;
+        Err(
+            "signed transactional Axis Link activation is not yet available on Windows; no shell installer fallback is permitted"
+                .into(),
+        )
     }
 
     #[cfg(not(windows))]
     {
-        let running_server_plans = plan_running_server_updates(&release)?;
-        let server_update_decisions =
-            confirm_running_server_update_action(running_server_plans, &release, options)?;
-
-        eprintln!("downloading {}...", release.label());
-        let downloaded_update = download_update(&release)?;
-        let updated_exe = downloaded_update.current_exe.clone();
-        eprintln!("downloaded {}", release.label());
-        if !options.live_handoff
-            && !prompt_to_complete_plain_update(&server_update_decisions, &release)?
-        {
-            eprintln!("Axis was not updated.");
-            eprintln!("Stop running Axis sessions when ready, then run `axis update` again.");
-            return Ok(current);
-        }
-        install_downloaded_update(downloaded_update)?;
-        eprintln!("installed {}", release.label());
-        let server_update_decisions = if options.live_handoff {
-            server_update_decisions
-        } else {
-            mark_plain_update_stop_decisions(server_update_decisions)
+        let _ = options;
+        let signed = preflight_signed_asset(&release)?;
+        let running_server_plans = match plan_running_server_updates(&release)? {
+            RunningServerUpdatePlans::Compatible(plans) => plans,
+            RunningServerUpdatePlans::BootstrapNeeded(targets) => {
+                let targets = if targets.is_empty() {
+                    "none discovered".to_string()
+                } else {
+                    targets.join(", ")
+                };
+                return Err(format!(
+                    "finite signed bootstrap is required for incompatible or missing Axis sessions: {targets}; attach through the fixed remote bootstrap launcher or start the local signed launcher first"
+                ));
+            }
         };
-        let server_update_outcomes = apply_running_session_update_decisions(
-            &release,
-            &updated_exe,
-            server_update_decisions,
-        )?;
-        print_outdated_integration_notice_with_updated_binary(&updated_exe);
-
-        print_running_session_update_outcomes(&server_update_outcomes, &release);
-    }
-
-    Ok(release.version)
-}
-
-fn print_outdated_integration_notice_with_updated_binary(updated_exe: &Path) {
-    let status = Command::new(updated_exe)
-        .args(["integration", "status", "--outdated-only"])
-        .status();
-
-    if !status.is_ok_and(|status| status.success()) {
-        crate::integration::print_outdated_update_notice();
+        eprintln!("downloading {}...", release.label());
+        let artifact = download_signed_artifact(&release, &signed)?;
+        eprintln!("downloaded {}", release.label());
+        cutover_running_servers(&running_server_plans, &artifact, &signed, release.channel)?;
+        eprintln!(
+            "activated {} on all reachable compatible Axis sessions",
+            release.label()
+        );
+        Ok(release.version)
     }
 }
 
@@ -3088,12 +1824,7 @@ fn platform_target() -> (&'static str, &'static str) {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
     use std::sync::{Mutex, OnceLock};
-    use std::thread;
 
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -3111,46 +1842,25 @@ mod tests {
         ))
     }
 
-    fn spawn_accept_loop(path: &Path) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
-        let listener = UnixListener::bind(path).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let running = Arc::new(AtomicBool::new(true));
-        let running_thread = Arc::clone(&running);
-        let handle = thread::spawn(move || {
-            while running_thread.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((_stream, _)) => {}
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        (running, handle)
-    }
-
-    fn spawn_status_server_once(
-        path: &Path,
+    fn runtime_status(
         version: &str,
-        protocol: u32,
-    ) -> thread::JoinHandle<()> {
-        let listener = UnixListener::bind(path).unwrap();
-        let version = version.to_string();
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = String::new();
-            BufReader::new(stream.try_clone().unwrap())
-                .read_line(&mut request)
-                .unwrap();
-            assert!(request.contains("\"method\":\"ping\""));
-            let response = format!(
-                r#"{{"id":"runtime:status","result":{{"type":"pong","version":"{version}","protocol":{protocol},"capabilities":{{"live_handoff":true}}}}}}"#
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-            stream.write_all(b"\n").unwrap();
-            stream.flush().unwrap();
-        })
+        protocol_min: u32,
+        protocol_max: u32,
+    ) -> crate::api::RuntimeStatus {
+        use crate::protocol::axis_link_v1::generated::{Capability, Pong, ProductIdentity, Role};
+        crate::api::RuntimeStatus {
+            product: ProductIdentity {
+                version: version.into(),
+                protocol_major_min: protocol_min,
+                protocol_major_max: protocol_max,
+                ..Default::default()
+            },
+            process_epoch: vec![1; 16],
+            session_id: "test".into(),
+            pong: Pong { token: 1 },
+            role: Role::Automation,
+            capabilities: vec![Capability::SessionManage],
+        }
     }
 
     fn fake_release(version: &str, target_protocol: Option<u32>) -> ReleaseInfo {
@@ -3163,6 +1873,8 @@ mod tests {
             target_protocol,
             download_url: "https://example.com/axis".to_string(),
             sha256: None,
+            asset_size: None,
+            signed_manifest: None,
             notes_body: "### Changed\n- One".to_string(),
         }
     }
@@ -3481,493 +2193,19 @@ mod tests {
     }
 
     #[test]
-    fn fleet_update_args_require_explicit_bounded_targets() {
-        assert!(parse_fleet_update_args(&[]).unwrap().is_none());
-        assert_eq!(
-            parse_fleet_update_args(&["--target".into()]).unwrap_err(),
-            "--target requires local or an SSH target"
-        );
-        assert!(
-            parse_fleet_update_args(&["--target".into(), "-unsafe".into()])
-                .unwrap_err()
-                .contains("must not start")
-        );
-    }
-
-    #[test]
-    fn fleet_update_args_reject_duplicates_unsafe_targets_and_non_files() {
-        let source = std::env::current_exe().unwrap();
-        for targets in [vec!["local", "local"], vec!["host.example", "host.example"]] {
-            let args = vec![
-                "--source".into(),
-                source.to_string_lossy().into_owned(),
-                "--target".into(),
-                targets[0].into(),
-                "--target".into(),
-                targets[1].into(),
-            ];
-            assert!(parse_fleet_update_args(&args)
-                .unwrap_err()
-                .contains("duplicate fleet target"));
-        }
-        assert!(parse_fleet_update_args(&[
-            "--source".into(),
-            source.to_string_lossy().into_owned(),
-            "--target".into(),
-            "host name".into(),
-        ])
-        .unwrap_err()
-        .contains("whitespace"));
-        assert!(parse_fleet_update_args(&[
-            "--source".into(),
-            std::env::temp_dir().to_string_lossy().into_owned(),
-            "--target".into(),
-            "local".into(),
-        ])
-        .unwrap_err()
-        .contains("regular file"));
-    }
-
-    #[derive(Clone, Copy)]
-    enum FakeVerify {
-        Match,
-        Mismatch,
-        Uncertain,
-    }
-
-    struct FakeFleetExecutor {
-        events: Vec<String>,
-        fail_discover: Option<usize>,
-        fail_stage: Option<usize>,
-        bad_stage: Option<(usize, &'static str)>,
-        fail_activate: Option<usize>,
-        verify: FakeVerify,
-    }
-
-    impl Default for FakeFleetExecutor {
-        fn default() -> Self {
-            Self {
-                events: Vec::new(),
-                fail_discover: None,
-                fail_stage: None,
-                bad_stage: None,
-                fail_activate: None,
-                verify: FakeVerify::Match,
-            }
-        }
-    }
-
-    impl FakeFleetExecutor {
-        fn index(target: &FleetTarget) -> usize {
-            target.name.trim_start_matches('h').parse().unwrap()
-        }
-    }
-
-    impl FleetExecutor for FakeFleetExecutor {
-        fn discover(&mut self, name: &str) -> Result<FleetTarget, String> {
-            let index = name.trim_start_matches('h').parse().unwrap();
-            self.events.push(format!("discover:{index}"));
-            if self.fail_discover == Some(index) {
-                return Err("discovery failed".into());
-            }
-            Ok(FleetTarget {
-                name: name.into(),
-                operation_id: index.to_string(),
-                executable: format!("/axis-{index}").into(),
-                stage: format!("/stage-{index}").into(),
-                rollback: format!("/rollback-{index}").into(),
-                server_running: true,
-                old_version: Some("old".into()),
-                old_protocol: Some(1),
-            })
-        }
-
-        fn stage(&mut self, target: &FleetTarget) -> Result<FleetStagedIdentity, String> {
-            let index = Self::index(target);
-            self.events.push(format!("stage:{index}"));
-            if self.fail_stage == Some(index) {
-                return Err("stage failed".into());
-            }
-            let mut identity = FleetStagedIdentity {
-                sha256: "sha".into(),
-                version: "new".into(),
-                protocol: 2,
-            };
-            if let Some((bad, field)) = self.bad_stage.filter(|(bad, _)| *bad == index) {
-                let _ = bad;
-                match field {
-                    "sha" => identity.sha256 = "bad".into(),
-                    "version" => identity.version = "bad".into(),
-                    "protocol" => identity.protocol = 99,
-                    _ => unreachable!(),
-                }
-            }
-            Ok(identity)
-        }
-
-        fn activate(&mut self, target: &FleetTarget, _: &str, _: u64) -> Result<(), String> {
-            let index = Self::index(target);
-            self.events.push(format!("activate:{index}"));
-            if self.fail_activate == Some(index) {
-                return Err("unavailable".into());
-            }
-            Ok(())
-        }
-
-        fn verify(&mut self, target: &FleetTarget) -> Result<serde_json::Value, String> {
-            let index = Self::index(target);
-            self.events.push(format!("verify:{index}"));
-            match self.verify {
-                FakeVerify::Match => {
-                    Ok(serde_json::json!({"version":"new", "protocol":2, "running":true}))
-                }
-                FakeVerify::Mismatch => {
-                    Ok(serde_json::json!({"version":"wrong", "protocol":2, "running":true}))
-                }
-                FakeVerify::Uncertain => Err("unavailable".into()),
-            }
-        }
-
-        fn reverse_handoff(&mut self, target: &FleetTarget) -> Result<(), String> {
-            self.events.push(format!("reverse:{}", Self::index(target)));
-            Ok(())
-        }
-
-        fn cleanup(&mut self, target: &FleetTarget) {
-            self.events.push(format!("cleanup:{}", Self::index(target)));
-        }
-    }
-
-    fn fake_run(executor: &mut FakeFleetExecutor) -> Result<(), String> {
-        run_fleet_update(
-            &["h0".into(), "h1".into(), "h2".into()],
-            "new",
-            2,
-            "sha",
-            executor,
-        )
-    }
-
-    #[test]
-    fn fleet_coordinator_discovery_failure_starts_no_mutating_phase() {
-        let mut fake = FakeFleetExecutor {
-            fail_discover: Some(1),
-            ..Default::default()
-        };
-        assert!(fake_run(&mut fake).is_err());
-        assert_eq!(fake.events, ["discover:0", "discover:1"]);
-    }
-
-    #[test]
-    fn fleet_coordinator_stage_failures_prevent_activation_and_cleanup_staged_targets() {
-        for field in ["transport", "sha", "version", "protocol"] {
-            let mut fake = FakeFleetExecutor::default();
-            if field == "transport" {
-                fake.fail_stage = Some(1);
-            } else {
-                fake.bad_stage = Some((1, field));
-            }
-            assert!(fake_run(&mut fake).is_err());
-            assert!(!fake
-                .events
-                .iter()
-                .any(|event| event.starts_with("activate:")));
-            let cleanups = fake
-                .events
-                .iter()
-                .filter(|event| event.starts_with("cleanup:"))
-                .cloned()
-                .collect::<Vec<_>>();
-            assert_eq!(cleanups, vec!["cleanup:0", "cleanup:1"]);
+    fn self_update_args_reject_removed_legacy_options() {
+        assert_eq!(parse_self_update_args(&[]).unwrap(), SelfUpdateOptions);
+        for option in ["--handoff", "--target", "--source"] {
+            assert_eq!(
+                parse_self_update_args(&[option.to_string()]).unwrap_err(),
+                format!("unknown update option: {option}")
+            );
         }
     }
 
     #[test]
-    fn fleet_coordinator_indeterminate_activation_stops_order_and_preserves_uncertain_rollback() {
-        let mut fake = FakeFleetExecutor {
-            fail_activate: Some(0),
-            ..Default::default()
-        };
-        assert!(fake_run(&mut fake).unwrap_err().contains("indeterminate"));
-        assert!(!fake
-            .events
-            .iter()
-            .any(|event| event == "activate:1" || event.starts_with("reverse:")));
-        assert!(fake
-            .events
-            .ends_with(&["cleanup:1".into(), "cleanup:2".into()]));
-    }
-
-    #[test]
-    fn fleet_coordinator_success_cleans_every_stage() {
-        let mut fake = FakeFleetExecutor::default();
-        fake_run(&mut fake).unwrap();
-        assert!(fake.events.ends_with(&[
-            "cleanup:0".into(),
-            "cleanup:1".into(),
-            "cleanup:2".into()
-        ]));
-    }
-
-    #[test]
-    fn fleet_coordinator_post_check_rolls_back_only_authoritative_mismatch() {
-        let mut mismatch = FakeFleetExecutor {
-            verify: FakeVerify::Mismatch,
-            ..Default::default()
-        };
-        assert!(fake_run(&mut mismatch)
-            .unwrap_err()
-            .contains("reverse-handed off"));
-        assert_eq!(
-            mismatch
-                .events
-                .iter()
-                .filter(|event| event.starts_with("reverse:"))
-                .count(),
-            1
-        );
-
-        let mut uncertain = FakeFleetExecutor {
-            verify: FakeVerify::Uncertain,
-            ..Default::default()
-        };
-        assert!(fake_run(&mut uncertain)
-            .unwrap_err()
-            .contains("indeterminate"));
-        assert!(!uncertain
-            .events
-            .iter()
-            .any(|event| event.starts_with("reverse:")));
-    }
-
-    #[test]
-    fn fleet_helper_rejects_unsafe_operation_ids_and_derives_sibling_paths() {
-        for id in ["", "../escape", "bad/slash", "bad space"] {
-            assert!(validate_fleet_operation_id(id).is_err());
-        }
-        assert!(validate_fleet_operation_id(&"x".repeat(65)).is_err());
-        let root = std::env::temp_dir().join(format!("axis-fleet-paths-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let executable = root.join("axis");
-        fs::write(&executable, b"axis").unwrap();
-        let paths = fleet_helper_paths(executable.clone(), "safe_1-id").unwrap();
-        assert_eq!(paths.executable, executable);
-        assert_eq!(paths.stage, root.join(".axis-fleet-stage-safe_1-id"));
-        assert_eq!(paths.rollback, root.join(".axis-fleet-rollback"));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn fleet_helper_bounds_header_and_declared_payload() {
-        let oversized = vec![b'x'; MAX_FLEET_HEADER_BYTES + 1];
-        assert!(serve_fleet_update_helper(io::Cursor::new(oversized), Vec::new()).is_err());
-        assert!(serve_fleet_update_helper(
-            io::Cursor::new(br#"{\"operation\":\"probe\",\"server\":false}"#),
-            Vec::new(),
-        )
-        .is_err());
-
-        let mut output = Vec::new();
-        copy_fleet_payload(&mut io::Cursor::new(b"axis"), &mut output, 4).unwrap();
-        assert_eq!(output, b"axis");
-        assert!(copy_fleet_payload(&mut io::Cursor::new(b"short"), &mut Vec::new(), 6).is_err());
-        assert!(copy_fleet_payload(&mut io::Cursor::new(b"trailing"), &mut Vec::new(), 4).is_err());
-        assert!(copy_fleet_payload(
-            &mut io::Cursor::new(Vec::<u8>::new()),
-            &mut Vec::new(),
-            MAX_FLEET_PAYLOAD_BYTES as u64 + 1,
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn rollback_copy_failure_preserves_existing_rollback_and_canonical() {
-        let root = std::env::temp_dir().join(format!("axis-fleet-atomic-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let executable = root.join("axis");
-        fs::write(&executable, b"canonical").unwrap();
-        let paths = fleet_helper_paths(executable.clone(), "failure").unwrap();
-        fs::write(&paths.rollback, b"previous rollback").unwrap();
-        let error = prepare_rollback_with(&paths, |step| {
-            if step == RollbackStep::Copy {
-                Err(io::Error::other("injected copy failure"))
-            } else {
-                Ok(())
-            }
-        })
-        .unwrap_err();
-        assert_eq!(error.to_string(), "injected copy failure");
-        assert_eq!(fs::read(&paths.executable).unwrap(), b"canonical");
-        assert_eq!(fs::read(&paths.rollback).unwrap(), b"previous rollback");
-        assert!(!paths.rollback_temp.exists());
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn rollback_failures_preserve_existing_files_and_success_replaces_atomically() {
-        for (index, failed_step) in [
-            RollbackStep::Copy,
-            RollbackStep::Permissions,
-            RollbackStep::SyncFile,
-            RollbackStep::Checksum,
-            RollbackStep::Rename,
-            RollbackStep::SyncDirectory,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let root = std::env::temp_dir().join(format!(
-                "axis-fleet-rollback-step-{}-{index}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&root);
-            fs::create_dir_all(&root).unwrap();
-            let executable = root.join("axis");
-            fs::write(&executable, b"canonical").unwrap();
-            let paths = fleet_helper_paths(executable, "failure").unwrap();
-            fs::write(&paths.rollback, b"previous rollback").unwrap();
-            assert!(prepare_rollback_with(&paths, |step| {
-                if step == failed_step {
-                    Err(io::Error::other("injected failure"))
-                } else {
-                    Ok(())
-                }
-            })
-            .is_err());
-            assert_eq!(fs::read(&paths.executable).unwrap(), b"canonical");
-            assert_eq!(fs::read(&paths.rollback).unwrap(), b"previous rollback");
-            assert!(!paths.rollback_temp.exists());
-            assert!(!paths.rollback_backup.exists());
-            fs::remove_dir_all(root).unwrap();
-        }
-
-        let root = std::env::temp_dir().join(format!(
-            "axis-fleet-rollback-success-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let executable = root.join("axis");
-        fs::write(&executable, b"canonical").unwrap();
-        let paths = fleet_helper_paths(executable, "success").unwrap();
-        fs::write(&paths.rollback, b"previous rollback").unwrap();
-        prepare_rollback_with(&paths, |_| Ok(())).unwrap();
-        assert_eq!(fs::read(&paths.rollback).unwrap(), b"canonical");
-        assert!(!paths.rollback_temp.exists());
-        assert!(!paths.rollback_backup.exists());
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn reverse_handoff_needs_authoritative_identity() {
-        let target = |running, version: Option<&str>, protocol| FleetTarget {
-            name: "local".into(),
-            operation_id: "test".into(),
-            executable: "/axis".into(),
-            stage: "/stage".into(),
-            rollback: "/rollback".into(),
-            server_running: running,
-            old_version: version.map(str::to_string),
-            old_protocol: protocol,
-        };
-        assert_eq!(
-            fleet_server_transition(&target(true, Some("0.8.22"), Some(12))),
-            FleetServerTransition::LiveHandoff
-        );
-        assert_eq!(
-            fleet_server_transition(&target(false, None, None)),
-            FleetServerTransition::None
-        );
-        assert!(reverse_handoff_is_authoritative(&target(
-            true,
-            Some("0.8.22"),
-            Some(12)
-        )));
-        assert!(!reverse_handoff_is_authoritative(&target(
-            true,
-            None,
-            Some(12)
-        )));
-        assert!(!reverse_handoff_is_authoritative(&target(
-            true,
-            Some("0.8.22"),
-            None
-        )));
-        assert!(!reverse_handoff_is_authoritative(&target(
-            false,
-            Some("0.8.22"),
-            Some(12)
-        )));
-    }
-
-    #[test]
-    fn fleet_update_args_preserve_explicit_target_order() {
-        let source = std::env::current_exe().unwrap();
-        let parsed = parse_fleet_update_args(&[
-            "--source".into(),
-            source.to_string_lossy().into_owned(),
-            "--target".into(),
-            "local".into(),
-            "--target".into(),
-            "host.example".into(),
-        ])
-        .unwrap()
-        .unwrap();
-        assert_eq!(parsed.targets, ["local", "host.example"]);
-        assert!(parsed.source.is_absolute());
-    }
-
-    #[test]
-    fn self_update_args_gate_live_handoff() {
-        assert_eq!(
-            parse_self_update_args(&[]).unwrap(),
-            SelfUpdateOptions {
-                live_handoff: false
-            }
-        );
-        assert_eq!(
-            parse_self_update_args(&["--handoff".to_string()]).unwrap(),
-            SelfUpdateOptions { live_handoff: true }
-        );
-        assert_eq!(
-            parse_self_update_args(&["--unknown".to_string()]).unwrap_err(),
-            "unknown update option: --unknown"
-        );
-    }
-
-    #[test]
-    fn parse_stop_old_servers_after_update_response_uses_prompt_default_for_blank() {
-        assert_eq!(
-            parse_stop_old_servers_after_update_response("", true),
-            Some(true)
-        );
-        assert_eq!(
-            parse_stop_old_servers_after_update_response("\n", false),
-            Some(false)
-        );
-        assert_eq!(
-            parse_stop_old_servers_after_update_response("y", false),
-            Some(true)
-        );
-        assert_eq!(
-            parse_stop_old_servers_after_update_response("no", true),
-            Some(false)
-        );
-        assert_eq!(
-            parse_stop_old_servers_after_update_response("later", true),
-            None
-        );
-    }
-
-    #[test]
-    fn update_requires_server_restart_when_target_protocol_differs_or_unknown() {
-        let server = crate::api::RuntimeStatus {
-            version: Some("0.5.5".to_string()),
-            protocol: Some(2),
-            capabilities: None,
-        };
+    fn update_requires_server_restart_uses_protocol_range_overlap() {
+        let server = runtime_status("0.5.5", 2, 3);
         let compatible_release = ReleaseInfo {
             version: Version::parse("0.5.6").unwrap(),
             identity: "0.5.6".to_string(),
@@ -3977,6 +2215,8 @@ mod tests {
             target_protocol: Some(2),
             download_url: "https://example.com/axis".to_string(),
             sha256: None,
+            asset_size: None,
+            signed_manifest: None,
             notes_body: "### Changed\n- One".to_string(),
         };
         let incompatible_release = ReleaseInfo {
@@ -3997,49 +2237,6 @@ mod tests {
             &incompatible_release
         ));
         assert!(update_requires_server_restart(&server, &unknown_release));
-    }
-
-    #[test]
-    fn plain_update_defers_stop_prompt_until_after_install() {
-        assert!(
-            !io::stdin().is_terminal(),
-            "this test relies on noninteractive test stdin"
-        );
-        let release = fake_release("9.8.7", Some(77));
-        let plan = RunningServerUpdatePlan {
-            target: RunningUpdateTarget {
-                name: Some("work".to_string()),
-                label: "work".to_string(),
-                stop_command: "axis session stop work".to_string(),
-                attach_command: Some("axis session attach work".to_string()),
-                socket_path: crate::session::api_socket_path_for(Some("work")),
-                client_socket_path: crate::session::client_socket_path_for(Some("work")),
-                must_be_running: true,
-            },
-            requires_server_restart: true,
-            server: crate::api::RuntimeStatus {
-                version: Some("0.6.2".to_string()),
-                protocol: Some(76),
-                capabilities: Some(crate::api::schema::ServerCapabilities {
-                    live_handoff: true,
-                    detached_server_daemon: true,
-                    methods: Vec::new(),
-                }),
-            },
-        };
-
-        let decisions = confirm_running_server_update_action(
-            vec![plan],
-            &release,
-            SelfUpdateOptions {
-                live_handoff: false,
-            },
-        )
-        .unwrap();
-
-        assert_eq!(decisions.len(), 1);
-        assert_eq!(decisions[0].action, RunningServerUpdateAction::None);
-        assert!(decisions[0].plan.requires_server_restart);
     }
 
     #[test]
@@ -4067,9 +2264,7 @@ mod tests {
 
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[0].label, crate::session::DEFAULT_SESSION_NAME);
-        assert_eq!(targets[0].name, None);
         assert_eq!(targets[1].label, "work");
-        assert_eq!(targets[1].name.as_deref(), Some("work"));
     }
 
     #[test]
@@ -4098,7 +2293,6 @@ mod tests {
 
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].label, "work");
-        assert_eq!(targets[0].name.as_deref(), Some("work"));
         assert_eq!(targets[0].socket_path, expected_socket);
     }
 
@@ -4116,310 +2310,10 @@ mod tests {
         crate::session::clear_explicit_session_for_test();
 
         assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].name, None);
         assert_eq!(
             targets[0].socket_path,
             PathBuf::from("/tmp/custom-axis.sock")
         );
-        assert!(targets[0]
-            .stop_command
-            .contains(crate::api::SOCKET_PATH_ENV_VAR));
-    }
-
-    #[test]
-    fn plain_update_errors_when_named_session_has_client_socket_without_status_api() {
-        let _guard = env_lock().lock().unwrap();
-        let config_home = set_test_config_home("client-only-session");
-        std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
-        std::env::remove_var(crate::session::SESSION_ENV_VAR);
-        crate::session::clear_explicit_session_for_test();
-
-        let work_client_socket = crate::session::client_socket_path_for(Some("work"));
-        fs::create_dir_all(work_client_socket.parent().unwrap()).unwrap();
-        let work_client_listener = UnixListener::bind(&work_client_socket).unwrap();
-        let release = fake_release("9.8.7", Some(77));
-
-        let err = plan_running_server_updates(&release).unwrap_err();
-
-        drop(work_client_listener);
-        let _ = fs::remove_dir_all(config_home);
-        std::env::remove_var("XDG_CONFIG_HOME");
-
-        assert!(
-            err.contains("work") && err.contains("status API did not respond"),
-            "unexpected error: {err}"
-        );
-        assert!(
-            err.contains("axis session stop work"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn failed_handoff_classification_detects_updated_server() {
-        let socket_path = unique_test_socket_path("handoff-updated-status");
-        let handle = spawn_status_server_once(&socket_path, "9.8.7", 77);
-        let release = fake_release("9.8.7", Some(77));
-
-        let state = classify_failed_live_handoff_state_at(&socket_path, &release);
-
-        let _ = handle.join();
-        let _ = fs::remove_file(&socket_path);
-        assert_eq!(state, FailedHandoffServerState::UpdatedServerRunning);
-    }
-
-    #[test]
-    fn failed_handoff_classification_detects_old_server() {
-        let socket_path = unique_test_socket_path("handoff-old-status");
-        let handle = spawn_status_server_once(&socket_path, "0.6.2", 76);
-        let release = fake_release("9.8.7", Some(77));
-
-        let state = classify_failed_live_handoff_state_at(&socket_path, &release);
-
-        let _ = handle.join();
-        let _ = fs::remove_file(&socket_path);
-        match state {
-            FailedHandoffServerState::OldServerRunning(status) => {
-                assert_eq!(status.version.as_deref(), Some("0.6.2"));
-                assert_eq!(status.protocol, Some(76));
-            }
-            other => panic!("unexpected state: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn failed_handoff_classification_detects_missing_server() {
-        let socket_path = unique_test_socket_path("handoff-missing-status");
-        let release = fake_release("9.8.7", Some(77));
-
-        let state = classify_failed_live_handoff_state_at(&socket_path, &release);
-
-        assert_eq!(state, FailedHandoffServerState::NoServerResponding);
-    }
-
-    #[test]
-    fn noninteractive_plain_update_does_not_complete_with_running_server() {
-        let _guard = env_lock().lock().unwrap();
-        assert!(
-            !io::stdin().is_terminal(),
-            "this test relies on noninteractive test stdin"
-        );
-        std::env::set_var(crate::session::SESSION_ENV_VAR, "work");
-        crate::session::clear_explicit_session_for_test();
-        let server = crate::api::RuntimeStatus {
-            version: Some("0.5.5".to_string()),
-            protocol: Some(2),
-            capabilities: None,
-        };
-        let release = ReleaseInfo {
-            version: Version::parse("0.5.6").unwrap(),
-            identity: "0.5.6".to_string(),
-            channel: UpdateChannel::Stable,
-            build_id: None,
-            commit: None,
-            target_protocol: Some(3),
-            download_url: "https://example.com/axis".to_string(),
-            sha256: None,
-            notes_body: "### Changed\n- One".to_string(),
-        };
-        let plan = RunningServerUpdatePlan {
-            target: RunningUpdateTarget {
-                name: Some("work".to_string()),
-                label: "work".to_string(),
-                stop_command: "axis session stop work".to_string(),
-                attach_command: Some("axis session attach work".to_string()),
-                socket_path: crate::session::api_socket_path_for(Some("work")),
-                client_socket_path: crate::session::client_socket_path_for(Some("work")),
-                must_be_running: true,
-            },
-            requires_server_restart: true,
-            server,
-        };
-
-        let decisions = confirm_running_server_update_action(
-            vec![plan],
-            &release,
-            SelfUpdateOptions {
-                live_handoff: false,
-            },
-        )
-        .unwrap();
-        let complete = prompt_to_complete_plain_update(&decisions, &release).unwrap();
-
-        assert!(!complete);
-        std::env::remove_var(crate::session::SESSION_ENV_VAR);
-        crate::session::clear_explicit_session_for_test();
-    }
-
-    #[test]
-    fn client_protocol_server_is_running_at_detects_live_socket() {
-        let socket_path = unique_test_socket_path("client-live");
-        let listener = UnixListener::bind(&socket_path).unwrap();
-
-        assert!(client_protocol_server_is_running_at(&socket_path));
-
-        drop(listener);
-        let _ = fs::remove_file(&socket_path);
-    }
-
-    #[test]
-    fn client_protocol_server_is_running_at_ignores_missing_socket() {
-        let socket_path = unique_test_socket_path("client-missing");
-
-        assert!(!client_protocol_server_is_running_at(&socket_path));
-    }
-
-    #[test]
-    fn stop_server_via_api_accepts_success_response() {
-        let socket_path = unique_test_socket_path("stop-ok");
-        let listener = UnixListener::bind(&socket_path).unwrap();
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = String::new();
-            BufReader::new(stream.try_clone().unwrap())
-                .read_line(&mut request)
-                .unwrap();
-            assert!(
-                request.contains("server.stop")
-                    || request.contains("ServerStop")
-                    || request.contains("server_stop")
-                    || request.contains("ServerStop")
-            );
-            stream
-                .write_all(b"{\"id\":\"update:server:stop\",\"result\":{}}\n")
-                .unwrap();
-            stream.flush().unwrap();
-        });
-
-        let result = stop_server_via_api_at(&socket_path, Duration::from_millis(200));
-        let _ = handle.join();
-        let _ = fs::remove_file(&socket_path);
-        assert!(
-            result.is_ok(),
-            "expected stop request to succeed: {result:?}"
-        );
-    }
-
-    #[test]
-    fn live_handoff_server_via_api_sends_handoff_request() {
-        let socket_path = unique_test_socket_path("handoff-ok");
-        let listener = UnixListener::bind(&socket_path).unwrap();
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = String::new();
-            BufReader::new(stream.try_clone().unwrap())
-                .read_line(&mut request)
-                .unwrap();
-            assert!(request.contains("server.live_handoff"));
-            stream
-                .write_all(b"{\"id\":\"update:server:live-handoff\",\"result\":{}}\n")
-                .unwrap();
-            stream.flush().unwrap();
-        });
-
-        let result = live_handoff_server_via_api_at(&socket_path, Duration::from_millis(200));
-        let _ = handle.join();
-        let _ = fs::remove_file(&socket_path);
-        assert!(
-            result.is_ok(),
-            "expected handoff request to succeed: {result:?}"
-        );
-    }
-
-    #[test]
-    fn update_live_handoff_request_names_import_binary_and_expected_release() {
-        let socket_path = unique_test_socket_path("handoff-update-ok");
-        let listener = UnixListener::bind(&socket_path).unwrap();
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = String::new();
-            BufReader::new(stream.try_clone().unwrap())
-                .read_line(&mut request)
-                .unwrap();
-            let value: serde_json::Value = serde_json::from_str(&request).unwrap();
-            assert_eq!(value["method"], "server.live_handoff");
-            assert_eq!(value["params"]["import_exe"], "/tmp/axis-new");
-            assert_eq!(value["params"]["expected_protocol"], 77);
-            assert_eq!(value["params"]["expected_version"], "9.8.7");
-            stream
-                .write_all(b"{\"id\":\"update:server:live-handoff\",\"result\":{}}\n")
-                .unwrap();
-            stream.flush().unwrap();
-        });
-        let release = ReleaseInfo {
-            version: Version::parse("9.8.7").unwrap(),
-            identity: "9.8.7".to_string(),
-            channel: UpdateChannel::Stable,
-            build_id: None,
-            commit: None,
-            target_protocol: Some(77),
-            download_url: "https://example.com/axis".to_string(),
-            sha256: None,
-            notes_body: "### Changed\n- One".to_string(),
-        };
-
-        let result = live_handoff_server_via_api_for_release_at(
-            &socket_path,
-            Duration::from_millis(200),
-            Path::new("/tmp/axis-new"),
-            &release,
-        );
-        let _ = handle.join();
-        let _ = fs::remove_file(&socket_path);
-        assert!(
-            result.is_ok(),
-            "expected handoff request to succeed: {result:?}"
-        );
-    }
-
-    #[test]
-    fn stop_server_via_api_times_out_when_server_never_replies() {
-        let socket_path = unique_test_socket_path("stop-timeout");
-        let listener = UnixListener::bind(&socket_path).unwrap();
-        let handle = thread::spawn(move || {
-            let (_stream, _) = listener.accept().unwrap();
-            thread::sleep(Duration::from_millis(200));
-        });
-
-        let err = stop_server_via_api_at(&socket_path, Duration::from_millis(50)).unwrap_err();
-        let _ = handle.join();
-        let _ = fs::remove_file(&socket_path);
-        assert!(
-            err.contains("failed to read server stop response")
-                || err.contains("empty server stop response"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn wait_for_server_shutdown_succeeds_once_socket_stops_accepting() {
-        let socket_path = unique_test_socket_path("shutdown-ok");
-        let (running, handle) = spawn_accept_loop(&socket_path);
-        let running_for_stop = Arc::clone(&running);
-        let stopper = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(60));
-            running_for_stop.store(false, Ordering::Relaxed);
-        });
-
-        let result = wait_for_server_shutdown_at(&socket_path, Duration::from_millis(500));
-        running.store(false, Ordering::Relaxed);
-        let _ = stopper.join();
-        let _ = handle.join();
-        let _ = fs::remove_file(&socket_path);
-        assert!(result.is_ok(), "expected shutdown confirmation: {result:?}");
-    }
-
-    #[test]
-    fn wait_for_server_shutdown_times_out_while_socket_keeps_responding() {
-        let socket_path = unique_test_socket_path("shutdown-timeout");
-        let (running, handle) = spawn_accept_loop(&socket_path);
-
-        let err =
-            wait_for_server_shutdown_at(&socket_path, Duration::from_millis(120)).unwrap_err();
-        running.store(false, Ordering::Relaxed);
-        let _ = handle.join();
-        let _ = fs::remove_file(&socket_path);
-        assert!(err.contains("still responding"), "unexpected error: {err}");
     }
 
     #[test]
@@ -4700,6 +2594,94 @@ mod tests {
         assert_eq!(release.identity, "9.9.9-preview.2026-06-02-abcdef123456");
         assert_eq!(release.target_protocol, Some(77));
         assert_eq!(release.sha256.as_deref(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn signed_asset_preflight_requires_canonical_exact_manifest() {
+        use crate::protocol::axis_link_v1::generated::{
+            SignedUpdateManifest, TargetArch, TargetOs, UpdateChannel as WireChannel,
+            UpdateManifest as WireManifest, UpdateSignature,
+        };
+        let mut release = fake_release(crate::build_info::BASE_VERSION, Some(1));
+        release.sha256 = Some("00".repeat(32));
+        release.asset_size = Some(7);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let (os, arch) = platform_target();
+        let manifest = WireManifest {
+            format_version: 1,
+            key_id: "test".into(),
+            channel: WireChannel::Stable as i32,
+            version: release.label().into(),
+            protocol_major_min: 1,
+            protocol_major_max: 1,
+            target_triple: crate::build_info::TARGET_TRIPLE.into(),
+            size: 7,
+            sha256: vec![0; 32],
+            created_unix_seconds: now - 1,
+            expires_unix_seconds: now + 60,
+            anti_rollback_sequence: 1,
+            target_os: if os == "linux" {
+                TargetOs::Linux
+            } else {
+                TargetOs::Macos
+            } as i32,
+            target_arch: if arch == "x86_64" {
+                TargetArch::X8664
+            } else {
+                TargetArch::Aarch64
+            } as i32,
+            ..Default::default()
+        };
+        let signed = SignedUpdateManifest {
+            manifest_protobuf: manifest.encode_to_vec(),
+            signatures: vec![UpdateSignature {
+                key_id: "test".into(),
+                signature: vec![0; 64],
+            }],
+        };
+        release.signed_manifest =
+            Some(base64::engine::general_purpose::STANDARD.encode(signed.encode_to_vec()));
+        assert!(preflight_signed_asset(&release).is_ok());
+        release.asset_size = Some(8);
+        assert!(preflight_signed_asset(&release)
+            .unwrap_err()
+            .contains("exactly match"));
+        release.asset_size = Some(7);
+        release.signed_manifest = None;
+        assert!(preflight_signed_asset(&release)
+            .unwrap_err()
+            .contains("missing signed"));
+    }
+
+    #[test]
+    fn downloaded_artifact_reopen_requires_private_regular_file() {
+        let path = unique_test_socket_path("downloaded-artifact");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"artifact").unwrap();
+        drop(file);
+        let artifact = DownloadedArtifact { path: path.clone() };
+        assert!(artifact.reopen().is_ok());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(artifact
+            .reopen()
+            .unwrap_err()
+            .to_string()
+            .contains("bounded regular"));
+    }
+
+    #[test]
+    fn bare_hosted_asset_can_report_availability_but_cannot_self_update() {
+        let asset: AssetRef = serde_json::from_str("\"https://example.com/axis\"").unwrap();
+        assert!(asset.size.is_none());
+        assert!(asset.signed_manifest.is_none());
     }
 
     #[test]

@@ -8,7 +8,7 @@ param([string]$Action = "")
 
 if ($Action -ne "session") { exit 0 }
 if ($env:AXIS_ENV -ne "1") { exit 0 }
-if ([string]::IsNullOrWhiteSpace($env:AXIS_PANE_ID)) { exit 0 }
+if ([string]::IsNullOrWhiteSpace($env:AXIS_PANE_ID) -or [string]::IsNullOrWhiteSpace($env:AXIS_BIN_PATH)) { exit 0 }
 
 $inputText = [Console]::In.ReadToEnd()
 try {
@@ -40,6 +40,6 @@ try {
     if ($payload.hook_event_name -eq "SessionStart" -and $payload.source -is [string] -and -not [string]::IsNullOrWhiteSpace($payload.source)) {
         $args += @("--session-start-source", "$($payload.source)")
     }
-    & axis @args 2>$null | Out-Null
+    & $env:AXIS_BIN_PATH @args 2>$null | Out-Null
 } catch {
 }

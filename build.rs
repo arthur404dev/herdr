@@ -51,6 +51,7 @@ fn main() {
     let optimize = env::var("LIBGHOSTTY_VT_OPTIMIZE").unwrap_or_else(|_| "ReleaseFast".into());
     let simd = env_bool("LIBGHOSTTY_VT_SIMD").unwrap_or(true);
     let target = env::var("TARGET").expect("TARGET");
+    println!("cargo:rustc-env=AXIS_TARGET_TRIPLE={target}");
     let zig_target = zig_target(&target);
     let version_string = fs::read_to_string(vendored_dir.join("VERSION"))
         .expect("failed to read vendored libghostty-vt VERSION")
@@ -58,9 +59,13 @@ fn main() {
         .to_string();
 
     let zig = env::var("ZIG").unwrap_or_else(|_| "zig".into());
+    let zig_local_cache =
+        PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("zig-local-cache");
     let mut command = Command::new(zig);
     command
         .arg("build")
+        .arg("--cache-dir")
+        .arg(zig_local_cache)
         .arg("-Demit-lib-vt")
         .arg(format!("-Doptimize={optimize}"))
         .arg(format!("-Dsimd={simd}"))

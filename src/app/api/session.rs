@@ -3,6 +3,9 @@ use crate::app::App;
 
 use super::responses::encode_success;
 
+#[path = "link_session/mod.rs"]
+mod link_session;
+
 impl App {
     pub(super) fn handle_session_snapshot(&mut self, id: String) -> String {
         encode_success(
@@ -11,6 +14,107 @@ impl App {
                 snapshot: Box::new(self.session_snapshot()),
             },
         )
+    }
+
+    pub(crate) fn link_ping(
+        &self,
+    ) -> crate::protocol::axis_link_v1::generated::ApiResultResponsePong {
+        crate::protocol::axis_link_v1::generated::ApiResultResponsePong {
+            capabilities: Some(
+                crate::protocol::axis_link_v1::generated::ApiResultServerCapabilities {
+                    live_handoff: Some(cfg!(unix)),
+                    detached_server_daemon: Some(true),
+                    methods: Vec::new(),
+                },
+            ),
+            protocol: Some(crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR),
+            version: Some(crate::build_info::version()),
+        }
+    }
+
+    pub(crate) fn link_session_snapshot(
+        &self,
+    ) -> crate::protocol::axis_link_v1::generated::ApiResultResponseSessionSnapshot {
+        crate::protocol::axis_link_v1::generated::ApiResultResponseSessionSnapshot {
+            snapshot: Some(link_session::snapshot(self.session_snapshot())),
+        }
+    }
+
+    pub(crate) fn link_agent_manifest_status(
+        &mut self,
+    ) -> crate::protocol::axis_link_v1::generated::ApiResultResponseAgentManifestStatus {
+        self.state.refresh_agent_manifest_summaries();
+        let status = crate::detect::manifest_update::load_status();
+        crate::protocol::axis_link_v1::generated::ApiResultResponseAgentManifestStatus {
+            last_check_unix: status.last_check_unix,
+            last_result: status.last_result.clone(),
+            manifests: self
+                .state
+                .agent_manifest_summaries
+                .clone()
+                .into_iter()
+                .map(|summary| link_session::manifest(agent_manifest_info(summary, &status)))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn link_reload_agent_manifests(
+        &mut self,
+    ) -> crate::protocol::axis_link_v1::generated::ApiResultResponseAgentManifestReload {
+        let summaries = crate::detect::manifest::reload_manifests();
+        self.state.agent_manifest_summaries = summaries.clone();
+        let status = crate::detect::manifest_update::load_status();
+        for runtime in self.terminal_runtimes.values() {
+            runtime.reset_agent_detection();
+        }
+        crate::protocol::axis_link_v1::generated::ApiResultResponseAgentManifestReload {
+            manifests: summaries
+                .into_iter()
+                .map(|summary| link_session::manifest(agent_manifest_info(summary, &status)))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn link_attention_item(
+        item: crate::api::schema::AttentionItem,
+    ) -> crate::protocol::axis_link_v1::generated::ApiResultAttentionItem {
+        link_session::attention(item)
+    }
+
+    pub(crate) fn link_workspace_info(
+        item: crate::api::schema::WorkspaceInfo,
+    ) -> crate::protocol::axis_link_v1::generated::ApiResultWorkspaceInfo {
+        link_session::workspace(item)
+    }
+
+    pub(crate) fn link_tab_info(
+        item: crate::api::schema::TabInfo,
+    ) -> crate::protocol::axis_link_v1::generated::ApiResultTabInfo {
+        link_session::tab(item)
+    }
+
+    pub(crate) fn link_pane_info(
+        item: crate::api::schema::PaneInfo,
+    ) -> crate::protocol::axis_link_v1::generated::ApiResultPaneInfo {
+        link_session::pane(item)
+    }
+
+    pub(crate) fn link_agent_info(
+        item: crate::api::schema::AgentInfo,
+    ) -> crate::protocol::axis_link_v1::generated::ApiResultAgentInfo {
+        link_session::agent(item)
+    }
+
+    pub(crate) fn link_layout(
+        item: crate::api::schema::PaneLayoutSnapshot,
+    ) -> crate::protocol::axis_link_v1::generated::ApiResultPaneLayoutSnapshot {
+        link_session::layout(item)
+    }
+
+    pub(crate) fn link_worktree_info(
+        item: crate::api::schema::WorktreeInfo,
+    ) -> crate::protocol::axis_link_v1::generated::ApiResultWorktreeInfo {
+        link_session::worktree(item)
     }
 
     fn session_snapshot(&self) -> SessionSnapshot {
@@ -44,7 +148,7 @@ impl App {
 
         SessionSnapshot {
             version: crate::build_info::version(),
-            protocol: crate::protocol::PROTOCOL_VERSION,
+            protocol: crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR,
             focused_workspace_id,
             focused_tab_id,
             focused_pane_id,
@@ -54,6 +158,25 @@ impl App {
             layouts,
             agents: self.collect_agent_infos(),
         }
+    }
+}
+
+fn agent_manifest_info(
+    summary: crate::detect::manifest::AgentManifestSummary,
+    update_status: &crate::detect::manifest_update::ManifestUpdateStatus,
+) -> crate::api::schema::AgentManifestInfo {
+    let remote = update_status.agent_status(summary.agent);
+    crate::api::schema::AgentManifestInfo {
+        agent: crate::detect::agent_label(summary.agent).to_string(),
+        source: summary.active_source.label(),
+        source_kind: summary.active_source.kind().to_string(),
+        active_version: summary.active_version,
+        cached_remote_version: summary.cached_remote_version,
+        local_override_shadowing_remote: summary.local_override_shadowing_remote,
+        remote_update_result: remote.as_ref().map(|status| status.last_result.clone()),
+        remote_update_error: remote.as_ref().and_then(|status| status.last_error.clone()),
+        remote_last_checked_unix: remote.and_then(|status| status.last_checked_unix),
+        warning: summary.warning,
     }
 }
 

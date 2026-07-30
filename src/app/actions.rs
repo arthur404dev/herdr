@@ -2734,7 +2734,6 @@ impl AppState {
                 Vec::new()
             }
             AppEvent::PaneProcessSnapshotsRefreshed { .. }
-            | AppEvent::PaneTcpListenerDemandChanged
             | AppEvent::PaneTcpListenerSnapshotsRefreshed { .. } => Vec::new(),
             AppEvent::WorkspaceCollectionFinished(_) => Vec::new(),
             AppEvent::WorktreeAddFinished(_) => Vec::new(),

@@ -5,19 +5,20 @@
 ### Added
 - Added an opt-in Explorer left-sidebar component that combines workspace context and attention badges while preserving the default Workspaces and Attention layout.
 - Added a unified command palette at `prefix+p` with global host search, grouped commands and runtime entities, leading scope tokens (`>`, `:`, `#`, `*`, `;`, `@`), configurable group ordering and exact-query bindings, native workspace ranking, connection/session activation, Axis settings destinations, and a contextual action panel.
-- Added remote browser opening for pane applications, including callback-port authority checks and private `BROWSER`/Linux `xdg-open` helpers.
-- Added safe fleet update for explicit hosts with stage-all-before-activate verification, live handoff only, one rollback binary per host, and detached Linux user-systemd execution when invoked inside Axis.
+- Added exact-owner remote browser opening for pane applications through correlated Axis Link requests and private `BROWSER`/Linux `xdg-open` helpers.
+- Added signed Axis Link artifact updates with peer version state, preallocation signature checks, durable transactional replacement, exact prior-release rollback, and a fixed finite bootstrap for incompatible or missing servers.
 
 ### Changed
 - Previous tab moved from `prefix+p` to `prefix+shift+left`, reserving `prefix+p` for the palette. `prefix+s` now opens the same palette scoped to Sessions, and stopped sessions start before Axis reconnects to them.
-- Full app clients reconnect through same-wire live handoff; a cross-wire typed handoff may re-exec a previously staged canonical client binary once. Compatible semantic-version differences alone no longer require replacement.
+- Axis Link is now the only runtime client/server protocol. The legacy bincode client protocol, JSON server socket, feature TCP gateway, host-control and fleet helpers, second socket aliases, and compatibility translator were removed behind a mandatory architecture/package guard.
+- Full app clients reconnect through compatible Axis Link live handoff; an incompatible peer may use only the finite signed bootstrap installer before reconnecting. Compatible semantic-version differences alone no longer require replacement.
 - Remote panes inherit the host terminal's indexed palette through reconnect and handoff.
 
 ### Fixed
 - Remote clipboard-image forwarding now repairs stale forwarding state and retries without requiring a fresh attach.
 - Live handoff now preserves alternate-screen state.
 - New Axis-managed Linux systemd servers and handoff replacements now use process-only service cleanup, so live handoff preserves delegated pane processes. Before handoff, servers started by an older attested runtime automatically receive a one-time runtime-only process-cleanup drop-in; Axis reloads and strictly verifies the unchanged running unit before transferring panes.
-- `axis --remote` now installs remote helper binaries without routing the binary stream through a multiline `/bin/sh -c` command, fixing installs for non-POSIX login shells such as xonsh. (#1203, thanks @nhumrich)
+- `axis --remote` now uses only the fixed signed bootstrap command for incompatible or missing servers; shell installers, destination paths, and local executable overrides are no longer update authority.
 
 ## [0.7.3] - 2026-07-08
 

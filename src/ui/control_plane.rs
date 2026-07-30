@@ -210,14 +210,13 @@ pub(super) fn render_control_plane_overlay(app: &AppState, frame: &mut Frame) {
             .unwrap_or_default();
         frame.render_widget(
             Paragraph::new(format!(
-                "name    {}{}\ntarget  {}{}\n\n[ {:?} ] transport\n[ {} ] keybindings\n[ {} ] auto-forward ports\n\nenter next/save · tab field · ^T/^K/^F toggle · esc cancel{}",
+                "name    {}{}\ntarget  {}{}\n\n[ {:?} ] transport\n[ {} ] keybindings\n\nenter next/save · tab field · ^T/^K toggle · esc cancel{}",
                 input.name,
                 name_cursor,
                 input.target,
                 target_cursor,
                 input.transport,
                 if input.propagate_keybindings { "source" } else { "server" },
-                if input.auto_forward_ports { "on" } else { "off" },
                 error
             ))
             .style(Style::default().fg(p.text)),

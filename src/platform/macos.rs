@@ -1,12 +1,3 @@
-pub(crate) fn launch_transient_update_platform(
-    _args: &[std::ffi::OsString],
-) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "fleet update from inside Axis requires Linux systemd-run; detach and rerun the command",
-    ))
-}
-
 pub(crate) fn replace_file(
     source: &std::path::Path,
     destination: &std::path::Path,
@@ -14,17 +5,85 @@ pub(crate) fn replace_file(
     std::fs::rename(source, destination)
 }
 
-pub(crate) fn exec_staged_client_platform(
-    executable: &std::path::Path,
-    args: &[std::ffi::OsString],
-    marker: &str,
-) -> std::io::Error {
-    use std::os::unix::process::CommandExt as _;
+/// Authority captured from the kernel for an already-accepted Unix transport.
+pub struct AxisLinkUnixPeerCredentials {
+    uid: u64,
+}
 
-    std::process::Command::new(executable)
-        .args(args.iter().skip(1))
-        .env(marker, "1")
-        .exec()
+pub fn axis_link_unix_peer_credentials(
+    fd: std::os::fd::RawFd,
+) -> std::io::Result<AxisLinkUnixPeerCredentials> {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(AxisLinkUnixPeerCredentials {
+        uid: u64::from(uid),
+    })
+}
+
+impl crate::protocol::axis_link_v1::attachment::principal_verifier_seal::Sealed
+    for AxisLinkUnixPeerCredentials
+{
+}
+
+impl crate::protocol::axis_link_v1::attachment::PrincipalVerifier for AxisLinkUnixPeerCredentials {
+    fn verify_peer(
+        &self,
+    ) -> Result<
+        crate::protocol::axis_link_v1::attachment::VerifiedPrincipal,
+        crate::protocol::axis_link_v1::attachment::LifecycleError,
+    > {
+        Ok(
+            crate::protocol::axis_link_v1::attachment::VerifiedPrincipal::from_unix_peer_uid(
+                self.uid,
+            ),
+        )
+    }
+}
+
+pub fn axis_link_verify_owner_server(
+    stream: &crate::ipc::LocalStream,
+) -> std::io::Result<crate::protocol::axis_link_v1::attachment::VerifiedPrincipal> {
+    axis_link_verify_owner_peer(stream)
+}
+
+pub fn axis_link_verify_owner_peer(
+    stream: &crate::ipc::LocalStream,
+) -> std::io::Result<crate::protocol::axis_link_v1::attachment::VerifiedPrincipal> {
+    use crate::protocol::axis_link_v1::attachment::PrincipalVerifier as _;
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+
+    let crate::ipc::LocalStream::UdSocket(socket) = stream;
+    let credentials = axis_link_unix_peer_credentials(socket.as_fd().as_raw_fd())?;
+    if credentials.uid != u64::from(unsafe { libc::geteuid() }) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Axis Link peer is not owned by the server user",
+        ));
+    }
+    credentials.verify_peer().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "invalid Axis Link peer",
+        )
+    })
+}
+
+pub(crate) fn exec_staged_client_platform(
+    retained: std::fs::File,
+    _executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+) -> std::io::Error {
+    use std::os::{fd::AsRawFd as _, unix::process::CommandExt as _};
+
+    let exact = format!("/dev/fd/{}", retained.as_raw_fd());
+    let mut command = std::process::Command::new(exact);
+    if let Some(argv0) = args.first() {
+        command.arg0(argv0);
+    }
+    command.args(args.iter().skip(1)).exec()
 }
 
 use std::collections::BTreeSet;
@@ -160,10 +219,6 @@ pub(crate) fn install_server_shutdown_handler(
 const PROC_PGRP_ONLY: u32 = 2;
 const SERVER_NOFILE_LIMIT_TARGET: libc::rlim_t = 8192;
 const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-
-pub(crate) fn should_draw_host_cursor_by_default() -> bool {
-    false
-}
 
 fn raw_command_argv(command: &str, flag: &str) -> Vec<std::ffi::OsString> {
     vec!["/bin/sh".into(), flag.into(), command.into()]
@@ -735,6 +790,34 @@ pub fn write_clipboard(bytes: &[u8]) -> bool {
     )
 }
 
+pub fn write_clipboard_image(media_type: &str, bytes: &[u8]) -> bool {
+    use std::io::Write as _;
+
+    if media_type != "image/png" || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return false;
+    }
+    let Ok((root, path, mut file)) = private_clipboard_file("write") else {
+        return false;
+    };
+    let wrote = file.write_all(bytes).and_then(|()| file.sync_all()).is_ok();
+    let script = "on run argv\nset the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)\nend run";
+    let success = wrote
+        && private_clipboard_file_is_current(&file, &path)
+        && Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        && private_clipboard_file_is_current(&file, &path);
+    drop(file);
+    let _ = std::fs::remove_dir_all(root);
+    success
+}
+
 pub fn read_clipboard_text() -> Option<String> {
     const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 
@@ -780,44 +863,85 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
 }
 
 pub fn read_clipboard_image() -> Option<ClipboardImage> {
-    let path = std::env::temp_dir().join(format!(
-        "axis-clipboard-image-{}-{}.png",
-        std::process::id(),
-        unique_timestamp_nanos()
-    ));
-    let script = format!(
-        "set png_data to (the clipboard as «class PNGf»)\nset fp to open for access POSIX file \"{}\" with write permission\nwrite png_data to fp\nclose access fp",
-        path.display()
-    );
+    use std::io::{Seek as _, SeekFrom};
 
+    let (root, path, mut file) = private_clipboard_file("read").ok()?;
+    let script = "on run argv\nset png_data to (the clipboard as «class PNGf»)\nset fp to open for access POSIX file (item 1 of argv) with write permission\nset eof fp to 0\nwrite png_data to fp\nclose access fp\nend run";
     let status = Command::new("osascript")
         .arg("-e")
         .arg(script)
+        .arg(&path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .ok()?;
-
-    if !status.success() {
-        let _ = std::fs::remove_file(&path);
-        return None;
-    }
-
-    let bytes = match std::fs::File::open(&path).ok().and_then(|file| {
-        read_limited_reader(file, crate::protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD).ok()
-    }) {
-        Some(LimitedRead::Complete(bytes)) => bytes,
-        Some(LimitedRead::Empty | LimitedRead::Oversized) | None => {
-            let _ = std::fs::remove_file(&path);
-            return None;
-        }
+        .ok();
+    let current = private_clipboard_file_is_current(&file, &path);
+    let bytes = if status.is_some_and(|status| status.success())
+        && current
+        && file.seek(SeekFrom::Start(0)).is_ok()
+    {
+        read_limited_reader(&mut file, crate::protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD).ok()
+    } else {
+        None
     };
-    let _ = std::fs::remove_file(&path);
-    Some(ClipboardImage {
-        bytes,
-        extension: "png",
-    })
+    drop(file);
+    let _ = std::fs::remove_dir_all(root);
+    match bytes {
+        Some(LimitedRead::Complete(bytes)) if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => {
+            Some(ClipboardImage {
+                bytes,
+                extension: "png",
+            })
+        }
+        _ => None,
+    }
+}
+
+fn private_clipboard_file(
+    operation: &str,
+) -> std::io::Result<(std::path::PathBuf, std::path::PathBuf, std::fs::File)> {
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+
+    let root = std::env::temp_dir().join(format!(
+        "axis-clipboard-{operation}-{}-{}",
+        std::process::id(),
+        unique_timestamp_nanos()
+    ));
+    std::fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let path = root.join("payload.png");
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(file) => Ok((root, path, file)),
+        Err(error) => {
+            let _ = std::fs::remove_dir(&root);
+            Err(error)
+        }
+    }
+}
+
+fn private_clipboard_file_is_current(file: &std::fs::File, path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(retained) = file.metadata() else {
+        return false;
+    };
+    let Ok(current) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    current.file_type().is_file()
+        && !current.file_type().is_symlink()
+        && retained.dev() == current.dev()
+        && retained.ino() == current.ino()
+        && retained.nlink() == 1
+        && current.nlink() == 1
+        && current.mode() & 0o777 == 0o600
+        && current.uid() == unsafe { libc::geteuid() }
 }
 
 fn unique_timestamp_nanos() -> u128 {
@@ -1301,13 +1425,6 @@ pub fn process_exists(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn transient_fleet_update_is_actionably_unsupported() {
-        let error = launch_transient_update_platform(&[]).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
-        assert!(error.to_string().contains("detach and rerun"));
-    }
 
     #[test]
     fn server_signal_handler_preserves_errno_when_write_returns_ebadf() {

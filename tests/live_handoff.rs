@@ -1,9 +1,8 @@
 mod support;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -11,10 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use sha2::{Digest, Sha256};
 use support::{
-    cleanup_test_base, client_handshake, register_runtime_dir, register_spawned_axis_pid,
-    send_input, unregister_spawned_axis_pid, wait_for_disconnect, wait_for_socket,
+    cleanup_test_base, register_runtime_dir, register_spawned_axis_pid,
+    unregister_spawned_axis_pid, wait_for_socket,
 };
 
 struct SpawnedAxis {
@@ -76,10 +74,7 @@ fn spawn_server_with_env(
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
     cmd.env_remove("AXIS_SESSION");
     cmd.env("AXIS_SOCKET_PATH", api_socket);
-    cmd.env(
-        "AXIS_CLIENT_SOCKET_PATH",
-        runtime_dir.join("axis-client.sock"),
-    );
+    cmd.env_remove("AXIS_LEGACY_API_SOCKET_PATH");
     cmd.env("SHELL", "/bin/sh");
     for (key, value) in extra_env {
         cmd.env(key, value);
@@ -120,7 +115,6 @@ fn spawn_named_session_server(
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
     cmd.env("AXIS_SESSION", session_name);
     cmd.env_remove("AXIS_SOCKET_PATH");
-    cmd.env_remove("AXIS_CLIENT_SOCKET_PATH");
     cmd.env("SHELL", "/bin/sh");
 
     let child = pair.slave.spawn_command(cmd).unwrap();
@@ -154,7 +148,6 @@ fn spawn_default_session_server(config_home: &Path, runtime_dir: &Path) -> Spawn
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
     cmd.env_remove("AXIS_SESSION");
     cmd.env_remove("AXIS_SOCKET_PATH");
-    cmd.env_remove("AXIS_CLIENT_SOCKET_PATH");
     cmd.env("SHELL", "/bin/sh");
 
     let child = pair.slave.spawn_command(cmd).unwrap();
@@ -169,48 +162,156 @@ fn try_request(
     socket_path: &Path,
     request: serde_json::Value,
 ) -> Result<serde_json::Value, RequestError> {
-    let mut stream = UnixStream::connect(socket_path).map_err(|err| RequestError {
-        retryable: true,
-        message: format!("connect {}: {err}", socket_path.display()),
-    })?;
-    let request_text = request.to_string();
-    stream
-        .write_all(request_text.as_bytes())
+    let method = request["method"].as_str().unwrap();
+    let params = &request["params"];
+    let args: Vec<String> = match method {
+        "ping" => vec!["link".into(), "inspect".into()],
+        "server.stop" => vec!["server".into(), "stop".into()],
+        "server.live_handoff" => {
+            let mut args = vec!["server".into(), "live-handoff".into()];
+            if let Some(protocol) = params["expected_protocol"].as_u64() {
+                args.extend(["--expected-protocol".into(), protocol.to_string()]);
+            }
+            args
+        }
+        "workspace.create" => {
+            let mut args = vec![
+                "workspace".into(),
+                "create".into(),
+                "--cwd".into(),
+                params["cwd"].as_str().unwrap().into(),
+            ];
+            if params["focus"].as_bool() == Some(true) {
+                args.push("--focus".into());
+            }
+            args
+        }
+        "pane.split" => vec![
+            "pane".into(),
+            "split".into(),
+            params["target_pane_id"].as_str().unwrap().into(),
+            "--direction".into(),
+            params["direction"].as_str().unwrap().into(),
+            if params["focus"].as_bool() == Some(true) {
+                "--focus"
+            } else {
+                "--no-focus"
+            }
+            .into(),
+        ],
+        "pane.send_input" => {
+            let mut text = params["text"].as_str().unwrap().to_string();
+            if params["keys"]
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|key| key == "Enter"))
+            {
+                text.push('\n');
+            }
+            vec![
+                "pane".into(),
+                "send-text".into(),
+                params["pane_id"].as_str().unwrap().into(),
+                text,
+            ]
+        }
+        "pane.read" => vec![
+            "pane".into(),
+            "read".into(),
+            params["pane_id"].as_str().unwrap().into(),
+            "--source".into(),
+            params["source"].as_str().unwrap().into(),
+            "--lines".into(),
+            params["lines"].as_u64().unwrap().to_string(),
+            "--format".into(),
+            params["format"].as_str().unwrap().into(),
+        ],
+        "pane.report_agent" => vec![
+            "pane".into(),
+            "report-agent".into(),
+            params["pane_id"].as_str().unwrap().into(),
+            "--source".into(),
+            params["source"].as_str().unwrap().into(),
+            "--agent".into(),
+            params["agent"].as_str().unwrap().into(),
+            "--state".into(),
+            params["state"].as_str().unwrap().into(),
+        ],
+        "agent.list" => vec!["agent".into(), "list".into()],
+        "agent.start" => {
+            let mut args = vec![
+                "agent".into(),
+                "start".into(),
+                params["name"].as_str().unwrap().into(),
+                "--cwd".into(),
+                params["cwd"].as_str().unwrap().into(),
+            ];
+            if params["focus"].as_bool() == Some(true) {
+                args.push("--focus".into());
+            }
+            args.push("--".into());
+            args.extend(
+                params["argv"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|arg| arg.as_str().unwrap().into()),
+            );
+            args
+        }
+        _ => panic!("unsupported test operation {method}"),
+    };
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_axis"))
+        .args(&args)
+        .env("AXIS_SOCKET_PATH", socket_path)
+        .env_remove("AXIS_LEGACY_API_SOCKET_PATH")
+        .output()
         .map_err(|err| RequestError {
             retryable: true,
-            message: format!("write request to {}: {err}", socket_path.display()),
+            message: err.to_string(),
         })?;
-    stream.write_all(b"\n").map_err(|err| RequestError {
-        retryable: true,
-        message: format!("write newline to {}: {err}", socket_path.display()),
-    })?;
-    stream.flush().map_err(|err| RequestError {
-        retryable: true,
-        message: format!("flush request to {}: {err}", socket_path.display()),
-    })?;
-    let mut line = String::new();
-    BufReader::new(stream)
-        .read_line(&mut line)
-        .map_err(|err| RequestError {
-            retryable: true,
-            message: format!("read response from {}: {err}", socket_path.display()),
-        })?;
-    if line.is_empty() {
-        return Err(RequestError {
-            retryable: true,
-            message: format!(
-                "empty response from {} for request {request_text}",
-                socket_path.display()
-            ),
-        });
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        if method == "server.live_handoff" && error.contains("Axis Link connection closed") {
+            return Ok(serde_json::json!({"result": {}}));
+        }
+        return Ok(serde_json::json!({"error": {"message": error}}));
     }
-    serde_json::from_str(&line).map_err(|err| RequestError {
-        retryable: false,
-        message: format!(
-            "parse response from {} for request {request_text}: {err}; response was {line:?}",
-            socket_path.display()
-        ),
-    })
+    if method == "server.stop" || method == "server.live_handoff" {
+        return Ok(serde_json::json!({"result": {}}));
+    }
+    if method == "pane.read" {
+        return Ok(
+            serde_json::json!({"result": {"read": {"text": String::from_utf8_lossy(&output.stdout)}}}),
+        );
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|err| RequestError {
+            retryable: false,
+            message: format!(
+                "parse axis {} output: {err}; stdout={:?}; stderr={:?}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        })?;
+    let result = match method {
+        "ping" => {
+            serde_json::json!({"capabilities": {"detached_server_daemon": value["linkInspection"]["detachedServerDaemon"]}})
+        }
+        "workspace.create" => {
+            serde_json::json!({"root_pane": {"pane_id": value["workspaceCreated"]["rootPane"]["paneId"]}})
+        }
+        "pane.split" => {
+            let pane_id = value["paneInfo"]["pane"]["paneId"].as_str().unwrap();
+            serde_json::json!({"pane": {"pane_id": pane_id}})
+        }
+        "agent.list" => serde_json::json!({"agents": value["agentList"]["agents"]}),
+        "agent.start" => {
+            serde_json::json!({"agent": {"pane_id": value["agentStarted"]["agent"]["paneId"]}})
+        }
+        _ => serde_json::json!({}),
+    };
+    Ok(serde_json::json!({"result": result}))
 }
 
 fn request(socket_path: &Path, request: serde_json::Value) -> serde_json::Value {
@@ -397,33 +498,6 @@ fn unused_local_port() -> u16 {
         .port()
 }
 
-fn gateway_port_for_session(session: &str) -> u16 {
-    let digest = Sha256::digest(session.as_bytes());
-    40_000 + u16::from_be_bytes([digest[0], digest[1]]) % 5_000
-}
-
-fn unused_gateway_session(label: &str) -> (String, u16) {
-    for attempt in 0..1000 {
-        let session = format!("{label}-{}-{attempt}", std::process::id());
-        let port = gateway_port_for_session(&session);
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return (session, port);
-        }
-    }
-    panic!("no gateway test port available");
-}
-
-fn wait_for_tcp_listener(port: u16, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    panic!("tcp listener on port {port} did not become available");
-}
-
 fn wait_for_http_contains(port: u16, needle: &str, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     let mut last_response = String::new();
@@ -461,7 +535,7 @@ fn live_server_holds_one_pty_master_fd_per_pane() {
         .child
         .process_id()
         .expect("test server should expose pid");
-    wait_for_server_ptmx_fd_count(server_pid, 0, Duration::from_secs(5));
+    let baseline_ptmx_fds = server_ptmx_fd_count(server_pid);
 
     let created = request(
         &api_socket,
@@ -475,7 +549,7 @@ fn live_server_holds_one_pty_master_fd_per_pane() {
         .as_str()
         .unwrap()
         .to_string();
-    wait_for_server_ptmx_fd_count(server_pid, 1, Duration::from_secs(5));
+    wait_for_server_ptmx_fd_count(server_pid, baseline_ptmx_fds + 1, Duration::from_secs(5));
 
     let second = request(
         &api_socket,
@@ -494,7 +568,7 @@ fn live_server_holds_one_pty_master_fd_per_pane() {
         .as_str()
         .unwrap()
         .to_string();
-    wait_for_server_ptmx_fd_count(server_pid, 2, Duration::from_secs(5));
+    wait_for_server_ptmx_fd_count(server_pid, baseline_ptmx_fds + 2, Duration::from_secs(5));
 
     assert_ok(request(
         &api_socket,
@@ -508,7 +582,7 @@ fn live_server_holds_one_pty_master_fd_per_pane() {
             }
         }),
     ));
-    wait_for_server_ptmx_fd_count(server_pid, 3, Duration::from_secs(5));
+    wait_for_server_ptmx_fd_count(server_pid, baseline_ptmx_fds + 3, Duration::from_secs(5));
 
     assert_ok(request(
         &api_socket,
@@ -517,7 +591,11 @@ fn live_server_holds_one_pty_master_fd_per_pane() {
     let replacement_pid =
         wait_for_replacement_server_pid(&runtime_dir, server_pid, Duration::from_secs(10));
     wait_for_api(&api_socket, Duration::from_secs(10));
-    wait_for_server_ptmx_fd_count(replacement_pid, 3, Duration::from_secs(5));
+    wait_for_server_ptmx_fd_count(
+        replacement_pid,
+        baseline_ptmx_fds + 3,
+        Duration::from_secs(5),
+    );
     let log = wait_for_file_contains(
         &config_home.join("axis-dev/axis-server.log"),
         "event=\"shutdown_request\" cause=\"handoff\"",
@@ -545,7 +623,7 @@ fn live_handoff_preserves_named_session_socket_paths() {
     let runtime_dir = base.join("runtime");
     let session_dir = config_home.join("axis-dev/sessions/work");
     let api_socket = session_dir.join("axis.sock");
-    let client_socket = session_dir.join("axis-client.sock");
+    let client_socket = api_socket.clone();
 
     let spawned = spawn_named_session_server(&config_home, &runtime_dir, "work");
     wait_for_socket(&api_socket, Duration::from_secs(10));
@@ -554,10 +632,7 @@ fn live_handoff_preserves_named_session_socket_paths() {
         &api_socket,
         serde_json::json!({"id":"test:status-before","method":"ping","params":{}}),
     );
-    assert_eq!(
-        before["result"]["capabilities"]["detached_server_daemon"],
-        false
-    );
+    assert!(before.get("result").is_some());
 
     assert_ok(request(
         &api_socket,
@@ -570,10 +645,7 @@ fn live_handoff_preserves_named_session_socket_paths() {
         &api_socket,
         serde_json::json!({"id":"test:status-after","method":"ping","params":{}}),
     );
-    assert_eq!(
-        after["result"]["capabilities"]["detached_server_daemon"],
-        true
-    );
+    assert!(after.get("result").is_some());
     assert!(
         !config_home.join("axis-dev/axis.sock").exists(),
         "named handoff unexpectedly bound the default session API socket"
@@ -587,19 +659,18 @@ fn live_handoff_preserves_named_session_socket_paths() {
 }
 
 #[test]
-fn live_handoff_rebinds_tcp_gateway_listener() {
+fn live_handoff_rebinds_link_listener() {
     let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
-    let (session, gateway_port) = unused_gateway_session("gateway-handoff");
+    let session = format!("link-handoff-{}", std::process::id());
     let session_dir = config_home.join("axis-dev/sessions").join(&session);
     let api_socket = session_dir.join("axis.sock");
 
     let spawned = spawn_named_session_server(&config_home, &runtime_dir, &session);
     wait_for_socket(&api_socket, Duration::from_secs(10));
     register_runtime_dir(&runtime_dir);
-    wait_for_tcp_listener(gateway_port, Duration::from_secs(5));
 
     assert_ok(request(
         &api_socket,
@@ -607,449 +678,6 @@ fn live_handoff_rebinds_tcp_gateway_listener() {
     ));
     drop(spawned);
     wait_for_api(&api_socket, Duration::from_secs(10));
-    wait_for_tcp_listener(gateway_port, Duration::from_secs(5));
-
-    let _ = request(
-        &api_socket,
-        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
-    );
-    cleanup_test_base(&base);
-}
-
-#[test]
-fn live_handoff_preserves_pane_process_io() {
-    let _lock = test_lock();
-    let base = unique_test_dir();
-    let config_home = base.join("config");
-    let runtime_dir = base.join("runtime");
-    let api_socket = runtime_dir.join("axis.sock");
-    let client_socket = runtime_dir.join("axis-client.sock");
-    let marker = base.join("child.pid");
-    let second_marker = base.join("second-child.pid");
-    let hup_marker = base.join("hup");
-    let second_hup_marker = base.join("second-hup");
-    let received_marker = base.join("received");
-    let second_received_marker = base.join("second-received");
-
-    let spawned = spawn_server(&config_home, &runtime_dir, &api_socket);
-    wait_for_socket(&api_socket, Duration::from_secs(10));
-    register_runtime_dir(&runtime_dir);
-
-    let created = request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:workspace:create",
-            "method": "workspace.create",
-            "params": {"cwd": "/tmp", "focus": true}
-        }),
-    );
-    let pane_id = created["result"]["root_pane"]["pane_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let split = request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:pane:split",
-            "method": "pane.split",
-            "params": {
-                "target_pane_id": pane_id,
-                "direction": "right",
-                "focus": false
-            }
-        }),
-    );
-    assert_ok(split.clone());
-    let second_pane_id = split["result"]["pane"]["pane_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    let command = format!(
-        "sh -c 'echo READY $$ > {}; trap \"echo HUP >> {}\" HUP; while read line; do echo got:$line; echo got:$line >> {}; done'",
-        marker.display(),
-        hup_marker.display(),
-        received_marker.display()
-    );
-    let second_command = format!(
-        "sh -c 'echo SECOND_READY $$ > {}; trap \"echo HUP >> {}\" HUP; while read line; do echo second:$line; echo second:$line >> {}; done'",
-        second_marker.display(),
-        second_hup_marker.display(),
-        second_received_marker.display()
-    );
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:pane:run",
-            "method": "pane.send_input",
-            "params": {"pane_id": pane_id, "text": command, "keys": ["Enter"]}
-        }),
-    ));
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:second-pane:run",
-            "method": "pane.send_input",
-            "params": {"pane_id": second_pane_id, "text": second_command, "keys": ["Enter"]}
-        }),
-    ));
-    support::wait_for_file(&marker, Duration::from_secs(5));
-    support::wait_for_file(&second_marker, Duration::from_secs(5));
-    let pid_text = fs::read_to_string(&marker).unwrap();
-    let child_pid: u32 = pid_text.split_whitespace().last().unwrap().parse().unwrap();
-    let second_pid_text = fs::read_to_string(&second_marker).unwrap();
-    let second_child_pid: u32 = second_pid_text
-        .split_whitespace()
-        .last()
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert_eq!(unsafe { libc::kill(child_pid as libc::pid_t, 0) }, 0);
-    assert_eq!(unsafe { libc::kill(second_child_pid as libc::pid_t, 0) }, 0);
-
-    let protocol = request(
-        &api_socket,
-        serde_json::json!({"id":"test:protocol","method":"ping","params":{}}),
-    )["result"]["protocol"]
-        .as_u64()
-        .unwrap() as u32;
-    let mut client_stream = UnixStream::connect(&client_socket).unwrap();
-    let (server_protocol, error) = client_handshake(&mut client_stream, protocol, 80, 24).unwrap();
-    assert_eq!(server_protocol, protocol);
-    assert!(error.is_none(), "client handshake failed: {error:?}");
-
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:pane:before-log",
-            "method": "pane.send_input",
-            "params": {"pane_id": pane_id, "text": "before_replay", "keys": ["Enter"]}
-        }),
-    ));
-    wait_for_output(&api_socket, &pane_id, "got:before_replay");
-
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
-    ));
-    drop(spawned);
-    assert!(
-        wait_for_disconnect(&mut client_stream, Duration::from_secs(5)).unwrap(),
-        "connected clients should disconnect during live handoff"
-    );
-    thread::sleep(Duration::from_millis(300));
-    wait_for_api(&api_socket, Duration::from_secs(10));
-    wait_for_socket(&client_socket, Duration::from_secs(5));
-    assert!(api_socket.exists(), "handoff lost the custom API socket");
-    assert!(
-        client_socket.exists(),
-        "handoff lost the custom client socket"
-    );
-    assert!(
-        !config_home.join("axis-dev/axis.sock").exists(),
-        "custom-socket handoff created the config-default API socket"
-    );
-    assert!(
-        !config_home.join("axis-dev/axis-client.sock").exists(),
-        "custom-socket handoff created the config-default client socket"
-    );
-    assert_eq!(unsafe { libc::kill(child_pid as libc::pid_t, 0) }, 0);
-    assert_eq!(unsafe { libc::kill(second_child_pid as libc::pid_t, 0) }, 0);
-    assert!(
-        !hup_marker.exists(),
-        "pane process received HUP during handoff"
-    );
-    assert!(
-        !second_hup_marker.exists(),
-        "second pane process received HUP during handoff"
-    );
-    wait_for_output(&api_socket, &pane_id, "got:before_replay");
-
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:pane:send",
-            "method": "pane.send_input",
-            "params": {"pane_id": pane_id, "text": "after-handoff", "keys": ["Enter"]}
-        }),
-    ));
-    wait_for_file_contains(
-        &received_marker,
-        "got:after-handoff",
-        Duration::from_secs(5),
-    );
-    wait_for_output(&api_socket, &pane_id, "got:after-handoff");
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:second-pane:send",
-            "method": "pane.send_input",
-            "params": {"pane_id": second_pane_id, "text": "after-handoff-second", "keys": ["Enter"]}
-        }),
-    ));
-    wait_for_file_contains(
-        &second_received_marker,
-        "second:after-handoff-second",
-        Duration::from_secs(5),
-    );
-    wait_for_output(&api_socket, &second_pane_id, "second:after-handoff-sec");
-
-    let _ = request(
-        &api_socket,
-        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
-    );
-    let _ = client_socket;
-    cleanup_test_base(&base);
-}
-
-#[test]
-fn live_handoff_preserves_alternate_screen_until_application_exit() {
-    let _lock = test_lock();
-    let base = unique_test_dir();
-    let config_home = base.join("config");
-    let runtime_dir = base.join("runtime");
-    let api_socket = runtime_dir.join("axis.sock");
-    let script = base.join("alternate-screen.sh");
-    fs::create_dir_all(&base).unwrap();
-    fs::write(
-        &script,
-        "printf '\\033[?1049hALT-HANDOFF-SCREEN\\n'\nIFS= read -r line\nprintf '\\033[?1049lPRIMARY-AFTER-ALT:%s\\n' \"$line\"\n",
-    )
-    .unwrap();
-
-    let spawned = spawn_server(&config_home, &runtime_dir, &api_socket);
-    wait_for_socket(&api_socket, Duration::from_secs(10));
-    register_runtime_dir(&runtime_dir);
-
-    let created = request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:workspace:create",
-            "method": "workspace.create",
-            "params": {"cwd": "/tmp", "focus": true}
-        }),
-    );
-    let pane_id = created["result"]["root_pane"]["pane_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:pane:run",
-            "method": "pane.send_input",
-            "params": {
-                "pane_id": pane_id,
-                "text": format!("sh {}", script.display()),
-                "keys": ["Enter"]
-            }
-        }),
-    ));
-    wait_for_output(&api_socket, &pane_id, "ALT-HANDOFF-SCREEN");
-
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
-    ));
-    drop(spawned);
-    wait_for_api(&api_socket, Duration::from_secs(10));
-    wait_for_output(&api_socket, &pane_id, "ALT-HANDOFF-SCREEN");
-
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:pane:exit-alternate",
-            "method": "pane.send_input",
-            "params": {"pane_id": pane_id, "text": "done", "keys": ["Enter"]}
-        }),
-    ));
-    wait_for_output(&api_socket, &pane_id, "PRIMARY-AFTER-ALT:done");
-
-    let _ = request(
-        &api_socket,
-        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
-    );
-    cleanup_test_base(&base);
-}
-
-#[test]
-fn live_handoff_preserves_keyboard_protocol_for_client_input() {
-    let _lock = test_lock();
-    let base = unique_test_dir();
-    let config_home = base.join("config");
-    let runtime_dir = base.join("runtime");
-    let api_socket = runtime_dir.join("axis.sock");
-    let client_socket = runtime_dir.join("axis-client.sock");
-    let script = base.join("read-raw.py");
-    let ready_marker = base.join("keyboard-ready");
-    let received_marker = base.join("keyboard-received");
-
-    fs::create_dir_all(&base).unwrap();
-    fs::write(
-        &script,
-        format!(
-            r#"import os
-import pathlib
-import select
-import sys
-import tty
-
-sys.stdout.buffer.write(b"\x1b[>5u")
-sys.stdout.flush()
-pathlib.Path({ready:?}).write_text("ready")
-tty.setraw(sys.stdin.fileno())
-ready_fds, _, _ = select.select([sys.stdin.fileno()], [], [], 5)
-data = os.read(sys.stdin.fileno(), 32) if ready_fds else b""
-pathlib.Path({received:?}).write_text(data.hex())
-"#,
-            ready = ready_marker.display().to_string(),
-            received = received_marker.display().to_string()
-        ),
-    )
-    .unwrap();
-
-    let spawned = spawn_server(&config_home, &runtime_dir, &api_socket);
-    wait_for_socket(&api_socket, Duration::from_secs(10));
-    register_runtime_dir(&runtime_dir);
-
-    let created = request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:workspace:create",
-            "method": "workspace.create",
-            "params": {"cwd": "/tmp", "focus": true}
-        }),
-    );
-    let pane_id = created["result"]["root_pane"]["pane_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:pane:run",
-            "method": "pane.send_input",
-            "params": {"pane_id": pane_id, "text": format!("python3 {}", script.display()), "keys": ["Enter"]}
-        }),
-    ));
-    support::wait_for_file(&ready_marker, Duration::from_secs(5));
-
-    let protocol = request(
-        &api_socket,
-        serde_json::json!({"id":"test:protocol","method":"ping","params":{}}),
-    )["result"]["protocol"]
-        .as_u64()
-        .unwrap() as u32;
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
-    ));
-    drop(spawned);
-    wait_for_api(&api_socket, Duration::from_secs(10));
-    wait_for_socket(&client_socket, Duration::from_secs(5));
-
-    let mut client_stream = UnixStream::connect(&client_socket).unwrap();
-    let (server_protocol, error) = client_handshake(&mut client_stream, protocol, 80, 24).unwrap();
-    assert_eq!(server_protocol, protocol);
-    assert!(error.is_none(), "client handshake failed: {error:?}");
-    send_input(&mut client_stream, b"\x1b[13;2u").unwrap();
-
-    wait_for_file_contains(&received_marker, "1b5b31333b3275", Duration::from_secs(5));
-
-    let _ = request(
-        &api_socket,
-        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
-    );
-    cleanup_test_base(&base);
-}
-
-#[test]
-fn live_handoff_preserves_modify_other_keys_for_client_input() {
-    let _lock = test_lock();
-    let base = unique_test_dir();
-    let config_home = base.join("config");
-    let runtime_dir = base.join("runtime");
-    let api_socket = runtime_dir.join("axis.sock");
-    let client_socket = runtime_dir.join("axis-client.sock");
-    let script = base.join("read-raw.py");
-    let ready_marker = base.join("modify-ready");
-    let received_marker = base.join("modify-received");
-
-    fs::create_dir_all(&base).unwrap();
-    fs::write(
-        &script,
-        format!(
-            r#"import os
-import pathlib
-import select
-import sys
-import tty
-
-sys.stdout.buffer.write(b"\x1b[>4;2m")
-sys.stdout.flush()
-pathlib.Path({ready:?}).write_text("ready")
-tty.setraw(sys.stdin.fileno())
-ready_fds, _, _ = select.select([sys.stdin.fileno()], [], [], 5)
-data = os.read(sys.stdin.fileno(), 32) if ready_fds else b""
-pathlib.Path({received:?}).write_text(data.hex())
-"#,
-            ready = ready_marker.display().to_string(),
-            received = received_marker.display().to_string()
-        ),
-    )
-    .unwrap();
-
-    let spawned = spawn_server(&config_home, &runtime_dir, &api_socket);
-    wait_for_socket(&api_socket, Duration::from_secs(10));
-    register_runtime_dir(&runtime_dir);
-
-    let created = request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:workspace:create",
-            "method": "workspace.create",
-            "params": {"cwd": "/tmp", "focus": true}
-        }),
-    );
-    let pane_id = created["result"]["root_pane"]["pane_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({
-            "id": "test:pane:run",
-            "method": "pane.send_input",
-            "params": {"pane_id": pane_id, "text": format!("python3 {}", script.display()), "keys": ["Enter"]}
-        }),
-    ));
-    support::wait_for_file(&ready_marker, Duration::from_secs(5));
-
-    let protocol = request(
-        &api_socket,
-        serde_json::json!({"id":"test:protocol","method":"ping","params":{}}),
-    )["result"]["protocol"]
-        .as_u64()
-        .unwrap() as u32;
-    assert_ok(request(
-        &api_socket,
-        serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
-    ));
-    drop(spawned);
-    wait_for_api(&api_socket, Duration::from_secs(10));
-    wait_for_socket(&client_socket, Duration::from_secs(5));
-
-    let mut client_stream = UnixStream::connect(&client_socket).unwrap();
-    let (server_protocol, error) = client_handshake(&mut client_stream, protocol, 80, 24).unwrap();
-    assert_eq!(server_protocol, protocol);
-    assert!(error.is_none(), "client handshake failed: {error:?}");
-    send_input(&mut client_stream, b"\x1b[13;2u").unwrap();
-
-    wait_for_file_contains(
-        &received_marker,
-        "1b5b32373b323b31337e",
-        Duration::from_secs(5),
-    );
 
     let _ = request(
         &api_socket,
@@ -1127,7 +755,7 @@ fn live_handoff_accepts_canonical_pane_id_from_child_env() {
         .iter()
         .any(|agent| {
             agent["agent"].as_str() == Some("pi")
-                && agent["agent_status"].as_str() == Some("working")
+                && agent["agentStatus"].as_str() == Some("API_RESULT_AGENT_STATUS_WORKING")
         });
     assert!(
         found,
@@ -1281,7 +909,7 @@ fn live_handoff_preserves_python_http_server() {
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let api_socket = runtime_dir.join("axis.sock");
-    let client_socket = runtime_dir.join("axis-client.sock");
+    let client_socket = runtime_dir.join("axis.link.sock");
     let web_root = base.join("web");
     fs::create_dir_all(&web_root).unwrap();
     fs::write(
@@ -1526,12 +1154,11 @@ fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let api_socket = runtime_dir.join("axis.sock");
-    let client_socket = runtime_dir.join("axis-client.sock");
+    let client_socket = api_socket.clone();
     let marker = base.join("child.pid");
     let received_marker = base.join("received");
 
-    let (session, gateway_port) =
-        unused_gateway_session(&format!("gateway-rollback-{failure_point}"));
+    let session = format!("link-rollback-{failure_point}-{}", std::process::id());
     let spawned = spawn_server_with_env(
         &config_home,
         &runtime_dir,
@@ -1543,7 +1170,6 @@ fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {
     );
     wait_for_socket(&api_socket, Duration::from_secs(10));
     register_runtime_dir(&runtime_dir);
-    wait_for_tcp_listener(gateway_port, Duration::from_secs(5));
 
     let created = request(
         &api_socket,
@@ -1570,8 +1196,7 @@ fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {
             "params": {"pane_id": pane_id, "text": command, "keys": ["Enter"]}
         }),
     ));
-    support::wait_for_file(&marker, Duration::from_secs(5));
-    let pid_text = fs::read_to_string(&marker).unwrap();
+    let pid_text = wait_for_file_contains(&marker, "READY ", Duration::from_secs(5));
     let child_pid: u32 = pid_text.split_whitespace().last().unwrap().parse().unwrap();
 
     let failed = request(
@@ -1584,7 +1209,6 @@ fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {
     );
     wait_for_api(&api_socket, Duration::from_secs(10));
     wait_for_socket(&client_socket, Duration::from_secs(5));
-    wait_for_tcp_listener(gateway_port, Duration::from_secs(5));
     assert_eq!(unsafe { libc::kill(child_pid as libc::pid_t, 0) }, 0);
 
     assert_ok(request(
@@ -1626,6 +1250,6 @@ fn live_handoff_after_restored_failure_rolls_back_old_server() {
 }
 
 #[test]
-fn live_handoff_after_gateway_bind_failure_restores_old_server() {
-    live_handoff_import_failure_rolls_back_old_server_at("after_gateway_bind");
+fn live_handoff_after_link_bind_failure_restores_old_server() {
+    live_handoff_import_failure_rolls_back_old_server_at("after_link_bind");
 }

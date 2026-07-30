@@ -1,7 +1,6 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -16,7 +15,6 @@ impl Temp {
             "axis-session-connection-{}-{nonce}",
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -48,117 +46,54 @@ fn run(temp: &Temp, args: &[&str]) -> Output {
         .args(args)
         .env("AXIS_CONFIG_PATH", config)
         .env("XDG_CONFIG_HOME", &temp.0)
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                temp.0.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
         .env_remove("AXIS_ENV")
+        .env_remove("AXIS_SOCKET_PATH")
         .output()
         .unwrap()
 }
 
-fn helper(temp: &Temp, program: &str) {
-    let path = temp.0.join(program);
-    fs::write(&path, r##"#!/bin/sh
-read request
-case "$request" in
-  *session.list*) result='{"type":"session_list","sessions":[{"reference":{"connection":"local","session":"work"},"running":true}]}' ;;
-  *session.inspect*) result='{"type":"session_inspected","session":{"reference":{"connection":"local","session":"work"},"running":true}}' ;;
-  *session.stop*) result='{"type":"session_stopped","session":{"connection":"local","session":"work"},"already_stopped":false}' ;;
-  *session.reset*) result='{"type":"session_reset","session":{"connection":"local","session":"work"},"already_stopped":false}' ;;
-  *session.delete*) result='{"type":"session_deleted","session":{"connection":"local","session":"work"},"already_absent":false}' ;;
-  *) result='{"type":"session_created","session":{"reference":{"connection":"local","session":"work"},"running":true}}' ;;
-esac
-printf '{"version":1,"id":"session-cli","result":%s}\n' "$result"
-"##).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+fn error_code(output: &Output) -> String {
+    serde_json::from_slice::<serde_json::Value>(&output.stderr).unwrap()["error"]["code"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 #[test]
-fn remote_lifecycle_uses_canonical_refs_and_typed_json() {
+fn remote_cold_session_management_is_intentionally_unsupported() {
     let temp = Temp::new();
-    helper(&temp, "ssh");
-    for (args, expected_type) in [
-        (
-            vec!["list", "--connection", "host", "--json"],
-            "session_list",
-        ),
-        (vec!["create", "host/work", "--json"], "session_created"),
-        (
-            vec!["inspect", "work", "--connection", "host", "--json"],
-            "session_inspected",
-        ),
-        (vec!["stop", "host/work", "--json"], "session_stopped"),
-        (
-            vec!["reset", "host/work", "--force", "--json"],
-            "session_reset",
-        ),
-        (
-            vec!["delete", "host/work", "--force", "--json"],
-            "session_deleted",
-        ),
+    for args in [
+        vec!["list", "--connection", "host", "--json"],
+        vec!["create", "host/work", "--json"],
+        vec!["inspect", "work", "--connection", "host", "--json"],
+        vec!["stop", "host/work", "--json"],
+        vec!["reset", "host/work", "--force", "--json"],
+        vec!["delete", "host/work", "--force", "--json"],
+        vec!["list", "--connection", "mesh", "--json"],
     ] {
         let output = run(&temp, &args);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        if expected_type == "session_list" {
-            assert_eq!(value["sessions"][0]["reference"]["connection"], "host");
-        } else {
-            assert_eq!(value["type"], expected_type);
-            assert!(String::from_utf8_lossy(&output.stdout).contains("\"connection\":\"host\""));
-        }
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(error_code(&output), "unsupported", "{args:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Automation Link"));
     }
 }
 
 #[test]
-fn delete_confirmation_path_safety_and_netbird_list_are_bounded() {
+fn destructive_confirmation_and_unsafe_names_fail_before_session_access() {
     let temp = Temp::new();
-    helper(&temp, "ssh");
-    helper(&temp, "netbird");
-    let reset_confirmation = run(&temp, &["reset", "host/work", "--json"]);
-    assert_eq!(reset_confirmation.status.code(), Some(1));
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&reset_confirmation.stderr).unwrap()["error"]
-            ["code"],
-        "confirmation_required"
-    );
-
-    let confirmation = run(&temp, &["delete", "host/work", "--json"]);
-    assert_eq!(confirmation.status.code(), Some(1));
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&confirmation.stderr).unwrap()["error"]["code"],
-        "confirmation_required"
-    );
-
-    let local_confirmation = run(&temp, &["delete", "work", "--json"]);
-    assert_eq!(local_confirmation.status.code(), Some(1));
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&local_confirmation.stderr).unwrap()["error"]
-            ["code"],
-        "confirmation_required"
-    );
+    for args in [
+        &["reset", "host/work", "--json"][..],
+        &["delete", "host/work", "--json"],
+        &["delete", "work", "--json"],
+    ] {
+        let output = run(&temp, args);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(error_code(&output), "confirmation_required");
+    }
 
     let unsafe_name = run(&temp, &["inspect", "../outside", "--json"]);
     assert!(!unsafe_name.status.success());
+    assert!(unsafe_name.stdout.is_empty());
     assert!(!temp.0.join("outside").exists());
-
-    let mesh = run(&temp, &["list", "--connection", "mesh", "--json"]);
-    assert!(
-        mesh.status.success(),
-        "{}",
-        String::from_utf8_lossy(&mesh.stderr)
-    );
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&mesh.stdout).unwrap()["sessions"][0]
-            ["reference"]["connection"],
-        "mesh"
-    );
 }

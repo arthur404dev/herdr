@@ -10,9 +10,8 @@ use crate::api::schema::{
     PaneReleaseAgentParams, PaneRenameParams, PaneReportAgentParams, PaneReportAgentSessionParams,
     PaneReportMetadataParams, PaneResizeParams, PaneResizeReason, PaneResizeResult,
     PaneSendInputParams, PaneSendKeysParams, PaneSendTextParams, PaneSplitParams, PaneSwapParams,
-    PaneSwapReason, PaneSwapResult, PaneTarget, PaneTcpListenerResolveParams,
-    PaneTcpListenersParams, PaneZoomMode, PaneZoomParams, PaneZoomReason, PaneZoomResult,
-    ReadFormat, ReadSource, ResponseResult,
+    PaneSwapReason, PaneSwapResult, PaneTarget, PaneZoomMode, PaneZoomParams, PaneZoomReason,
+    PaneZoomResult, ReadFormat, ReadSource, ResponseResult,
 };
 use crate::app::actions::{PaneZoomCommand, PaneZoomNoopReason};
 use crate::app::App;
@@ -31,7 +30,10 @@ const METADATA_TTL_MIN_MS: u64 = 1;
 const METADATA_TTL_MAX_MS: u64 = 86_400_000;
 
 impl App {
-    pub(super) fn handle_pane_split(&mut self, id: String, params: PaneSplitParams) -> String {
+    pub(crate) fn link_pane_split(
+        &mut self,
+        params: PaneSplitParams,
+    ) -> Result<PaneInfo, (String, String)> {
         let target = if let Some(target_pane_id) = params.target_pane_id.as_deref() {
             self.parse_pane_id(target_pane_id)
         } else if let Some(workspace_id) = params.workspace_id.as_deref() {
@@ -46,12 +48,9 @@ impl App {
             })
         };
         let Some((ws_idx, target_pane_id)) = target else {
-            return encode_error(id, "pane_not_found", "pane not found");
+            return Err(("pane_not_found".into(), "pane not found".into()));
         };
-        let extra_env = match super::env::normalize_launch_env(params.env) {
-            Ok(env) => env,
-            Err((code, message)) => return encode_error(id, &code, message),
-        };
+        let extra_env = super::env::normalize_launch_env(params.env)?;
         let (rows, cols) = self.state.estimate_pane_size();
         let split_cwd = params.cwd.map(std::path::PathBuf::from).or_else(|| {
             let follow_cwd = self.cwd_for_pane_in_workspace(ws_idx, target_pane_id);
@@ -62,7 +61,7 @@ impl App {
         let host_terminal_theme = self.state.host_terminal_theme;
         let previous_focus = self.state.current_pane_focus_target();
         let Some(ws) = self.state.workspaces.get_mut(ws_idx) else {
-            return encode_error(id, "pane_not_found", "pane not found");
+            return Err(("pane_not_found".into(), "pane not found".into()));
         };
         let direction = match params.direction {
             crate::api::schema::SplitDirection::Right => ratatui::layout::Direction::Horizontal,
@@ -98,8 +97,8 @@ impl App {
         };
         let (target_tab_idx, new_pane) = match split_result {
             Some(Ok(result)) => result,
-            Some(Err(err)) => return encode_error(id, "pane_split_failed", err.to_string()),
-            None => return encode_error(id, "pane_not_found", "pane not found"),
+            Some(Err(err)) => return Err(("pane_split_failed".into(), err.to_string())),
+            None => return Err(("pane_not_found".into(), "pane not found".into())),
         };
         if params.focus {
             self.state.switch_workspace_tab(ws_idx, target_tab_idx);
@@ -115,98 +114,128 @@ impl App {
             .terminals
             .insert(new_pane.terminal.id.clone(), new_pane.terminal);
         self.schedule_session_save();
-        let pane = self.pane_info(ws_idx, new_pane.pane_id).unwrap();
+        let pane = self
+            .pane_info(ws_idx, new_pane.pane_id)
+            .ok_or_else(|| ("pane_not_found".into(), "pane not found".into()))?;
         self.emit_event(EventEnvelope {
             event: EventKind::PaneCreated,
             data: EventData::PaneCreated { pane: pane.clone() },
         });
         self.emit_layout_updated_event(ws_idx, target_tab_idx);
 
-        encode_success(id, ResponseResult::PaneInfo { pane })
+        Ok(pane)
+    }
+
+    pub(super) fn handle_pane_split(&mut self, id: String, params: PaneSplitParams) -> String {
+        match self.link_pane_split(params) {
+            Ok(pane) => encode_success(id, ResponseResult::PaneInfo { pane }),
+            Err((code, message)) => encode_error(id, &code, message),
+        }
+    }
+
+    pub(crate) fn link_pane_list(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> Result<Vec<PaneInfo>, (String, String)> {
+        self.collect_panes_for_workspace(workspace_id)
     }
 
     pub(super) fn handle_pane_list(&mut self, id: String, params: PaneListParams) -> String {
-        match self.collect_panes_for_workspace(params.workspace_id.as_deref()) {
+        match self.link_pane_list(params.workspace_id.as_deref()) {
             Ok(panes) => encode_success(id, ResponseResult::PaneList { panes }),
             Err((code, message)) => encode_error(id, &code, message),
         }
     }
 
-    pub(super) fn handle_pane_current(&mut self, id: String, params: PaneCurrentParams) -> String {
-        let target = match params.caller_pane_id.as_deref() {
+    pub(crate) fn link_pane_current(&self, caller_pane_id: Option<&str>) -> Option<PaneInfo> {
+        let (ws_idx, pane_id) = match caller_pane_id {
             Some(caller_pane_id) => self.parse_pane_id(caller_pane_id),
             None => self.resolve_optional_pane(None),
-        };
-        let Some((ws_idx, pane_id)) = target else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
-        let Some(pane) = self.pane_info(ws_idx, pane_id) else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
+        }?;
+        self.pane_info(ws_idx, pane_id)
+    }
 
+    pub(super) fn handle_pane_current(&mut self, id: String, params: PaneCurrentParams) -> String {
+        let Some(pane) = self.link_pane_current(params.caller_pane_id.as_deref()) else {
+            return encode_error(id, "pane_not_found", "pane not found");
+        };
         encode_success(id, ResponseResult::PaneCurrent { pane })
     }
 
-    pub(super) fn handle_pane_get(&mut self, id: String, target: PaneTarget) -> String {
-        let Some((ws_idx, pane_id)) = self.parse_pane_id(&target.pane_id) else {
-            return pane_not_found(id, &target.pane_id);
-        };
-        let Some(pane) = self.pane_info(ws_idx, pane_id) else {
-            return pane_not_found(id, &target.pane_id);
-        };
+    pub(crate) fn link_pane_get(&self, pane_id: &str) -> Option<PaneInfo> {
+        let (ws_idx, pane_id) = self.parse_pane_id(pane_id)?;
+        self.pane_info(ws_idx, pane_id)
+    }
 
+    pub(super) fn handle_pane_get(&mut self, id: String, target: PaneTarget) -> String {
+        let Some(pane) = self.link_pane_get(&target.pane_id) else {
+            return pane_not_found(id, &target.pane_id);
+        };
         encode_success(id, ResponseResult::PaneInfo { pane })
     }
 
-    pub(super) fn handle_pane_focus(&mut self, id: String, target: PaneTarget) -> String {
-        let Some((ws_idx, pane_id)) = self.parse_pane_id(&target.pane_id) else {
-            return pane_not_found(id, &target.pane_id);
-        };
-        let Some(_tab_idx) = self.state.workspaces[ws_idx].find_tab_index_for_pane(pane_id) else {
-            return pane_not_found(id, &target.pane_id);
-        };
+    pub(crate) fn link_pane_focus(
+        &mut self,
+        public_id: &str,
+    ) -> Result<PaneInfo, (String, String)> {
+        let (ws_idx, pane_id) = self.parse_pane_id(public_id).ok_or_else(|| {
+            (
+                "pane_not_found".into(),
+                format!("pane {public_id} not found"),
+            )
+        })?;
+        self.state.workspaces[ws_idx]
+            .find_tab_index_for_pane(pane_id)
+            .ok_or_else(|| {
+                (
+                    "pane_not_found".into(),
+                    format!("pane {public_id} not found"),
+                )
+            })?;
 
         self.state.focus_pane_in_workspace(ws_idx, pane_id);
         self.state.mark_active_tab_seen();
         self.state.settle_terminal_mode_after_focus();
+        self.pane_info(ws_idx, pane_id).ok_or_else(|| {
+            (
+                "pane_not_found".into(),
+                format!("pane {public_id} not found"),
+            )
+        })
+    }
 
-        let Some(pane) = self.pane_info(ws_idx, pane_id) else {
-            return pane_not_found(id, &target.pane_id);
-        };
-        encode_success(id, ResponseResult::PaneInfo { pane })
+    pub(super) fn handle_pane_focus(&mut self, id: String, target: PaneTarget) -> String {
+        match self.link_pane_focus(&target.pane_id) {
+            Ok(pane) => encode_success(id, ResponseResult::PaneInfo { pane }),
+            Err((code, message)) => encode_error(id, &code, message),
+        }
+    }
+
+    pub(crate) fn link_pane_layout(
+        &self,
+        pane_id: Option<&str>,
+    ) -> Result<PaneLayoutSnapshot, (&'static str, &'static str)> {
+        let (ws_idx, pane_id) = self
+            .resolve_optional_pane(pane_id)
+            .ok_or(("pane_not_found", "pane not found"))?;
+        let tab_idx = self.state.workspaces[ws_idx]
+            .find_tab_index_for_pane(pane_id)
+            .ok_or(("pane_not_found", "pane not found"))?;
+        self.pane_layout_snapshot(ws_idx, tab_idx)
+            .ok_or(("pane_layout_unavailable", "pane layout unavailable"))
     }
 
     pub(super) fn handle_pane_layout(&mut self, id: String, params: PaneLayoutParams) -> String {
-        let Some((ws_idx, pane_id)) = self.resolve_optional_pane(params.pane_id.as_deref()) else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
-        let Some(tab_idx) = self.state.workspaces[ws_idx].find_tab_index_for_pane(pane_id) else {
-            return pane_not_found(
-                id,
-                &self.public_pane_id(ws_idx, pane_id).unwrap_or_default(),
-            );
-        };
-        let Some(layout) = self.pane_layout_snapshot(ws_idx, tab_idx) else {
-            return encode_error(id, "pane_layout_unavailable", "pane layout unavailable");
-        };
-
-        encode_success(id, ResponseResult::PaneLayout { layout })
+        match self.link_pane_layout(params.pane_id.as_deref()) {
+            Ok(layout) => encode_success(id, ResponseResult::PaneLayout { layout }),
+            Err((code, message)) => encode_error(id, code, message),
+        }
     }
 
-    pub(super) fn handle_pane_process_info(
-        &mut self,
-        id: String,
-        params: PaneProcessInfoParams,
-    ) -> String {
-        let Some((ws_idx, pane_id)) = self.resolve_optional_pane(params.pane_id.as_deref()) else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
-        let Some((runtime, workspace_id)) = self.lookup_runtime(ws_idx, pane_id) else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
-        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
+    pub(crate) fn link_pane_process_info(&self, pane_id: Option<&str>) -> Option<PaneProcessInfo> {
+        let (ws_idx, pane_id) = self.resolve_optional_pane(pane_id)?;
+        let (runtime, workspace_id) = self.lookup_runtime(ws_idx, pane_id)?;
+        let public_pane_id = self.public_pane_id(ws_idx, pane_id)?;
         let shell_pid = runtime.child_pid();
         let foreground_job = shell_pid.and_then(crate::detect::foreground_job);
         let foreground_process_group_id = foreground_job.as_ref().map(|job| job.process_group_id);
@@ -256,140 +285,56 @@ impl App {
             })
             .collect();
 
-        encode_success(
-            id,
-            ResponseResult::PaneProcessInfo {
-                process_info: PaneProcessInfo {
-                    pane_id: public_pane_id,
-                    shell_pid,
-                    foreground_process_group_id,
-                    tty: None,
-                    foreground_processes,
-                    process_snapshot_supported,
-                    process_snapshot_complete,
-                    process_snapshot_authoritative,
-                    processes,
-                },
-            },
-        )
+        Some(PaneProcessInfo {
+            pane_id: public_pane_id,
+            shell_pid,
+            foreground_process_group_id,
+            tty: None,
+            foreground_processes,
+            process_snapshot_supported,
+            process_snapshot_complete,
+            process_snapshot_authoritative,
+            processes,
+        })
     }
 
-    pub(super) fn handle_pane_tcp_listeners(
+    pub(super) fn handle_pane_process_info(
         &mut self,
         id: String,
-        params: PaneTcpListenersParams,
+        params: PaneProcessInfoParams,
     ) -> String {
-        let Some((ws_idx, pane_id)) = self.resolve_optional_pane(params.pane_id.as_deref()) else {
+        let Some(process_info) = self.link_pane_process_info(params.pane_id.as_deref()) else {
             return encode_error(id, "pane_not_found", "pane not found");
         };
-        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
-        self.demand_listener_snapshot_for_query(pane_id, std::time::Instant::now());
-        let snapshot = self
-            .state
-            .pane_tcp_listener_snapshots
-            .get(&pane_id)
-            .cloned()
-            .unwrap_or(crate::platform::PaneTcpListenerSnapshot {
-                generation: 0,
-                supported: crate::platform::tcp_listener_discovery_supported(),
-                complete: false,
-                authoritative: false,
-                listeners: Vec::new(),
-            });
-        let listeners = snapshot
-            .listeners
-            .into_iter()
-            .map(|listener| crate::api::schema::PaneTcpListener {
-                id: listener.id,
-                port: listener.port,
-                family: listener.family,
-                bind: listener.bind,
-                pid: listener.pid,
-            })
-            .collect();
-        encode_success(
-            id,
-            ResponseResult::PaneTcpListeners {
-                snapshot: crate::api::schema::PaneTcpListenerSnapshot {
-                    pane_id: public_pane_id,
-                    generation: snapshot.generation,
-                    supported: snapshot.supported,
-                    complete: snapshot.complete,
-                    authoritative: snapshot.authoritative,
-                    listeners,
-                },
-            },
-        )
+        encode_success(id, ResponseResult::PaneProcessInfo { process_info })
     }
 
-    pub(crate) fn resolve_pane_tcp_listener_fresh(
+    pub(crate) fn link_pane_neighbor(
         &self,
-        pane: &str,
-        listener_id: &str,
-    ) -> Result<crate::platform::PaneTcpDialEndpoint, crate::platform::PaneTcpListenerResolveError>
-    {
-        if listener_id.len() != 66 || !listener_id.starts_with("l_") {
-            return Err(crate::platform::PaneTcpListenerResolveError::NotFound);
-        }
-        let Some((ws_idx, pane_id)) = self.resolve_optional_pane(Some(pane)) else {
-            return Err(crate::platform::PaneTcpListenerResolveError::NotFound);
-        };
-        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
-            return Err(crate::platform::PaneTcpListenerResolveError::NotFound);
-        };
-        let Some(shell_pid) = self
-            .state
-            .workspaces
-            .get(ws_idx)
-            .and_then(|workspace| workspace.pane_state(pane_id))
-            .and_then(|pane| self.terminal_runtimes.get(&pane.attached_terminal_id))
-            .and_then(|runtime| runtime.child_pid())
-        else {
-            return Err(crate::platform::PaneTcpListenerResolveError::Incomplete);
-        };
-        crate::platform::resolve_pane_tcp_listener(
-            &crate::platform::PaneProcessRequest {
-                workspace_id: &self.state.workspaces[ws_idx].id,
-                pane_id: &public_pane_id,
-                shell_pid,
-                limit: crate::app::runtime::MAX_PROCESSES_PER_PANE,
-            },
-            listener_id,
-            crate::app::runtime::MAX_LISTENERS_PER_PANE,
-        )
-    }
-
-    pub(super) fn handle_pane_tcp_listener_resolve(
-        &mut self,
-        id: String,
-        params: PaneTcpListenerResolveParams,
-    ) -> String {
-        match self.resolve_pane_tcp_listener_fresh(&params.pane_id, &params.listener_id) {
-            Ok(endpoint) => encode_success(
-                id,
-                ResponseResult::PaneTcpListenerResolved {
-                    endpoint: crate::api::schema::PaneTcpDialEndpoint {
-                        address: endpoint.address.to_string(),
-                        port: endpoint.port,
-                    },
-                },
-            ),
-            Err(crate::platform::PaneTcpListenerResolveError::Unsupported) => encode_error(
-                id,
-                "listener_discovery_unsupported",
-                "listener discovery unsupported",
-            ),
-            Err(crate::platform::PaneTcpListenerResolveError::Incomplete) => encode_error(
-                id,
-                "listener_observation_incomplete",
-                "listener observation incomplete",
-            ),
-            Err(crate::platform::PaneTcpListenerResolveError::NotFound) => {
-                encode_error(id, "listener_not_found", "listener not found")
-            }
-        }
+        pane_id: Option<&str>,
+        direction: PaneDirection,
+    ) -> Result<PaneNeighborResult, (&'static str, &'static str)> {
+        let (ws_idx, pane_id) = self
+            .resolve_optional_pane(pane_id)
+            .ok_or(("pane_not_found", "pane not found"))?;
+        let tab_idx = self.state.workspaces[ws_idx]
+            .find_tab_index_for_pane(pane_id)
+            .ok_or(("pane_not_found", "pane not found"))?;
+        let source_public_id = self
+            .public_pane_id(ws_idx, pane_id)
+            .ok_or(("pane_not_found", "pane not found"))?;
+        let neighbor_pane_id = self
+            .directional_pane_target(ws_idx, tab_idx, pane_id, direction)
+            .and_then(|pane_id| self.public_pane_id(ws_idx, pane_id));
+        let layout = self
+            .pane_layout_snapshot(ws_idx, tab_idx)
+            .ok_or(("pane_layout_unavailable", "pane layout unavailable"))?;
+        Ok(PaneNeighborResult {
+            pane_id: source_public_id,
+            direction,
+            neighbor_pane_id,
+            layout,
+        })
     }
 
     pub(super) fn handle_pane_neighbor(
@@ -397,113 +342,73 @@ impl App {
         id: String,
         params: PaneNeighborParams,
     ) -> String {
-        let Some((ws_idx, pane_id)) = self.resolve_optional_pane(params.pane_id.as_deref()) else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
-        let Some(tab_idx) = self.state.workspaces[ws_idx].find_tab_index_for_pane(pane_id) else {
-            return pane_not_found(
-                id,
-                &self.public_pane_id(ws_idx, pane_id).unwrap_or_default(),
-            );
-        };
-        let Some(source_public_id) = self.public_pane_id(ws_idx, pane_id) else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
-        let neighbor_pane_id = self
-            .directional_pane_target(ws_idx, tab_idx, pane_id, params.direction)
-            .and_then(|pane_id| self.public_pane_id(ws_idx, pane_id));
-        let Some(layout) = self.pane_layout_snapshot(ws_idx, tab_idx) else {
-            return encode_error(id, "pane_layout_unavailable", "pane layout unavailable");
-        };
-
-        encode_success(
-            id,
-            ResponseResult::PaneNeighbor {
-                neighbor: PaneNeighborResult {
-                    pane_id: source_public_id,
-                    direction: params.direction,
-                    neighbor_pane_id,
-                    layout,
-                },
-            },
-        )
+        match self.link_pane_neighbor(params.pane_id.as_deref(), params.direction) {
+            Ok(neighbor) => encode_success(id, ResponseResult::PaneNeighbor { neighbor }),
+            Err((code, message)) => encode_error(id, code, message),
+        }
     }
 
-    pub(super) fn handle_pane_edges(&mut self, id: String, params: PaneEdgesParams) -> String {
-        let Some((ws_idx, pane_id)) = self.resolve_optional_pane(params.pane_id.as_deref()) else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
-        let Some(tab_idx) = self.state.workspaces[ws_idx].find_tab_index_for_pane(pane_id) else {
-            return pane_not_found(
-                id,
-                &self.public_pane_id(ws_idx, pane_id).unwrap_or_default(),
-            );
-        };
-        let Some(tab) = self
+    pub(crate) fn link_pane_edges(
+        &self,
+        pane_id: Option<&str>,
+    ) -> Result<PaneEdgesResult, (&'static str, &'static str)> {
+        let (ws_idx, pane_id) = self
+            .resolve_optional_pane(pane_id)
+            .ok_or(("pane_not_found", "pane not found"))?;
+        let tab_idx = self.state.workspaces[ws_idx]
+            .find_tab_index_for_pane(pane_id)
+            .ok_or(("pane_not_found", "pane not found"))?;
+        let tab = self
             .state
             .workspaces
             .get(ws_idx)
             .and_then(|ws| ws.tabs.get(tab_idx))
-        else {
-            return encode_error(id, "pane_layout_unavailable", "pane layout unavailable");
-        };
+            .ok_or(("pane_layout_unavailable", "pane layout unavailable"))?;
         let area = self.state.view.terminal_area;
-        let Some(info) = tab
+        let info = tab
             .layout
             .panes(area)
             .into_iter()
             .find(|info| info.id == pane_id)
-        else {
-            return pane_not_found(
-                id,
-                &self.public_pane_id(ws_idx, pane_id).unwrap_or_default(),
-            );
-        };
-        let Some(pane_public_id) = self.public_pane_id(ws_idx, pane_id) else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
-        let Some(layout) = self.pane_layout_snapshot(ws_idx, tab_idx) else {
-            return encode_error(id, "pane_layout_unavailable", "pane layout unavailable");
-        };
-
-        encode_success(
-            id,
-            ResponseResult::PaneEdges {
-                edges: PaneEdgesResult {
-                    pane_id: pane_public_id,
-                    left: info.rect.x <= area.x,
-                    right: info.rect.x + info.rect.width >= area.x + area.width,
-                    up: info.rect.y <= area.y,
-                    down: info.rect.y + info.rect.height >= area.y + area.height,
-                    layout,
-                },
-            },
-        )
+            .ok_or(("pane_not_found", "pane not found"))?;
+        let pane_public_id = self
+            .public_pane_id(ws_idx, pane_id)
+            .ok_or(("pane_not_found", "pane not found"))?;
+        let layout = self
+            .pane_layout_snapshot(ws_idx, tab_idx)
+            .ok_or(("pane_layout_unavailable", "pane layout unavailable"))?;
+        Ok(PaneEdgesResult {
+            pane_id: pane_public_id,
+            left: info.rect.x <= area.x,
+            right: info.rect.x + info.rect.width >= area.x + area.width,
+            up: info.rect.y <= area.y,
+            down: info.rect.y + info.rect.height >= area.y + area.height,
+            layout,
+        })
     }
 
-    pub(super) fn handle_pane_focus_direction(
+    pub(super) fn handle_pane_edges(&mut self, id: String, params: PaneEdgesParams) -> String {
+        match self.link_pane_edges(params.pane_id.as_deref()) {
+            Ok(edges) => encode_success(id, ResponseResult::PaneEdges { edges }),
+            Err((code, message)) => encode_error(id, code, message),
+        }
+    }
+
+    pub(crate) fn link_pane_focus_direction(
         &mut self,
-        id: String,
-        params: PaneFocusDirectionParams,
-    ) -> String {
-        let Some((ws_idx, source_pane_id)) = self.resolve_optional_pane(params.pane_id.as_deref())
-        else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
-        let Some(tab_idx) = self.state.workspaces[ws_idx].find_tab_index_for_pane(source_pane_id)
-        else {
-            return pane_not_found(
-                id,
-                &self
-                    .public_pane_id(ws_idx, source_pane_id)
-                    .unwrap_or_default(),
-            );
-        };
-        let Some(source_public_id) = self.public_pane_id(ws_idx, source_pane_id) else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
-        let target =
-            self.directional_pane_target(ws_idx, tab_idx, source_pane_id, params.direction);
+        pane_id: Option<&str>,
+        direction: PaneDirection,
+    ) -> Result<PaneFocusDirectionResult, (&'static str, &'static str)> {
+        let (ws_idx, source_pane_id) = self
+            .resolve_optional_pane(pane_id)
+            .ok_or(("pane_not_found", "pane not found"))?;
+        let tab_idx = self.state.workspaces[ws_idx]
+            .find_tab_index_for_pane(source_pane_id)
+            .ok_or(("pane_not_found", "pane not found"))?;
+        let source_public_id = self
+            .public_pane_id(ws_idx, source_pane_id)
+            .ok_or(("pane_not_found", "pane not found"))?;
+        let target = self.directional_pane_target(ws_idx, tab_idx, source_pane_id, direction);
         let reason = target
             .is_none()
             .then_some(PaneFocusDirectionReason::NoNeighbor);
@@ -520,87 +425,101 @@ impl App {
             .and_then(|ws| ws.tabs.get(tab_idx))
             .map(|tab| tab.layout.focused())
             .and_then(|pane_id| self.public_pane_id(ws_idx, pane_id));
-        let Some(layout) = self.pane_layout_snapshot(ws_idx, tab_idx) else {
-            return encode_error(id, "pane_layout_unavailable", "pane layout unavailable");
-        };
+        let layout = self
+            .pane_layout_snapshot(ws_idx, tab_idx)
+            .ok_or(("pane_layout_unavailable", "pane layout unavailable"))?;
 
-        encode_success(
-            id,
-            ResponseResult::PaneFocusDirection {
-                focus: PaneFocusDirectionResult {
-                    changed: target.is_some(),
-                    reason,
-                    source_pane_id: source_public_id,
-                    focused_pane_id,
-                    layout,
-                },
-            },
-        )
+        Ok(PaneFocusDirectionResult {
+            changed: target.is_some(),
+            reason,
+            source_pane_id: source_public_id,
+            focused_pane_id,
+            layout,
+        })
     }
 
-    pub(super) fn handle_pane_resize(&mut self, id: String, params: PaneResizeParams) -> String {
-        let Some((ws_idx, pane_id)) = self.resolve_optional_pane(params.pane_id.as_deref()) else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
-        let Some(tab_idx) = self.state.workspaces[ws_idx].find_tab_index_for_pane(pane_id) else {
-            return pane_not_found(
-                id,
-                &self.public_pane_id(ws_idx, pane_id).unwrap_or_default(),
-            );
-        };
-        let Some(pane_public_id) = self.public_pane_id(ws_idx, pane_id) else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
+    pub(super) fn handle_pane_focus_direction(
+        &mut self,
+        id: String,
+        params: PaneFocusDirectionParams,
+    ) -> String {
+        match self.link_pane_focus_direction(params.pane_id.as_deref(), params.direction) {
+            Ok(focus) => encode_success(id, ResponseResult::PaneFocusDirection { focus }),
+            Err((code, message)) => encode_error(id, code, message),
+        }
+    }
 
-        let amount = params
-            .amount
+    pub(crate) fn link_pane_resize(
+        &mut self,
+        pane_id: Option<&str>,
+        direction: PaneDirection,
+        amount: Option<f32>,
+    ) -> Result<PaneResizeResult, (&'static str, &'static str)> {
+        let (ws_idx, pane_id) = self
+            .resolve_optional_pane(pane_id)
+            .ok_or(("pane_not_found", "pane not found"))?;
+        let tab_idx = self.state.workspaces[ws_idx]
+            .find_tab_index_for_pane(pane_id)
+            .ok_or(("pane_not_found", "pane not found"))?;
+        let pane_public_id = self
+            .public_pane_id(ws_idx, pane_id)
+            .ok_or(("pane_not_found", "pane not found"))?;
+
+        let amount = amount
             .filter(|amount| amount.is_finite())
             .unwrap_or(0.05)
             .abs()
             .min(0.5);
-        let direction: NavDirection = params.direction.into();
         let area = self.state.view.terminal_area;
         let changed = self
             .state
             .workspaces
             .get_mut(ws_idx)
             .and_then(|ws| ws.tabs.get_mut(tab_idx))
-            .is_some_and(|tab| tab.layout.resize_pane(pane_id, direction, amount, area));
+            .is_some_and(|tab| {
+                tab.layout
+                    .resize_pane(pane_id, direction.into(), amount, area)
+            });
         if changed {
             self.schedule_session_save();
         }
 
-        let Some(layout) = self.pane_layout_snapshot(ws_idx, tab_idx) else {
-            return encode_error(id, "pane_layout_unavailable", "pane layout unavailable");
-        };
+        let layout = self
+            .pane_layout_snapshot(ws_idx, tab_idx)
+            .ok_or(("pane_layout_unavailable", "pane layout unavailable"))?;
         let focused_pane_id = layout.focused_pane_id.clone();
         if changed {
             self.emit_layout_updated_snapshot(layout.clone());
         }
 
-        encode_success(
-            id,
-            ResponseResult::PaneResize {
-                resize: PaneResizeResult {
-                    changed,
-                    reason: (!changed).then_some(PaneResizeReason::Unchanged),
-                    pane_id: pane_public_id,
-                    focused_pane_id,
-                    layout,
-                },
-            },
-        )
+        Ok(PaneResizeResult {
+            changed,
+            reason: (!changed).then_some(PaneResizeReason::Unchanged),
+            pane_id: pane_public_id,
+            focused_pane_id,
+            layout,
+        })
     }
 
-    pub(super) fn handle_pane_swap(&mut self, id: String, params: PaneSwapParams) -> String {
+    pub(super) fn handle_pane_resize(&mut self, id: String, params: PaneResizeParams) -> String {
+        match self.link_pane_resize(params.pane_id.as_deref(), params.direction, params.amount) {
+            Ok(resize) => encode_success(id, ResponseResult::PaneResize { resize }),
+            Err((code, message)) => encode_error(id, code, message),
+        }
+    }
+
+    pub(crate) fn link_pane_swap(
+        &mut self,
+        params: PaneSwapParams,
+    ) -> Result<PaneSwapResult, (String, String)> {
         let directional = params.direction.is_some();
         let explicit = params.source_pane_id.is_some() || params.target_pane_id.is_some();
         if directional == explicit {
-            return encode_error(
-                id,
-                "invalid_pane_swap",
-                "provide either direction with optional pane_id, or source_pane_id and target_pane_id",
-            );
+            return Err((
+                "invalid_pane_swap".into(),
+                "provide either direction with optional pane_id, or source_pane_id and target_pane_id"
+                    .into(),
+            ));
         }
 
         let (ws_idx, tab_idx, source_pane_id, target_pane_id, reason) = if let Some(direction) =
@@ -609,17 +528,19 @@ impl App {
             let Some((ws_idx, source_pane_id)) =
                 self.resolve_swap_source(params.pane_id.as_deref())
             else {
-                return encode_error(id, "pane_not_found", "source pane not found");
+                return Err(("pane_not_found".into(), "source pane not found".into()));
             };
             let Some(tab_idx) =
                 self.state.workspaces[ws_idx].find_tab_index_for_pane(source_pane_id)
             else {
-                return pane_not_found(
-                    id,
-                    &self
-                        .public_pane_id(ws_idx, source_pane_id)
-                        .unwrap_or_default(),
-                );
+                return Err((
+                    "pane_not_found".into(),
+                    format!(
+                        "pane {} not found",
+                        self.public_pane_id(ws_idx, source_pane_id)
+                            .unwrap_or_default()
+                    ),
+                ));
             };
             let target = self.directional_pane_target(ws_idx, tab_idx, source_pane_id, direction);
             match target {
@@ -636,10 +557,10 @@ impl App {
             }
         } else {
             let Some(source_raw) = params.source_pane_id.as_deref() else {
-                return encode_error(id, "invalid_pane_swap", "missing source_pane_id");
+                return Err(("invalid_pane_swap".into(), "missing source_pane_id".into()));
             };
             let Some(target_raw) = params.target_pane_id.as_deref() else {
-                return encode_error(id, "invalid_pane_swap", "missing target_pane_id");
+                return Err(("invalid_pane_swap".into(), "missing target_pane_id".into()));
             };
             let source = self
                 .parse_pane_id(source_raw)
@@ -662,7 +583,10 @@ impl App {
                     Some((ws_idx, tab_idx))
                 });
             let Some((ws_idx, tab_idx)) = response_context else {
-                return encode_error(id, "pane_layout_unavailable", "pane layout unavailable");
+                return Err((
+                    "pane_layout_unavailable".into(),
+                    "pane layout unavailable".into(),
+                ));
             };
             let source_pane_id = source
                 .map(|(_, _, pane_id)| pane_id)
@@ -743,48 +667,56 @@ impl App {
             None => target_pane_id.and_then(|pane_id| self.public_pane_id(ws_idx, pane_id)),
         };
         let Some(layout) = self.pane_layout_snapshot(ws_idx, tab_idx) else {
-            return encode_error(id, "pane_layout_unavailable", "pane layout unavailable");
+            return Err((
+                "pane_layout_unavailable".into(),
+                "pane layout unavailable".into(),
+            ));
         };
         let focused_pane_id = layout.focused_pane_id.clone();
         if changed {
             self.emit_layout_updated_snapshot(layout.clone());
         }
 
-        encode_success(
-            id,
-            ResponseResult::PaneSwap {
-                swap: PaneSwapResult {
-                    changed,
-                    reason,
-                    source_pane_id: source_public_id,
-                    target_pane_id: target_public_id,
-                    focused_pane_id,
-                    layout,
-                },
-            },
-        )
+        Ok(PaneSwapResult {
+            changed,
+            reason,
+            source_pane_id: source_public_id,
+            target_pane_id: target_public_id,
+            focused_pane_id,
+            layout,
+        })
     }
 
-    pub(super) fn handle_pane_move(&mut self, id: String, params: PaneMoveParams) -> String {
+    pub(super) fn handle_pane_swap(&mut self, id: String, params: PaneSwapParams) -> String {
+        match self.link_pane_swap(params) {
+            Ok(swap) => encode_success(id, ResponseResult::PaneSwap { swap }),
+            Err((code, message)) => encode_error(id, &code, message),
+        }
+    }
+
+    pub(crate) fn link_pane_move(
+        &mut self,
+        params: PaneMoveParams,
+    ) -> Result<PaneMoveResult, (String, String)> {
         let PaneMoveParams {
             pane_id,
             destination,
             focus,
         } = params;
         let Some((source_ws_idx, source_pane_id)) = self.parse_pane_id(&pane_id) else {
-            return encode_error(id, "pane_not_found", "source pane not found");
+            return Err(("pane_not_found".into(), "source pane not found".into()));
         };
         let Some(source_tab_idx) =
             self.state.workspaces[source_ws_idx].find_tab_index_for_pane(source_pane_id)
         else {
-            return encode_error(id, "pane_not_found", "source pane not found");
+            return Err(("pane_not_found".into(), "source pane not found".into()));
         };
         let previous_pane_id = self
             .public_pane_id(source_ws_idx, source_pane_id)
             .unwrap_or_else(|| pane_id.clone());
         let previous_workspace_id = self.public_workspace_id(source_ws_idx);
         let Some(previous_tab_id) = self.public_tab_id(source_ws_idx, source_tab_idx) else {
-            return encode_error(id, "tab_not_found", "source tab not found");
+            return Err(("tab_not_found".into(), "source tab not found".into()));
         };
         let Some(source_terminal_id) = self
             .state
@@ -794,7 +726,7 @@ impl App {
             .and_then(|tab| tab.terminal_id(source_pane_id))
             .cloned()
         else {
-            return encode_error(id, "pane_not_found", "source pane not found");
+            return Err(("pane_not_found".into(), "source pane not found".into()));
         };
         let recovery_context = PaneMoveRecoveryContext {
             source_ws_idx,
@@ -809,13 +741,15 @@ impl App {
 
         if self.state.workspaces[source_ws_idx].tabs[source_tab_idx].zoomed {
             let Some(layout) = self.pane_layout_snapshot(source_ws_idx, source_tab_idx) else {
-                return encode_error(id, "pane_layout_unavailable", "pane layout unavailable");
+                return Err((
+                    "pane_layout_unavailable".into(),
+                    "pane layout unavailable".into(),
+                ));
             };
             let Some(pane) = self.pane_info(source_ws_idx, source_pane_id) else {
-                return encode_error(id, "pane_not_found", "source pane not found");
+                return Err(("pane_not_found".into(), "source pane not found".into()));
             };
-            return encode_unchanged_pane_move(
-                id,
+            return Ok(unchanged_pane_move(
                 PaneMoveReason::ZoomedTab,
                 previous_pane_id,
                 previous_workspace_id,
@@ -823,7 +757,7 @@ impl App {
                 pane,
                 Some(layout.clone()),
                 layout,
-            );
+            ));
         }
 
         let resolved = match destination {
@@ -834,22 +768,20 @@ impl App {
                 ratio,
             } => {
                 let Some((target_ws_idx, target_tab_idx)) = self.parse_tab_id(&tab_id) else {
-                    return encode_error(id, "tab_not_found", format!("tab {tab_id} not found"));
+                    return Err(("tab_not_found".into(), format!("tab {tab_id} not found")));
                 };
                 if source_ws_idx == target_ws_idx && source_tab_idx == target_tab_idx {
                     let Some(layout) = self.pane_layout_snapshot(source_ws_idx, source_tab_idx)
                     else {
-                        return encode_error(
-                            id,
-                            "pane_layout_unavailable",
-                            "pane layout unavailable",
-                        );
+                        return Err((
+                            "pane_layout_unavailable".into(),
+                            "pane layout unavailable".into(),
+                        ));
                     };
                     let Some(pane) = self.pane_info(source_ws_idx, source_pane_id) else {
-                        return encode_error(id, "pane_not_found", "source pane not found");
+                        return Err(("pane_not_found".into(), "source pane not found".into()));
                     };
-                    return encode_unchanged_pane_move(
-                        id,
+                    return Ok(unchanged_pane_move(
                         PaneMoveReason::SameTab,
                         previous_pane_id,
                         previous_workspace_id,
@@ -857,32 +789,29 @@ impl App {
                         pane,
                         Some(layout.clone()),
                         layout,
-                    );
+                    ));
                 }
                 if self.state.workspaces[target_ws_idx].tabs[target_tab_idx].zoomed {
                     let Some(source_layout) =
                         self.pane_layout_snapshot(source_ws_idx, source_tab_idx)
                     else {
-                        return encode_error(
-                            id,
-                            "pane_layout_unavailable",
-                            "pane layout unavailable",
-                        );
+                        return Err((
+                            "pane_layout_unavailable".into(),
+                            "pane layout unavailable".into(),
+                        ));
                     };
                     let Some(target_layout) =
                         self.pane_layout_snapshot(target_ws_idx, target_tab_idx)
                     else {
-                        return encode_error(
-                            id,
-                            "pane_layout_unavailable",
-                            "pane layout unavailable",
-                        );
+                        return Err((
+                            "pane_layout_unavailable".into(),
+                            "pane layout unavailable".into(),
+                        ));
                     };
                     let Some(pane) = self.pane_info(source_ws_idx, source_pane_id) else {
-                        return encode_error(id, "pane_not_found", "source pane not found");
+                        return Err(("pane_not_found".into(), "source pane not found".into()));
                     };
-                    return encode_unchanged_pane_move(
-                        id,
+                    return Ok(unchanged_pane_move(
                         PaneMoveReason::ZoomedTab,
                         previous_pane_id,
                         previous_workspace_id,
@@ -890,25 +819,23 @@ impl App {
                         pane,
                         Some(source_layout),
                         target_layout,
-                    );
+                    ));
                 }
                 let target_pane_id = match target_pane_id {
                     Some(raw) => {
                         let Some((pane_ws_idx, pane_id)) = self.parse_pane_id(&raw) else {
-                            return encode_error(
-                                id,
-                                "target_pane_not_found",
+                            return Err((
+                                "target_pane_not_found".into(),
                                 format!("target pane {raw} not found"),
-                            );
+                            ));
                         };
                         let pane_tab_idx =
                             self.state.workspaces[pane_ws_idx].find_tab_index_for_pane(pane_id);
                         if pane_ws_idx != target_ws_idx || pane_tab_idx != Some(target_tab_idx) {
-                            return encode_error(
-                                id,
-                                "target_pane_not_found",
+                            return Err((
+                                "target_pane_not_found".into(),
                                 format!("target pane {raw} is not in tab {tab_id}"),
-                            );
+                            ));
                         }
                         pane_id
                     }
@@ -917,7 +844,7 @@ impl App {
                         .focused(),
                 };
                 let Some(target_tab_id) = self.public_tab_id(target_ws_idx, target_tab_idx) else {
-                    return encode_error(id, "tab_not_found", format!("tab {tab_id} not found"));
+                    return Err(("tab_not_found".into(), format!("tab {tab_id} not found")));
                 };
                 ResolvedPaneMoveDestination::ExistingTab {
                     tab_id: target_tab_id,
@@ -933,11 +860,10 @@ impl App {
             } => {
                 let target_workspace_id = if let Some(workspace_id) = workspace_id {
                     let Some(ws_idx) = self.parse_workspace_id(&workspace_id) else {
-                        return encode_error(
-                            id,
-                            "workspace_not_found",
+                        return Err((
+                            "workspace_not_found".into(),
                             format!("workspace {workspace_id} not found"),
-                        );
+                        ));
                     };
                     self.public_workspace_id(ws_idx)
                 } else {
@@ -961,7 +887,12 @@ impl App {
             .and_then(|ws| ws.take_pane_for_move(source_pane_id))
         {
             Some(taken) => taken,
-            None => return encode_error(id, "pane_move_failed", "source pane could not be moved"),
+            None => {
+                return Err((
+                    "pane_move_failed".into(),
+                    "source pane could not be moved".into(),
+                ))
+            }
         };
         let source_removed_tab_id = taken.removed_tab_idx.map(|_| previous_tab_id.clone());
         let source_workspace_empty = taken.workspace_empty;
@@ -1020,7 +951,7 @@ impl App {
             } => {
                 let Some((target_ws_idx, target_tab_idx)) = self.parse_tab_id(&tab_id) else {
                     self.recover_failed_pane_move(recovery_context, moved);
-                    return encode_error(id, "pane_move_failed", "target tab disappeared");
+                    return Err(("pane_move_failed".into(), "target tab disappeared".into()));
                 };
                 let previous_target_focus = self.state.workspaces[target_ws_idx].tabs
                     [target_tab_idx]
@@ -1038,11 +969,10 @@ impl App {
                     Ok(pane_id) => pane_id,
                     Err(moved) => {
                         self.recover_failed_pane_move(recovery_context, moved);
-                        return encode_error(
-                            id,
-                            "pane_move_failed",
-                            "target pane could not be split",
-                        );
+                        return Err((
+                            "pane_move_failed".into(),
+                            "target pane could not be split".into(),
+                        ));
                     }
                 };
                 if !focus {
@@ -1058,7 +988,10 @@ impl App {
             } => {
                 let Some(target_ws_idx) = self.parse_workspace_id(&workspace_id) else {
                     self.recover_failed_pane_move(recovery_context, moved);
-                    return encode_error(id, "pane_move_failed", "target workspace disappeared");
+                    return Err((
+                        "pane_move_failed".into(),
+                        "target workspace disappeared".into(),
+                    ));
                 };
                 let moved_pane_id = moved.pane_id;
                 let target_tab_idx = self.state.workspaces[target_ws_idx]
@@ -1115,7 +1048,10 @@ impl App {
         self.state.mark_session_dirty();
         self.schedule_session_save();
         let Some(pane) = self.pane_info(target_ws_idx, moved_pane_id) else {
-            return encode_error(id, "pane_move_failed", "moved pane is unavailable");
+            return Err((
+                "pane_move_failed".into(),
+                "moved pane is unavailable".into(),
+            ));
         };
         let source_layout = if closed_workspace_id.is_none() {
             self.parse_tab_id(&previous_tab_id)
@@ -1124,7 +1060,10 @@ impl App {
             None
         };
         let Some(target_layout) = self.pane_layout_snapshot(target_ws_idx, target_tab_idx) else {
-            return encode_error(id, "pane_layout_unavailable", "pane layout unavailable");
+            return Err((
+                "pane_layout_unavailable".into(),
+                "pane layout unavailable".into(),
+            ));
         };
         let focused_pane_id = target_layout.focused_pane_id.clone();
         let move_result = PaneMoveResult {
@@ -1192,7 +1131,14 @@ impl App {
         }
         self.emit_layout_updated_snapshot((*move_result.target_layout).clone());
 
-        encode_success(id, ResponseResult::PaneMove { move_result })
+        Ok(move_result)
+    }
+
+    pub(super) fn handle_pane_move(&mut self, id: String, params: PaneMoveParams) -> String {
+        match self.link_pane_move(params) {
+            Ok(move_result) => encode_success(id, ResponseResult::PaneMove { move_result }),
+            Err((code, message)) => encode_error(id, &code, message),
+        }
     }
 
     fn recover_failed_pane_move(
@@ -1235,147 +1181,184 @@ impl App {
         self.schedule_session_save();
     }
 
-    pub(super) fn handle_pane_zoom(&mut self, id: String, params: PaneZoomParams) -> String {
-        let Some((ws_idx, pane_id)) = self.resolve_optional_pane(params.pane_id.as_deref()) else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
-        let Some(tab_idx) = self.state.workspaces[ws_idx].find_tab_index_for_pane(pane_id) else {
-            return pane_not_found(
-                id,
-                &self.public_pane_id(ws_idx, pane_id).unwrap_or_default(),
-            );
-        };
-        let Some(pane_public_id) = self.public_pane_id(ws_idx, pane_id) else {
-            return encode_error(id, "pane_not_found", "pane not found");
-        };
-        let command = match params.mode {
+    pub(crate) fn link_pane_zoom(
+        &mut self,
+        pane_id: Option<&str>,
+        mode: PaneZoomMode,
+    ) -> Result<PaneZoomResult, (String, String)> {
+        let (ws_idx, pane_id) = self
+            .resolve_optional_pane(pane_id)
+            .ok_or_else(|| ("pane_not_found".into(), "pane not found".into()))?;
+        let tab_idx = self.state.workspaces[ws_idx]
+            .find_tab_index_for_pane(pane_id)
+            .ok_or_else(|| {
+                (
+                    "pane_not_found".into(),
+                    format!(
+                        "pane {} not found",
+                        self.public_pane_id(ws_idx, pane_id).unwrap_or_default()
+                    ),
+                )
+            })?;
+        let pane_public_id = self
+            .public_pane_id(ws_idx, pane_id)
+            .ok_or_else(|| ("pane_not_found".into(), "pane not found".into()))?;
+        let command = match mode {
             PaneZoomMode::Toggle => PaneZoomCommand::Toggle,
             PaneZoomMode::On => PaneZoomCommand::On,
             PaneZoomMode::Off => PaneZoomCommand::Off,
         };
-        let Some(outcome) = self.state.apply_pane_zoom(ws_idx, pane_id, command) else {
-            return pane_not_found(id, &pane_public_id);
-        };
+        let outcome = self
+            .state
+            .apply_pane_zoom(ws_idx, pane_id, command)
+            .ok_or_else(|| {
+                (
+                    "pane_not_found".into(),
+                    format!("pane {pane_public_id} not found"),
+                )
+            })?;
         if outcome.changed || outcome.focus_changed {
             self.schedule_session_save();
         }
         self.state.settle_terminal_mode_after_focus();
-        let Some(layout) = self.pane_layout_snapshot(ws_idx, tab_idx) else {
-            return encode_error(id, "pane_layout_unavailable", "pane layout unavailable");
-        };
+        let layout = self.pane_layout_snapshot(ws_idx, tab_idx).ok_or_else(|| {
+            (
+                "pane_layout_unavailable".into(),
+                "pane layout unavailable".into(),
+            )
+        })?;
         let focused_pane_id = layout.focused_pane_id.clone();
         if outcome.changed || outcome.focus_changed {
             self.emit_layout_updated_snapshot(layout.clone());
         }
 
-        encode_success(
-            id,
-            ResponseResult::PaneZoom {
-                zoom: PaneZoomResult {
-                    changed: outcome.changed || outcome.focus_changed,
-                    zoom_changed: outcome.changed,
-                    focus_changed: outcome.focus_changed,
-                    reason: outcome.reason.map(|reason| match reason {
-                        PaneZoomNoopReason::SinglePane => PaneZoomReason::SinglePane,
-                        PaneZoomNoopReason::AlreadyZoomed => PaneZoomReason::AlreadyZoomed,
-                        PaneZoomNoopReason::AlreadyUnzoomed => PaneZoomReason::AlreadyUnzoomed,
-                    }),
-                    pane_id: pane_public_id,
-                    focused_pane_id,
-                    zoomed: outcome.zoomed,
-                    layout,
-                },
-            },
-        )
+        Ok(PaneZoomResult {
+            changed: outcome.changed || outcome.focus_changed,
+            zoom_changed: outcome.changed,
+            focus_changed: outcome.focus_changed,
+            reason: outcome.reason.map(|reason| match reason {
+                PaneZoomNoopReason::SinglePane => PaneZoomReason::SinglePane,
+                PaneZoomNoopReason::AlreadyZoomed => PaneZoomReason::AlreadyZoomed,
+                PaneZoomNoopReason::AlreadyUnzoomed => PaneZoomReason::AlreadyUnzoomed,
+            }),
+            pane_id: pane_public_id,
+            focused_pane_id,
+            zoomed: outcome.zoomed,
+            layout,
+        })
     }
 
-    pub(super) fn handle_pane_rename(&mut self, id: String, params: PaneRenameParams) -> String {
-        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
-            return pane_not_found(id, &params.pane_id);
+    pub(super) fn handle_pane_zoom(&mut self, id: String, params: PaneZoomParams) -> String {
+        match self.link_pane_zoom(params.pane_id.as_deref(), params.mode) {
+            Ok(zoom) => encode_success(id, ResponseResult::PaneZoom { zoom }),
+            Err((code, message)) => encode_error(id, &code, message),
+        }
+    }
+
+    pub(crate) fn link_pane_rename(
+        &mut self,
+        params: PaneRenameParams,
+    ) -> Result<PaneInfo, (String, String)> {
+        let not_found = || {
+            (
+                "pane_not_found".into(),
+                format!("pane {} not found", params.pane_id),
+            )
         };
-        let Some(terminal_id) = self
+        let (ws_idx, pane_id) = self.parse_pane_id(&params.pane_id).ok_or_else(not_found)?;
+        let terminal_id = self
             .state
             .workspaces
             .get(ws_idx)
             .and_then(|ws| ws.terminal_id(pane_id))
             .cloned()
-        else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        let Some(terminal) = self.state.terminals.get_mut(&terminal_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
+            .ok_or_else(not_found)?;
+        let terminal = self
+            .state
+            .terminals
+            .get_mut(&terminal_id)
+            .ok_or_else(not_found)?;
         match params.label.map(|label| label.trim().to_string()) {
             Some(label) if !label.is_empty() => terminal.set_manual_label(label),
             _ => terminal.clear_manual_label(),
         }
         self.state.mark_session_dirty();
-        let pane = self.pane_info(ws_idx, pane_id).unwrap();
-
-        encode_success(id, ResponseResult::PaneInfo { pane })
+        self.pane_info(ws_idx, pane_id).ok_or_else(not_found)
     }
 
-    pub(super) fn handle_pane_read(&mut self, id: String, params: PaneReadParams) -> String {
-        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        let Some((pane, workspace_id)) = self.lookup_runtime(ws_idx, pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        let Some(tab_idx) = self
+    pub(super) fn handle_pane_rename(&mut self, id: String, params: PaneRenameParams) -> String {
+        match self.link_pane_rename(params) {
+            Ok(pane) => encode_success(id, ResponseResult::PaneInfo { pane }),
+            Err((code, message)) => encode_error(id, &code, message),
+        }
+    }
+
+    pub(crate) fn link_read_pane(
+        &mut self,
+        public_id: &str,
+        source: ReadSource,
+        lines: Option<u32>,
+        format: ReadFormat,
+    ) -> Option<PaneReadResult> {
+        let (ws_idx, pane_id) = self.parse_pane_id(public_id)?;
+        let public_pane_id = self.public_pane_id(ws_idx, pane_id)?;
+        let (pane, workspace_id) = self.lookup_runtime(ws_idx, pane_id)?;
+        let tab_idx = self
             .state
             .workspaces
-            .get(ws_idx)
-            .and_then(|ws| ws.find_tab_index_for_pane(pane_id))
-        else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        let requested_lines = params.lines.unwrap_or(80).min(1000) as usize;
-        let text = match params.format {
-            ReadFormat::Text => match params.source {
+            .get(ws_idx)?
+            .find_tab_index_for_pane(pane_id)?;
+        let requested_lines = lines.unwrap_or(80).min(1000) as usize;
+        let text = match format {
+            ReadFormat::Text => match source {
                 ReadSource::Visible => pane.visible_text(),
                 ReadSource::Recent => pane.recent_text(requested_lines),
                 ReadSource::RecentUnwrapped => pane.recent_unwrapped_text(requested_lines),
                 ReadSource::Detection => pane.detection_text(),
             },
-            ReadFormat::Ansi => match params.source {
+            ReadFormat::Ansi => match source {
                 ReadSource::Visible => pane.visible_ansi(),
                 ReadSource::Recent => pane.recent_ansi(requested_lines),
                 ReadSource::RecentUnwrapped => pane.recent_unwrapped_ansi(requested_lines),
                 ReadSource::Detection => pane.detection_text(),
             },
         };
-
-        encode_success(
-            id,
-            ResponseResult::PaneRead {
-                read: PaneReadResult {
-                    pane_id: public_pane_id,
-                    workspace_id,
-                    tab_id: self.public_tab_id(ws_idx, tab_idx).unwrap(),
-                    source: params.source,
-                    format: params.format,
-                    text,
-                    revision: 0,
-                    truncated: false,
-                },
-            },
-        )
+        Some(PaneReadResult {
+            pane_id: public_pane_id,
+            workspace_id,
+            tab_id: self.public_tab_id(ws_idx, tab_idx)?,
+            source,
+            format,
+            text,
+            revision: 0,
+            truncated: false,
+        })
     }
 
-    pub(super) fn handle_pane_report_agent(
-        &mut self,
-        id: String,
-        params: PaneReportAgentParams,
-    ) -> String {
-        let Some((_ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+    pub(super) fn handle_pane_read(&mut self, id: String, params: PaneReadParams) -> String {
+        let Some(read) =
+            self.link_read_pane(&params.pane_id, params.source, params.lines, params.format)
+        else {
             return pane_not_found(id, &params.pane_id);
         };
+        encode_success(id, ResponseResult::PaneRead { read })
+    }
+
+    pub(crate) fn link_pane_report_agent(
+        &mut self,
+        params: PaneReportAgentParams,
+    ) -> Result<(), (String, String)> {
+        let Some((_ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return Err((
+                "pane_not_found".into(),
+                format!("pane {} not found", params.pane_id),
+            ));
+        };
         let Some(agent_label) = normalize_reported_agent_label(&params.agent) else {
-            return invalid_agent(id);
+            return Err((
+                "invalid_agent".into(),
+                "agent label must not be empty".into(),
+            ));
         };
         self.handle_internal_event(crate::events::AppEvent::HookStateReported {
             pane_id,
@@ -1392,20 +1375,35 @@ impl App {
             custom_status: normalize_custom_status(params.custom_status),
             seq: params.seq,
         });
-
-        encode_success(id, ResponseResult::Ok {})
+        Ok(())
     }
 
-    pub(super) fn handle_pane_report_agent_session(
+    pub(super) fn handle_pane_report_agent(
         &mut self,
         id: String,
-        params: PaneReportAgentSessionParams,
+        params: PaneReportAgentParams,
     ) -> String {
+        match self.link_pane_report_agent(params) {
+            Ok(()) => encode_success(id, ResponseResult::Ok {}),
+            Err((code, message)) => encode_error(id, &code, message),
+        }
+    }
+
+    pub(crate) fn link_pane_report_agent_session(
+        &mut self,
+        params: PaneReportAgentSessionParams,
+    ) -> Result<(), (String, String)> {
         let Some((_ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
-            return pane_not_found(id, &params.pane_id);
+            return Err((
+                "pane_not_found".into(),
+                format!("pane {} not found", params.pane_id),
+            ));
         };
         let Some(agent_label) = normalize_reported_agent_label(&params.agent) else {
-            return invalid_agent(id);
+            return Err((
+                "invalid_agent".into(),
+                "agent label must not be empty".into(),
+            ));
         };
         self.handle_internal_event(crate::events::AppEvent::AgentSessionReported {
             pane_id,
@@ -1422,67 +1420,70 @@ impl App {
                 params.session_start_source,
             ),
         });
-
-        encode_success(id, ResponseResult::Ok {})
+        Ok(())
     }
 
-    pub(super) fn handle_pane_report_metadata(
+    pub(super) fn handle_pane_report_agent_session(
         &mut self,
         id: String,
-        params: PaneReportMetadataParams,
+        params: PaneReportAgentSessionParams,
     ) -> String {
+        match self.link_pane_report_agent_session(params) {
+            Ok(()) => encode_success(id, ResponseResult::Ok {}),
+            Err((code, message)) => encode_error(id, &code, message),
+        }
+    }
+
+    pub(crate) fn link_pane_report_metadata(
+        &mut self,
+        params: PaneReportMetadataParams,
+    ) -> Result<(), (String, String)> {
         let Some((_ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
-            return pane_not_found(id, &params.pane_id);
+            return Err((
+                "pane_not_found".into(),
+                format!("pane {} not found", params.pane_id),
+            ));
         };
         let agent_label = match params.agent.as_deref() {
-            Some(agent) => match normalize_reported_agent_label(agent) {
-                Some(agent_label) => Some(agent_label),
-                None => return invalid_agent(id),
-            },
+            Some(agent) => Some(normalize_reported_agent_label(agent).ok_or_else(|| {
+                (
+                    "invalid_agent".into(),
+                    "agent label must not be empty".into(),
+                )
+            })?),
             None => None,
         };
-        let source = match normalize_metadata_source(params.source) {
-            Ok(source) => source,
-            Err(message) => return encode_error(id, "invalid_metadata_source", message),
-        };
+        let source = normalize_metadata_source(params.source)
+            .map_err(|message| ("invalid_metadata_source".into(), message.into()))?;
         let raw_title_set = params.title.is_some();
         let raw_display_agent_set = params.display_agent.is_some();
         let raw_custom_status_set = params.custom_status.is_some();
         let raw_state_labels_set = !params.state_labels.is_empty();
-        let ttl = match normalize_metadata_ttl(params.ttl_ms) {
-            Ok(ttl) => ttl,
-            Err(message) => return encode_error(id, "invalid_metadata_ttl", message),
-        };
+        let ttl = normalize_metadata_ttl(params.ttl_ms)
+            .map_err(|message| ("invalid_metadata_ttl".into(), message.into()))?;
         let title = normalize_presentation_text(params.title);
         let display_agent = normalize_presentation_text(params.display_agent);
         let custom_status = normalize_custom_status(params.custom_status);
-        let applies_to_source = match params.applies_to_source {
-            Some(applies_to_source) => match normalize_metadata_source(applies_to_source) {
-                Ok(applies_to_source) => Some(applies_to_source),
-                Err(message) => return encode_error(id, "invalid_metadata_source", message),
-            },
-            None => None,
-        };
-        let state_labels = match normalize_state_labels(params.state_labels) {
-            Ok(labels) => labels,
-            Err(status) => {
-                return encode_error(
-                    id,
-                    "invalid_state_label",
-                    format!("unknown state label: {status}"),
-                );
-            }
-        };
+        let applies_to_source = params
+            .applies_to_source
+            .map(normalize_metadata_source)
+            .transpose()
+            .map_err(|message| ("invalid_metadata_source".into(), message.into()))?;
+        let state_labels = normalize_state_labels(params.state_labels).map_err(|status| {
+            (
+                "invalid_state_label".into(),
+                format!("unknown state label: {status}"),
+            )
+        })?;
         if raw_title_set && params.clear_title
             || raw_display_agent_set && params.clear_display_agent
             || raw_custom_status_set && params.clear_custom_status
             || raw_state_labels_set && params.clear_state_labels
         {
-            return encode_error(
-                id,
-                "invalid_metadata_request",
-                "cannot set and clear the same metadata field",
-            );
+            return Err((
+                "invalid_metadata_request".into(),
+                "cannot set and clear the same metadata field".into(),
+            ));
         }
         if title.is_none()
             && display_agent.is_none()
@@ -1493,11 +1494,10 @@ impl App {
             && !params.clear_custom_status
             && !params.clear_state_labels
         {
-            return encode_error(
-                id,
-                "invalid_metadata_request",
-                "missing metadata field to set or clear",
-            );
+            return Err((
+                "invalid_metadata_request".into(),
+                "missing metadata field to set or clear".into(),
+            ));
         }
         self.handle_internal_event(crate::events::AppEvent::HookMetadataReported {
             pane_id,
@@ -1515,8 +1515,36 @@ impl App {
             seq: params.seq,
             ttl,
         });
+        Ok(())
+    }
 
-        encode_success(id, ResponseResult::Ok {})
+    pub(super) fn handle_pane_report_metadata(
+        &mut self,
+        id: String,
+        params: PaneReportMetadataParams,
+    ) -> String {
+        match self.link_pane_report_metadata(params) {
+            Ok(()) => encode_success(id, ResponseResult::Ok {}),
+            Err((code, message)) => encode_error(id, &code, message),
+        }
+    }
+
+    pub(crate) fn link_pane_clear_agent_authority(
+        &mut self,
+        params: PaneClearAgentAuthorityParams,
+    ) -> Result<(), (String, String)> {
+        let Some((_ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return Err((
+                "pane_not_found".into(),
+                format!("pane {} not found", params.pane_id),
+            ));
+        };
+        self.handle_internal_event(crate::events::AppEvent::HookAuthorityCleared {
+            pane_id,
+            source: params.source,
+            seq: params.seq,
+        });
+        Ok(())
     }
 
     pub(super) fn handle_pane_clear_agent_authority(
@@ -1524,28 +1552,27 @@ impl App {
         id: String,
         params: PaneClearAgentAuthorityParams,
     ) -> String {
-        let Some((_ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        self.handle_internal_event(crate::events::AppEvent::HookAuthorityCleared {
-            pane_id,
-            source: params.source,
-            seq: params.seq,
-        });
-
-        encode_success(id, ResponseResult::Ok {})
+        match self.link_pane_clear_agent_authority(params) {
+            Ok(()) => encode_success(id, ResponseResult::Ok {}),
+            Err((code, message)) => encode_error(id, &code, message),
+        }
     }
 
-    pub(super) fn handle_pane_release_agent(
+    pub(crate) fn link_pane_release_agent(
         &mut self,
-        id: String,
         params: PaneReleaseAgentParams,
-    ) -> String {
+    ) -> Result<(), (String, String)> {
         let Some((_ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
-            return pane_not_found(id, &params.pane_id);
+            return Err((
+                "pane_not_found".into(),
+                format!("pane {} not found", params.pane_id),
+            ));
         };
         let Some(agent_label) = normalize_reported_agent_label(&params.agent) else {
-            return invalid_agent(id);
+            return Err((
+                "invalid_agent".into(),
+                "agent label must not be empty".into(),
+            ));
         };
         self.handle_internal_event(crate::events::AppEvent::HookAgentReleased {
             pane_id,
@@ -1554,8 +1581,37 @@ impl App {
             agent_label,
             seq: params.seq,
         });
+        Ok(())
+    }
 
-        encode_success(id, ResponseResult::Ok {})
+    pub(super) fn handle_pane_release_agent(
+        &mut self,
+        id: String,
+        params: PaneReleaseAgentParams,
+    ) -> String {
+        match self.link_pane_release_agent(params) {
+            Ok(()) => encode_success(id, ResponseResult::Ok {}),
+            Err((code, message)) => encode_error(id, &code, message),
+        }
+    }
+
+    pub(crate) fn link_pane_send_text(
+        &mut self,
+        params: PaneSendTextParams,
+    ) -> Result<(), (String, String)> {
+        let not_found = || {
+            (
+                "pane_not_found".into(),
+                format!("pane {} not found", params.pane_id),
+            )
+        };
+        let (ws_idx, pane_id) = self.parse_pane_id(&params.pane_id).ok_or_else(not_found)?;
+        let runtime = self
+            .lookup_runtime_sender(ws_idx, pane_id)
+            .ok_or_else(not_found)?;
+        runtime
+            .try_send_bytes(Bytes::from(params.text))
+            .map_err(|err| ("pane_send_failed".into(), err.to_string()))
     }
 
     pub(super) fn handle_pane_send_text(
@@ -1563,17 +1619,39 @@ impl App {
         id: String,
         params: PaneSendTextParams,
     ) -> String {
-        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        if let Err(err) = runtime.try_send_bytes(Bytes::from(params.text)) {
-            return encode_error(id, "pane_send_failed", err.to_string());
+        match self.link_pane_send_text(params) {
+            Ok(()) => encode_success(id, ResponseResult::Ok {}),
+            Err((code, message)) => encode_error(id, &code, message),
         }
+    }
 
-        encode_success(id, ResponseResult::Ok {})
+    pub(crate) fn link_pane_send_input(
+        &mut self,
+        params: PaneSendInputParams,
+    ) -> Result<(), (String, String)> {
+        let not_found = || {
+            (
+                "pane_not_found".into(),
+                format!("pane {} not found", params.pane_id),
+            )
+        };
+        let (ws_idx, pane_id) = self.parse_pane_id(&params.pane_id).ok_or_else(not_found)?;
+        let runtime = self
+            .lookup_runtime_sender(ws_idx, pane_id)
+            .ok_or_else(not_found)?;
+        let encoded_keys = encode_api_keys(runtime, &params.keys)
+            .map_err(|key| ("invalid_key".into(), format!("unsupported key {key}")))?;
+        if !params.text.is_empty() {
+            runtime
+                .try_send_bytes(Bytes::from(encode_api_text(runtime, &params.text)))
+                .map_err(|err| ("pane_send_failed".into(), err.to_string()))?;
+        }
+        for bytes in encoded_keys {
+            runtime
+                .try_send_bytes(Bytes::from(bytes))
+                .map_err(|err| ("pane_send_failed".into(), err.to_string()))?;
+        }
+        Ok(())
     }
 
     pub(super) fn handle_pane_send_input(
@@ -1581,62 +1659,38 @@ impl App {
         id: String,
         params: PaneSendInputParams,
     ) -> String {
-        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        let encoded_keys = match encode_api_keys(runtime, &params.keys) {
-            Ok(encoded_keys) => encoded_keys,
-            Err(key) => return encode_error(id, "invalid_key", format!("unsupported key {key}")),
-        };
-        if !params.text.is_empty() {
-            let text_bytes = encode_api_text(runtime, &params.text);
-            if let Err(err) = runtime.try_send_bytes(Bytes::from(text_bytes)) {
-                return encode_error(id, "pane_send_failed", err.to_string());
-            }
+        match self.link_pane_send_input(params) {
+            Ok(()) => encode_success(id, ResponseResult::Ok {}),
+            Err((code, message)) => encode_error(id, &code, message),
         }
-        for bytes in encoded_keys {
-            if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
-                return encode_error(id, "pane_send_failed", err.to_string());
-            }
-        }
-
-        encode_success(id, ResponseResult::Ok {})
     }
 
     pub(super) fn handle_pane_close(&mut self, id: String, target: PaneTarget) -> String {
-        match self.close_pane(id.clone(), &target) {
+        match self.link_pane_close(&target.pane_id) {
             Ok(()) => encode_success(id, ResponseResult::Ok {}),
-            Err(response) => response,
+            Err((code, message)) => encode_error(id, &code, message),
         }
     }
 
-    /// Close a pane; `Err` carries the encoded error response.
-    pub(super) fn close_pane(&mut self, id: String, target: &PaneTarget) -> Result<(), String> {
-        let Some((ws_idx, pane_id)) = self.parse_pane_id(&target.pane_id) else {
-            return Err(pane_not_found(id, &target.pane_id));
-        };
-        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
-            return Err(pane_not_found(id, &target.pane_id));
-        };
+    pub(crate) fn link_pane_close(&mut self, target: &str) -> Result<(), (String, String)> {
+        let not_found = || ("pane_not_found".into(), format!("pane {target} not found"));
+        let (ws_idx, pane_id) = self.parse_pane_id(target).ok_or_else(not_found)?;
+        let public_pane_id = self.public_pane_id(ws_idx, pane_id).ok_or_else(not_found)?;
         let workspace_id = self.public_workspace_id(ws_idx);
         let layout_update_target = self.layout_update_target_after_pane_removal(ws_idx, pane_id);
         if self.state.close_pane_would_close_workspace(ws_idx, pane_id)
             && self.state.confirm_implicit_worktree_group_close(ws_idx)
         {
-            return Err(encode_error(
-                id,
-                "confirmation_required",
-                "closing this pane would close a worktree group",
+            return Err((
+                "confirmation_required".into(),
+                "closing this pane would close a worktree group".into(),
             ));
         }
         let workspace_snapshot = self.workspace_info(ws_idx);
         let terminal_id = self.state.terminal_id_for_pane(ws_idx, pane_id);
         let should_close_workspace = {
             let Some(ws) = self.state.workspaces.get_mut(ws_idx) else {
-                return Err(pane_not_found(id, &target.pane_id));
+                return Err(not_found());
             };
             ws.close_pane(pane_id)
         };
@@ -1678,28 +1732,39 @@ impl App {
         Ok(())
     }
 
+    pub(crate) fn link_pane_send_keys(
+        &mut self,
+        params: PaneSendKeysParams,
+    ) -> Result<(), (String, String)> {
+        let not_found = || {
+            (
+                "pane_not_found".into(),
+                format!("pane {} not found", params.pane_id),
+            )
+        };
+        let (ws_idx, pane_id) = self.parse_pane_id(&params.pane_id).ok_or_else(not_found)?;
+        let runtime = self
+            .lookup_runtime_sender(ws_idx, pane_id)
+            .ok_or_else(not_found)?;
+        let encoded_keys = encode_api_keys(runtime, &params.keys)
+            .map_err(|key| ("invalid_key".into(), format!("unsupported key {key}")))?;
+        for bytes in encoded_keys {
+            runtime
+                .try_send_bytes(Bytes::from(bytes))
+                .map_err(|err| ("pane_send_failed".into(), err.to_string()))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn handle_pane_send_keys(
         &mut self,
         id: String,
         params: PaneSendKeysParams,
     ) -> String {
-        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        let encoded_keys = match encode_api_keys(runtime, &params.keys) {
-            Ok(encoded_keys) => encoded_keys,
-            Err(key) => return encode_error(id, "invalid_key", format!("unsupported key {key}")),
-        };
-        for bytes in encoded_keys {
-            if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
-                return encode_error(id, "pane_send_failed", err.to_string());
-            }
+        match self.link_pane_send_keys(params) {
+            Ok(()) => encode_success(id, ResponseResult::Ok {}),
+            Err((code, message)) => encode_error(id, &code, message),
         }
-
-        encode_success(id, ResponseResult::Ok {})
     }
 }
 
@@ -1927,8 +1992,7 @@ struct PaneMoveRecoveryContext {
     identity_cwd: std::path::PathBuf,
 }
 
-fn encode_unchanged_pane_move(
-    id: String,
+fn unchanged_pane_move(
     reason: PaneMoveReason,
     previous_pane_id: String,
     previous_workspace_id: String,
@@ -1936,28 +2000,23 @@ fn encode_unchanged_pane_move(
     pane: PaneInfo,
     source_layout: Option<PaneLayoutSnapshot>,
     target_layout: PaneLayoutSnapshot,
-) -> String {
+) -> PaneMoveResult {
     let focused_pane_id = target_layout.focused_pane_id.clone();
-    encode_success(
-        id,
-        ResponseResult::PaneMove {
-            move_result: PaneMoveResult {
-                changed: false,
-                reason: Some(reason),
-                previous_pane_id,
-                previous_workspace_id,
-                previous_tab_id,
-                pane: Box::new(pane),
-                source_layout: source_layout.map(Box::new),
-                target_layout: Box::new(target_layout),
-                created_workspace: None,
-                created_tab: None,
-                closed_workspace_id: None,
-                closed_tab_id: None,
-                focused_pane_id,
-            },
-        },
-    )
+    PaneMoveResult {
+        changed: false,
+        reason: Some(reason),
+        previous_pane_id,
+        previous_workspace_id,
+        previous_tab_id,
+        pane: Box::new(pane),
+        source_layout: source_layout.map(Box::new),
+        target_layout: Box::new(target_layout),
+        created_workspace: None,
+        created_tab: None,
+        closed_workspace_id: None,
+        closed_tab_id: None,
+        focused_pane_id,
+    }
 }
 
 fn split_direction_to_layout(
@@ -1990,10 +2049,6 @@ fn split_path_id(idx: usize, path: &[bool]) -> String {
         .collect::<Vec<_>>()
         .join("");
     format!("split_{idx}_{path}")
-}
-
-fn invalid_agent(id: String) -> String {
-    encode_error(id, "invalid_agent", "agent label must not be empty")
 }
 
 #[cfg(test)]

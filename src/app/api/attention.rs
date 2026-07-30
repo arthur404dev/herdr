@@ -8,30 +8,43 @@ impl App {
         id: String,
         params: AttentionRaiseParams,
     ) -> String {
-        let target = match self.resolve_attention_target(
+        let result = match self.link_attention_raise(params) {
+            Ok(result) => result,
+            Err((code, message)) => return super::responses::encode_error(id, code, message),
+        };
+        super::responses::encode_success(
+            id,
+            ResponseResult::AttentionRaised {
+                item: result.item,
+                created: result.created,
+            },
+        )
+    }
+
+    pub(crate) fn link_attention_raise(
+        &mut self,
+        params: AttentionRaiseParams,
+    ) -> Result<crate::attention::AttentionRaiseResult, (&'static str, String)> {
+        let target = self.resolve_attention_target(
             params.workspace_id.as_deref(),
             params.tab_id.as_deref(),
             params.pane_id.as_deref(),
-        ) {
-            Ok(target) => target,
-            Err((code, message)) => return super::responses::encode_error(id, code, message),
-        };
-        let result = match self.state.attention.raise(
-            AttentionInput {
-                source: params.source,
-                key: params.key,
-                title: params.title,
-                body: params.body,
-                severity: params.severity,
-            },
-            target,
-            current_unix_ms(),
-        ) {
-            Ok(result) => result,
-            Err(error) => {
-                return super::responses::encode_error(id, error.code, error.message);
-            }
-        };
+        )?;
+        let result = self
+            .state
+            .attention
+            .raise(
+                AttentionInput {
+                    source: params.source,
+                    key: params.key,
+                    title: params.title,
+                    body: params.body,
+                    severity: params.severity,
+                },
+                target,
+                current_unix_ms(),
+            )
+            .map_err(|error| (error.code, error.message))?;
         let event = if result.created {
             crate::api::schema::EventEnvelope {
                 event: crate::api::schema::EventKind::AttentionRaised,
@@ -48,13 +61,7 @@ impl App {
             }
         };
         self.emit_event(event);
-        super::responses::encode_success(
-            id,
-            ResponseResult::AttentionRaised {
-                item: result.item,
-                created: result.created,
-            },
-        )
+        Ok(result)
     }
 
     pub(super) fn handle_attention_clear(
@@ -62,18 +69,10 @@ impl App {
         id: String,
         params: AttentionClearParams,
     ) -> String {
-        let item = match self.state.attention.clear(&params.source, &params.key) {
+        let item = match self.link_attention_clear(&params.source, &params.key) {
             Ok(item) => item,
-            Err(error) => {
-                return super::responses::encode_error(id, error.code, error.message);
-            }
+            Err((code, message)) => return super::responses::encode_error(id, code, message),
         };
-        if let Some(item) = item.as_ref() {
-            self.emit_event(crate::api::schema::EventEnvelope {
-                event: crate::api::schema::EventKind::AttentionCleared,
-                data: crate::api::schema::EventData::AttentionCleared { item: item.clone() },
-            });
-        }
         super::responses::encode_success(
             id,
             ResponseResult::AttentionCleared {
@@ -83,13 +82,36 @@ impl App {
         )
     }
 
+    pub(crate) fn link_attention_clear(
+        &mut self,
+        source: &str,
+        key: &str,
+    ) -> Result<Option<crate::api::schema::AttentionItem>, (&'static str, String)> {
+        let item = self
+            .state
+            .attention
+            .clear(source, key)
+            .map_err(|error| (error.code, error.message))?;
+        if let Some(item) = item.as_ref() {
+            self.emit_event(crate::api::schema::EventEnvelope {
+                event: crate::api::schema::EventKind::AttentionCleared,
+                data: crate::api::schema::EventData::AttentionCleared { item: item.clone() },
+            });
+        }
+        Ok(item)
+    }
+
     pub(super) fn handle_attention_list(&self, id: String) -> String {
         super::responses::encode_success(
             id,
             ResponseResult::AttentionList {
-                items: self.state.attention.list(),
+                items: self.link_attention_list(),
             },
         )
+    }
+
+    pub(crate) fn link_attention_list(&self) -> Vec<crate::api::schema::AttentionItem> {
+        self.state.attention.list()
     }
 
     fn resolve_attention_target(

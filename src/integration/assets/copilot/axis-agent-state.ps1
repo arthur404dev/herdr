@@ -5,8 +5,8 @@
 # AXIS_INTEGRATION_VERSION=2
 
 if ($env:AXIS_ENV -ne "1") { exit 0 }
-if ([string]::IsNullOrWhiteSpace($env:AXIS_PANE_ID)) { exit 0 }
-if ([string]::IsNullOrWhiteSpace($env:AXIS_SOCKET_PATH)) { exit 0 }
+if ([string]::IsNullOrWhiteSpace($env:AXIS_PANE_ID) -or [string]::IsNullOrWhiteSpace($env:AXIS_BIN_PATH)) { exit 0 }
+if ([string]::IsNullOrWhiteSpace($env:AXIS_BIN_PATH)) { exit 0 }
 
 $inputText = [Console]::In.ReadToEnd()
 try {
@@ -49,4 +49,4 @@ if ([string]::IsNullOrWhiteSpace($sessionId)) {
 if ([string]::IsNullOrWhiteSpace($sessionId)) { exit 0 }
 
 $seq = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-& axis pane report-agent-session $env:AXIS_PANE_ID --source axis:copilot --agent copilot --agent-session-id $sessionId --seq $seq 2>$null | Out-Null
+& $env:AXIS_BIN_PATH pane report-agent-session $env:AXIS_PANE_ID --source axis:copilot --agent copilot --agent-session-id $sessionId --seq $seq 2>$null | Out-Null

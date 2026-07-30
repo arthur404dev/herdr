@@ -94,13 +94,7 @@ axis --remote workbox --handoff
 
 If you SSH into the server first and run `axis` there, Axis runs entirely on the server. That mode is useful and simple, but it cannot access your local desktop clipboard beyond normal terminal text paste.
 
-When your local and remote platforms match, Axis can copy the current local binary for direct installs. For Homebrew, mise, and Nix installs, or when the platforms differ, it downloads the matching release asset for the current client version from `https://axis.dev/latest.json`.
-
-For local builds or custom binaries, set `AXIS_REMOTE_BINARY` to a local file path before running remote attach.
-
-```bash
-AXIS_REMOTE_BINARY=target/release/axis axis --remote workbox
-```
+Remote attach probes a preinstalled Axis launcher with the fixed finite-bootstrap command. Missing or incompatible servers accept only a signed, target-matched release artifact; arbitrary local binaries and destination paths are not supported.
 
 ## Remote named sessions
 

@@ -1,0 +1,191 @@
+{
+  "nested_required_fields": {
+    ".axis.link.v1.ApiRequestWorkspaceWorktreeInfo": [
+      "repo_key",
+      "repo_name",
+      "repo_root",
+      "checkout_path",
+      "is_linked_worktree"
+    ]
+  },
+  "required_fields": {
+    ".axis.link.v1.ApiRequestAgentReadParams": [
+      "target",
+      "source"
+    ],
+    ".axis.link.v1.ApiRequestAgentRenameParams": [
+      "target"
+    ],
+    ".axis.link.v1.ApiRequestAgentSendParams": [
+      "target",
+      "text"
+    ],
+    ".axis.link.v1.ApiRequestAgentStartParams": [
+      "name",
+      "argv"
+    ],
+    ".axis.link.v1.ApiRequestAgentTarget": [
+      "target"
+    ],
+    ".axis.link.v1.ApiRequestAttentionClearParams": [
+      "source",
+      "key"
+    ],
+    ".axis.link.v1.ApiRequestAttentionRaiseParams": [
+      "source",
+      "key",
+      "title"
+    ],
+    ".axis.link.v1.ApiRequestBrowserOpenParams": [
+      "pane_id",
+      "url"
+    ],
+    ".axis.link.v1.ApiRequestClientWindowTitleSetParams": [
+      "title"
+    ],
+    ".axis.link.v1.ApiRequestEventsSubscribeParams": [
+      "subscriptions"
+    ],
+    ".axis.link.v1.ApiRequestEventsWaitParams": [
+      "match_event"
+    ],
+    ".axis.link.v1.ApiRequestIntegrationInstallParams": [
+      "target"
+    ],
+    ".axis.link.v1.ApiRequestIntegrationUninstallParams": [
+      "target"
+    ],
+    ".axis.link.v1.ApiRequestLayoutApplyParams": [
+      "root"
+    ],
+    ".axis.link.v1.ApiRequestLayoutSetSplitRatioParams": [
+      "path",
+      "ratio"
+    ],
+    ".axis.link.v1.ApiRequestNotificationShowParams": [
+      "title"
+    ],
+    ".axis.link.v1.ApiRequestPaneClearAgentAuthorityParams": [
+      "pane_id"
+    ],
+    ".axis.link.v1.ApiRequestPaneFocusDirectionParams": [
+      "direction"
+    ],
+    ".axis.link.v1.ApiRequestPaneMoveParams": [
+      "pane_id",
+      "destination"
+    ],
+    ".axis.link.v1.ApiRequestPaneNeighborParams": [
+      "direction"
+    ],
+    ".axis.link.v1.ApiRequestPaneReadParams": [
+      "pane_id",
+      "source"
+    ],
+    ".axis.link.v1.ApiRequestPaneReleaseAgentParams": [
+      "pane_id",
+      "source",
+      "agent"
+    ],
+    ".axis.link.v1.ApiRequestPaneRenameParams": [
+      "pane_id"
+    ],
+    ".axis.link.v1.ApiRequestPaneReportAgentParams": [
+      "pane_id",
+      "source",
+      "agent",
+      "state"
+    ],
+    ".axis.link.v1.ApiRequestPaneReportAgentSessionParams": [
+      "pane_id",
+      "source",
+      "agent"
+    ],
+    ".axis.link.v1.ApiRequestPaneReportMetadataParams": [
+      "pane_id",
+      "source"
+    ],
+    ".axis.link.v1.ApiRequestPaneResizeParams": [
+      "direction"
+    ],
+    ".axis.link.v1.ApiRequestPaneSendInputParams": [
+      "pane_id"
+    ],
+    ".axis.link.v1.ApiRequestPaneSendKeysParams": [
+      "pane_id",
+      "keys"
+    ],
+    ".axis.link.v1.ApiRequestPaneSendTextParams": [
+      "pane_id",
+      "text"
+    ],
+    ".axis.link.v1.ApiRequestPaneSplitParams": [
+      "direction"
+    ],
+    ".axis.link.v1.ApiRequestPaneTarget": [
+      "pane_id"
+    ],
+    ".axis.link.v1.ApiRequestPaneTcpListenerResolveParams": [
+      "pane_id",
+      "listener_id"
+    ],
+    ".axis.link.v1.ApiRequestPaneWaitForOutputParams": [
+      "pane_id",
+      "source",
+      "match"
+    ],
+    ".axis.link.v1.ApiRequestPluginActionInvokeParams": [
+      "action_id"
+    ],
+    ".axis.link.v1.ApiRequestPluginLinkParams": [
+      "path"
+    ],
+    ".axis.link.v1.ApiRequestPluginPaneCloseParams": [
+      "pane_id"
+    ],
+    ".axis.link.v1.ApiRequestPluginPaneFocusParams": [
+      "pane_id"
+    ],
+    ".axis.link.v1.ApiRequestPluginPaneOpenParams": [
+      "plugin_id",
+      "entrypoint"
+    ],
+    ".axis.link.v1.ApiRequestPluginSetEnabledParams": [
+      "plugin_id"
+    ],
+    ".axis.link.v1.ApiRequestPluginUnlinkParams": [
+      "plugin_id"
+    ],
+    ".axis.link.v1.ApiRequestTabMoveParams": [
+      "tab_id",
+      "insert_index"
+    ],
+    ".axis.link.v1.ApiRequestTabRenameParams": [
+      "tab_id",
+      "label"
+    ],
+    ".axis.link.v1.ApiRequestTabTarget": [
+      "tab_id"
+    ],
+    ".axis.link.v1.ApiRequestWorkspaceExtendParams": [
+      "workspace_id",
+      "seconds"
+    ],
+    ".axis.link.v1.ApiRequestWorkspaceMoveParams": [
+      "workspace_id",
+      "insert_index"
+    ],
+    ".axis.link.v1.ApiRequestWorkspaceRenameParams": [
+      "workspace_id",
+      "label"
+    ],
+    ".axis.link.v1.ApiRequestWorkspaceTarget": [
+      "workspace_id"
+    ],
+    ".axis.link.v1.ApiRequestWorktreeRemoveParams": [
+      "workspace_id"
+    ]
+  },
+  "required_message_count": 49,
+  "version": 1
+}

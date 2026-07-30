@@ -1,0 +1,2092 @@
+syntax = "proto3";
+
+package axis.link.v1;
+
+import "axis_link_v1_api.proto";
+
+// Axis Link v1 is the only runtime client/server application protocol.
+// The transport framing is a 4-byte big-endian length (excluding the prefix)
+// followed by one Envelope whose encoded length is 1..1,048,576 bytes.
+
+message Envelope {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+  bytes server_instance_id = 3;
+  bytes attachment_id = 4;
+  uint64 message_id = 5;
+  Priority priority = 6;
+  reserved 7 to 19;
+
+  oneof body {
+    ClientHello client_hello = 20;
+    ServerHello server_hello = 21;
+    Ping ping = 22;
+    Pong pong = 23;
+    CapabilityGrant capability_grant = 24;
+    CapabilityRevoke capability_revoke = 25;
+    ReconnectNonceIssue reconnect_nonce_issue = 26;
+    ReconnectAccept reconnect_accept = 27;
+    ReconnectResult reconnect_result = 28;
+    Drain drain = 29;
+    DrainReady drain_ready = 30;
+    Detach detach = 31;
+    Close close = 32;
+    ProtocolError protocol_error = 33;
+    Request request = 40;
+    Response response = 41;
+    Cancel cancel = 42;
+    Subscribe subscribe = 45;
+    Snapshot snapshot = 46;
+    Delta delta = 47;
+    ResyncRequired resync_required = 48;
+    StreamOpen stream_open = 50;
+    StreamAccept stream_accept = 51;
+    StreamData stream_data = 52;
+    StreamCredit stream_credit = 53;
+    StreamHalfClose stream_half_close = 54;
+    StreamFinish stream_finish = 55;
+    StreamComplete stream_complete = 56;
+    StreamAbort stream_abort = 57;
+    PresentationBaseline presentation_baseline = 60;
+    PresentationFrame presentation_frame = 61;
+    InputBatch input_batch = 62;
+    PresentationControl presentation_control = 63;
+    ClientEffect client_effect = 64;
+    ClientEffectResult client_effect_result = 65;
+    HandoffPrepare handoff_prepare = 70;
+    HandoffRestored handoff_restored = 71;
+    HandoffReady handoff_ready = 72;
+    HandoffCommit handoff_commit = 73;
+    HandoffOwned handoff_owned = 74;
+    HandoffAbort handoff_abort = 75;
+    ObservabilityEvent observability_event = 80;
+  }
+  reserved 81 to 199;
+  reserved 1000 to max;
+}
+
+enum Priority {
+  PRIORITY_UNSPECIFIED = 0;
+  PRIORITY_CONTROL = 1;
+  PRIORITY_RESPONSE_STATE = 2;
+  PRIORITY_STREAM = 3;
+  PRIORITY_PRESENTATION = 4;
+  reserved 5 to 31;
+}
+
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_FULL_APP = 1;
+  ROLE_TERMINAL_CONTROL = 2;
+  ROLE_TERMINAL_OBSERVE = 3;
+  ROLE_AUTOMATION = 4;
+  reserved 5 to 31;
+}
+
+enum Capability {
+  CAPABILITY_UNSPECIFIED = 0;
+  CAPABILITY_TERMINAL_READ = 1;
+  CAPABILITY_TERMINAL_INPUT = 2;
+  CAPABILITY_RUNTIME_QUERY = 3;
+  CAPABILITY_RUNTIME_MUTATE = 4;
+  CAPABILITY_STATE_SUBSCRIBE = 5;
+  CAPABILITY_PORT_MAP_LOOPBACK = 6;
+  CAPABILITY_CLIPBOARD_READ_TEXT = 7;
+  CAPABILITY_CLIPBOARD_READ_MEDIA = 8;
+  CAPABILITY_CLIPBOARD_WRITE_TEXT = 9;
+  CAPABILITY_CLIPBOARD_WRITE_MEDIA = 10;
+  CAPABILITY_BROWSER_OPEN = 11;
+  CAPABILITY_ARTIFACT_RECEIVE = 12;
+  CAPABILITY_UPDATE_STAGE = 13;
+  CAPABILITY_UPDATE_ACTIVATE_REQUEST = 14;
+  CAPABILITY_SESSION_MANAGE = 15;
+  reserved 16 to 63;
+}
+
+enum AttachmentState {
+  ATTACHMENT_STATE_UNSPECIFIED = 0;
+  ATTACHMENT_STATE_NEW = 1;
+  ATTACHMENT_STATE_NEGOTIATING = 2;
+  ATTACHMENT_STATE_PROVISIONAL = 3;
+  ATTACHMENT_STATE_ACTIVE = 4;
+  ATTACHMENT_STATE_DRAINING = 5;
+  ATTACHMENT_STATE_CLOSED = 6;
+  reserved 7 to 31;
+}
+
+enum PresentationEncoding {
+  PRESENTATION_ENCODING_UNSPECIFIED = 0;
+  PRESENTATION_ENCODING_SEMANTIC_CELLS = 1;
+  PRESENTATION_ENCODING_ANSI_BYTES = 2;
+  reserved 3 to 15;
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_CANCELLED = 1;
+  ERROR_CODE_INVALID_ARGUMENT = 2;
+  ERROR_CODE_DEADLINE_EXCEEDED = 3;
+  ERROR_CODE_NOT_FOUND = 4;
+  ERROR_CODE_ALREADY_EXISTS = 5;
+  ERROR_CODE_PERMISSION_DENIED = 6;
+  ERROR_CODE_RESOURCE_EXHAUSTED = 7;
+  ERROR_CODE_CONFLICT = 8;
+  ERROR_CODE_BUSY = 9;
+  ERROR_CODE_UNSUPPORTED_MESSAGE = 10;
+  ERROR_CODE_UNSUPPORTED_OPERATION = 11;
+  ERROR_CODE_FAILED_PRECONDITION = 12;
+  ERROR_CODE_INTEGRITY_FAILED = 13;
+  ERROR_CODE_WRONG_TARGET = 14;
+  ERROR_CODE_ROLLBACK_REJECTED = 15;
+  ERROR_CODE_SLOW_CONSUMER = 16;
+  ERROR_CODE_INTERNAL = 17;
+  ERROR_CODE_UNAVAILABLE = 18;
+  ERROR_CODE_PROTOCOL_VIOLATION = 19;
+  reserved 20 to 63;
+}
+
+enum CloseReason {
+  CLOSE_REASON_UNSPECIFIED = 0;
+  CLOSE_REASON_NORMAL = 1;
+  CLOSE_REASON_PROTOCOL_VIOLATION = 2;
+  CLOSE_REASON_UNSUPPORTED_VERSION = 3;
+  CLOSE_REASON_AUTHENTICATION_FAILED = 4;
+  CLOSE_REASON_RECONNECT_REJECTED = 5;
+  CLOSE_REASON_SLOW_CONSUMER = 6;
+  CLOSE_REASON_IDLE_TIMEOUT = 7;
+  CLOSE_REASON_SERVER_SHUTDOWN = 8;
+  CLOSE_REASON_SERVER_REPLACED = 9;
+  CLOSE_REASON_RESOURCE_EXHAUSTED = 10;
+  reserved 11 to 31;
+}
+
+enum Domain {
+  DOMAIN_UNSPECIFIED = 0;
+  DOMAIN_SESSION = 1;
+  DOMAIN_WORKSPACES = 2;
+  DOMAIN_TABS = 3;
+  DOMAIN_PANES = 4;
+  DOMAIN_TERMINALS = 5;
+  DOMAIN_PROCESSES = 6;
+  DOMAIN_RESOURCES = 7;
+  DOMAIN_LIFECYCLE = 8;
+  DOMAIN_ATTENTION = 9;
+  DOMAIN_PEER_CATALOG = 10;
+  DOMAIN_UPDATE_STATUS = 11;
+  DOMAIN_PORT_CATALOG = 12;
+  DOMAIN_INTEGRATIONS = 13;
+  DOMAIN_PLUGINS = 14;
+  DOMAIN_AGENTS = 15;
+  DOMAIN_PRESENTATION_EFFECTS = 16;
+  reserved 17 to 63;
+}
+
+enum StreamDirection {
+  STREAM_DIRECTION_UNSPECIFIED = 0;
+  STREAM_DIRECTION_BIDIRECTIONAL = 1;
+  STREAM_DIRECTION_CLIENT_TO_SERVER = 2;
+  STREAM_DIRECTION_SERVER_TO_CLIENT = 3;
+  reserved 4 to 15;
+}
+
+enum StreamState {
+  STREAM_STATE_UNSPECIFIED = 0;
+  STREAM_STATE_OPENING = 1;
+  STREAM_STATE_OPEN = 2;
+  STREAM_STATE_LOCAL_HALF_CLOSED = 3;
+  STREAM_STATE_REMOTE_HALF_CLOSED = 4;
+  STREAM_STATE_FINISHING = 5;
+  STREAM_STATE_COMPLETE = 6;
+  STREAM_STATE_ABORTED = 7;
+  reserved 8 to 31;
+}
+
+enum HalfCloseDirection {
+  HALF_CLOSE_DIRECTION_UNSPECIFIED = 0;
+  HALF_CLOSE_DIRECTION_SENDER_TO_RECEIVER = 1;
+  HALF_CLOSE_DIRECTION_RECEIVER_TO_SENDER = 2;
+  reserved 3 to 15;
+}
+
+enum BindScope {
+  BIND_SCOPE_UNSPECIFIED = 0;
+  BIND_SCOPE_LOOPBACK = 1;
+  BIND_SCOPE_WILDCARD = 2;
+  BIND_SCOPE_INTERFACE = 3;
+  reserved 4 to 15;
+}
+
+enum IpFamily {
+  IP_FAMILY_UNSPECIFIED = 0;
+  IP_FAMILY_V4 = 1;
+  IP_FAMILY_V6 = 2;
+  reserved 3 to 15;
+}
+
+enum TransportProtocol {
+  TRANSPORT_PROTOCOL_UNSPECIFIED = 0;
+  TRANSPORT_PROTOCOL_TCP = 1;
+  reserved 2 to 15;
+}
+
+enum UpdatePhase {
+  UPDATE_PHASE_UNSPECIFIED = 0;
+  UPDATE_PHASE_IDLE = 1;
+  UPDATE_PHASE_PREPARE = 2;
+  UPDATE_PHASE_VERIFY = 3;
+  UPDATE_PHASE_READY = 4;
+  UPDATE_PHASE_COMMIT = 5;
+  UPDATE_PHASE_OWNED = 6;
+  UPDATE_PHASE_ROLLBACK = 7;
+  UPDATE_PHASE_FAILED = 8;
+  reserved 9 to 31;
+}
+
+enum HandoffPhase {
+  HANDOFF_PHASE_UNSPECIFIED = 0;
+  HANDOFF_PHASE_PREPARE = 1;
+  HANDOFF_PHASE_RESTORED = 2;
+  HANDOFF_PHASE_READY = 3;
+  HANDOFF_PHASE_COMMIT = 4;
+  HANDOFF_PHASE_OWNED = 5;
+  HANDOFF_PHASE_ABORTED = 6;
+  reserved 7 to 31;
+}
+
+enum PrincipalKind {
+  PRINCIPAL_KIND_UNSPECIFIED = 0;
+  PRINCIPAL_KIND_UNIX_UID = 1;
+  PRINCIPAL_KIND_WINDOWS_SID = 2;
+  reserved 3 to 15;
+}
+
+enum TargetOs {
+  TARGET_OS_UNSPECIFIED = 0;
+  TARGET_OS_LINUX = 1;
+  TARGET_OS_MACOS = 2;
+  TARGET_OS_WINDOWS = 3;
+  reserved 4 to 15;
+}
+
+enum TargetArch {
+  TARGET_ARCH_UNSPECIFIED = 0;
+  TARGET_ARCH_X86_64 = 1;
+  TARGET_ARCH_AARCH64 = 2;
+  reserved 3 to 15;
+}
+
+enum UpdateChannel {
+  UPDATE_CHANNEL_UNSPECIFIED = 0;
+  UPDATE_CHANNEL_STABLE = 1;
+  UPDATE_CHANNEL_PREVIEW = 2;
+  reserved 3 to 15;
+}
+
+enum ConfigReloadStatus {
+  CONFIG_RELOAD_STATUS_UNSPECIFIED = 0;
+  CONFIG_RELOAD_STATUS_APPLIED = 1;
+  CONFIG_RELOAD_STATUS_PARTIAL = 2;
+  CONFIG_RELOAD_STATUS_FAILED = 3;
+  reserved 4 to 15;
+}
+
+enum UpdateJournalEvent {
+  UPDATE_JOURNAL_EVENT_UNSPECIFIED = 0;
+  UPDATE_JOURNAL_EVENT_PREPARE = 1;
+  UPDATE_JOURNAL_EVENT_VERIFIED = 2;
+  UPDATE_JOURNAL_EVENT_READY = 3;
+  UPDATE_JOURNAL_EVENT_COMMIT = 4;
+  UPDATE_JOURNAL_EVENT_OWNED = 5;
+  UPDATE_JOURNAL_EVENT_ROLLBACK_BEGIN = 6;
+  UPDATE_JOURNAL_EVENT_ROLLBACK_OWNED = 7;
+  UPDATE_JOURNAL_EVENT_FAILED = 8;
+  reserved 9 to 31;
+}
+
+message ProductIdentity {
+  string version = 1;
+  string build_id = 2;
+  string target_triple = 3;
+  string channel = 4;
+  uint32 protocol_major_min = 5;
+  uint32 protocol_major_max = 6;
+  uint32 protocol_minor_max = 7;
+  reserved 8 to 31;
+}
+
+message TransportPrincipal {
+  PrincipalKind kind = 1;
+  oneof server_evidence {
+    uint64 unix_uid = 2;
+    string windows_sid = 3;
+  }
+  reserved 4 to 31;
+}
+
+message LinkLimits {
+  uint32 max_frame_bytes = 1;
+  uint32 max_stream_chunk_bytes = 2;
+  uint32 max_in_flight_requests = 3;
+  uint32 max_streams = 4;
+  uint32 max_mapped_ports = 5;
+  uint32 max_subscriptions = 6;
+  uint32 max_reliable_messages = 7;
+  uint32 max_reliable_bytes = 8;
+  uint32 max_inbound_bytes = 9;
+  uint32 default_receive_credit_bytes = 10;
+  uint32 state_delta_retention = 11;
+  uint32 idle_ping_ms = 12;
+  uint32 pong_timeout_ms = 13;
+  uint32 slow_consumer_ms = 14;
+  uint32 stream_idle_timeout_ms = 15;
+  uint32 artifact_absolute_timeout_ms = 16;
+  reserved 17 to 31;
+}
+
+message ClientHello {
+  ProductIdentity product = 1;
+  bytes client_instance_id = 2;
+  Role requested_role = 3;
+  repeated Capability supported_capabilities = 4;
+  repeated PresentationEncoding presentation_encodings = 5;
+  string connection_name = 6;
+  string hostname = 7;
+  optional ReconnectProof reconnect = 8;
+  reserved 9 to 31;
+}
+
+message ServerHello {
+  ProductIdentity product = 1;
+  bytes process_epoch = 2;
+  string session_id = 3;
+  TransportPrincipal principal = 4;
+  Role role = 5;
+  repeated Capability granted_capabilities = 6;
+  PresentationEncoding presentation_encoding = 7;
+  LinkLimits limits = 8;
+  AttachmentState state = 9;
+  reserved 10 to 31;
+}
+
+message ReconnectProof {
+  bytes nonce = 1;
+  string session_id = 2;
+  bytes destination_server_lineage = 3;
+  string target_context_id = 4;
+  reserved 5 to 31;
+}
+
+message ReconnectNonceIssue {
+  bytes nonce = 1;
+  uint32 ttl_ms = 2;
+  bytes client_instance_id = 3;
+  Role role = 4;
+  string session_id = 5;
+  bytes destination_server_lineage = 6;
+  string target_context_id = 7;
+  reserved 8 to 31;
+}
+
+message ReconnectAccept {
+  ReconnectProof proof = 1;
+  reserved 2 to 31;
+}
+
+message ReconnectResult {
+  bool accepted = 1;
+  Error error = 2;
+  reserved 3 to 31;
+}
+
+// Handoff may transfer a nonce only through this mandatory, unique join. The
+// principal must byte-match the referenced attachment's frozen principal.
+message TransferableReconnectNonce {
+  ReconnectNonceIssue issue = 1;
+  bytes issuer_attachment_id = 2;
+  TransportPrincipal principal = 3;
+  reserved 4 to 15;
+}
+
+message Ping {
+  uint64 token = 1;
+  reserved 2 to 15;
+}
+
+message Pong {
+  uint64 token = 1;
+  reserved 2 to 15;
+}
+
+message CapabilityGrant {
+  repeated Capability capabilities = 1;
+  reserved 2 to 15;
+}
+
+message CapabilityRevoke {
+  repeated Capability capabilities = 1;
+  string reason = 2;
+  reserved 3 to 15;
+}
+
+message Drain {
+  string reason = 1;
+  uint32 deadline_ms = 2;
+  bool reconnect_required = 3;
+  bytes destination_server_lineage = 4;
+  reserved 5 to 15;
+}
+
+message DrainReady {
+  bool ready = 1;
+  repeated uint64 active_request_ids = 2;
+  repeated uint64 active_stream_ids = 3;
+  reserved 4 to 15;
+}
+
+message Detach {
+  string reason = 1;
+  reserved 2 to 15;
+}
+
+message Close {
+  CloseReason reason = 1;
+  string detail = 2;
+  reserved 3 to 15;
+}
+
+message ProtocolError {
+  Error error = 1;
+  reserved 2 to 15;
+}
+
+message Error {
+  ErrorCode code = 1;
+  string detail = 2;
+  reserved 3 to 15;
+}
+
+// Every operation is closed by OperationCode and the operation matrix fixes
+// exactly one allowed arguments variant, result code, capability and domain.
+enum OperationCode {
+  OPERATION_UNSPECIFIED = 0;
+  OPERATION_AGENT_EXPLAIN = 1;
+  OPERATION_AGENT_FOCUS = 2;
+  OPERATION_AGENT_GET = 3;
+  OPERATION_AGENT_LIST = 4;
+  OPERATION_AGENT_READ = 5;
+  OPERATION_AGENT_RENAME = 6;
+  OPERATION_AGENT_SEND = 7;
+  OPERATION_AGENT_START = 8;
+  OPERATION_ATTENTION_CLEAR = 9;
+  OPERATION_ATTENTION_LIST = 10;
+  OPERATION_ATTENTION_RAISE = 11;
+  OPERATION_BROWSER_OPEN = 12;
+  OPERATION_CLIENT_WINDOW_TITLE_CLEAR = 13;
+  OPERATION_CLIENT_WINDOW_TITLE_SET = 14;
+  OPERATION_EVENTS_SUBSCRIBE = 15;
+  OPERATION_EVENTS_WAIT = 16;
+  OPERATION_INTEGRATION_INSTALL = 17;
+  OPERATION_INTEGRATION_UNINSTALL = 18;
+  OPERATION_LAYOUT_APPLY = 19;
+  OPERATION_LAYOUT_EXPORT = 20;
+  OPERATION_LAYOUT_SET_SPLIT_RATIO = 21;
+  OPERATION_NOTIFICATION_SHOW = 22;
+  OPERATION_PANE_CLEAR_AGENT_AUTHORITY = 23;
+  OPERATION_PANE_CLOSE = 24;
+  OPERATION_PANE_CURRENT = 25;
+  OPERATION_PANE_EDGES = 26;
+  OPERATION_PANE_FOCUS = 27;
+  OPERATION_PANE_FOCUS_DIRECTION = 28;
+  OPERATION_PANE_GET = 29;
+  OPERATION_PANE_LAYOUT = 30;
+  OPERATION_PANE_LIST = 31;
+  OPERATION_PANE_MOVE = 32;
+  OPERATION_PANE_NEIGHBOR = 33;
+  OPERATION_PANE_PROCESS_INFO = 34;
+  OPERATION_PANE_READ = 35;
+  OPERATION_PANE_RELEASE_AGENT = 36;
+  OPERATION_PANE_RENAME = 37;
+  OPERATION_PANE_REPORT_AGENT = 38;
+  OPERATION_PANE_REPORT_AGENT_SESSION = 39;
+  OPERATION_PANE_REPORT_METADATA = 40;
+  OPERATION_PANE_RESIZE = 41;
+  OPERATION_PANE_SEND_INPUT = 42;
+  OPERATION_PANE_SEND_KEYS = 43;
+  OPERATION_PANE_SEND_TEXT = 44;
+  OPERATION_PANE_SPLIT = 45;
+  OPERATION_PANE_SWAP = 46;
+  OPERATION_PANE_TCP_LISTENER_RESOLVE = 47;
+  OPERATION_PANE_TCP_LISTENERS = 48;
+  OPERATION_PANE_WAIT_FOR_OUTPUT = 49;
+  OPERATION_PANE_ZOOM = 50;
+  OPERATION_PING = 51;
+  OPERATION_PLUGIN_ACTION_INVOKE = 52;
+  OPERATION_PLUGIN_ACTION_LIST = 53;
+  OPERATION_PLUGIN_DISABLE = 54;
+  OPERATION_PLUGIN_ENABLE = 55;
+  OPERATION_PLUGIN_LINK = 56;
+  OPERATION_PLUGIN_LIST = 57;
+  OPERATION_PLUGIN_LOG_LIST = 58;
+  OPERATION_PLUGIN_PANE_CLOSE = 59;
+  OPERATION_PLUGIN_PANE_FOCUS = 60;
+  OPERATION_PLUGIN_PANE_OPEN = 61;
+  OPERATION_PLUGIN_UNLINK = 62;
+  OPERATION_SERVER_AGENT_MANIFESTS = 63;
+  OPERATION_SERVER_LIVE_HANDOFF = 64;
+  OPERATION_SERVER_RELOAD_AGENT_MANIFESTS = 65;
+  OPERATION_SERVER_RELOAD_CONFIG = 66;
+  OPERATION_SERVER_STOP = 67;
+  OPERATION_SESSION_SNAPSHOT = 68;
+  OPERATION_TAB_CLOSE = 69;
+  OPERATION_TAB_CREATE = 70;
+  OPERATION_TAB_FOCUS = 71;
+  OPERATION_TAB_GET = 72;
+  OPERATION_TAB_LIST = 73;
+  OPERATION_TAB_MOVE = 74;
+  OPERATION_TAB_RENAME = 75;
+  OPERATION_WORKSPACE_CANDIDATES = 76;
+  OPERATION_WORKSPACE_CLOSE = 77;
+  OPERATION_WORKSPACE_COLLECT = 78;
+  OPERATION_WORKSPACE_CREATE = 79;
+  OPERATION_WORKSPACE_EXTEND = 80;
+  OPERATION_WORKSPACE_FOCUS = 81;
+  OPERATION_WORKSPACE_GET = 82;
+  OPERATION_WORKSPACE_LIST = 83;
+  OPERATION_WORKSPACE_MOVE = 84;
+  OPERATION_WORKSPACE_PIN = 85;
+  OPERATION_WORKSPACE_RENAME = 86;
+  OPERATION_WORKSPACE_RESOURCES = 87;
+  OPERATION_WORKSPACE_STOP = 88;
+  OPERATION_WORKSPACE_UNPIN = 89;
+  OPERATION_WORKTREE_CREATE = 90;
+  OPERATION_WORKTREE_LIST = 91;
+  OPERATION_WORKTREE_OPEN = 92;
+  OPERATION_WORKTREE_REMOVE = 93;
+  OPERATION_PORT_PUBLISH = 100;
+  OPERATION_PORT_UNPUBLISH = 101;
+  OPERATION_PORT_LIST = 102;
+  OPERATION_PORT_MAPPINGS = 103;
+  OPERATION_CLIPBOARD_READ_TEXT = 104;
+  OPERATION_CLIPBOARD_READ_MEDIA = 105;
+  OPERATION_CLIPBOARD_WRITE_TEXT = 106;
+  OPERATION_CLIPBOARD_WRITE_MEDIA = 107;
+  OPERATION_CLIPBOARD_CONTENT_REQUEST_TEXT = 108;
+  OPERATION_CLIPBOARD_CONTENT_REQUEST_MEDIA = 109;
+  OPERATION_UPDATE_STAGE = 110;
+  OPERATION_UPDATE_ACTIVATE_REQUEST = 111;
+  OPERATION_RECONNECT_NONCE_REQUEST = 112;
+  OPERATION_SESSION_CREATE = 120;
+  OPERATION_SESSION_DEFAULT = 121;
+  OPERATION_SESSION_DELETE = 122;
+  OPERATION_SESSION_REFRESH = 123;
+  OPERATION_SESSION_RESET = 124;
+  OPERATION_SESSION_START = 125;
+  OPERATION_SESSION_STOP = 126;
+  OPERATION_CONNECTION_ADD = 127;
+  OPERATION_LINK_PEERS = 130;
+  OPERATION_LINK_INSPECT = 131;
+  OPERATION_LINK_CAPABILITIES = 132;
+  OPERATION_LINK_DOMAINS = 133;
+  OPERATION_LINK_STREAMS = 134;
+  OPERATION_LINK_EVENTS = 135;
+  OPERATION_LINK_DOCTOR = 136;
+  reserved 94 to 99;
+  reserved 113 to 119;
+  reserved 128 to 129;
+  reserved 137 to 255;
+}
+
+message Request {
+  uint64 request_id = 1;
+  OperationCode operation = 2;
+  uint32 deadline_ms = 3;
+  optional bytes idempotency_key = 4;
+  OperationArguments arguments = 5;
+  reserved 6 to 31;
+}
+
+message OperationArguments {
+  oneof value {
+    EmptyArguments empty = 1;
+    ResourceSelector selector = 2;
+    ResourceMutation mutation = 3;
+    TextInput text = 4;
+    BinaryInput binary = 5;
+    PaneInput pane_input = 6;
+    PaneResize pane_resize = 7;
+    PaneMove pane_move = 8;
+    PaneSplit pane_split = 9;
+    WaitPredicate wait = 10;
+    LayoutSpec layout = 11;
+    RatioInput ratio = 12;
+    BrowserTarget browser = 13;
+    ClipboardRequest clipboard = 14;
+    PortOperation port = 15;
+    IntegrationSpec integration = 16;
+    PluginSpec plugin = 17;
+    AgentSpec agent = 18;
+    WorktreeSpec worktree = 19;
+    ResourcePolicy resource_policy = 20;
+    UpdateRequest update = 21;
+    EventSubscription event_subscription = 22;
+    ConnectionSpec connection = 23;
+    PaneNeighborArguments pane_neighbor = 24;
+    PaneFocusDirectionArguments pane_focus_direction = 25;
+    PaneDirectionalResizeArguments pane_directional_resize = 26;
+    WorkspaceCandidatesArguments workspace_candidates = 27;
+    WorktreeListArguments worktree_list = 28;
+    ApiOperationArguments api = 29;
+    AgentExplainArguments agent_explain = 64;
+  }
+  reserved 30 to 63;
+}
+
+message EmptyArguments {}
+
+message ResourceSelector {
+  optional string session_id = 1;
+  optional string workspace_id = 2;
+  optional string tab_id = 3;
+  optional string pane_id = 4;
+  optional string agent_id = 5;
+  optional string plugin_id = 6;
+  optional string integration_id = 7;
+  optional string worktree_id = 8;
+  optional uint32 limit = 9;
+  optional string cursor = 10;
+  reserved 11 to 31;
+}
+
+message ResourceMutation {
+  ResourceSelector target = 1;
+  optional string name = 2;
+  optional string destination_id = 3;
+  optional int32 position = 4;
+  optional bool enabled = 5;
+  optional uint64 ownership_generation = 6;
+  reserved 7 to 31;
+}
+
+message TextInput {
+  ResourceSelector target = 1;
+  string text = 2;
+  reserved 3 to 15;
+}
+
+message BinaryInput {
+  ResourceSelector target = 1;
+  bytes data = 2;
+  reserved 3 to 15;
+}
+
+message PaneInput {
+  string pane_id = 1;
+  bytes raw_bytes = 2;
+  repeated InputEvent events = 3;
+  uint64 ownership_generation = 4;
+  reserved 5 to 15;
+}
+
+message Dimensions {
+  uint32 columns = 1;
+  uint32 rows = 2;
+  uint32 pixel_width = 3;
+  uint32 pixel_height = 4;
+  reserved 5 to 15;
+}
+
+message PaneResize {
+  string pane_id = 1;
+  Dimensions dimensions = 2;
+  reserved 3 to 15;
+}
+
+message AgentExplainArguments {
+  string target = 1;
+  reserved 2 to 15;
+}
+
+message PaneNeighborArguments {
+  ResourceSelector target = 1;
+  Direction direction = 2;
+  reserved 3 to 15;
+}
+
+message PaneFocusDirectionArguments {
+  ResourceSelector target = 1;
+  Direction direction = 2;
+  reserved 3 to 15;
+}
+
+message PaneDirectionalResizeArguments {
+  ResourceSelector target = 1;
+  Direction direction = 2;
+  optional float amount = 3;
+  reserved 4 to 15;
+}
+
+message WorkspaceCandidatesArguments {
+  repeated string roots = 1;
+  optional uint32 max_depth = 2;
+  optional uint32 limit = 3;
+  reserved 4 to 15;
+}
+
+message WorktreeListArguments {
+  optional string workspace_id = 1;
+  optional string cwd = 2;
+  reserved 3 to 15;
+}
+
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  DIRECTION_LEFT = 1;
+  DIRECTION_RIGHT = 2;
+  DIRECTION_UP = 3;
+  DIRECTION_DOWN = 4;
+  reserved 5 to 15;
+}
+
+message PaneMove {
+  string pane_id = 1;
+  optional string destination_tab_id = 2;
+  optional int32 position = 3;
+  optional Direction direction = 4;
+  reserved 5 to 15;
+}
+
+message PaneSplit {
+  string pane_id = 1;
+  Direction direction = 2;
+  reserved 3;
+  optional string working_directory_id = 4;
+  reserved 5 to 15;
+}
+
+message WaitPredicate {
+  ResourceSelector target = 1;
+  string pattern = 2;
+  uint32 timeout_ms = 3;
+  bool literal = 4;
+  reserved 5 to 15;
+}
+
+message LayoutSpec {
+  string workspace_id = 1;
+  repeated LayoutNode nodes = 2;
+  reserved 3 to 15;
+}
+
+message LayoutNode {
+  string node_id = 1;
+  optional string parent_id = 2;
+  optional string pane_id = 3;
+  Direction split_direction = 4;
+  uint32 ratio_basis_points = 5;
+  reserved 6 to 15;
+}
+
+message RatioInput {
+  string node_id = 1;
+  uint32 ratio_basis_points = 2;
+  reserved 3 to 15;
+}
+
+message BrowserTarget {
+  string url = 1;
+  string workspace_id = 2;
+  string pane_id = 3;
+  uint64 ownership_generation = 4;
+  bytes target_attachment_id = 5;
+  reserved 6 to 15;
+}
+
+enum ClipboardMediaClass {
+  CLIPBOARD_MEDIA_CLASS_UNSPECIFIED = 0;
+  CLIPBOARD_MEDIA_CLASS_TEXT = 1;
+  CLIPBOARD_MEDIA_CLASS_IMAGE = 2;
+  reserved 3 to 15;
+}
+
+message ClipboardRequest {
+  ClipboardMediaClass media_class = 1;
+  optional string object_id = 2;
+  optional ClipboardOffer offer = 3;
+  string workspace_id = 4;
+  string pane_id = 5;
+  uint64 ownership_generation = 6;
+  bytes target_attachment_id = 7;
+  reserved 8 to 15;
+}
+
+message ClipboardOffer {
+  string object_id = 1;
+  string media_type = 2;
+  uint64 declared_size = 3;
+  bytes sha256 = 4;
+  optional string text = 16;
+  reserved 5 to 15;
+}
+
+message PortOperation {
+  oneof action {
+    PortPublish publish = 1;
+    bytes listener_id = 2;
+  }
+  reserved 3 to 15;
+}
+
+message PortPublish {
+  uint32 port = 1;
+  IpFamily family = 2;
+  BindScope bind_scope = 3;
+  string local_address = 4;
+  reserved 5 to 15;
+}
+
+message IntegrationSpec {
+  string integration_id = 1;
+  optional string version = 2;
+  reserved 3 to 15;
+}
+
+message PluginSpec {
+  string plugin_id = 1;
+  optional string action_id = 2;
+  optional string pane_id = 3;
+  optional bool enabled = 4;
+  reserved 5 to 15;
+}
+
+message AgentSpec {
+  optional string agent_id = 1;
+  optional string pane_id = 2;
+  optional string name = 3;
+  optional string text = 4;
+  optional string session_id = 5;
+  reserved 6 to 15;
+}
+
+message WorktreeSpec {
+  optional string worktree_id = 1;
+  optional string workspace_id = 2;
+  optional string repository_id = 3;
+  optional string name = 4;
+  optional string branch = 5;
+  reserved 6 to 15;
+}
+
+message ResourcePolicy {
+  string workspace_id = 1;
+  optional uint64 memory_high_bytes = 2;
+  optional uint64 memory_max_bytes = 3;
+  optional uint32 process_max = 4;
+  optional uint32 cpu_weight = 5;
+  reserved 6 to 15;
+}
+
+message UpdateRequest {
+  optional string staged_object_id = 1;
+  optional uint64 anti_rollback_sequence = 2;
+  optional UpdateChannel channel = 3;
+  reserved 4 to 15;
+}
+
+message EventSubscription {
+  repeated Domain domains = 1;
+  optional uint64 after_revision = 2;
+  optional WaitPredicate wait = 3;
+  reserved 4 to 15;
+}
+
+message ConnectionSpec {
+  string name = 1;
+  string target = 2;
+  bool auto_forward_ports = 3;
+  reserved 4 to 15;
+}
+
+message Cancel {
+  uint64 request_id = 1;
+  reserved 2 to 15;
+}
+
+message Response {
+  uint64 request_id = 1;
+  bool committed = 2;
+  oneof outcome {
+    OperationResult result = 3;
+    Error error = 4;
+  }
+  reserved 5 to 31;
+}
+
+enum ResultCode {
+  RESULT_UNSPECIFIED = 0;
+  RESULT_AGENT_EXPLAIN = 1;
+  RESULT_AGENT_INFO = 2;
+  RESULT_AGENT_LIST = 3;
+  RESULT_AGENT_MANIFEST_RELOAD = 4;
+  RESULT_AGENT_MANIFEST_STATUS = 5;
+  RESULT_AGENT_STARTED = 6;
+  RESULT_ATTENTION_CLEARED = 7;
+  RESULT_ATTENTION_LIST = 8;
+  RESULT_ATTENTION_RAISED = 9;
+  RESULT_CLIENT_WINDOW_TITLE = 10;
+  RESULT_CONFIG_RELOAD = 11;
+  RESULT_INTEGRATION_INSTALL = 12;
+  RESULT_INTEGRATION_UNINSTALL = 13;
+  RESULT_LAYOUT_APPLY = 14;
+  RESULT_LAYOUT_EXPORT = 15;
+  RESULT_LAYOUT_SPLIT_RATIO_SET = 16;
+  RESULT_NOTIFICATION_SHOW = 17;
+  RESULT_OK = 18;
+  RESULT_OUTPUT_MATCHED = 19;
+  RESULT_PANE_CURRENT = 20;
+  RESULT_PANE_EDGES = 21;
+  RESULT_PANE_FOCUS_DIRECTION = 22;
+  RESULT_PANE_INFO = 23;
+  RESULT_PANE_LAYOUT = 24;
+  RESULT_PANE_LIST = 25;
+  RESULT_PANE_MOVE = 26;
+  RESULT_PANE_NEIGHBOR = 27;
+  RESULT_PANE_PROCESS_INFO = 28;
+  RESULT_PANE_READ = 29;
+  RESULT_PANE_RESIZE = 30;
+  RESULT_PANE_SWAP = 31;
+  RESULT_PANE_TCP_LISTENER_RESOLVED = 32;
+  RESULT_PANE_TCP_LISTENERS = 33;
+  RESULT_PANE_ZOOM = 34;
+  RESULT_PLUGIN_ACTION_INVOKED = 35;
+  RESULT_PLUGIN_ACTION_LIST = 36;
+  RESULT_PLUGIN_DISABLED = 37;
+  RESULT_PLUGIN_ENABLED = 38;
+  RESULT_PLUGIN_LINKED = 39;
+  RESULT_PLUGIN_LIST = 40;
+  RESULT_PLUGIN_LOG_LIST = 41;
+  RESULT_PLUGIN_PANE_CLOSED = 42;
+  RESULT_PLUGIN_PANE_FOCUSED = 43;
+  RESULT_PLUGIN_PANE_OPENED = 44;
+  RESULT_PLUGIN_UNLINKED = 45;
+  RESULT_PONG = 46;
+  RESULT_SESSION_SNAPSHOT = 47;
+  RESULT_SUBSCRIPTION_STARTED = 48;
+  RESULT_TAB_CREATED = 49;
+  RESULT_TAB_INFO = 50;
+  RESULT_TAB_LIST = 51;
+  RESULT_WAIT_MATCHED = 52;
+  RESULT_WORKSPACE_CANDIDATES = 53;
+  RESULT_WORKSPACE_CREATED = 54;
+  RESULT_WORKSPACE_INFO = 55;
+  RESULT_WORKSPACE_LIST = 56;
+  RESULT_WORKSPACE_RESOURCES = 57;
+  RESULT_WORKTREE_CREATED = 58;
+  RESULT_WORKTREE_LIST = 59;
+  RESULT_WORKTREE_OPENED = 60;
+  RESULT_WORKTREE_REMOVED = 61;
+  RESULT_PORT_CATALOG = 100;
+  RESULT_PORT_MAPPINGS = 101;
+  RESULT_CLIPBOARD_OFFER = 102;
+  RESULT_STAGED_OBJECT = 103;
+  RESULT_UPDATE_TRANSACTION = 104;
+  RESULT_RECONNECT_NONCE = 105;
+  RESULT_LINK_PEERS = 110;
+  RESULT_LINK_INSPECT = 111;
+  RESULT_LINK_CAPABILITIES = 112;
+  RESULT_LINK_DOMAINS = 113;
+  RESULT_LINK_STREAMS = 114;
+  RESULT_LINK_EVENTS = 115;
+  RESULT_LINK_DOCTOR = 116;
+  reserved 62 to 99;
+  reserved 106 to 109;
+  reserved 117 to 255;
+}
+
+message OperationResult {
+  ResultCode code = 1;
+  oneof value {
+    EmptyResult empty = 2;
+    ResourceRecord resource = 3;
+    ResourceList resources = 4;
+    TextResult text = 5;
+    BinaryResult binary = 6;
+    SessionState session = 7;
+    WorkspaceState workspace = 8;
+    TabState tab = 9;
+    PaneState pane = 10;
+    AgentState agent = 11;
+    PluginState plugin = 12;
+    WorktreeState worktree = 13;
+    PortCatalogState port_catalog = 14;
+    PortMappingState port_mappings = 15;
+    ClipboardOffer clipboard_offer = 16;
+    StagedObject staged_object = 17;
+    UpdateTransaction update_transaction = 18;
+    ReconnectNonceIssue reconnect_nonce = 19;
+    PeerCatalogState link_peers = 20;
+    LinkInspection link_inspection = 21;
+    CapabilityCatalog link_capabilities = 22;
+    LinkDomainCatalog link_domains = 23;
+    LinkStreamCatalog link_streams = 24;
+    ObservabilityCatalog link_events = 25;
+    LinkDoctorReport link_doctor = 26;
+    AgentManifestReloadResult agent_manifest_reload = 27;
+    AgentManifestStatusResult agent_manifest_status = 28;
+    ConfigReloadResult config_reload = 29;
+    AgentExplainResult agent_explain = 30;
+    PaneLayoutResult pane_layout = 31;
+    PaneNeighborResult pane_neighbor = 32;
+    PaneEdgesResult pane_edges = 33;
+    PaneFocusDirectionResult pane_focus_direction = 34;
+    PaneResizeResult pane_resize = 35;
+    WorkspaceCandidatesResult workspace_candidates = 36;
+    WorkspaceResourcesResult workspace_resources = 37;
+    WorktreeListResult worktree_list = 38;
+    ApiOperationResult api = 39;
+  }
+  reserved 40 to 63;
+}
+
+message EmptyResult {}
+
+enum AgentDetectionState {
+  AGENT_DETECTION_STATE_UNSPECIFIED = 0;
+  AGENT_DETECTION_STATE_IDLE = 1;
+  AGENT_DETECTION_STATE_WORKING = 2;
+  AGENT_DETECTION_STATE_BLOCKED = 3;
+  AGENT_DETECTION_STATE_UNKNOWN = 4;
+  reserved 5 to 15;
+}
+
+message AgentRuleEvidence {
+  repeated string contains = 1;
+  repeated string regex = 2;
+  repeated string line_regex = 3;
+  uint32 all_count = 4;
+  uint32 any_count = 5;
+  uint32 not_count = 6;
+  uint32 region_bytes = 7;
+  string region_preview = 8;
+  reserved 9 to 15;
+}
+
+message AgentMatchedRule {
+  string id = 1;
+  int32 priority = 2;
+  string region = 3;
+  AgentDetectionState state = 4;
+  reserved 5 to 15;
+}
+
+message AgentEvaluatedRule {
+  string id = 1;
+  int32 priority = 2;
+  string region = 3;
+  AgentDetectionState state = 4;
+  bool matched = 5;
+  AgentRuleEvidence evidence = 6;
+  reserved 7 to 15;
+}
+
+message AgentExplainResult {
+  optional string agent = 1;
+  AgentDetectionState state = 2;
+  optional string manifest_source = 3;
+  optional string manifest_version = 4;
+  optional string cached_remote_version = 5;
+  bool local_override_shadowing_remote = 6;
+  optional string remote_update_status = 7;
+  optional string remote_update_error = 8;
+  optional AgentMatchedRule matched_rule = 9;
+  bool visible_idle = 10;
+  bool visible_blocker = 11;
+  bool visible_working = 12;
+  bool screen_detection_skipped = 13;
+  bool skip_state_update = 14;
+  optional string skipped_update_reason = 15;
+  optional string fallback_reason = 16;
+  optional string warning = 17;
+  repeated AgentEvaluatedRule evaluated_rules = 18;
+  reserved 19 to 31;
+  optional string screen_detection_skip_reason = 32;
+}
+
+message AgentManifestInfo {
+  string agent = 1;
+  string source = 2;
+  string source_kind = 3;
+  optional string active_version = 4;
+  optional string cached_remote_version = 5;
+  bool local_override_shadowing_remote = 6;
+  optional string remote_update_result = 7;
+  optional string remote_update_error = 8;
+  optional uint64 remote_last_checked_unix = 9;
+  optional string warning = 10;
+  reserved 11 to 31;
+}
+
+message AgentManifestReloadResult {
+  repeated AgentManifestInfo manifests = 1;
+  reserved 2 to 15;
+}
+
+message AgentManifestStatusResult {
+  optional uint64 last_check_unix = 1;
+  optional string last_result = 2;
+  repeated AgentManifestInfo manifests = 3;
+  reserved 4 to 15;
+}
+
+message ConfigReloadResult {
+  ConfigReloadStatus status = 1;
+  repeated string diagnostics = 2;
+  reserved 3 to 15;
+}
+
+message LinkInspection {
+  bytes server_instance_id = 1;
+  bytes process_epoch = 2;
+  string session_id = 3;
+  LinkLimits limits = 4;
+  uint32 attachment_count = 5;
+  uint64 aggregate_inbound_bytes = 6;
+  uint64 aggregate_staged_bytes = 7;
+  reserved 8 to 15;
+}
+message CapabilityCatalog {
+  repeated Capability supported = 1;
+  repeated Capability granted = 2;
+  Role role = 3;
+  reserved 4 to 15;
+}
+message LinkDomainStatus {
+  Domain domain = 1;
+  uint64 revision = 2;
+  uint32 subscriber_count = 3;
+  reserved 4 to 15;
+}
+message LinkDomainCatalog { repeated LinkDomainStatus domains = 1; reserved 2 to 15; }
+message LinkStreamStatus {
+  uint64 stream_id = 1;
+  StreamState state = 2;
+  uint64 bytes_sent = 3;
+  uint64 bytes_received = 4;
+  uint64 credit_available = 5;
+  reserved 6 to 15;
+}
+message LinkStreamCatalog { repeated LinkStreamStatus streams = 1; reserved 2 to 15; }
+message ObservabilityCatalog { repeated ObservabilityEvent events = 1; reserved 2 to 15; }
+message LinkDoctorReport {
+  bool healthy = 1;
+  repeated string checks = 2;
+  repeated Error failures = 3;
+  reserved 4 to 15;
+}
+
+message TextResult {
+  string text = 1;
+  reserved 2 to 15;
+}
+
+message BinaryResult {
+  bytes data = 1;
+  reserved 2 to 15;
+}
+
+message ResourceRecord {
+  string id = 1;
+  string name = 2;
+  optional string parent_id = 3;
+  optional uint64 revision = 4;
+  optional bool active = 5;
+  optional string status = 6;
+  reserved 7 to 31;
+}
+
+message ResourceList {
+  repeated ResourceRecord items = 1;
+  optional string next_cursor = 2;
+  reserved 3 to 15;
+}
+
+message Subscribe {
+  Domain domain = 1;
+  uint64 after_revision = 2;
+  reserved 3 to 15;
+}
+
+message Snapshot {
+  Domain domain = 1;
+  uint64 revision = 2;
+  bool complete = 3;
+  oneof value {
+    SessionState session = 10;
+    WorkspaceCatalogState workspaces = 11;
+    TabCatalogState tabs = 12;
+    PaneCatalogState panes = 13;
+    TerminalCatalogState terminals = 14;
+    ProcessCatalogState processes = 15;
+    ResourceCatalogState resources = 16;
+    LifecycleState lifecycle = 17;
+    AttentionState attention = 18;
+    PeerCatalogState peer_catalog = 19;
+    UpdateStatusState update_status = 20;
+    PortCatalogState port_catalog = 21;
+    IntegrationCatalogState integrations = 22;
+    PluginCatalogState plugins = 23;
+    AgentCatalogState agents = 24;
+    PresentationEffectsState presentation_effects = 25;
+  }
+  reserved 4 to 9;
+  reserved 26 to 63;
+}
+
+message Delta {
+  Domain domain = 1;
+  uint64 revision = 2;
+  oneof change {
+    SessionDelta session = 10;
+    WorkspaceDelta workspaces = 11;
+    TabDelta tabs = 12;
+    PaneDelta panes = 13;
+    TerminalDelta terminals = 14;
+    ProcessDelta processes = 15;
+    ResourceDelta resources = 16;
+    LifecycleDelta lifecycle = 17;
+    AttentionDelta attention = 18;
+    PeerDelta peer_catalog = 19;
+    UpdateStatusDelta update_status = 20;
+    PortCatalogDelta port_catalog = 21;
+    IntegrationDelta integrations = 22;
+    PluginDelta plugins = 23;
+    AgentDelta agents = 24;
+    PresentationEffectDelta presentation_effects = 25;
+  }
+  reserved 3 to 9;
+  reserved 26 to 63;
+}
+
+message ResyncRequired {
+  Domain domain = 1;
+  uint64 oldest_available_revision = 2;
+  uint64 current_revision = 3;
+  reserved 4 to 15;
+}
+
+message SessionState {
+  string session_id = 1;
+  string name = 2;
+  optional string focused_workspace_id = 3;
+  uint64 ownership_generation = 4;
+  reserved 5 to 15;
+}
+
+message WorkspaceState {
+  string workspace_id = 1;
+  string name = 2;
+  bool pinned = 3;
+  optional string focused_tab_id = 4;
+  string lifecycle = 5;
+  uint64 ownership_generation = 6;
+  reserved 7 to 15;
+}
+
+message WorkspaceCatalogState {
+  repeated WorkspaceState workspaces = 1;
+  repeated WorktreeState worktrees = 2;
+  reserved 3 to 15;
+}
+message TabState {
+  string tab_id = 1;
+  string workspace_id = 2;
+  string name = 3;
+  optional string focused_pane_id = 4;
+  int32 position = 5;
+  reserved 6 to 15;
+}
+message TabCatalogState { repeated TabState tabs = 1; reserved 2 to 15; }
+message PaneState {
+  string pane_id = 1;
+  string tab_id = 2;
+  string name = 3;
+  Dimensions dimensions = 4;
+  string status = 5;
+  optional string agent_id = 6;
+  uint64 ownership_generation = 7;
+  PaneRectangle outer_rectangle = 8;
+  uint32 layout_order = 9;
+  bool focused = 10;
+  string workspace_id = 11;
+  uint64 layout_ownership_generation = 12;
+  reserved 13 to 31;
+  PaneRectangle content_rectangle = 32;
+}
+message PaneCatalogState { repeated PaneState panes = 1; reserved 2 to 15; }
+
+enum SplitAxis {
+  SPLIT_AXIS_UNSPECIFIED = 0;
+  SPLIT_AXIS_HORIZONTAL = 1;
+  SPLIT_AXIS_VERTICAL = 2;
+  reserved 3 to 15;
+}
+
+message PaneRectangle {
+  uint32 x = 1;
+  uint32 y = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  reserved 5 to 15;
+}
+
+message PaneLayoutLeaf {
+  string pane_id = 1;
+  PaneRectangle outer_rectangle = 2;
+  uint32 order = 3;
+  bool focused = 4;
+  reserved 5 to 15;
+  PaneRectangle content_rectangle = 16;
+  repeated bool path = 17;
+}
+
+message PaneLayoutBranch {
+  string node_id = 1;
+  SplitAxis axis = 2;
+  uint32 ratio_basis_points = 3;
+  PaneRectangle outer_rectangle = 4;
+  repeated bool path = 5;
+  PaneLayoutNode first = 6;
+  PaneLayoutNode second = 7;
+  reserved 8 to 15;
+}
+
+message PaneLayoutNode {
+  oneof value {
+    PaneLayoutLeaf pane = 1;
+    PaneLayoutBranch split = 2;
+  }
+  reserved 3 to 15;
+}
+
+message PaneLayoutSplit {
+  string node_id = 1;
+  SplitAxis axis = 2;
+  uint32 ratio_basis_points = 3;
+  PaneRectangle outer_rectangle = 4;
+  repeated bool path = 5;
+  reserved 6 to 15;
+}
+
+message PaneLayoutState {
+  string workspace_id = 1;
+  string tab_id = 2;
+  uint64 ownership_generation = 3;
+  bool zoomed = 4;
+  string focused_pane_id = 5;
+  PaneRectangle outer_area = 6;
+  PaneLayoutNode root = 7;
+  repeated PaneLayoutLeaf panes = 8;
+  repeated PaneLayoutSplit splits = 9;
+  reserved 10 to 31;
+  PaneRectangle content_area = 32;
+  optional string zoomed_pane_id = 33;
+}
+
+message PaneLayoutResult {
+  PaneLayoutState layout = 1;
+  reserved 2 to 15;
+}
+
+message PaneNeighborResult {
+  string pane_id = 1;
+  Direction direction = 2;
+  optional string neighbor_pane_id = 3;
+  PaneLayoutState layout = 4;
+  reserved 5 to 15;
+}
+
+message PaneEdgesResult {
+  string pane_id = 1;
+  bool left = 2;
+  bool right = 3;
+  bool up = 4;
+  bool down = 5;
+  PaneLayoutState layout = 6;
+  reserved 7 to 15;
+}
+
+message PaneFocusDirectionResult {
+  bool changed = 1;
+  optional string reason = 2;
+  string source_pane_id = 3;
+  optional string focused_pane_id = 4;
+  PaneLayoutState layout = 5;
+  reserved 6 to 15;
+}
+
+message PaneResizeResult {
+  bool changed = 1;
+  optional string reason = 2;
+  string pane_id = 3;
+  string focused_pane_id = 4;
+  PaneLayoutState layout = 5;
+  reserved 6 to 15;
+}
+message TerminalState {
+  string pane_id = 1;
+  Dimensions dimensions = 2;
+  uint64 model_revision = 3;
+  bool alternate_screen = 4;
+  reserved 5 to 15;
+}
+message TerminalCatalogState { repeated TerminalState terminals = 1; reserved 2 to 15; }
+message ProcessState {
+  string pane_id = 1;
+  uint64 pid = 2;
+  uint64 start_time = 3;
+  string executable = 4;
+  string status = 5;
+  reserved 6 to 15;
+}
+message ProcessCatalogState { repeated ProcessState processes = 1; reserved 2 to 15; }
+message ResourceState {
+  string workspace_id = 1;
+  uint64 memory_bytes = 2;
+  uint64 cpu_millis = 3;
+  uint32 process_count = 4;
+  bool measurement_supported = 5;
+  reserved 6 to 15;
+}
+message ResourceCatalogState { repeated ResourceState workspaces = 1; reserved 2 to 15; }
+message LifecycleState {
+  bool draining = 1;
+  string owner_process_epoch = 2;
+  optional UpdatePhase update_phase = 3;
+  optional HandoffPhase handoff_phase = 4;
+  reserved 5 to 15;
+}
+message AttentionItem {
+  string attention_id = 1;
+  string workspace_id = 2;
+  optional string pane_id = 3;
+  string level = 4;
+  string summary = 5;
+  reserved 6 to 15;
+}
+message AttentionState { repeated AttentionItem items = 1; reserved 2 to 15; }
+message PeerState {
+  bytes attachment_id = 1;
+  bytes client_instance_id = 2;
+  Role role = 3;
+  AttachmentState state = 4;
+  repeated Capability capabilities = 5;
+  ProductIdentity product = 6;
+  uint32 stream_count = 7;
+  uint64 stream_bytes = 8;
+  uint32 reliable_queue_messages = 9;
+  uint32 reliable_queue_bytes = 10;
+  optional Error last_error = 11;
+  reserved 12 to 31;
+}
+message PeerCatalogState { repeated PeerState peers = 1; reserved 2 to 15; }
+message UpdateStatusState {
+  optional UpdateTransaction active = 1;
+  repeated ActivatedSequence activated_sequences = 2;
+  reserved 3 to 15;
+}
+message ActivatedSequence {
+  string channel = 1;
+  uint64 highest_sequence = 2;
+  reserved 3 to 15;
+}
+message WorktreeState {
+  string worktree_id = 1;
+  string workspace_id = 2;
+  string repository_id = 3;
+  string name = 4;
+  string branch = 5;
+  string status = 6;
+  reserved 7 to 15;
+}
+
+message WorktreeSourceInfo {
+  string repo_key = 1;
+  string repo_name = 2;
+  string repo_root = 3;
+  string source_checkout_path = 4;
+  optional string source_workspace_id = 5;
+  reserved 6 to 15;
+}
+
+message WorktreeInfo {
+  string path = 1;
+  optional string branch = 2;
+  bool is_bare = 3;
+  bool is_detached = 4;
+  bool is_prunable = 5;
+  bool is_linked_worktree = 6;
+  optional string open_workspace_id = 7;
+  string label = 8;
+  reserved 9 to 15;
+}
+
+message WorktreeListResult {
+  WorktreeSourceInfo source = 1;
+  repeated WorktreeInfo worktrees = 2;
+  reserved 3 to 15;
+}
+
+message WorkspaceCandidate {
+  string path = 1;
+  string suggested_name = 2;
+  reserved 3 to 15;
+}
+
+message WorkspaceCandidatesResult {
+  repeated WorkspaceCandidate candidates = 1;
+  reserved 2 to 15;
+}
+
+enum WorkspaceLifecyclePhase {
+  WORKSPACE_LIFECYCLE_PHASE_UNSPECIFIED = 0;
+  WORKSPACE_LIFECYCLE_PHASE_ACTIVE = 1;
+  WORKSPACE_LIFECYCLE_PHASE_IDLE = 2;
+  WORKSPACE_LIFECYCLE_PHASE_WARNING = 3;
+  WORKSPACE_LIFECYCLE_PHASE_ELIGIBLE = 4;
+  WORKSPACE_LIFECYCLE_PHASE_COLLECTING = 5;
+  WORKSPACE_LIFECYCLE_PHASE_STOPPED = 6;
+  WORKSPACE_LIFECYCLE_PHASE_PRESERVED_ORPHAN = 7;
+  reserved 8 to 15;
+}
+
+message WorkspaceLifecycleRecord {
+  WorkspaceLifecyclePhase phase = 1;
+  uint64 last_activity_unix = 2;
+  optional uint64 deadline_unix = 3;
+  bool pinned = 4;
+  optional bool explicit_pin = 5;
+  optional string preservation_reason = 6;
+  uint32 retry_count = 7;
+  reserved 8 to 15;
+}
+
+message WorkspaceResourcesResult {
+  string workspace_id = 1;
+  bool supported = 2;
+  bool measurement = 3;
+  bool enforcement = 4;
+  bool stop = 5;
+  optional string reason = 6;
+  optional string placement_error = 7;
+  optional string cgroup = 8;
+  optional uint64 cpu_usec = 9;
+  optional uint64 memory_bytes = 10;
+  optional uint64 process_count = 11;
+  uint32 pane_count = 12;
+  bool sample_truncated = 13;
+  bool pinned = 14;
+  WorkspaceLifecycleRecord lifecycle = 15;
+  reserved 16 to 31;
+}
+
+message IntegrationState {
+  string integration_id = 1;
+  string version = 2;
+  bool installed = 3;
+  reserved 4 to 15;
+}
+message IntegrationCatalogState { repeated IntegrationState integrations = 1; reserved 2 to 15; }
+message PluginState {
+  string plugin_id = 1;
+  string version = 2;
+  bool enabled = 3;
+  string status = 4;
+  reserved 5 to 15;
+}
+message PluginCatalogState { repeated PluginState plugins = 1; reserved 2 to 15; }
+message AgentState {
+  string agent_id = 1;
+  string pane_id = 2;
+  string name = 3;
+  string status = 4;
+  optional string session_id = 5;
+  reserved 6 to 15;
+}
+message AgentCatalogState { repeated AgentState agents = 1; reserved 2 to 15; }
+message PresentationEffectsState {
+  optional string window_title = 1;
+  bool mouse_capture = 2;
+  string prefix_input_source = 3;
+  string sound_config_revision = 4;
+  repeated Notification notifications = 5;
+  reserved 6 to 15;
+}
+
+message SessionDelta { optional SessionState current = 1; reserved 2 to 15; }
+message WorkspaceDelta {
+  repeated WorkspaceState upserted = 1;
+  repeated string removed_ids = 2;
+  repeated WorktreeState worktrees_upserted = 3;
+  repeated string removed_worktree_ids = 4;
+  reserved 5 to 15;
+}
+message TabDelta { repeated TabState upserted = 1; repeated string removed_ids = 2; reserved 3 to 15; }
+message PaneDelta { repeated PaneState upserted = 1; repeated string removed_ids = 2; reserved 3 to 15; }
+message TerminalDelta { repeated TerminalState upserted = 1; repeated string removed_pane_ids = 2; reserved 3 to 15; }
+message ProcessDelta { repeated ProcessState upserted = 1; repeated string removed_pane_ids = 2; reserved 3 to 15; }
+message ResourceDelta { repeated ResourceState upserted = 1; repeated string removed_workspace_ids = 2; reserved 3 to 15; }
+message LifecycleDelta { LifecycleState current = 1; reserved 2 to 15; }
+message AttentionDelta { repeated AttentionItem upserted = 1; repeated string removed_ids = 2; reserved 3 to 15; }
+message PeerDelta { repeated PeerState upserted = 1; repeated bytes removed_attachment_ids = 2; reserved 3 to 15; }
+message UpdateStatusDelta { UpdateStatusState current = 1; reserved 2 to 15; }
+message IntegrationDelta { repeated IntegrationState upserted = 1; repeated string removed_ids = 2; reserved 3 to 15; }
+message PluginDelta { repeated PluginState upserted = 1; repeated string removed_ids = 2; reserved 3 to 15; }
+message AgentDelta { repeated AgentState upserted = 1; repeated string removed_ids = 2; reserved 3 to 15; }
+message PresentationEffectDelta { PresentationEffectsState current = 1; reserved 2 to 15; }
+
+message StreamOpen {
+  uint64 stream_id = 1;
+  StreamDirection direction = 2;
+  uint64 initial_credit_bytes = 3;
+  oneof purpose {
+    PortConnectPurpose port_connect = 10;
+    ClipboardBlobPurpose clipboard_blob = 11;
+    FileObjectPurpose file_object = 12;
+    ArtifactPurpose artifact = 13;
+    GraphicsBlobPurpose graphics_blob = 14;
+    TerminalInputPurpose terminal_input = 15;
+    TerminalOutputPurpose terminal_output = 16;
+    EventFeedPurpose event_feed = 17;
+  }
+  reserved 4 to 9;
+  reserved 18 to 31;
+}
+
+message PortConnectPurpose {
+  bytes listener_id = 1;
+  uint64 catalog_revision = 2;
+  reserved 3 to 15;
+}
+message ClipboardBlobPurpose {
+  string object_id = 1;
+  string media_type = 2;
+  uint64 declared_size = 3;
+  bytes sha256 = 4;
+  reserved 5 to 15;
+}
+message FileObjectPurpose {
+  string object_id = 1;
+  string media_type = 2;
+  uint64 declared_size = 3;
+  bytes sha256 = 4;
+  reserved 5 to 15;
+}
+message ArtifactPurpose {
+  string object_id = 1;
+  SignedUpdateManifest signed_manifest = 2;
+  reserved 3 to 15;
+}
+message GraphicsBlobPurpose {
+  string object_id = 1;
+  uint64 declared_size = 2;
+  bytes sha256 = 3;
+  reserved 4 to 15;
+}
+message TerminalInputPurpose { string pane_id = 1; uint64 ownership_generation = 2; reserved 3 to 15; }
+message TerminalOutputPurpose { string pane_id = 1; uint64 model_revision = 2; reserved 3 to 15; }
+message EventFeedPurpose { repeated Domain domains = 1; reserved 2 to 15; }
+
+message StreamAccept {
+  uint64 stream_id = 1;
+  uint64 initial_credit_bytes = 2;
+  reserved 3 to 15;
+}
+message StreamData {
+  uint64 stream_id = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  reserved 4 to 15;
+}
+message StreamCredit {
+  uint64 stream_id = 1;
+  uint64 additional_bytes = 2;
+  reserved 3 to 15;
+}
+message StreamHalfClose {
+  uint64 stream_id = 1;
+  HalfCloseDirection direction = 2;
+  reserved 3 to 15;
+}
+message StreamFinish {
+  uint64 stream_id = 1;
+  optional uint64 final_length = 2;
+  optional bytes sha256 = 3;
+  reserved 4 to 15;
+}
+message StreamComplete {
+  uint64 stream_id = 1;
+  reserved 2 to 15;
+}
+message StreamAbort {
+  uint64 stream_id = 1;
+  Error error = 2;
+  reserved 3 to 15;
+}
+
+message PresentationBaseline {
+  uint64 sequence = 1;
+  Dimensions dimensions = 2;
+  PresentationEncoding encoding = 3;
+  oneof content {
+    SemanticGrid semantic = 10;
+    bytes ansi = 11;
+  }
+  repeated GraphicPlacement graphics = 12;
+  reserved 4 to 9;
+  reserved 13 to 31;
+}
+
+message PresentationFrame {
+  uint64 sequence = 1;
+  uint64 baseline_sequence = 2;
+  Dimensions dimensions = 3;
+  PresentationEncoding encoding = 4;
+  oneof content {
+    SemanticPatch semantic = 10;
+    bytes ansi = 11;
+  }
+  repeated GraphicPlacement graphics = 12;
+  reserved 5 to 9;
+  reserved 13 to 31;
+}
+
+message SemanticGrid {
+  repeated Cell cells = 1;
+  Cursor cursor = 2;
+  reserved 3 to 15;
+}
+message SemanticPatch {
+  repeated CellRun runs = 1;
+  Cursor cursor = 2;
+  reserved 3 to 15;
+}
+message CellRun {
+  uint32 start_index = 1;
+  repeated Cell cells = 2;
+  reserved 3 to 15;
+}
+message Cell {
+  string text = 1;
+  uint32 foreground_rgb = 2;
+  uint32 background_rgb = 3;
+  uint32 attributes = 4;
+  uint32 width = 5;
+  reserved 6 to 15;
+}
+message Cursor {
+  uint32 column = 1;
+  uint32 row = 2;
+  bool visible = 3;
+  string shape = 4;
+  reserved 5 to 15;
+}
+message GraphicPlacement {
+  string object_id = 1;
+  uint32 column = 2;
+  uint32 row = 3;
+  uint32 width_cells = 4;
+  uint32 height_cells = 5;
+  int32 z_index = 6;
+  reserved 7 to 15;
+}
+
+message InputBatch {
+  string pane_id = 1;
+  uint64 ownership_generation = 2;
+  repeated InputEvent events = 3;
+  reserved 4 to 15;
+}
+message InputEvent {
+  oneof event {
+    KeyEvent key = 1;
+    MouseEvent mouse = 2;
+    PasteEvent paste = 3;
+    FocusEvent focus = 4;
+    RawInput raw = 5;
+    ScrollEvent scroll = 6;
+    ResizeEvent resize = 7;
+  }
+  reserved 8 to 15;
+}
+message KeyEvent { string key = 1; uint32 modifiers = 2; bool repeat = 3; reserved 4 to 15; }
+message MouseEvent { uint32 column = 1; uint32 row = 2; uint32 button = 3; uint32 modifiers = 4; string action = 5; reserved 6 to 15; }
+message PasteEvent { string text = 1; reserved 2 to 15; }
+message FocusEvent { bool focused = 1; reserved 2 to 15; }
+message RawInput { bytes data = 1; reserved 2 to 15; }
+message ScrollEvent { int64 lines = 1; bool attach_to_bottom = 2; reserved 3 to 15; }
+message ResizeEvent { Dimensions dimensions = 1; reserved 2 to 15; }
+
+message PresentationControl {
+  oneof control {
+    TerminalAttach terminal_attach = 1;
+    TerminalObserve terminal_observe = 2;
+    TerminalTakeover terminal_takeover = 3;
+    ScrollAttach scroll_attach = 4;
+    MouseCapture mouse_capture = 5;
+    KeybindingConfig keybinding_config = 6;
+    InputSource input_source = 7;
+    SoundConfig sound_config = 8;
+  }
+  reserved 9 to 31;
+}
+message TerminalAttach { string pane_id = 1; reserved 2 to 15; }
+message TerminalObserve { string pane_id = 1; reserved 2 to 15; }
+message TerminalTakeover { string pane_id = 1; uint64 expected_ownership_generation = 2; reserved 3 to 15; }
+message ScrollAttach { string pane_id = 1; bool attached = 2; reserved 3 to 15; }
+message MouseCapture { bool enabled = 1; reserved 2 to 15; }
+message KeybindingConfig { string revision = 1; reserved 2 to 15; }
+message InputSource { string name = 1; reserved 2 to 15; }
+message SoundConfig { string revision = 1; bool enabled = 2; reserved 3 to 15; }
+
+message ClientEffect {
+  uint64 request_id = 1;
+  TransportPrincipal initiating_principal = 2;
+  string workspace_id = 3;
+  string pane_id = 4;
+  uint64 ownership_generation = 5;
+  bytes target_attachment_id = 6;
+  Capability required_capability = 7;
+  oneof effect {
+    BrowserTarget browser_open = 10;
+    ClipboardRequest clipboard = 11;
+    WindowTitle window_title = 12;
+    Notification notification = 13;
+    MouseCapture mouse_capture = 14;
+    InputSource input_source = 15;
+    SoundConfig sound_config = 16;
+  }
+  reserved 8 to 9;
+  reserved 17 to 31;
+}
+message ClientEffectResult {
+  uint64 request_id = 1;
+  oneof outcome {
+    EmptyResult success = 2;
+    Error error = 3;
+    ClipboardOffer clipboard_offer = 16;
+  }
+  reserved 4 to 15;
+}
+message WindowTitle { optional string title = 1; reserved 2 to 15; }
+message Notification { string title = 1; string body = 2; string level = 3; reserved 4 to 15; }
+
+message PortRecord {
+  bytes listener_id = 1;
+  uint32 port = 2;
+  IpFamily family = 3;
+  BindScope bind_scope = 4;
+  TransportProtocol protocol = 5;
+  uint64 generation = 6;
+  bool available = 7;
+  string local_address = 8;
+  optional string pane_id = 9;
+  optional string workspace_id = 10;
+  optional uint64 process_id = 11;
+  optional uint64 process_start_time = 12;
+  optional uint64 socket_inode = 13;
+  optional string network_namespace_id = 14;
+  reserved 15 to 31;
+}
+message PortCatalogState {
+  uint64 catalog_revision = 1;
+  bool authoritative = 2;
+  bool complete = 3;
+  repeated PortRecord listeners = 4;
+  reserved 5 to 15;
+}
+message PortCatalogDelta {
+  repeated PortRecord upserted = 1;
+  repeated bytes removed_listener_ids = 2;
+  bool authoritative = 3;
+  bool complete = 4;
+  reserved 5 to 15;
+}
+message PortMapping {
+  bytes listener_id = 1;
+  uint32 requested_port = 2;
+  IpFamily family = 3;
+  string status = 4;
+  optional string detail = 5;
+  reserved 6 to 15;
+}
+message PortMappingState { repeated PortMapping mappings = 1; reserved 2 to 15; }
+
+message StagedObject {
+  string object_id = 1;
+  uint64 declared_size = 2;
+  uint64 received_size = 3;
+  bytes sha256 = 4;
+  string media_type = 5;
+  bool finalized = 6;
+  reserved 7 to 15;
+}
+
+message UpdateManifest {
+  uint32 format_version = 1;
+  string key_id = 2;
+  UpdateChannel channel = 3;
+  string version = 4;
+  string build_id = 5;
+  uint32 protocol_major_min = 6;
+  uint32 protocol_major_max = 7;
+  uint32 protocol_minor_max = 8;
+  string target_triple = 9;
+  uint64 size = 10;
+  bytes sha256 = 11;
+  uint64 created_unix_seconds = 12;
+  uint64 expires_unix_seconds = 13;
+  uint64 anti_rollback_sequence = 14;
+  TargetOs target_os = 15;
+  TargetArch target_arch = 16;
+  reserved 17 to 31;
+}
+
+// manifest_protobuf is the exact canonical UpdateManifest encoding. Validators
+// reject unknown fields and any bytes that differ from deterministic re-encode.
+message SignedUpdateManifest {
+  bytes manifest_protobuf = 1;
+  repeated UpdateSignature signatures = 2;
+  reserved 3 to 15;
+}
+
+message UpdateSignature {
+  string key_id = 1;
+  bytes signature = 2;
+  reserved 3 to 15;
+}
+
+message UpdateArtifactIdentity {
+  string object_id = 1;
+  bytes manifest_sha256 = 2;
+  bytes artifact_sha256 = 3;
+  uint64 anti_rollback_sequence = 4;
+  UpdateChannel channel = 5;
+  string version = 6;
+  repeated string verified_key_ids = 7;
+  reserved 8 to 15;
+}
+
+message UpdateJournalRecord {
+  uint32 format_version = 1;
+  string transaction_id = 2;
+  uint64 journal_sequence = 3;
+  UpdateJournalEvent event = 4;
+  UpdatePhase resulting_phase = 5;
+  bytes previous_record_sha256 = 6;
+  bytes signed_manifest_sha256 = 7;
+  UpdateArtifactIdentity artifact = 8;
+  optional UpdateArtifactIdentity prior_signed_artifact = 9;
+  uint64 ownership_epoch = 10;
+  reserved 11 to 31;
+}
+
+message UpdateTransaction {
+  string transaction_id = 1;
+  UpdatePhase phase = 2;
+  SignedUpdateManifest signed_manifest = 3;
+  string staged_object_id = 4;
+  repeated bytes participant_attachment_ids = 5;
+  optional Error error = 6;
+  bool verified_runnable_binary = 7;
+  bool live_runtime_owner = 8;
+  bool pane_pty_owner = 9;
+  optional UpdateArtifactIdentity prior_signed_artifact = 10;
+  uint64 journal_sequence = 11;
+  uint64 ownership_epoch = 12;
+  reserved 13 to 31;
+}
+
+message HandoffAttachmentState {
+  bytes attachment_id = 1;
+  bytes client_instance_id = 2;
+  TransportPrincipal principal = 3;
+  Role role = 4;
+  repeated Capability capabilities = 5;
+  uint32 protocol_major = 6;
+  uint32 protocol_minor = 7;
+  uint64 next_inbound_message_id = 8;
+  uint64 next_outbound_message_id = 9;
+  repeated SubscriptionCursor subscriptions = 10;
+  optional PresentationCursor presentation = 11;
+  bytes decoder_partial_buffer = 12;
+  repeated QueuedEnvelope queued_envelopes = 13;
+  repeated HandoffRequestState transferable_requests = 14;
+  uint32 link_fd_index = 15;
+  reserved 16 to 31;
+}
+message HandoffRequestState {
+  Request request = 1;
+  uint32 deadline_remaining_ms = 2;
+  bool committed = 3;
+  bytes request_payload_sha256 = 4;
+  reserved 5 to 15;
+}
+message SubscriptionCursor { Domain domain = 1; uint64 revision = 2; reserved 3 to 15; }
+message PresentationCursor { uint64 baseline_sequence = 1; uint64 frame_sequence = 2; Dimensions dimensions = 3; reserved 4 to 15; }
+message QueuedEnvelope { Priority priority = 1; bytes encoded_envelope = 2; reserved 3 to 15; }
+enum HandoffFdKind {
+  HANDOFF_FD_KIND_UNSPECIFIED = 0;
+  HANDOFF_FD_KIND_LINK_SOCKET = 1;
+  HANDOFF_FD_KIND_PTY_MASTER = 2;
+  HANDOFF_FD_KIND_SESSION_LISTENER = 3;
+  reserved 4 to 15;
+}
+message HandoffFd {
+  uint32 fd_index = 1;
+  HandoffFdKind kind = 2;
+  string owner_id = 3;
+  reserved 4 to 15;
+}
+message HandoffOwnershipRecord {
+  uint32 format_version = 1;
+  bytes server_instance_id = 2;
+  uint64 ownership_epoch = 3;
+  bytes old_process_epoch = 4;
+  bytes new_process_epoch = 5;
+  HandoffPhase phase = 6;
+  bytes state_digest = 7;
+  uint64 journal_sequence = 8;
+  reserved 9 to 31;
+}
+
+message HandoffManifest {
+  uint32 format_version = 1;
+  bytes server_instance_id = 2;
+  bytes old_process_epoch = 3;
+  bytes new_process_epoch = 4;
+  uint64 ownership_epoch = 5;
+  repeated HandoffAttachmentState attachments = 6;
+  repeated TransferableReconnectNonce transferable_nonces = 7;
+  bytes state_digest = 8;
+  repeated HandoffFd fds = 9;
+  HandoffOwnershipRecord ownership_record = 10;
+  reserved 11 to 31;
+}
+message HandoffPrepare { HandoffManifest manifest = 1; uint32 deadline_ms = 2; reserved 3 to 15; }
+message HandoffRestored { bytes state_digest = 1; reserved 2 to 15; }
+message HandoffReady { HandoffOwnershipRecord ownership = 1; reserved 2 to 15; }
+message HandoffCommit { HandoffOwnershipRecord ownership = 1; reserved 2 to 15; }
+message HandoffOwned { HandoffOwnershipRecord ownership = 1; reserved 2 to 15; }
+message HandoffAbort { Error error = 1; reserved 2 to 15; }
+
+message ObservabilityEvent {
+  uint64 timestamp_unix_millis = 1;
+  bytes attachment_id = 2;
+  optional uint64 request_id = 3;
+  optional uint64 stream_id = 4;
+  optional OperationCode operation = 5;
+  string outcome = 6;
+  uint64 size_bytes = 7;
+  uint64 duration_millis = 8;
+  optional ErrorCode error_code = 9;
+  reserved 10 to 31;
+}

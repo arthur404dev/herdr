@@ -1,7 +1,7 @@
 pub(crate) fn exec_staged_client_platform(
+    _retained: std::fs::File,
     _executable: &std::path::Path,
     _args: &[std::ffi::OsString],
-    _marker: &str,
 ) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -9,14 +9,447 @@ pub(crate) fn exec_staged_client_platform(
     )
 }
 
-#[cfg(test)]
-pub(crate) fn launch_transient_update_platform(
-    _args: &[std::ffi::OsString],
-) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "fleet update from inside Axis is unsupported on Windows; detach and rerun the command",
+/// Authority read from an OS-verified client token owned by an existing transport.
+pub struct AxisLinkWindowsPeerSid {
+    sid: String,
+}
+
+pub fn axis_link_windows_peer_sid_from_token(
+    token: windows_sys::Win32::Foundation::HANDLE,
+) -> std::io::Result<AxisLinkWindowsPeerSid> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
+
+    if token.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing verified client token",
+        ));
+    }
+    let mut required = 0;
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut required);
+    }
+    if required < std::mem::size_of::<TOKEN_USER>() as u32 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut buffer = vec![0_u8; required as usize];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            required,
+            &mut required,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    let mut text = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } == 0 || text.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let length = (0..=184)
+        .find(|index| unsafe { *text.add(*index) } == 0)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "SID is too long"))?;
+    let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(text, length) })
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "SID is not UTF-16"));
+    unsafe {
+        LocalFree(text.cast());
+    }
+    Ok(AxisLinkWindowsPeerSid { sid: sid? })
+}
+
+impl crate::protocol::axis_link_v1::attachment::principal_verifier_seal::Sealed
+    for AxisLinkWindowsPeerSid
+{
+}
+
+impl crate::protocol::axis_link_v1::attachment::PrincipalVerifier for AxisLinkWindowsPeerSid {
+    fn verify_peer(
+        &self,
+    ) -> Result<
+        crate::protocol::axis_link_v1::attachment::VerifiedPrincipal,
+        crate::protocol::axis_link_v1::attachment::LifecycleError,
+    > {
+        crate::protocol::axis_link_v1::attachment::VerifiedPrincipal::from_windows_peer_sid(
+            self.sid.clone(),
+        )
+    }
+}
+
+pub fn axis_link_verify_owner_server(
+    stream: &crate::ipc::LocalStream,
+) -> std::io::Result<crate::protocol::axis_link_v1::attachment::VerifiedPrincipal> {
+    use crate::protocol::axis_link_v1::attachment::PrincipalVerifier as _;
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let crate::ipc::LocalStream::NamedPipe(pipe) = stream;
+    let pipe_handle = pipe.as_handle().as_raw_handle();
+    let mut server_pid = 0;
+    if unsafe { GetNamedPipeServerProcessId(pipe_handle, &mut server_pid) } == 0 || server_pid == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let server_process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid) };
+    if server_process.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut server_token: HANDLE = std::ptr::null_mut();
+    let mut owner_token: HANDLE = std::ptr::null_mut();
+    let server_opened =
+        unsafe { OpenProcessToken(server_process, TOKEN_QUERY, &mut server_token) } != 0;
+    let owner_opened =
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut owner_token) } != 0;
+    unsafe { CloseHandle(server_process) };
+    if !server_opened || !owner_opened {
+        if !server_token.is_null() {
+            unsafe { CloseHandle(server_token) };
+        }
+        if !owner_token.is_null() {
+            unsafe { CloseHandle(owner_token) };
+        }
+        return Err(std::io::Error::last_os_error());
+    }
+    let server = axis_link_windows_peer_sid_from_token(server_token);
+    let owner = axis_link_windows_peer_sid_from_token(owner_token);
+    unsafe {
+        CloseHandle(server_token);
+        CloseHandle(owner_token);
+    }
+    let server = server?;
+    if server.sid != owner?.sid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Axis Link server is not owned by the client user",
+        ));
+    }
+    server.verify_peer().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "invalid Axis Link server",
+        )
+    })
+}
+
+pub fn axis_link_verify_owner_peer(
+    stream: &crate::ipc::LocalStream,
+) -> std::io::Result<crate::protocol::axis_link_v1::attachment::VerifiedPrincipal> {
+    use crate::protocol::axis_link_v1::attachment::PrincipalVerifier as _;
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{RevertToSelf, TOKEN_QUERY};
+    use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+    };
+
+    let crate::ipc::LocalStream::NamedPipe(pipe) = stream;
+    let pipe_handle = pipe.as_handle().as_raw_handle();
+    if unsafe { ImpersonateNamedPipeClient(pipe_handle) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut client_token: HANDLE = std::ptr::null_mut();
+    let opened_client =
+        unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 0, &mut client_token) } != 0;
+    let client_error = (!opened_client).then(std::io::Error::last_os_error);
+    unsafe { RevertToSelf() };
+    if let Some(error) = client_error {
+        return Err(error);
+    }
+
+    let mut owner_token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut owner_token) } == 0 {
+        unsafe { CloseHandle(client_token) };
+        return Err(std::io::Error::last_os_error());
+    }
+    let client = axis_link_windows_peer_sid_from_token(client_token);
+    let owner = axis_link_windows_peer_sid_from_token(owner_token);
+    unsafe {
+        CloseHandle(client_token);
+        CloseHandle(owner_token);
+    }
+    let client = client?;
+    if client.sid != owner?.sid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Axis Link peer is not owned by the server user",
+        ));
+    }
+    client.verify_peer().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "invalid Axis Link peer",
+        )
+    })
+}
+
+pub(crate) fn secure_update_file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
     ))
+}
+
+pub(crate) fn secure_update_handle_path(
+    file: &std::fs::File,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
+    };
+    let needed = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        )
+    };
+    if needed == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut buffer = vec![0_u16; needed as usize + 1];
+    let written = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        )
+    };
+    if written == 0 || written as usize >= buffer.len() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut path = String::from_utf16(&buffer[..written as usize])
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid final path"))?;
+    if let Some(value) = path.strip_prefix(r"\\?\") {
+        path = value.to_owned();
+    }
+    Ok(path.into())
+}
+
+pub(crate) fn secure_update_verify_handle(
+    file: &std::fs::File,
+    directory: bool,
+) -> std::io::Result<()> {
+    use std::os::windows::{fs::MetadataExt as _, io::AsRawHandle as _};
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            Authorization::GetSecurityInfo, EqualSid, GetAce, ACCESS_ALLOWED_ACE, ACL,
+            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        },
+        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    let metadata = file.metadata()?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || directory != metadata.is_dir()
+        || (!directory && !metadata.is_file())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "update component is not a regular non-reparse object",
+        ));
+    }
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _token = ProcessHandle(token);
+    let mut needed = 0;
+    unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+    let mut token_bytes = vec![0_u8; needed as usize];
+    if needed == 0
+        || unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                token_bytes.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let current_sid = unsafe { (&*token_bytes.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let mut owner = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    struct Descriptor(PSECURITY_DESCRIPTOR);
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            unsafe { LocalFree(self.0) };
+        }
+    }
+    let _descriptor = Descriptor(descriptor);
+    if owner.is_null() || unsafe { EqualSid(owner, current_sid) } == 0 || dacl.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "update object is not owned by the current user or has no DACL",
+        ));
+    }
+    let ace_count = unsafe { (*dacl).AceCount };
+    if ace_count == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "update object DACL grants no owner access",
+        ));
+    }
+    for index in 0..ace_count {
+        let mut ace = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, index as u32, &mut ace) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let header = unsafe { &*(ace.cast::<windows_sys::Win32::Security::ACE_HEADER>()) };
+        // ACCESS_ALLOWED_ACE_TYPE is zero in the stable Win32 ABI.
+        if header.AceType == 0 {
+            let allowed = unsafe { &*(ace.cast::<ACCESS_ALLOWED_ACE>()) };
+            let sid = std::ptr::addr_of!(allowed.SidStart).cast_mut().cast();
+            if unsafe { EqualSid(sid, current_sid) } == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "update object DACL grants access to a broader principal",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn secure_update_protect_path(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, LocalFree},
+        Security::{
+            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SetFileSecurityW,
+            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let sid = axis_link_windows_peer_sid_from_token(token).map(|value| value.sid);
+    unsafe { CloseHandle(token) };
+    let sddl: Vec<u16> = format!("O:{0}D:P(A;;FA;;;{0})", sid?)
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1, // SDDL_REVISION_1
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        SetFileSecurityW(
+            path.as_ptr(),
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            descriptor,
+        )
+    };
+    unsafe { LocalFree(descriptor) };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn secure_update_open(
+    path: &std::path::Path,
+    directory: bool,
+    create: bool,
+    exclusive_sharing: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::{ffi::OsStrExt as _, io::FromRawHandle as _};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_FLAG_WRITE_THROUGH, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS,
+        OPEN_EXISTING,
+    };
+
+    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let sharing = if exclusive_sharing {
+        0
+    } else {
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    };
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT
+        | FILE_FLAG_WRITE_THROUGH
+        | if directory {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            sharing,
+            std::ptr::null(),
+            if create { OPEN_ALWAYS } else { OPEN_EXISTING },
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    if create {
+        secure_update_protect_path(path)?;
+    }
+    secure_update_verify_handle(&file, directory)?;
+    Ok(file)
 }
 
 pub(crate) fn replace_file(
@@ -25,7 +458,8 @@ pub(crate) fn replace_file(
 ) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        MoveFileExW, ReplaceFileW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        REPLACEFILE_WRITE_THROUGH,
     };
 
     let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -34,6 +468,25 @@ pub(crate) fn replace_file(
         .encode_wide()
         .chain(Some(0))
         .collect();
+    let replaced = unsafe {
+        ReplaceFileW(
+            destination.as_ptr(),
+            source.as_ptr(),
+            std::ptr::null(),
+            REPLACEFILE_WRITE_THROUGH,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if replaced != 0 {
+        return Ok(());
+    }
+    let replace_error = std::io::Error::last_os_error();
+    if replace_error.kind() != std::io::ErrorKind::NotFound
+        && !matches!(replace_error.raw_os_error(), Some(2 | 3))
+    {
+        return Err(replace_error);
+    }
     if unsafe {
         MoveFileExW(
             source.as_ptr(),
@@ -65,7 +518,9 @@ use windows_sys::{
         },
         System::{
             Console::GetConsoleWindow,
-            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            DataExchange::{
+                CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+            },
             Diagnostics::{
                 Debug::ReadProcessMemory,
                 ToolHelp::{
@@ -73,7 +528,7 @@ use windows_sys::{
                     TH32CS_SNAPPROCESS,
                 },
             },
-            Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+            Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE},
             Ole::CF_UNICODETEXT,
             Threading::{
                 GetExitCodeProcess, OpenProcess, TerminateProcess, CREATE_NEW_PROCESS_GROUP,
@@ -94,6 +549,7 @@ use super::{
 };
 
 const STILL_ACTIVE: u32 = 259;
+const MAX_CLIPBOARD_UTF16_BYTES: usize = 16 * 1024;
 
 pub(crate) fn install_server_shutdown_handler(
     handler: impl Fn(ServerShutdownSignal) + Send + 'static,
@@ -107,10 +563,6 @@ pub(crate) fn install_server_shutdown_handler(
         });
     })
     .map_err(std::io::Error::other)
-}
-
-pub(crate) fn should_draw_host_cursor_by_default() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,10 +702,6 @@ pub(super) fn attest_managed_server_child_platform(
             "managed Windows daemon still has an attached console",
         ))
     }
-}
-
-pub fn current_process_is_detached_server_daemon() -> bool {
-    super::managed_daemon_child_attested()
 }
 
 pub fn foreground_job(child_pid: u32) -> Option<ForegroundJob> {
@@ -640,11 +1088,18 @@ pub fn write_clipboard(bytes: &[u8]) -> bool {
     if text.contains('\0') {
         return false;
     }
-    let mut utf16: Vec<u16> = text.encode_utf16().collect();
-    utf16.push(0);
-    let Some(byte_len) = utf16.len().checked_mul(size_of::<u16>()) else {
+    let Some(utf16_len) = text.encode_utf16().count().checked_add(1) else {
         return false;
     };
+    let Some(byte_len) = utf16_len.checked_mul(size_of::<u16>()) else {
+        return false;
+    };
+    if byte_len > MAX_CLIPBOARD_UTF16_BYTES {
+        return false;
+    }
+    let mut utf16 = Vec::with_capacity(utf16_len);
+    utf16.extend(text.encode_utf16());
+    utf16.push(0);
 
     unsafe {
         let owner = GetConsoleWindow();
@@ -679,8 +1134,40 @@ pub fn write_clipboard(bytes: &[u8]) -> bool {
     }
 }
 
+pub fn write_clipboard_image(_media_type: &str, _bytes: &[u8]) -> bool {
+    false
+}
+
 pub fn read_clipboard_text() -> Option<String> {
-    None
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let _clipboard = ClipboardGuard;
+        let memory = GetClipboardData(CF_UNICODETEXT as u32);
+        if memory.is_null() {
+            return None;
+        }
+        let byte_len = GlobalSize(memory);
+        if byte_len < size_of::<u16>()
+            || byte_len > MAX_CLIPBOARD_UTF16_BYTES
+            || !byte_len.is_multiple_of(size_of::<u16>())
+        {
+            return None;
+        }
+        let locked = GlobalLock(memory);
+        if locked.is_null() {
+            return None;
+        }
+        let utf16 = std::slice::from_raw_parts(locked.cast::<u16>(), byte_len / size_of::<u16>());
+        let Some(end) = utf16.iter().position(|value| *value == 0) else {
+            GlobalUnlock(memory);
+            return None;
+        };
+        let text = String::from_utf16(&utf16[..end]).ok();
+        GlobalUnlock(memory);
+        text
+    }
 }
 
 pub fn open_url(url: &str) -> std::io::Result<()> {
@@ -834,10 +1321,40 @@ fn read_unicode_string(process: HANDLE, unicode: UNICODE_STRING) -> Option<Strin
 #[cfg(test)]
 mod tests {
     #[test]
-    fn transient_fleet_update_is_actionably_unsupported() {
-        let error = super::launch_transient_update_platform(&[]).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
-        assert!(error.to_string().contains("detach and rerun"));
+    fn secure_update_owner_only_file_round_trips_identity() {
+        let root =
+            std::env::temp_dir().join(format!("axis-update-security-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        super::secure_update_protect_path(&root).unwrap();
+        let directory = super::secure_update_open(&root, true, false, false).unwrap();
+        let path = root.join("private.pb");
+        std::fs::write(&path, b"private").unwrap();
+        super::secure_update_protect_path(&path).unwrap();
+        let first = super::secure_update_open(&path, false, false, false).unwrap();
+        let second = super::secure_update_open(&path, false, false, false).unwrap();
+        assert_eq!(
+            super::secure_update_file_identity(&first).unwrap(),
+            super::secure_update_file_identity(&second).unwrap()
+        );
+        drop((first, second, directory));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn secure_update_reparse_file_fails_closed() {
+        use std::os::windows::fs::symlink_file;
+        let root = std::env::temp_dir().join(format!("axis-update-reparse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join("target");
+        let link = root.join("link");
+        std::fs::write(&target, b"target").unwrap();
+        if symlink_file(&target, &link).is_ok() {
+            let error = super::secure_update_open(&link, false, false, false).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     use std::{

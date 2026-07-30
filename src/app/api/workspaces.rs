@@ -10,6 +10,12 @@ use crate::app::App;
 
 use super::responses::{encode_error, encode_success};
 
+pub(crate) struct WorkspaceCreated {
+    pub(crate) workspace: crate::api::schema::WorkspaceInfo,
+    pub(crate) tab: crate::api::schema::TabInfo,
+    pub(crate) root_pane: crate::api::schema::PaneInfo,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkspaceFocusError {
     NotFound,
@@ -21,7 +27,7 @@ impl App {
         encode_success(
             id,
             ResponseResult::WorkspaceList {
-                workspaces: self.workspace_list_info(),
+                workspaces: self.link_workspace_list(),
             },
         )
     }
@@ -31,28 +37,19 @@ impl App {
         id: String,
         params: WorkspaceCandidatesParams,
     ) -> String {
-        match crate::workspace_discovery::discover(params) {
+        match self.link_workspace_candidates(params) {
             Ok(candidates) => {
                 encode_success(id, ResponseResult::WorkspaceCandidates { candidates })
             }
-            Err(message) => encode_error(id, "invalid_request", message),
+            Err(error) => encode_error(id, &error.code, error.message),
         }
     }
 
     pub(super) fn handle_workspace_get(&mut self, id: String, target: WorkspaceTarget) -> String {
-        let Some(index) = self.parse_workspace_id(&target.workspace_id) else {
-            return workspace_not_found(id, &target.workspace_id);
-        };
-        if self.state.workspaces.get(index).is_none() {
-            return workspace_not_found(id, &target.workspace_id);
+        match self.link_workspace_get(&target.workspace_id) {
+            Ok(workspace) => encode_success(id, ResponseResult::WorkspaceInfo { workspace }),
+            Err(error) => encode_error(id, &error.code, error.message),
         }
-
-        encode_success(
-            id,
-            ResponseResult::WorkspaceInfo {
-                workspace: self.workspace_info(index),
-            },
-        )
     }
 
     pub(super) fn handle_workspace_create(
@@ -60,33 +57,16 @@ impl App {
         id: String,
         params: WorkspaceCreateParams,
     ) -> String {
-        let cwd = params.cwd.map(PathBuf::from).unwrap_or_else(|| {
-            let follow_cwd = self.workspace_creation_source().and_then(|ws_idx| {
-                self.focused_pane_cwd_in_workspace(ws_idx)
-                    .or_else(|| self.seed_cwd_from_workspace(ws_idx))
-            });
-            self.resolve_new_terminal_cwd(follow_cwd)
-        });
-        let extra_env = match super::env::normalize_launch_env(params.env) {
-            Ok(env) => env,
-            Err((code, message)) => return encode_error(id, &code, message),
-        };
-        match self.create_workspace_with_launch_env(cwd, params.focus, extra_env) {
-            Ok(index) => {
-                if let Some(label) = params.label {
-                    if let Some(workspace) = self.state.workspaces.get_mut(index) {
-                        workspace.set_custom_name(label);
-                        crate::logging::workspace_renamed(&workspace.id);
-                    }
-                }
-                self.emit_workspace_open_events(index);
-                encode_success(
-                    id,
-                    self.workspace_created_result(index)
-                        .expect("new workspace should produce a complete create response"),
-                )
-            }
-            Err(err) => encode_error(id, "workspace_create_failed", err.to_string()),
+        match self.link_workspace_create(params) {
+            Ok(created) => encode_success(
+                id,
+                ResponseResult::WorkspaceCreated {
+                    workspace: created.workspace,
+                    tab: created.tab,
+                    root_pane: created.root_pane,
+                },
+            ),
+            Err(error) => encode_error(id, &error.code, error.message),
         }
     }
 
@@ -107,26 +87,10 @@ impl App {
     }
 
     pub(super) fn handle_workspace_focus(&mut self, id: String, target: WorkspaceTarget) -> String {
-        let index = match self.focus_workspace_by_id(&target.workspace_id) {
-            Ok(index) => index,
-            Err(WorkspaceFocusError::NotFound) => {
-                return workspace_not_found(id, &target.workspace_id)
-            }
-            Err(WorkspaceFocusError::CollectionClaimed) => {
-                return encode_error(
-                    id,
-                    "workspace_collection_claimed",
-                    "workspace collection has already started",
-                )
-            }
-        };
-
-        encode_success(
-            id,
-            ResponseResult::WorkspaceInfo {
-                workspace: self.workspace_info(index),
-            },
-        )
+        match self.link_workspace_focus(&target.workspace_id) {
+            Ok(workspace) => encode_success(id, ResponseResult::WorkspaceInfo { workspace }),
+            Err(error) => encode_error(id, &error.code, error.message),
+        }
     }
 
     pub(super) fn handle_workspace_rename(
@@ -134,29 +98,10 @@ impl App {
         id: String,
         params: WorkspaceRenameParams,
     ) -> String {
-        let Some(index) = self.parse_workspace_id(&params.workspace_id) else {
-            return workspace_not_found(id, &params.workspace_id);
-        };
-        let Some(ws) = self.state.workspaces.get_mut(index) else {
-            return workspace_not_found(id, &params.workspace_id);
-        };
-        ws.set_custom_name(params.label.clone());
-        crate::logging::workspace_renamed(&ws.id);
-        self.schedule_session_save();
-        self.emit_event(EventEnvelope {
-            event: EventKind::WorkspaceRenamed,
-            data: EventData::WorkspaceRenamed {
-                workspace_id: self.public_workspace_id(index),
-                label: params.label,
-            },
-        });
-
-        encode_success(
-            id,
-            ResponseResult::WorkspaceInfo {
-                workspace: self.workspace_info(index),
-            },
-        )
+        match self.link_workspace_rename(&params.workspace_id, params.label) {
+            Ok(workspace) => encode_success(id, ResponseResult::WorkspaceInfo { workspace }),
+            Err(error) => encode_error(id, &error.code, error.message),
+        }
     }
 
     pub(super) fn handle_workspace_move(
@@ -164,36 +109,10 @@ impl App {
         id: String,
         params: WorkspaceMoveParams,
     ) -> String {
-        let Some(index) = self.parse_workspace_id(&params.workspace_id) else {
-            return workspace_not_found(id, &params.workspace_id);
-        };
-        if self.state.workspaces.get(index).is_none() {
-            return workspace_not_found(id, &params.workspace_id);
+        match self.link_workspace_move(&params.workspace_id, params.insert_index) {
+            Ok(workspaces) => encode_success(id, ResponseResult::WorkspaceList { workspaces }),
+            Err(error) => encode_error(id, &error.code, error.message),
         }
-        if params.insert_index > self.state.workspaces.len() {
-            return encode_error(
-                id,
-                "workspace_move_failed",
-                format!("insert_index {} is out of bounds", params.insert_index),
-            );
-        }
-
-        let workspace_id = self.public_workspace_id(index);
-        let insert_index = params.insert_index;
-        let moved = self.state.move_workspace(index, insert_index);
-        let workspaces = self.workspace_list_info();
-        if moved {
-            self.emit_event(EventEnvelope {
-                event: EventKind::WorkspaceMoved,
-                data: EventData::WorkspaceMoved {
-                    workspace_id,
-                    insert_index,
-                    workspaces: workspaces.clone(),
-                },
-            });
-        }
-
-        encode_success(id, ResponseResult::WorkspaceList { workspaces })
     }
 
     pub(super) fn handle_workspace_resources(
@@ -201,36 +120,10 @@ impl App {
         id: String,
         target: WorkspaceTarget,
     ) -> String {
-        let Some(index) = self.parse_workspace_id(&target.workspace_id) else {
-            return workspace_not_found(id, &target.workspace_id);
-        };
-        let Some(workspace) = self.state.workspaces.get(index) else {
-            return workspace_not_found(id, &target.workspace_id);
-        };
-        let workspace_id = workspace.id.clone();
-        let usage = crate::platform::workspace_resources(&workspace_id);
-        encode_success(
-            id,
-            ResponseResult::WorkspaceResources {
-                resources: crate::api::schema::WorkspaceResources {
-                    workspace_id: workspace_id.clone(),
-                    supported: usage.supported,
-                    measurement: usage.measurement,
-                    enforcement: usage.enforcement,
-                    stop: usage.stop,
-                    reason: usage.reason,
-                    placement_error: usage.placement_error,
-                    cgroup: usage.cgroup,
-                    cpu_usec: usage.cpu_usec,
-                    memory_bytes: usage.memory_bytes,
-                    process_count: usage.process_count,
-                    pane_count: usage.pane_count,
-                    sample_truncated: usage.sample_truncated,
-                    pinned: usage.pinned,
-                    lifecycle: crate::workspace_lifecycle::state(&workspace_id, unix_now()),
-                },
-            },
-        )
+        match self.link_workspace_resources(&target.workspace_id) {
+            Ok(resources) => encode_success(id, ResponseResult::WorkspaceResources { resources }),
+            Err(error) => encode_error(id, &error.code, error.message),
+        }
     }
 
     pub(super) fn handle_workspace_pin(
@@ -239,19 +132,190 @@ impl App {
         target: WorkspaceTarget,
         pinned: bool,
     ) -> String {
-        let Some(index) = self.parse_workspace_id(&target.workspace_id) else {
-            return workspace_not_found(id, &target.workspace_id);
-        };
-        let Some(workspace) = self.state.workspaces.get(index) else {
-            return workspace_not_found(id, &target.workspace_id);
-        };
-        let workspace_id = workspace.id.clone();
+        match self.link_workspace_pin(&target.workspace_id, pinned) {
+            Ok(resources) => encode_success(id, ResponseResult::WorkspaceResources { resources }),
+            Err(error) => encode_error(id, &error.code, error.message),
+        }
+    }
+
+    pub(super) fn handle_workspace_extend(
+        &mut self,
+        id: String,
+        params: crate::api::schema::WorkspaceExtendParams,
+    ) -> String {
+        match self.link_workspace_extend(&params.workspace_id, params.seconds) {
+            Ok(resources) => encode_success(id, ResponseResult::WorkspaceResources { resources }),
+            Err(error) => encode_error(id, &error.code, error.message),
+        }
+    }
+
+    pub(super) fn handle_workspace_collect(
+        &mut self,
+        id: String,
+        target: WorkspaceTarget,
+    ) -> String {
+        match self.link_workspace_collect(&target.workspace_id) {
+            Ok(()) => encode_success(id, ResponseResult::Ok {}),
+            Err(error) => encode_error(id, &error.code, error.message),
+        }
+    }
+
+    pub(super) fn handle_workspace_stop(&mut self, id: String, target: WorkspaceTarget) -> String {
+        match self.link_workspace_stop(&target.workspace_id) {
+            Ok(()) => encode_success(id, ResponseResult::Ok {}),
+            Err(error) => encode_error(id, &error.code, error.message),
+        }
+    }
+
+    pub(super) fn handle_workspace_close(&mut self, id: String, target: WorkspaceTarget) -> String {
+        match self.link_workspace_close(&target.workspace_id) {
+            Ok(()) => encode_success(id, ResponseResult::Ok {}),
+            Err(error) => encode_error(id, &error.code, error.message),
+        }
+    }
+
+    pub(crate) fn link_workspace_candidates(
+        &self,
+        params: WorkspaceCandidatesParams,
+    ) -> Result<Vec<crate::api::schema::WorkspaceCandidate>, crate::api::schema::ErrorBody> {
+        crate::workspace_discovery::discover(params)
+            .map_err(|message| link_error("invalid_request", message))
+    }
+
+    pub(crate) fn link_workspace_list(&self) -> Vec<crate::api::schema::WorkspaceInfo> {
+        self.workspace_list_info()
+    }
+
+    pub(crate) fn link_workspace_get(
+        &self,
+        workspace_id: &str,
+    ) -> Result<crate::api::schema::WorkspaceInfo, crate::api::schema::ErrorBody> {
+        let index = self.link_workspace_index(workspace_id)?;
+        Ok(self.workspace_info(index))
+    }
+
+    pub(crate) fn link_workspace_create(
+        &mut self,
+        params: WorkspaceCreateParams,
+    ) -> Result<WorkspaceCreated, crate::api::schema::ErrorBody> {
+        let cwd = params.cwd.map(PathBuf::from).unwrap_or_else(|| {
+            let follow_cwd = self.workspace_creation_source().and_then(|ws_idx| {
+                self.focused_pane_cwd_in_workspace(ws_idx)
+                    .or_else(|| self.seed_cwd_from_workspace(ws_idx))
+            });
+            self.resolve_new_terminal_cwd(follow_cwd)
+        });
+        let extra_env = super::env::normalize_launch_env(params.env)
+            .map_err(|(code, message)| link_error(&code, message))?;
+        let index = self
+            .create_workspace_with_launch_env(cwd, params.focus, extra_env)
+            .map_err(|err| link_error("workspace_create_failed", err.to_string()))?;
+        if let Some(label) = params.label {
+            if let Some(workspace) = self.state.workspaces.get_mut(index) {
+                workspace.set_custom_name(label);
+                crate::logging::workspace_renamed(&workspace.id);
+            }
+        }
+        self.emit_workspace_open_events(index);
+        Ok(WorkspaceCreated {
+            workspace: self.workspace_info(index),
+            tab: self.tab_info(index, 0).ok_or_else(|| {
+                link_error("workspace_create_failed", "created workspace has no tab")
+            })?,
+            root_pane: self.root_pane_info(index, 0).ok_or_else(|| {
+                link_error(
+                    "workspace_create_failed",
+                    "created workspace has no root pane",
+                )
+            })?,
+        })
+    }
+
+    pub(crate) fn link_workspace_focus(
+        &mut self,
+        workspace_id: &str,
+    ) -> Result<crate::api::schema::WorkspaceInfo, crate::api::schema::ErrorBody> {
+        let index = self
+            .focus_workspace_by_id(workspace_id)
+            .map_err(|error| match error {
+                WorkspaceFocusError::NotFound => workspace_missing(workspace_id),
+                WorkspaceFocusError::CollectionClaimed => link_error(
+                    "workspace_collection_claimed",
+                    "workspace collection has already started",
+                ),
+            })?;
+        Ok(self.workspace_info(index))
+    }
+
+    pub(crate) fn link_workspace_rename(
+        &mut self,
+        workspace_id: &str,
+        label: String,
+    ) -> Result<crate::api::schema::WorkspaceInfo, crate::api::schema::ErrorBody> {
+        let index = self.link_workspace_index(workspace_id)?;
+        let workspace = &mut self.state.workspaces[index];
+        workspace.set_custom_name(label.clone());
+        crate::logging::workspace_renamed(&workspace.id);
+        self.schedule_session_save();
+        self.emit_event(EventEnvelope {
+            event: EventKind::WorkspaceRenamed,
+            data: EventData::WorkspaceRenamed {
+                workspace_id: self.public_workspace_id(index),
+                label,
+            },
+        });
+        Ok(self.workspace_info(index))
+    }
+
+    pub(crate) fn link_workspace_move(
+        &mut self,
+        workspace_id: &str,
+        insert_index: usize,
+    ) -> Result<Vec<crate::api::schema::WorkspaceInfo>, crate::api::schema::ErrorBody> {
+        let index = self.link_workspace_index(workspace_id)?;
+        if insert_index > self.state.workspaces.len() {
+            return Err(link_error(
+                "workspace_move_failed",
+                format!("insert_index {insert_index} is out of bounds"),
+            ));
+        }
+        let public_id = self.public_workspace_id(index);
+        let moved = self.state.move_workspace(index, insert_index);
+        let workspaces = self.workspace_list_info();
+        if moved {
+            self.emit_event(EventEnvelope {
+                event: EventKind::WorkspaceMoved,
+                data: EventData::WorkspaceMoved {
+                    workspace_id: public_id,
+                    insert_index,
+                    workspaces: workspaces.clone(),
+                },
+            });
+        }
+        Ok(workspaces)
+    }
+
+    pub(crate) fn link_workspace_resources(
+        &self,
+        workspace_id: &str,
+    ) -> Result<crate::api::schema::WorkspaceResources, crate::api::schema::ErrorBody> {
+        let index = self.link_workspace_index(workspace_id)?;
+        let workspace_id = self.state.workspaces[index].id.clone();
+        Ok(workspace_resources(&workspace_id))
+    }
+
+    pub(crate) fn link_workspace_pin(
+        &mut self,
+        workspace_id: &str,
+        pinned: bool,
+    ) -> Result<crate::api::schema::WorkspaceResources, crate::api::schema::ErrorBody> {
+        let index = self.link_workspace_index(workspace_id)?;
+        let workspace_id = self.state.workspaces[index].id.clone();
         if !self.cancel_workspace_collection(&workspace_id) {
-            return encode_error(
-                id,
+            return Err(link_error(
                 "workspace_collection_claimed",
                 "workspace collection has already started",
-            );
+            ));
         }
         crate::platform::set_workspace_pinned(&workspace_id, pinned);
         let now = unix_now();
@@ -275,44 +339,37 @@ impl App {
         self.emit_event(EventEnvelope {
             event: EventKind::WorkspacePinChanged,
             data: EventData::WorkspacePinChanged {
-                workspace_id,
+                workspace_id: workspace_id.clone(),
                 pinned,
             },
         });
-        self.handle_workspace_resources(id, target)
+        Ok(workspace_resources(&workspace_id))
     }
 
-    pub(super) fn handle_workspace_extend(
+    pub(crate) fn link_workspace_extend(
         &mut self,
-        id: String,
-        params: crate::api::schema::WorkspaceExtendParams,
-    ) -> String {
-        if params.seconds == 0 || params.seconds > crate::control_plane::MAX_EXTEND_SECONDS {
-            return encode_error(
-                id,
+        workspace_id: &str,
+        seconds: u64,
+    ) -> Result<crate::api::schema::WorkspaceResources, crate::api::schema::ErrorBody> {
+        if seconds == 0 || seconds > crate::control_plane::MAX_EXTEND_SECONDS {
+            return Err(link_error(
                 "invalid_request",
                 "seconds must be between 1 and 2592000",
-            );
+            ));
         }
-        let target = WorkspaceTarget {
-            workspace_id: params.workspace_id,
-        };
-        let Some(index) = self.parse_workspace_id(&target.workspace_id) else {
-            return workspace_not_found(id, &target.workspace_id);
-        };
+        let index = self.link_workspace_index(workspace_id)?;
         let workspace_id = self.state.workspaces[index].id.clone();
         if !self.cancel_workspace_collection(&workspace_id) {
-            return encode_error(
-                id,
+            return Err(link_error(
                 "workspace_collection_claimed",
                 "workspace collection has already started",
-            );
+            ));
         }
         let now = unix_now();
         let _ = crate::workspace_lifecycle::state(&workspace_id, now);
         let before = crate::workspace_lifecycle::state(&workspace_id, now);
         let after = crate::workspace_lifecycle::update(&workspace_id, |state, _| {
-            state.extend(now, params.seconds)
+            state.extend(now, seconds)
         });
         if before.phase != crate::workspace_lifecycle::LifecyclePhase::PreservedOrphan {
             self.clear_lifecycle_attention(&workspace_id);
@@ -321,34 +378,29 @@ impl App {
             self.emit_lifecycle_event(&workspace_id, before.phase, after, "extend");
         }
         self.state.mark_session_dirty();
-        self.handle_workspace_resources(id, target)
+        Ok(workspace_resources(&workspace_id))
     }
 
-    pub(super) fn handle_workspace_collect(
+    pub(crate) fn link_workspace_collect(
         &mut self,
-        id: String,
-        target: WorkspaceTarget,
-    ) -> String {
-        let Some(index) = self.parse_workspace_id(&target.workspace_id) else {
-            return workspace_not_found(id, &target.workspace_id);
-        };
+        workspace_id: &str,
+    ) -> Result<(), crate::api::schema::ErrorBody> {
+        let index = self.link_workspace_index(workspace_id)?;
         let workspace_id = self.state.workspaces[index].id.clone();
         let workspace_cwd = self.state.workspaces[index].identity_cwd.clone();
         let now = unix_now();
         let lifecycle = crate::workspace_lifecycle::state(&workspace_id, now);
         if lifecycle.pinned {
-            return encode_error(
-                id,
+            return Err(link_error(
                 "workspace_pinned",
                 "pinned workspace cannot be collected",
-            );
+            ));
         }
         if lifecycle.phase != crate::workspace_lifecycle::LifecyclePhase::Eligible {
-            return encode_error(
-                id,
+            return Err(link_error(
                 "workspace_not_eligible",
                 "workspace is not eligible for collection",
-            );
+            ));
         }
         if let crate::workspace_lifecycle::GitPreservation::Preserve(reason) =
             crate::workspace_lifecycle::inspect_git_fresh(&workspace_cwd)
@@ -364,12 +416,11 @@ impl App {
                 );
             }
             self.raise_lifecycle_attention(&workspace_id, now, "Workspace preserved", &reason);
-            return encode_error(id, "workspace_preserved", reason);
+            return Err(link_error("workspace_preserved", reason));
         }
-        let collecting = crate::workspace_lifecycle::update(&workspace_id, |state, _| {
+        if let Some(state) = crate::workspace_lifecycle::update(&workspace_id, |state, _| {
             state.phase = crate::workspace_lifecycle::LifecyclePhase::Collecting
-        });
-        if let Some(state) = collecting {
+        }) {
             self.emit_lifecycle_event(&workspace_id, lifecycle.phase, state, "manual_collect");
         }
         match crate::platform::stop_workspace(&workspace_id) {
@@ -388,7 +439,7 @@ impl App {
                     );
                 }
                 self.clear_lifecycle_attention(&workspace_id);
-                encode_success(id, ResponseResult::Ok {})
+                Ok(())
             }
             Err(message) => {
                 if let Some(state) =
@@ -403,92 +454,52 @@ impl App {
                         "collection_failed",
                     );
                 }
-                encode_error(id, "resource_governance_unavailable", message)
+                Err(link_error("resource_governance_unavailable", message))
             }
         }
     }
 
-    pub(super) fn handle_workspace_stop(&mut self, id: String, target: WorkspaceTarget) -> String {
-        let Some(index) = self.parse_workspace_id(&target.workspace_id) else {
-            return workspace_not_found(id, &target.workspace_id);
-        };
-        let Some(workspace_id) = self
-            .state
-            .workspaces
-            .get(index)
-            .map(|workspace| workspace.id.clone())
-        else {
-            return workspace_not_found(id, &target.workspace_id);
-        };
+    pub(crate) fn link_workspace_stop(
+        &mut self,
+        workspace_id: &str,
+    ) -> Result<(), crate::api::schema::ErrorBody> {
+        let index = self.link_workspace_index(workspace_id)?;
+        let workspace_id = self.state.workspaces[index].id.clone();
         let _ = self.cancel_workspace_collection(&workspace_id);
-        match crate::platform::stop_workspace(&workspace_id) {
-            Ok(()) => {
-                let before = crate::workspace_lifecycle::state(&workspace_id, unix_now());
-                if let Some(stopped) =
-                    crate::workspace_lifecycle::update(&workspace_id, |state, _| {
-                        state.phase = crate::workspace_lifecycle::LifecyclePhase::Stopped;
-                        state.deadline_unix = None;
-                        state.preservation_reason = None;
-                    })
-                {
-                    self.emit_lifecycle_event(
-                        &workspace_id,
-                        before.phase,
-                        stopped,
-                        "explicit_stop",
-                    );
-                }
-                self.clear_lifecycle_attention(&workspace_id);
-                let usage = crate::platform::workspace_resources(&workspace_id);
-                self.emit_event(EventEnvelope {
-                    event: EventKind::WorkspaceResourcesChanged,
-                    data: EventData::WorkspaceResourcesChanged {
-                        resources: crate::api::schema::WorkspaceResources {
-                            workspace_id: workspace_id.clone(),
-                            supported: usage.supported,
-                            measurement: usage.measurement,
-                            enforcement: usage.enforcement,
-                            stop: usage.stop,
-                            reason: usage.reason,
-                            placement_error: usage.placement_error,
-                            cgroup: usage.cgroup,
-                            cpu_usec: usage.cpu_usec,
-                            memory_bytes: usage.memory_bytes,
-                            process_count: usage.process_count,
-                            pane_count: usage.pane_count,
-                            sample_truncated: usage.sample_truncated,
-                            pinned: usage.pinned,
-                            lifecycle: crate::workspace_lifecycle::state(&workspace_id, unix_now()),
-                        },
-                        action: "stopped".into(),
-                    },
-                });
-                encode_success(id, ResponseResult::Ok {})
-            }
-            Err(message) => encode_error(id, "resource_governance_unavailable", message),
+        crate::platform::stop_workspace(&workspace_id)
+            .map_err(|message| link_error("resource_governance_unavailable", message))?;
+        let before = crate::workspace_lifecycle::state(&workspace_id, unix_now());
+        if let Some(stopped) = crate::workspace_lifecycle::update(&workspace_id, |state, _| {
+            state.phase = crate::workspace_lifecycle::LifecyclePhase::Stopped;
+            state.deadline_unix = None;
+            state.preservation_reason = None;
+        }) {
+            self.emit_lifecycle_event(&workspace_id, before.phase, stopped, "explicit_stop");
         }
+        self.clear_lifecycle_attention(&workspace_id);
+        let resources = workspace_resources(&workspace_id);
+        self.emit_event(EventEnvelope {
+            event: EventKind::WorkspaceResourcesChanged,
+            data: EventData::WorkspaceResourcesChanged {
+                resources,
+                action: "stopped".into(),
+            },
+        });
+        Ok(())
     }
 
-    pub(super) fn handle_workspace_close(&mut self, id: String, target: WorkspaceTarget) -> String {
-        let Some(index) = self.parse_workspace_id(&target.workspace_id) else {
-            return workspace_not_found(id, &target.workspace_id);
-        };
-        if self.state.workspaces.get(index).is_none() {
-            return workspace_not_found(id, &target.workspace_id);
-        }
+    pub(crate) fn link_workspace_close(
+        &mut self,
+        workspace_id: &str,
+    ) -> Result<(), crate::api::schema::ErrorBody> {
+        let index = self.link_workspace_index(workspace_id)?;
         let workspace_id = self.public_workspace_id(index);
         let workspace = self.workspace_info(index);
-        let pane_ids = self
-            .state
-            .workspaces
-            .get(index)
-            .map(|ws| {
-                ws.tabs
-                    .iter()
-                    .flat_map(|tab| tab.layout.pane_ids())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let pane_ids = self.state.workspaces[index]
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.layout.pane_ids())
+            .collect::<Vec<_>>();
         self.state.selected = index;
         self.state.close_selected_workspace();
         self.state.remove_plugin_pane_records(pane_ids);
@@ -500,8 +511,16 @@ impl App {
                 workspace: Some(workspace),
             },
         });
+        Ok(())
+    }
 
-        encode_success(id, ResponseResult::Ok {})
+    fn link_workspace_index(
+        &self,
+        workspace_id: &str,
+    ) -> Result<usize, crate::api::schema::ErrorBody> {
+        self.parse_workspace_id(workspace_id)
+            .filter(|&index| self.state.workspaces.get(index).is_some())
+            .ok_or_else(|| workspace_missing(workspace_id))
     }
 
     pub(crate) fn workspace_list_info(&self) -> Vec<crate::api::schema::WorkspaceInfo> {
@@ -514,18 +533,45 @@ impl App {
     }
 }
 
+fn link_error(code: &str, message: impl Into<String>) -> crate::api::schema::ErrorBody {
+    crate::api::schema::ErrorBody {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+fn workspace_missing(workspace_id: &str) -> crate::api::schema::ErrorBody {
+    link_error(
+        "workspace_not_found",
+        format!("workspace {workspace_id} not found"),
+    )
+}
+
+fn workspace_resources(workspace_id: &str) -> crate::api::schema::WorkspaceResources {
+    let usage = crate::platform::workspace_resources(workspace_id);
+    crate::api::schema::WorkspaceResources {
+        workspace_id: workspace_id.into(),
+        supported: usage.supported,
+        measurement: usage.measurement,
+        enforcement: usage.enforcement,
+        stop: usage.stop,
+        reason: usage.reason,
+        placement_error: usage.placement_error,
+        cgroup: usage.cgroup,
+        cpu_usec: usage.cpu_usec,
+        memory_bytes: usage.memory_bytes,
+        process_count: usage.process_count,
+        pane_count: usage.pane_count,
+        sample_truncated: usage.sample_truncated,
+        pinned: usage.pinned,
+        lifecycle: crate::workspace_lifecycle::state(workspace_id, unix_now()),
+    }
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |value| value.as_secs())
-}
-
-fn workspace_not_found(id: String, workspace_id: &str) -> String {
-    encode_error(
-        id,
-        "workspace_not_found",
-        format!("workspace {workspace_id} not found"),
-    )
 }
 
 #[cfg(test)]
@@ -1054,6 +1100,7 @@ mod tests {
                     }),
                 },
                 respond_to,
+                response_written: None,
             })
         );
         assert!(started.elapsed() < std::time::Duration::from_millis(100));

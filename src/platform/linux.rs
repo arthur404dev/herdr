@@ -1,44 +1,3 @@
-pub(crate) fn launch_transient_update_platform(args: &[std::ffi::OsString]) -> std::io::Result<()> {
-    let unit = transient_update_unit();
-    let status = transient_update_command(args)?.status()?;
-    if status.success() {
-        for line in transient_update_report(&unit) {
-            eprintln!("{line}");
-        }
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "systemd-run failed with status {status}"
-        )))
-    }
-}
-
-fn transient_update_unit() -> String {
-    format!("axis-fleet-update-{}.service", std::process::id())
-}
-
-fn transient_update_report(unit: &str) -> [String; 4] {
-    [
-        format!("fleet update unit: {unit}"),
-        format!("status: systemctl --user status {unit}"),
-        format!("logs: journalctl --user-unit {unit}"),
-        format!("result: systemctl --user show {unit} -p Result -p ExecMainStatus"),
-    ]
-}
-
-fn transient_update_command(args: &[std::ffi::OsString]) -> std::io::Result<Command> {
-    let executable = std::env::current_exe()?;
-    let mut command = Command::new(executable);
-    command
-        .args(args.iter().skip(1))
-        .env_remove(crate::AXIS_ENV_VAR);
-    systemd_run_command(
-        &command,
-        &transient_update_unit(),
-        SystemdKillMode::ControlGroup,
-    )
-}
-
 pub(crate) fn replace_file(
     source: &std::path::Path,
     destination: &std::path::Path,
@@ -46,17 +5,95 @@ pub(crate) fn replace_file(
     std::fs::rename(source, destination)
 }
 
-pub(crate) fn exec_staged_client_platform(
-    executable: &std::path::Path,
-    args: &[std::ffi::OsString],
-    marker: &str,
-) -> std::io::Error {
-    use std::os::unix::process::CommandExt as _;
+/// Authority captured from the kernel for an already-accepted Unix transport.
+pub struct AxisLinkUnixPeerCredentials {
+    uid: u64,
+}
 
-    std::process::Command::new(executable)
-        .args(args.iter().skip(1))
-        .env(marker, "1")
-        .exec()
+pub fn axis_link_unix_peer_credentials(
+    fd: std::os::fd::RawFd,
+) -> std::io::Result<AxisLinkUnixPeerCredentials> {
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credentials as *mut libc::ucred).cast(),
+            &mut length,
+        )
+    } != 0
+        || length as usize != std::mem::size_of::<libc::ucred>()
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(AxisLinkUnixPeerCredentials {
+        uid: u64::from(credentials.uid),
+    })
+}
+
+impl crate::protocol::axis_link_v1::attachment::principal_verifier_seal::Sealed
+    for AxisLinkUnixPeerCredentials
+{
+}
+
+impl crate::protocol::axis_link_v1::attachment::PrincipalVerifier for AxisLinkUnixPeerCredentials {
+    fn verify_peer(
+        &self,
+    ) -> Result<
+        crate::protocol::axis_link_v1::attachment::VerifiedPrincipal,
+        crate::protocol::axis_link_v1::attachment::LifecycleError,
+    > {
+        Ok(
+            crate::protocol::axis_link_v1::attachment::VerifiedPrincipal::from_unix_peer_uid(
+                self.uid,
+            ),
+        )
+    }
+}
+
+pub fn axis_link_verify_owner_server(
+    stream: &crate::ipc::LocalStream,
+) -> std::io::Result<crate::protocol::axis_link_v1::attachment::VerifiedPrincipal> {
+    axis_link_verify_owner_peer(stream)
+}
+
+pub fn axis_link_verify_owner_peer(
+    stream: &crate::ipc::LocalStream,
+) -> std::io::Result<crate::protocol::axis_link_v1::attachment::VerifiedPrincipal> {
+    use crate::protocol::axis_link_v1::attachment::PrincipalVerifier as _;
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+
+    let crate::ipc::LocalStream::UdSocket(socket) = stream;
+    let credentials = axis_link_unix_peer_credentials(socket.as_fd().as_raw_fd())?;
+    if credentials.uid != u64::from(unsafe { libc::geteuid() }) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Axis Link peer is not owned by the server user",
+        ));
+    }
+    credentials.verify_peer().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "invalid Axis Link peer",
+        )
+    })
+}
+
+pub(crate) fn exec_staged_client_platform(
+    retained: std::fs::File,
+    _executable: &std::path::Path,
+    args: &[std::ffi::OsString],
+) -> std::io::Error {
+    use std::os::{fd::AsRawFd as _, unix::process::CommandExt as _};
+
+    let exact = format!("/proc/self/fd/{}", retained.as_raw_fd());
+    let mut command = std::process::Command::new(exact);
+    if let Some(argv0) = args.first() {
+        command.arg0(argv0);
+    }
+    command.args(args.iter().skip(1)).exec()
 }
 
 use std::{
@@ -85,8 +122,8 @@ use super::{
     ForegroundProcess, LimitedRead, ManagedDaemonAttestation, ManagedDaemonLaunch,
     ManagedDaemonLaunchDisposition, ManagedDaemonLaunchGuard, ManagedDaemonOwner,
     ManagedDaemonReadiness, PaneProcessRequest, PaneProcessSnapshot, PaneTcpDialEndpoint,
-    PaneTcpListener, PaneTcpListenerResolveError, PaneTcpListenerSnapshot, ServerShutdownSignal,
-    Signal,
+    PaneTcpListener, PaneTcpListenerResolveError, PaneTcpListenerSnapshot, PortCatalogListener,
+    PortCatalogSnapshot, ServerShutdownSignal, Signal,
 };
 use crate::api::schema::{TcpListenerBind, TcpListenerFamily};
 
@@ -201,7 +238,6 @@ pub(crate) fn install_server_shutdown_handler(
 }
 
 const FOREGROUND_MEMBERS_CACHE_TTL: Duration = Duration::from_millis(250);
-const WSL_MARKER_ENV_VARS: &[&str] = &["WSL_DISTRO_NAME", "WSL_INTEROP"];
 const SYSTEMD_HOST_MARKER: &str = "/run/systemd/system";
 const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
@@ -1012,30 +1048,6 @@ fn validate_process_session_leader() -> std::io::Result<()> {
     }
 }
 
-pub(crate) fn should_draw_host_cursor_by_default() -> bool {
-    running_inside_wsl()
-}
-
-fn running_inside_wsl() -> bool {
-    proc_file_indicates_wsl("/proc/sys/kernel/osrelease")
-        || proc_file_indicates_wsl("/proc/version")
-        || WSL_MARKER_ENV_VARS
-            .iter()
-            .any(|key| std::env::var_os(key).is_some())
-        || std::path::Path::new("/run/WSL").exists()
-}
-
-fn proc_file_indicates_wsl(path: &str) -> bool {
-    std::fs::read_to_string(path)
-        .map(|text| text_indicates_wsl(&text))
-        .unwrap_or(false)
-}
-
-fn text_indicates_wsl(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    text.contains("microsoft") || text.contains("wsl")
-}
-
 fn raw_command_argv(command: &str, flag: &str) -> Vec<std::ffi::OsString> {
     vec!["/bin/sh".into(), flag.into(), command.into()]
 }
@@ -1306,6 +1318,178 @@ pub const fn tcp_listener_discovery_supported() -> bool {
     true
 }
 
+/// Produces the server-owned catalog without making panes part of transport identity.
+pub fn port_catalog_snapshot(server_lineage: &[u8; 16]) -> PortCatalogSnapshot {
+    use std::os::unix::fs::MetadataExt as _;
+
+    const MAX_PROCESSES: usize = 16_384;
+    const MAX_FDS: usize = 65_536;
+    let Ok(server_netns) = std::fs::read_link("/proc/self/ns/net") else {
+        return incomplete_port_catalog();
+    };
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return incomplete_port_catalog();
+    };
+    let uid = unsafe { libc::geteuid() };
+    let mut identities = Vec::new();
+    let mut owned = Vec::new();
+    let mut scanned_fds = 0;
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.uid() != uid {
+            continue;
+        }
+        if identities.len() >= MAX_PROCESSES {
+            return incomplete_port_catalog();
+        }
+        let Some(start_time) = process_start_time(pid) else {
+            return incomplete_port_catalog();
+        };
+        let Ok(process_netns) = std::fs::read_link(format!("/proc/{pid}/ns/net")) else {
+            return incomplete_port_catalog();
+        };
+        if process_netns != server_netns {
+            continue;
+        }
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            return incomplete_port_catalog();
+        };
+        identities.push((pid, start_time));
+        for fd in fds {
+            scanned_fds += 1;
+            if scanned_fds > MAX_FDS {
+                return incomplete_port_catalog();
+            }
+            let Ok(fd) = fd else {
+                return incomplete_port_catalog();
+            };
+            let Ok(target) = std::fs::read_link(fd.path()) else {
+                return incomplete_port_catalog();
+            };
+            if let Some(inode) = socket_inode(&target) {
+                owned.push((pid, inode));
+            }
+        }
+    }
+    owned.sort_unstable_by_key(|(_, inode)| *inode);
+    if owned.windows(2).any(|pair| pair[0].1 == pair[1].1) {
+        return incomplete_port_catalog();
+    }
+    let Some(observed) = proc_tcp_listeners() else {
+        return incomplete_port_catalog();
+    };
+    let namespace = server_netns.as_os_str().to_string_lossy().into_owned();
+    let mut listeners = Vec::new();
+    for (pid, inode) in owned {
+        let Some(observation) = observed.get(&inode) else {
+            continue;
+        };
+        let Some(start_time) = identities
+            .iter()
+            .find_map(|(candidate, start)| (*candidate == pid).then_some(*start))
+        else {
+            continue;
+        };
+        let listener_id = catalog_listener_id(
+            server_lineage,
+            &namespace,
+            pid,
+            start_time,
+            inode,
+            observation,
+        );
+        listeners.push(PortCatalogListener {
+            listener_id,
+            port: observation.port,
+            family: observation.family,
+            bind: observation.bind,
+            address: observation.address,
+            pid,
+            process_start_time: start_time,
+            socket_inode: inode,
+            network_namespace_id: namespace.clone(),
+        });
+    }
+    listeners.sort_unstable_by_key(|listener| listener.listener_id);
+    listeners.dedup_by_key(|listener| listener.listener_id);
+    PortCatalogSnapshot {
+        supported: true,
+        complete: true,
+        authoritative: true,
+        listeners,
+    }
+}
+
+pub fn resolve_port_catalog_listener(
+    server_lineage: &[u8; 16],
+    expected: &PortCatalogListener,
+) -> Result<PaneTcpDialEndpoint, PaneTcpListenerResolveError> {
+    let snapshot = port_catalog_snapshot(server_lineage);
+    if !snapshot.complete || !snapshot.authoritative {
+        return Err(PaneTcpListenerResolveError::Incomplete);
+    }
+    let listener = snapshot
+        .listeners
+        .into_iter()
+        .find(|listener| listener.listener_id == expected.listener_id)
+        .ok_or(PaneTcpListenerResolveError::NotFound)?;
+    if &listener != expected {
+        return Err(PaneTcpListenerResolveError::Incomplete);
+    }
+    Ok(PaneTcpDialEndpoint {
+        address: dial_address(listener.address),
+        port: listener.port,
+    })
+}
+
+fn incomplete_port_catalog() -> PortCatalogSnapshot {
+    PortCatalogSnapshot {
+        supported: true,
+        complete: false,
+        authoritative: false,
+        listeners: Vec::new(),
+    }
+}
+
+fn catalog_listener_id(
+    server_lineage: &[u8; 16],
+    network_namespace_id: &str,
+    pid: u32,
+    process_start_time: u64,
+    socket_inode: u64,
+    observation: &TcpListenerObservation,
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"tcp");
+    digest.update((network_namespace_id.len() as u64).to_be_bytes());
+    digest.update(network_namespace_id.as_bytes());
+    digest.update(pid.to_be_bytes());
+    digest.update(process_start_time.to_be_bytes());
+    digest.update(socket_inode.to_be_bytes());
+    match observation.address {
+        std::net::IpAddr::V4(address) => {
+            digest.update([4]);
+            digest.update(address.octets());
+        }
+        std::net::IpAddr::V6(address) => {
+            digest.update([6]);
+            digest.update(address.octets());
+        }
+    }
+    digest.update(observation.port.to_be_bytes());
+    digest.update(server_lineage);
+    digest.finalize().into()
+}
+
 pub fn pane_tcp_listeners_batch(
     requests: &[PaneProcessRequest<'_>],
     listener_limit: usize,
@@ -1315,75 +1499,6 @@ pub fn pane_tcp_listeners_batch(
         .iter()
         .map(|request| pane_tcp_listener_snapshot(request, listener_limit, server_netns.as_deref()))
         .collect()
-}
-
-pub fn resolve_pane_tcp_listener(
-    request: &PaneProcessRequest<'_>,
-    listener_id: &str,
-    listener_limit: usize,
-) -> Result<PaneTcpDialEndpoint, PaneTcpListenerResolveError> {
-    if !tcp_listener_discovery_supported() {
-        return Err(PaneTcpListenerResolveError::Unsupported);
-    }
-    #[cfg(test)]
-    if let Some(snapshot) = TEST_TCP_LISTENER_OBSERVER.with(|observer| {
-        observer
-            .borrow()
-            .as_ref()
-            .map(|observe| observe(request, listener_limit))
-    }) {
-        return resolve_listener_from_snapshot(snapshot, listener_id);
-    }
-    let server_netns = std::fs::read_link("/proc/self/ns/net")
-        .map_err(|_| PaneTcpListenerResolveError::Incomplete)?;
-    let snapshot = pane_tcp_listener_snapshot(request, listener_limit, Some(&server_netns));
-    resolve_listener_from_snapshot(snapshot, listener_id)
-}
-
-#[cfg(test)]
-type TestTcpListenerObserverFn =
-    Box<dyn for<'a> Fn(&PaneProcessRequest<'a>, usize) -> PaneTcpListenerSnapshot>;
-
-#[cfg(test)]
-thread_local! {
-    static TEST_TCP_LISTENER_OBSERVER: std::cell::RefCell<Option<TestTcpListenerObserverFn>> =
-        std::cell::RefCell::new(None);
-}
-
-#[cfg(test)]
-pub(crate) struct TestTcpListenerObserver;
-
-#[cfg(test)]
-impl Drop for TestTcpListenerObserver {
-    fn drop(&mut self) {
-        TEST_TCP_LISTENER_OBSERVER.with(|slot| *slot.borrow_mut() = None);
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn set_test_tcp_listener_observer(
-    observer: impl for<'a> Fn(&PaneProcessRequest<'a>, usize) -> PaneTcpListenerSnapshot + 'static,
-) -> TestTcpListenerObserver {
-    TEST_TCP_LISTENER_OBSERVER.with(|slot| *slot.borrow_mut() = Some(Box::new(observer)));
-    TestTcpListenerObserver
-}
-
-fn resolve_listener_from_snapshot(
-    snapshot: PaneTcpListenerSnapshot,
-    listener_id: &str,
-) -> Result<PaneTcpDialEndpoint, PaneTcpListenerResolveError> {
-    if !snapshot.complete || !snapshot.authoritative {
-        return Err(PaneTcpListenerResolveError::Incomplete);
-    }
-    snapshot
-        .listeners
-        .into_iter()
-        .find(|listener| listener.id == listener_id)
-        .map(|listener| PaneTcpDialEndpoint {
-            address: dial_address(listener.address),
-            port: listener.port,
-        })
-        .ok_or(PaneTcpListenerResolveError::NotFound)
 }
 
 fn dial_address(address: std::net::IpAddr) -> std::net::IpAddr {
@@ -2055,6 +2170,31 @@ pub fn write_clipboard(bytes: &[u8]) -> bool {
     false
 }
 
+pub fn write_clipboard_image(media_type: &str, bytes: &[u8]) -> bool {
+    let extension = match media_type {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        _ => return false,
+    };
+    if !bytes_match_image_signature(extension, bytes) {
+        return false;
+    }
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && run_clipboard_image_command("wl-copy", &["--type", media_type], bytes)
+    {
+        return true;
+    }
+    std::env::var_os("DISPLAY").is_some()
+        && run_clipboard_image_command(
+            "xclip",
+            &["-selection", "clipboard", "-t", media_type, "-i"],
+            bytes,
+        )
+}
+
 pub fn read_clipboard_text() -> Option<String> {
     for command in read_clipboard_text_commands() {
         if let Some(text) = read_clipboard_text_with_command(&command) {
@@ -2312,6 +2452,31 @@ fn read_clipboard_text_with_command(command: &ClipboardCommand) -> Option<String
     }
 }
 
+fn run_clipboard_image_command(program: &str, args: &[&str], bytes: &[u8]) -> bool {
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    if stdin.write_all(bytes).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+    drop(stdin);
+    child.wait().is_ok_and(|status| status.success())
+}
+
 fn run_clipboard_command(command: &ClipboardCommand, bytes: &[u8]) -> bool {
     let mut child = match Command::new(command.program)
         .args(command.args)
@@ -2539,47 +2704,32 @@ mod tests {
     }
 
     #[test]
-    fn fresh_resolve_accepts_only_the_exact_complete_observed_listener() {
-        let listener = listeners_for_owned_inodes(
-            &[(42, 10)],
-            &HashMap::from([(10, observation(8080))]),
-            &[(42, 7)],
-            std::path::Path::new("net:[1]"),
-            "ws",
-            "pane",
-            1,
-        )
-        .unwrap()
-        .remove(0);
-        let id = listener.id.clone();
-        let snapshot = PaneTcpListenerSnapshot {
-            generation: 1,
-            supported: true,
-            complete: true,
-            authoritative: true,
-            listeners: vec![listener],
-        };
-        assert_eq!(
-            resolve_listener_from_snapshot(snapshot.clone(), &id).unwrap(),
-            PaneTcpDialEndpoint {
-                address: std::net::Ipv4Addr::LOCALHOST.into(),
-                port: 8080,
-            }
+    fn catalog_listener_id_binds_exact_kernel_evidence_and_server_lineage() {
+        let observed = observation(8080);
+        let base = catalog_listener_id(&[1; 16], "net:[1]", 42, 7, 10, &observed);
+        assert_ne!(
+            base,
+            catalog_listener_id(&[2; 16], "net:[1]", 42, 7, 10, &observed)
         );
-        assert_eq!(
-            resolve_listener_from_snapshot(snapshot.clone(), "l_stale"),
-            Err(PaneTcpListenerResolveError::NotFound)
+        assert_ne!(
+            base,
+            catalog_listener_id(&[1; 16], "net:[2]", 42, 7, 10, &observed)
         );
-        assert_eq!(
-            resolve_listener_from_snapshot(
-                PaneTcpListenerSnapshot {
-                    complete: false,
-                    authoritative: false,
-                    ..snapshot
-                },
-                &id,
-            ),
-            Err(PaneTcpListenerResolveError::Incomplete)
+        assert_ne!(
+            base,
+            catalog_listener_id(&[1; 16], "net:[1]", 43, 7, 10, &observed)
+        );
+        assert_ne!(
+            base,
+            catalog_listener_id(&[1; 16], "net:[1]", 42, 8, 10, &observed)
+        );
+        assert_ne!(
+            base,
+            catalog_listener_id(&[1; 16], "net:[1]", 42, 7, 11, &observed)
+        );
+        assert_ne!(
+            base,
+            catalog_listener_id(&[1; 16], "net:[1]", 42, 7, 10, &observation(8081))
         );
     }
 
@@ -3060,53 +3210,6 @@ mod tests {
     }
 
     #[test]
-    fn transient_fleet_update_reports_unit_status_logs_and_result_commands() {
-        assert_eq!(
-            transient_update_report("axis-fleet-update-7.service"),
-            [
-                "fleet update unit: axis-fleet-update-7.service",
-                "status: systemctl --user status axis-fleet-update-7.service",
-                "logs: journalctl --user-unit axis-fleet-update-7.service",
-                "result: systemctl --user show axis-fleet-update-7.service -p Result -p ExecMainStatus",
-            ]
-        );
-    }
-
-    #[test]
-    fn transient_fleet_update_delegates_exact_plan_once_without_axis_marker() {
-        let args = [
-            OsString::from("axis"),
-            OsString::from("update"),
-            OsString::from("--target"),
-            OsString::from("local"),
-            OsString::from("--target"),
-            OsString::from("host.example"),
-            OsString::from("--source"),
-            OsString::from("/tmp/axis candidate"),
-        ];
-        let command = transient_update_command(&args).unwrap();
-        let command_args = command.get_args().collect::<Vec<_>>();
-        let separator = command_args.iter().position(|arg| *arg == "--").unwrap();
-        assert_eq!(
-            &command_args[separator + 2..],
-            &args[1..],
-            "the delegated process must receive the original plan exactly once"
-        );
-        assert!(command_args.iter().any(|arg| {
-            arg.to_string_lossy() == format!("--property=UnsetEnvironment={}", crate::AXIS_ENV_VAR)
-        }));
-        assert!(command_args
-            .iter()
-            .any(|arg| { arg.to_string_lossy() == format!("--unit={}", transient_update_unit()) }));
-        assert!(command_args
-            .iter()
-            .any(|arg| *arg == "--property=KillMode=control-group"));
-        assert!(!command_args
-            .iter()
-            .any(|arg| *arg == "--property=KillMode=process"));
-    }
-
-    #[test]
     fn systemd_run_copies_environment_by_name_without_argument_values() {
         let mut command = Command::new("/tmp/axis");
         command.arg("server").env("AXIS_TEST_SECRET", "not-in-argv");
@@ -3131,14 +3234,6 @@ mod tests {
         assert!(!args
             .iter()
             .any(|arg| arg == "--property=KillMode=control-group"));
-    }
-
-    #[test]
-    fn wsl_marker_detection_matches_kernel_release_text() {
-        assert!(text_indicates_wsl("5.15.167.4-microsoft-standard-WSL2"));
-        assert!(text_indicates_wsl("4.4.0-19041-Microsoft"));
-        assert!(!text_indicates_wsl("6.8.0-64-generic"));
-        assert!(!text_indicates_wsl(""));
     }
 
     #[test]

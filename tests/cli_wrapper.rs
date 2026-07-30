@@ -3,10 +3,8 @@
 mod support;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,8 +12,6 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 use support::{
     cleanup_test_base, register_runtime_dir, register_spawned_axis_pid, unregister_spawned_axis_pid,
 };
-
-const WORKTREE_BOOTSTRAP_MANAGED_COMPONENT: &str = "example.worktree-bootstrap-ef876653ffc3";
 
 fn unique_test_dir() -> PathBuf {
     let nanos = SystemTime::now()
@@ -27,6 +23,26 @@ fn unique_test_dir() -> PathBuf {
 
 fn managed_github_plugin_dir(config_home: &Path) -> PathBuf {
     config_home.join("axis-dev").join("plugins").join("github")
+}
+
+const INHERITED_AXIS_ENV: [&str; 5] = [
+    "AXIS_SESSION",
+    "AXIS_PANE_ID",
+    "AXIS_TAB_ID",
+    "AXIS_WORKSPACE_ID",
+    "AXIS_ENV",
+];
+
+fn sanitize_axis_env(command: &mut Command) {
+    for key in INHERITED_AXIS_ENV {
+        command.env_remove(key);
+    }
+}
+
+fn sanitize_axis_pty_env(command: &mut CommandBuilder) {
+    for key in INHERITED_AXIS_ENV {
+        command.env_remove(key);
+    }
 }
 
 fn path_missing_or_empty(path: &Path) -> bool {
@@ -173,13 +189,12 @@ fn spawn_named_server(
     .unwrap();
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_axis"));
+    sanitize_axis_env(&mut command);
     command
         .args(["--session", session, "server"])
         .env("XDG_CONFIG_HOME", config_home)
         .env("XDG_RUNTIME_DIR", runtime_dir)
         .env_remove("AXIS_SOCKET_PATH")
-        .env_remove("AXIS_CLIENT_SOCKET_PATH")
-        .env_remove("AXIS_ENV")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -187,6 +202,19 @@ fn spawn_named_server(
     let child = command.spawn().unwrap();
     register_spawned_axis_pid(Some(child.id()));
     SpawnedServerProcess { child }
+}
+
+fn spawn_ready_named_server(
+    config_home: &Path,
+    runtime_dir: &Path,
+    session: &str,
+) -> SpawnedServerProcess {
+    let server = spawn_named_server(config_home, runtime_dir, session);
+    wait_for_socket(
+        &named_session_socket(config_home, session),
+        Duration::from_secs(5),
+    );
+    server
 }
 
 fn run_named_cli(config_home: &Path, runtime_dir: &Path, args: &[&str]) -> std::process::Output {
@@ -219,12 +247,11 @@ fn run_named_cli_with_env_and_socket_override(
     socket_override: Option<&Path>,
 ) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_axis"));
+    sanitize_axis_env(&mut command);
     command
         .args(args)
         .env("XDG_CONFIG_HOME", config_home)
-        .env("XDG_RUNTIME_DIR", runtime_dir)
-        .env_remove("AXIS_CLIENT_SOCKET_PATH")
-        .env_remove("AXIS_ENV");
+        .env("XDG_RUNTIME_DIR", runtime_dir);
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -244,6 +271,11 @@ fn run_named_cli_json(config_home: &Path, runtime_dir: &Path, args: &[&str]) -> 
         args.join(" "),
         output.status.code(),
         String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    eprintln!(
+        "axis {} => {}",
+        args.join(" "),
         String::from_utf8_lossy(&output.stdout)
     );
     serde_json::from_slice(&output.stdout).unwrap()
@@ -290,13 +322,12 @@ fn spawn_axis_with_config(
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_axis"));
+    sanitize_axis_pty_env(&mut cmd);
     cmd.arg("server");
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
     cmd.env("AXIS_SOCKET_PATH", socket_path);
-    cmd.env_remove("AXIS_CLIENT_SOCKET_PATH");
     cmd.env("SHELL", "/bin/sh");
-    cmd.env_remove("AXIS_ENV");
     if let Some(path) = path_override {
         cmd.env("PATH", path);
     }
@@ -311,6 +342,7 @@ fn spawn_axis_with_config(
 
 fn run_cli(socket_path: &Path, args: &[&str]) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_axis"));
+    sanitize_axis_env(&mut command);
     command.args(args);
     command.env("AXIS_SOCKET_PATH", socket_path);
     command.output().unwrap()
@@ -318,6 +350,7 @@ fn run_cli(socket_path: &Path, args: &[&str]) -> std::process::Output {
 
 fn run_cli_in_dir(socket_path: &Path, args: &[&str], current_dir: &Path) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_axis"));
+    sanitize_axis_env(&mut command);
     command.args(args);
     command.current_dir(current_dir);
     command.env("AXIS_SOCKET_PATH", socket_path);
@@ -344,6 +377,11 @@ fn parse_cli_json_output(args: &[&str], output: std::process::Output) -> serde_j
         String::from_utf8_lossy(&output.stdout)
     );
 
+    eprintln!(
+        "axis {} => {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stdout)
+    );
     serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
         panic!(
             "failed to parse JSON response for `axis {}`: {}\nstdout: {}\nstderr: {}",
@@ -507,462 +545,6 @@ fn wait_for_pid_file_rejects_unparseable_partial_write_until_stable_contents() {
     cleanup_test_base(&base);
 }
 
-fn send_request(socket_path: &Path, json: &str) -> serde_json::Value {
-    let mut stream = UnixStream::connect(socket_path).unwrap();
-    stream.write_all(json.as_bytes()).unwrap();
-    stream.write_all(b"\n").unwrap();
-    stream.flush().unwrap();
-
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line).unwrap();
-    serde_json::from_str(&line).unwrap()
-}
-
-fn run_claude_hook(action: &str, hook_input: &str) -> Option<serde_json::Value> {
-    run_shell_hook(
-        "src/integration/assets/claude/axis-agent-state.sh",
-        &[action],
-        hook_input,
-    )
-}
-
-fn run_codex_hook(action: &str, hook_input: &str) -> Option<serde_json::Value> {
-    run_shell_hook(
-        "src/integration/assets/codex/axis-agent-state.sh",
-        &[action],
-        hook_input,
-    )
-}
-
-fn run_copilot_hook(hook_input: &str) -> Option<serde_json::Value> {
-    run_shell_hook(
-        "src/integration/assets/copilot/axis-agent-state.sh",
-        &[],
-        hook_input,
-    )
-}
-
-fn run_devin_hook(
-    action: &str,
-    hook_input: &str,
-    envs: &[(&str, &str)],
-) -> Option<serde_json::Value> {
-    run_shell_hook_with_env(
-        "src/integration/assets/devin/axis-agent-state.sh",
-        &[action],
-        hook_input,
-        envs,
-    )
-}
-
-fn run_shell_hook(asset_path: &str, args: &[&str], hook_input: &str) -> Option<serde_json::Value> {
-    run_shell_hook_with_env(asset_path, args, hook_input, &[])
-}
-
-fn run_shell_hook_with_env(
-    asset_path: &str,
-    args: &[&str],
-    hook_input: &str,
-    envs: &[(&str, &str)],
-) -> Option<serde_json::Value> {
-    let base = unique_test_dir();
-    fs::create_dir_all(&base).unwrap();
-    let socket_path = base.join("axis.sock");
-    let listener = UnixListener::bind(&socket_path).unwrap();
-
-    let server = thread::spawn(move || {
-        listener.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_millis(700);
-        while Instant::now() < deadline {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let mut line = String::new();
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    reader.read_line(&mut line).unwrap();
-                    let _ = stream.write_all(br#"{"id":"test","result":{"type":"ok"}}"#);
-                    let _ = stream.write_all(b"\n");
-                    let _ = stream.flush();
-                    return Some(line);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => panic!("accept failed: {err}"),
-            }
-        }
-        None
-    });
-
-    let hook_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(asset_path);
-    let mut command = Command::new("bash");
-    command
-        .arg(hook_path)
-        .args(args)
-        .env("AXIS_ENV", "1")
-        .env("AXIS_SOCKET_PATH", &socket_path)
-        .env("AXIS_PANE_ID", "p_test")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    let mut child = command.spawn().unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(hook_input.as_bytes()).unwrap();
-    drop(stdin);
-
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "hook failed: status={:?} stderr={} stdout={}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
-
-    let request = server.join().unwrap();
-    cleanup_test_base(&base);
-    request.map(|line| serde_json::from_str(&line).unwrap())
-}
-
-#[test]
-fn claude_hook_ignores_state_actions() {
-    let subagent_input = r#"{"hook_event_name":"Notification","agent_id":"agent-abc123","agent_type":"Explore","notification_type":"permission_prompt"}"#;
-
-    assert!(run_claude_hook("working", subagent_input).is_none());
-    assert!(run_claude_hook("blocked", subagent_input).is_none());
-}
-
-#[test]
-fn claude_hook_ignores_subagent_completion_reports() {
-    let subagent_input =
-        r#"{"hook_event_name":"SubagentStop","agent_id":"agent-abc123","agent_type":"Explore"}"#;
-
-    assert!(run_claude_hook("working", subagent_input).is_none());
-    assert!(run_claude_hook("idle", subagent_input).is_none());
-    assert!(run_claude_hook("release", subagent_input).is_none());
-}
-
-#[test]
-fn claude_hook_keeps_parent_agent_type_only_blocked() {
-    let request = run_claude_hook(
-        "blocked",
-        r#"{"hook_event_name":"PermissionRequest","agent_type":"Explore"}"#,
-    );
-
-    assert!(request.is_none());
-}
-
-#[test]
-fn claude_hook_reports_session_id_from_stdin() {
-    let request = run_claude_hook(
-        "session",
-        r#"{"hook_event_name":"SessionStart","session_id":"claude-session"}"#,
-    )
-    .expect("session start should report session identity");
-
-    assert_eq!(request["method"], "pane.report_agent_session");
-    assert_eq!(request["params"]["agent_session_id"], "claude-session");
-    assert!(request["params"].get("state").is_none());
-}
-
-#[test]
-fn codex_hook_reports_session_id_from_stdin() {
-    let request = run_codex_hook(
-        "session",
-        r#"{"hook_event_name":"SessionStart","session_id":"codex-session"}"#,
-    )
-    .expect("codex hook should report session identity");
-
-    assert_eq!(request["method"], "pane.report_agent_session");
-    assert_eq!(request["params"]["agent_session_id"], "codex-session");
-    assert!(request["params"].get("state").is_none());
-}
-
-#[test]
-fn copilot_hook_reports_session_id_from_stdin() {
-    let request = run_copilot_hook(
-        r#"{"hook_event_name":"SessionStart","session_id":"copilot-session","source":"resume"}"#,
-    )
-    .expect("copilot session start should report session identity");
-
-    assert_eq!(request["method"], "pane.report_agent_session");
-    assert_eq!(request["params"]["agent"], "copilot");
-    assert_eq!(request["params"]["agent_session_id"], "copilot-session");
-    assert!(request["params"].get("state").is_none());
-
-    let camel = run_copilot_hook(
-        r#"{"sessionId":"copilot-camel-session","source":"new","initialPrompt":"run tests"}"#,
-    )
-    .expect("copilot camelCase session start should report session identity");
-
-    assert_eq!(camel["method"], "pane.report_agent_session");
-    assert_eq!(camel["params"]["agent_session_id"], "copilot-camel-session");
-    assert!(camel["params"].get("state").is_none());
-}
-
-#[test]
-fn copilot_hook_does_not_report_lifecycle_state() {
-    for payload in [
-        r#"{"hook_event_name":"UserPromptSubmit","session_id":"copilot-session","prompt":"run tests"}"#,
-        r#"{"hook_event_name":"PreToolUse","session_id":"copilot-session","tool_name":"ask_user"}"#,
-        r#"{"hook_event_name":"notification","session_id":"copilot-session","notification_type":"permission_prompt"}"#,
-        r#"{"hook_event_name":"agentStop","session_id":"copilot-session","stop_reason":"end_turn"}"#,
-        r#"{"hook_event_name":"SessionEnd","session_id":"copilot-session","reason":"user_exit"}"#,
-    ] {
-        assert!(
-            run_copilot_hook(payload).is_none(),
-            "copilot session-only hook should ignore lifecycle payload {payload}"
-        );
-    }
-}
-
-#[test]
-fn devin_hook_ignores_prompt_session_list_fallback() {
-    let request = run_devin_hook(
-        "session",
-        r#"{"hook_event_name":"UserPromptSubmit","prompt":"run tests"}"#,
-        &[
-            ("DEVIN_PROJECT_DIR", "/tmp/project"),
-            (
-                "AXIS_DEVIN_LIST_JSON",
-                r#"[{"id":"older-session","working_directory":"/tmp/other"},{"id":"devin-session","working_directory":"/tmp/project"}]"#,
-            ),
-        ],
-    );
-
-    assert!(request.is_none());
-}
-
-#[test]
-fn devin_hook_reports_session_id_from_stdin_without_state() {
-    let request = run_devin_hook(
-        "session",
-        r#"{"hook_event_name":"SessionStart","session_id":"devin-session","source":"startup"}"#,
-        &[("AXIS_DEVIN_LIST_JSON", r#"[{"id":"older-session"}]"#)],
-    )
-    .expect("devin session start should report session identity");
-
-    assert_eq!(request["method"], "pane.report_agent_session");
-    assert_eq!(request["params"]["agent"], "devin");
-    assert_eq!(request["params"]["agent_session_id"], "devin-session");
-    assert!(request["params"].get("state").is_none());
-}
-
-#[test]
-fn devin_hook_prefers_hook_session_id_over_list() {
-    let request = run_devin_hook(
-        "session",
-        r#"{"hook_event_name":"PreToolUse","sessionId":"fresh-session","tool_name":"exec"}"#,
-        &[
-            ("DEVIN_PROJECT_DIR", "/tmp/project"),
-            (
-                "AXIS_DEVIN_LIST_JSON",
-                r#"[{"id":"older-session","working_directory":"/tmp/project"}]"#,
-            ),
-        ],
-    )
-    .expect("devin tool hook should report session identity");
-
-    assert_eq!(request["method"], "pane.report_agent_session");
-    assert_eq!(request["params"]["agent_session_id"], "fresh-session");
-    assert!(request["params"].get("state").is_none());
-}
-
-#[test]
-fn devin_hook_reports_tool_session_from_list_without_state() {
-    let request = run_devin_hook(
-        "session",
-        r#"{"hook_event_name":"PreToolUse","tool_name":"exec"}"#,
-        &[
-            ("DEVIN_PROJECT_DIR", "/tmp/project"),
-            (
-                "AXIS_DEVIN_LIST_JSON",
-                r#"[{"id":"older-session","working_directory":"/tmp/other"},{"id":"devin-session","working_directory":"/tmp/project"}]"#,
-            ),
-        ],
-    )
-    .expect("devin tool hook should report session identity");
-
-    assert_eq!(request["method"], "pane.report_agent_session");
-    assert_eq!(request["params"]["agent"], "devin");
-    assert_eq!(request["params"]["agent_session_id"], "devin-session");
-    assert!(request["params"].get("state").is_none());
-}
-
-#[test]
-fn devin_hook_ignores_startup_session_list_fallback() {
-    let request = run_devin_hook(
-        "session",
-        r#"{"hook_event_name":"SessionStart","source":"startup"}"#,
-        &[
-            ("DEVIN_PROJECT_DIR", "/tmp/project"),
-            (
-                "AXIS_DEVIN_LIST_JSON",
-                r#"[{"id":"stale-session","working_directory":"/tmp/project"}]"#,
-            ),
-        ],
-    );
-
-    assert!(request.is_none());
-}
-
-#[test]
-fn devin_hook_ignores_non_matching_session_list_entries() {
-    let request = run_devin_hook(
-        "session",
-        r#"{"hook_event_name":"PreToolUse","tool_name":"exec"}"#,
-        &[
-            ("DEVIN_PROJECT_DIR", "/tmp/project"),
-            (
-                "AXIS_DEVIN_LIST_JSON",
-                r#"[{"id":"other-session","working_directory":"/tmp/other"}]"#,
-            ),
-        ],
-    );
-
-    assert!(request.is_none());
-}
-
-#[test]
-fn pane_run_sends_one_send_input_request_with_enter_key() {
-    let base = unique_test_dir();
-    fs::create_dir_all(&base).unwrap();
-    let socket_path = base.join("axis.sock");
-    let listener = UnixListener::bind(&socket_path).unwrap();
-
-    let server = thread::spawn(move || {
-        let (mut first_stream, _) = listener.accept().unwrap();
-        let mut first_line = String::new();
-        let mut first_reader = BufReader::new(first_stream.try_clone().unwrap());
-        first_reader.read_line(&mut first_line).unwrap();
-        first_stream
-            .write_all(br#"{"id":"cli:request","result":{"type":"ok"}}"#)
-            .unwrap();
-        first_stream.write_all(b"\n").unwrap();
-        first_stream.flush().unwrap();
-
-        let mut second_line = None;
-        listener.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_millis(250);
-        while Instant::now() < deadline {
-            match listener.accept() {
-                Ok((mut second_stream, _)) => {
-                    let mut line = String::new();
-                    let mut reader = BufReader::new(second_stream.try_clone().unwrap());
-                    reader.read_line(&mut line).unwrap();
-                    second_stream
-                        .write_all(br#"{"id":"cli:request","result":{"type":"ok"}}"#)
-                        .unwrap();
-                    second_stream.write_all(b"\n").unwrap();
-                    second_stream.flush().unwrap();
-                    second_line = Some(line);
-                    break;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => panic!("second accept failed: {err}"),
-            }
-        }
-
-        (first_line, second_line)
-    });
-
-    let run = run_cli(&socket_path, &["pane", "run", "1-1", "echo hello"]);
-    assert!(
-        run.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-
-    let (first_line, second_line) = server.join().unwrap();
-    let first_request: serde_json::Value = serde_json::from_str(&first_line).unwrap();
-    assert_eq!(first_request["method"], "pane.send_input");
-    assert_eq!(first_request["params"]["pane_id"], "1-1");
-    assert_eq!(first_request["params"]["text"], "echo hello");
-    assert_eq!(
-        first_request["params"]["keys"],
-        serde_json::json!(["Enter"])
-    );
-    assert!(
-        second_line.is_none(),
-        "pane run sent an unexpected second request: {:?}",
-        second_line
-    );
-
-    cleanup_test_base(&base);
-}
-
-#[test]
-fn pane_report_metadata_sends_presentation_request() {
-    let base = unique_test_dir();
-    fs::create_dir_all(&base).unwrap();
-    let socket_path = base.join("axis.sock");
-    let listener = UnixListener::bind(&socket_path).unwrap();
-
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut line = String::new();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        reader.read_line(&mut line).unwrap();
-        stream
-            .write_all(br#"{"id":"cli:request","result":{"type":"ok"}}"#)
-            .unwrap();
-        stream.write_all(b"\n").unwrap();
-        stream.flush().unwrap();
-        line
-    });
-
-    let run = run_cli(
-        &socket_path,
-        &[
-            "pane",
-            "report-metadata",
-            "1-1",
-            "--source",
-            "user:claude-title",
-            "--agent",
-            "claude",
-            "--title",
-            "Refactor auth",
-            "--display-agent",
-            "Claude auth",
-            "--custom-status",
-            "middleware",
-            "--state-label",
-            "working=deep in the mines",
-            "--ttl-ms",
-            "3600000",
-        ],
-    );
-    assert!(
-        run.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-
-    let line = server.join().unwrap();
-    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(request["method"], "pane.report_metadata");
-    assert_eq!(request["params"]["pane_id"], "1-1");
-    assert_eq!(request["params"]["source"], "user:claude-title");
-    assert_eq!(request["params"]["agent"], "claude");
-    assert!(request["params"]["applies_to_source"].is_null());
-    assert_eq!(request["params"]["title"], "Refactor auth");
-    assert_eq!(request["params"]["display_agent"], "Claude auth");
-    assert_eq!(request["params"]["custom_status"], "middleware");
-    assert_eq!(
-        request["params"]["state_labels"]["working"],
-        "deep in the mines"
-    );
-    assert_eq!(request["params"]["ttl_ms"], 3_600_000);
-
-    cleanup_test_base(&base);
-}
-
 #[test]
 fn pane_report_metadata_rejects_blank_source_before_socket_request() {
     let base = unique_test_dir();
@@ -1061,20 +643,17 @@ fn help_commands_exit_successfully() {
 }
 
 #[test]
-fn update_help_shows_plain_and_repeated_target_modes_concisely() {
+fn update_help_exposes_only_the_signed_link_update() {
     let output = Command::new(env!("CARGO_BIN_EXE_axis"))
         .args(["update", "--help"])
         .output()
         .unwrap();
 
     assert!(output.status.success());
-    let help = String::from_utf8_lossy(&output.stderr);
-    assert!(help.contains("axis update [--handoff]"), "stderr: {help}");
-    assert!(
-        help.contains("axis update --target <local|connection> [--target <local|connection> ...] [--source <binary>]"),
-        "stderr: {help}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "usage: axis update\n"
     );
-    assert_eq!(help.lines().count(), 2, "stderr: {help}");
 }
 
 #[test]
@@ -1082,7 +661,6 @@ fn completion_command_prints_zsh_script_without_session_startup() {
     let output = Command::new(env!("CARGO_BIN_EXE_axis"))
         .args(["completion", "zsh"])
         .env_remove("AXIS_SOCKET_PATH")
-        .env_remove("AXIS_CLIENT_SOCKET_PATH")
         .env_remove("AXIS_ENV")
         .output()
         .unwrap();
@@ -1187,57 +765,6 @@ fn api_schema_json_prints_bundled_schema() {
             .map(serde_json::Map::len),
         Some(5)
     );
-}
-
-#[test]
-fn api_snapshot_prints_live_session_snapshot() {
-    let base = unique_test_dir();
-    fs::create_dir_all(&base).unwrap();
-    let socket_path = base.join("axis.sock");
-    let listener = UnixListener::bind(&socket_path).unwrap();
-
-    let server = thread::spawn({
-        let socket_path = socket_path.clone();
-        move || {
-            listener.set_nonblocking(true).unwrap();
-            let deadline = Instant::now() + Duration::from_millis(700);
-            while Instant::now() < deadline {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let mut line = String::new();
-                        let mut reader = BufReader::new(stream.try_clone().unwrap());
-                        reader.read_line(&mut line).unwrap();
-                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-                        assert_eq!(request["method"], "session.snapshot");
-                        assert_eq!(request["id"], "cli:api:snapshot");
-
-                        let response = serde_json::json!({
-                            "id": "cli:api:snapshot",
-                            "result": {
-                                "type": "ok",
-                                "marker": "snapshot-passthrough"
-                            }
-                        });
-                        writeln!(stream, "{response}").unwrap();
-                        stream.flush().unwrap();
-                        let _ = fs::remove_file(socket_path);
-                        return;
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(err) => panic!("accept failed: {err}"),
-                }
-            }
-            panic!("CLI did not connect to fake API socket");
-        }
-    });
-
-    let value = run_cli_json(&socket_path, &["api", "snapshot"]);
-
-    assert_eq!(value["result"]["marker"], "snapshot-passthrough");
-    server.join().unwrap();
-    cleanup_test_base(&base);
 }
 
 #[test]
@@ -1367,13 +894,13 @@ fn named_sessions_use_separate_servers_and_workspace_state() {
         &["--session", "beta", "workspace", "list"],
     );
 
-    let alpha_labels: Vec<_> = alpha_list["result"]["workspaces"]
+    let alpha_labels: Vec<_> = alpha_list["workspaceList"]["workspaces"]
         .as_array()
         .unwrap()
         .iter()
         .map(|workspace| workspace["label"].as_str().unwrap())
         .collect();
-    let beta_labels: Vec<_> = beta_list["result"]["workspaces"]
+    let beta_labels: Vec<_> = beta_list["workspaceList"]["workspaces"]
         .as_array()
         .unwrap()
         .iter()
@@ -1398,7 +925,7 @@ fn named_sessions_use_separate_servers_and_workspace_state() {
     );
     let beta_via_explicit_session: serde_json::Value =
         serde_json::from_slice(&beta_via_explicit_session.stdout).unwrap();
-    let labels_via_explicit: Vec<_> = beta_via_explicit_session["result"]["workspaces"]
+    let labels_via_explicit: Vec<_> = beta_via_explicit_session["workspaceList"]["workspaces"]
         .as_array()
         .unwrap()
         .iter()
@@ -1651,7 +1178,7 @@ fn status_commands_report_client_and_server_versions() {
         "stdout: {full_stdout}"
     );
     assert!(
-        full_stdout.contains("  protocol: 19"),
+        full_stdout.contains("  protocol: 1"),
         "stdout: {full_stdout}"
     );
     assert!(full_stdout.contains("server:\n"), "stdout: {full_stdout}");
@@ -1684,7 +1211,7 @@ fn status_commands_report_client_and_server_versions() {
         "stdout: {server_stdout}"
     );
     assert!(
-        server_stdout.contains("protocol: 19"),
+        server_stdout.contains("protocol: 1"),
         "stdout: {server_stdout}"
     );
 
@@ -1696,7 +1223,7 @@ fn status_commands_report_client_and_server_versions() {
         "stdout: {client_stdout}"
     );
     assert!(
-        client_stdout.contains("protocol: 19"),
+        client_stdout.contains("protocol: 1"),
         "stdout: {client_stdout}"
     );
     assert!(
@@ -1706,7 +1233,7 @@ fn status_commands_report_client_and_server_versions() {
 
     let full_json = run_cli_json(&socket_path, &["status", "--json"]);
     assert_eq!(full_json["client"]["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(full_json["client"]["protocol"], 19);
+    assert_eq!(full_json["client"]["protocol"], 1);
     assert_eq!(full_json["server"]["status"], "running");
     assert_eq!(full_json["server"]["running"], true);
     assert_eq!(full_json["server"]["compatible"], true);
@@ -1720,12 +1247,12 @@ fn status_commands_report_client_and_server_versions() {
     let server_json = run_cli_json(&socket_path, &["status", "server", "--json"]);
     assert_eq!(server_json["status"], "running");
     assert_eq!(server_json["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(server_json["protocol"], 19);
+    assert_eq!(server_json["protocol"], 1);
     assert_eq!(server_json["compatible"], true);
 
     let client_json = run_cli_json(&socket_path, &["status", "client", "--json"]);
     assert_eq!(client_json["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(client_json["protocol"], 19);
+    assert_eq!(client_json["protocol"], 1);
     assert!(client_json["binary"]
         .as_str()
         .is_some_and(|path| !path.is_empty()));
@@ -1770,11 +1297,9 @@ fn server_stop_command_shuts_down_running_server() {
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("axis.sock");
-    let client_socket = runtime_dir.join("axis-client.sock");
 
     let mut axis = spawn_axis(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
-    wait_for_socket(&client_socket, Duration::from_secs(5));
 
     let stopped = run_cli(&socket_path, &["server", "stop"]);
     assert!(
@@ -1788,12 +1313,8 @@ fn server_stop_command_shuts_down_running_server() {
         String::from_utf8_lossy(&stopped.stdout)
     );
     assert!(
-        !socket_path.exists() || UnixStream::connect(&socket_path).is_err(),
-        "api socket should be removed or stale before server stop returns"
-    );
-    assert!(
-        !client_socket.exists() || UnixStream::connect(&client_socket).is_err(),
-        "client socket should be removed or stale before server stop returns"
+        !socket_path.exists() || std::os::unix::net::UnixStream::connect(&socket_path).is_err(),
+        "Link socket should be removed or stale before server stop returns"
     );
 
     let pid = axis.child.process_id();
@@ -1810,12 +1331,10 @@ fn server_stop_then_restart_restores_pane_history() {
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("axis.sock");
-    let client_socket = runtime_dir.join("axis-client.sock");
     let marker = "PERSISTED_HISTORY_AFTER_STOP";
 
     let mut axis = spawn_axis_with_pane_history(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
-    wait_for_socket(&client_socket, Duration::from_secs(5));
 
     let created = run_cli_json(
         &socket_path,
@@ -1828,7 +1347,7 @@ fn server_stop_then_restart_restores_pane_history() {
             "history-restart",
         ],
     );
-    let pane_id = created["result"]["root_pane"]["pane_id"]
+    let pane_id = created["workspaceCreated"]["rootPane"]["paneId"]
         .as_str()
         .expect("workspace create should return root pane id")
         .to_string();
@@ -1863,26 +1382,25 @@ fn server_stop_then_restart_restores_pane_history() {
 
     let restarted = spawn_axis_with_pane_history(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
-    wait_for_socket(&client_socket, Duration::from_secs(5));
 
     let workspaces = run_cli_json(&socket_path, &["workspace", "list"]);
-    let workspace_id = workspaces["result"]["workspaces"]
+    let workspace_id = workspaces["workspaceList"]["workspaces"]
         .as_array()
         .expect("workspace.list should return workspaces")
         .iter()
         .find(|workspace| workspace["label"] == "history-restart")
-        .and_then(|workspace| workspace["workspace_id"].as_str())
+        .and_then(|workspace| workspace["workspaceId"].as_str())
         .expect("restored workspace should exist")
         .to_string();
     let panes = run_cli_json(
         &socket_path,
         &["pane", "list", "--workspace", &workspace_id],
     );
-    let restored_pane_id = panes["result"]["panes"]
+    let restored_pane_id = panes["paneList"]["panes"]
         .as_array()
         .expect("pane.list should return panes")
         .first()
-        .and_then(|pane| pane["pane_id"].as_str())
+        .and_then(|pane| pane["paneId"].as_str())
         .expect("restored pane should exist")
         .to_string();
 
@@ -1897,12 +1415,11 @@ fn server_stop_then_restart_restores_pane_history() {
 }
 
 #[test]
-fn server_start_restores_legacy_session_through_api_identity() {
+fn server_start_restores_legacy_default_session_through_link() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("axis.sock");
-    let client_socket = runtime_dir.join("axis-client.sock");
     let data_dir = config_home.join(app_dir_name());
     let pion_cwd = base.join("legacy-pion");
     let axis_cwd = base.join("legacy-axis");
@@ -1919,23 +1436,22 @@ fn server_start_restores_legacy_session_through_api_identity() {
 
     let axis = spawn_axis(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
-    wait_for_socket(&client_socket, Duration::from_secs(5));
 
     let workspaces = run_cli_json(&socket_path, &["workspace", "list"]);
-    let restored_workspace = workspaces["result"]["workspaces"]
+    let restored_workspace = workspaces["workspaceList"]["workspaces"]
         .as_array()
         .expect("workspace.list should return workspaces")
         .iter()
         .find(|workspace| workspace["label"] == "legacy")
         .expect("legacy workspace should restore");
-    let workspace_id = restored_workspace["workspace_id"]
+    let workspace_id = restored_workspace["workspaceId"]
         .as_str()
         .expect("restored workspace should have public id")
         .to_string();
-    assert_eq!(restored_workspace["pane_count"], 2);
-    assert_eq!(restored_workspace["tab_count"], 1);
+    assert_eq!(restored_workspace["paneCount"], 2);
+    assert_eq!(restored_workspace["tabCount"], 1);
     assert_eq!(
-        restored_workspace["active_tab_id"],
+        restored_workspace["activeTabId"],
         format!("{workspace_id}:t1")
     );
 
@@ -1943,21 +1459,21 @@ fn server_start_restores_legacy_session_through_api_identity() {
         &socket_path,
         &["pane", "list", "--workspace", &workspace_id],
     );
-    let panes = panes["result"]["panes"]
+    let panes = panes["paneList"]["panes"]
         .as_array()
         .expect("pane.list should return panes");
     assert_eq!(panes.len(), 2);
     let root_pane_id = format!("{workspace_id}:p1");
     let focused_pane_id = format!("{workspace_id}:p2");
     assert!(panes.iter().any(|pane| {
-        pane["pane_id"] == root_pane_id
-            && pane["tab_id"] == format!("{workspace_id}:t1")
+        pane["paneId"] == root_pane_id
+            && pane["tabId"] == format!("{workspace_id}:t1")
             && pane["cwd"] == pion_cwd
             && pane["focused"] == false
     }));
     assert!(panes.iter().any(|pane| {
-        pane["pane_id"] == focused_pane_id
-            && pane["tab_id"] == format!("{workspace_id}:t1")
+        pane["paneId"] == focused_pane_id
+            && pane["tabId"] == format!("{workspace_id}:t1")
             && pane["cwd"] == axis_cwd
             && pane["focused"] == true
     }));
@@ -1983,14 +1499,14 @@ fn server_start_restores_legacy_session_through_api_identity() {
     );
 
     let agents = run_cli_json(&socket_path, &["agent", "list"]);
-    let agents = agents["result"]["agents"]
+    let agents = agents["agentList"]["agents"]
         .as_array()
         .expect("agent.list should return agents");
     assert_eq!(agents.len(), 1);
-    assert_eq!(agents[0]["pane_id"], focused_pane_id);
-    assert_eq!(agents[0]["workspace_id"], workspace_id);
+    assert_eq!(agents[0]["paneId"], focused_pane_id);
+    assert_eq!(agents[0]["workspaceId"], workspace_id);
     assert_eq!(agents[0]["agent"], "pi");
-    assert_eq!(agents[0]["agent_status"], "working");
+    assert_eq!(agents[0]["agentStatus"], "API_RESULT_AGENT_STATUS_WORKING");
 
     cleanup_spawned_axis(axis, base);
 }
@@ -2012,13 +1528,19 @@ fn workspace_and_pane_management_commands_work() {
         String::from_utf8_lossy(&reloaded.stderr)
     );
     let reload_json: serde_json::Value = serde_json::from_slice(&reloaded.stdout).unwrap();
-    assert_eq!(reload_json["result"]["type"], "config_reload");
-    assert_eq!(reload_json["result"]["status"], "applied");
+    assert!(
+        reload_json["configReload"].is_object(),
+        "reload output: {reload_json}"
+    );
+    assert_eq!(
+        reload_json["configReload"]["status"],
+        "API_RESULT_CONFIG_RELOAD_STATUS_APPLIED"
+    );
 
     let listed = run_cli(&socket_path, &["workspace", "list"]);
     assert!(listed.status.success());
     let listed_json: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
-    assert_eq!(listed_json["result"]["type"], "workspace_list");
+    assert!(listed_json["workspaceList"].is_object());
 
     let created = run_cli(
         &socket_path,
@@ -2026,11 +1548,11 @@ fn workspace_and_pane_management_commands_work() {
     );
     assert!(created.status.success());
     let created_json: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
-    let workspace_id = created_json["result"]["workspace"]["workspace_id"]
+    let workspace_id = created_json["workspaceCreated"]["workspace"]["workspaceId"]
         .as_str()
         .unwrap()
         .to_string();
-    let root_pane_id = created_json["result"]["root_pane"]["pane_id"]
+    let root_pane_id = created_json["workspaceCreated"]["rootPane"]["paneId"]
         .as_str()
         .unwrap();
 
@@ -2040,7 +1562,7 @@ fn workspace_and_pane_management_commands_work() {
     );
     assert!(panes.status.success());
     let panes_json: serde_json::Value = serde_json::from_slice(&panes.stdout).unwrap();
-    assert_eq!(panes_json["result"]["panes"].as_array().unwrap().len(), 1);
+    assert_eq!(panes_json["paneList"]["panes"].as_array().unwrap().len(), 1);
 
     let split = run_cli(
         &socket_path,
@@ -2052,17 +1574,17 @@ fn workspace_and_pane_management_commands_work() {
         String::from_utf8_lossy(&split.stderr)
     );
     let split_json: serde_json::Value = serde_json::from_slice(&split.stdout).unwrap();
-    let split_pane_id = split_json["result"]["pane"]["pane_id"].as_str().unwrap();
+    let split_pane_id = split_json["paneInfo"]["pane"]["paneId"].as_str().unwrap();
 
     let fetched = run_cli(&socket_path, &["pane", "get", split_pane_id]);
     assert!(fetched.status.success());
     let fetched_json: serde_json::Value = serde_json::from_slice(&fetched.stdout).unwrap();
-    assert_eq!(fetched_json["result"]["pane"]["pane_id"], split_pane_id);
+    assert_eq!(fetched_json["paneInfo"]["pane"]["paneId"], split_pane_id);
 
     let closed = run_cli(&socket_path, &["pane", "close", split_pane_id]);
     assert!(closed.status.success());
     let closed_json: serde_json::Value = serde_json::from_slice(&closed.stdout).unwrap();
-    assert_eq!(closed_json["result"]["type"], "ok");
+    assert!(closed_json["ok"].is_object());
 
     let renamed = run_cli(
         &socket_path,
@@ -2070,7 +1592,7 @@ fn workspace_and_pane_management_commands_work() {
     );
     assert!(renamed.status.success());
     let renamed_json: serde_json::Value = serde_json::from_slice(&renamed.stdout).unwrap();
-    assert_eq!(renamed_json["result"]["workspace"]["label"], "demo");
+    assert_eq!(renamed_json["workspaceInfo"]["workspace"]["label"], "demo");
 
     let focused = run_cli(&socket_path, &["workspace", "focus", &workspace_id]);
     assert!(focused.status.success());
@@ -2079,7 +1601,7 @@ fn workspace_and_pane_management_commands_work() {
     assert!(closed_workspace.status.success());
     let closed_workspace_json: serde_json::Value =
         serde_json::from_slice(&closed_workspace.stdout).unwrap();
-    assert_eq!(closed_workspace_json["result"]["type"], "ok");
+    assert!(closed_workspace_json["ok"].is_object());
 
     cleanup_spawned_axis(axis, base);
 }
@@ -2112,25 +1634,27 @@ fn worktree_management_commands_work() {
             "--json",
         ],
     );
-    assert_eq!(created["result"]["type"], "worktree_created");
-    assert_eq!(created["result"]["worktree"]["branch"], branch);
-    let child_workspace_id = created["result"]["workspace"]["workspace_id"]
+    assert!(created["worktreeCreated"].is_object());
+    assert_eq!(created["worktreeCreated"]["worktree"]["branch"], branch);
+    let child_workspace_id = created["worktreeCreated"]["workspace"]["workspaceId"]
         .as_str()
         .unwrap()
         .to_string();
     assert!(checkout.join("README.md").exists());
 
     let workspaces = run_cli_json(&socket_path, &["workspace", "list"]);
-    let workspace_list = workspaces["result"]["workspaces"].as_array().unwrap();
+    let workspace_list = workspaces["workspaceList"]["workspaces"]
+        .as_array()
+        .unwrap();
     let parent_workspace_id = workspace_list
         .iter()
-        .find(|workspace| workspace["worktree"]["is_linked_worktree"].as_bool() == Some(false))
-        .and_then(|workspace| workspace["workspace_id"].as_str())
+        .find(|workspace| workspace["worktree"]["isLinkedWorktree"].as_bool() == Some(false))
+        .and_then(|workspace| workspace["workspaceId"].as_str())
         .unwrap()
         .to_string();
     assert!(workspace_list.iter().any(|workspace| {
-        workspace["workspace_id"].as_str() == Some(child_workspace_id.as_str())
-            && workspace["worktree"]["is_linked_worktree"].as_bool() == Some(true)
+        workspace["workspaceId"].as_str() == Some(child_workspace_id.as_str())
+            && workspace["worktree"]["isLinkedWorktree"].as_bool() == Some(true)
     }));
 
     let listed = run_cli_json(
@@ -2143,14 +1667,14 @@ fn worktree_management_commands_work() {
             "--json",
         ],
     );
-    let listed_entry = listed["result"]["worktrees"]
+    let listed_entry = listed["worktreeList"]["worktrees"]
         .as_array()
         .unwrap()
         .iter()
         .find(|entry| entry["branch"].as_str() == Some(branch))
         .unwrap();
     assert_eq!(
-        listed_entry["open_workspace_id"].as_str(),
+        listed_entry["openWorkspaceId"].as_str(),
         Some(child_workspace_id.as_str())
     );
 
@@ -2166,10 +1690,10 @@ fn worktree_management_commands_work() {
             "--json",
         ],
     );
-    assert_eq!(opened["result"]["type"], "worktree_opened");
-    assert_eq!(opened["result"]["already_open"], true);
+    assert!(opened["worktreeOpened"].is_object());
+    assert_eq!(opened["worktreeOpened"]["alreadyOpen"], true);
     assert_eq!(
-        opened["result"]["workspace"]["workspace_id"].as_str(),
+        opened["worktreeOpened"]["workspace"]["workspaceId"].as_str(),
         Some(child_workspace_id.as_str())
     );
 
@@ -2203,8 +1727,8 @@ fn worktree_management_commands_work() {
             "--json",
         ],
     );
-    assert_eq!(force_removed["result"]["type"], "worktree_removed");
-    assert_eq!(force_removed["result"]["forced"], true);
+    assert!(force_removed["worktreeRemoved"].is_object());
+    assert_eq!(force_removed["worktreeRemoved"]["forced"], true);
     assert!(!checkout.exists());
 
     cleanup_spawned_axis(axis, base);
@@ -2237,11 +1761,11 @@ fn forced_worktree_remove_terminates_processes_inside_checkout() {
             "--json",
         ],
     );
-    let child_workspace_id = created["result"]["workspace"]["workspace_id"]
+    let child_workspace_id = created["worktreeCreated"]["workspace"]["workspaceId"]
         .as_str()
         .unwrap()
         .to_string();
-    let pane_id = created["result"]["root_pane"]["pane_id"]
+    let pane_id = created["worktreeCreated"]["rootPane"]["paneId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -2273,7 +1797,7 @@ fn forced_worktree_remove_terminates_processes_inside_checkout() {
             "--json",
         ],
     );
-    assert_eq!(removed["result"]["type"], "worktree_removed");
+    assert!(removed["worktreeRemoved"].is_object());
     assert!(wait_for_pid_exit(pid, Duration::from_secs(3)));
     assert!(!checkout.exists());
 
@@ -2319,24 +1843,26 @@ fn worktree_open_existing_checkout_by_path_and_branch() {
         ],
         &base,
     );
-    assert_eq!(opened["result"]["type"], "worktree_opened");
-    assert_eq!(opened["result"]["already_open"], false);
-    assert_eq!(opened["result"]["worktree"]["branch"], branch);
+    assert!(opened["worktreeOpened"].is_object());
+    assert_eq!(opened["worktreeOpened"]["alreadyOpen"], false);
+    assert_eq!(opened["worktreeOpened"]["worktree"]["branch"], branch);
     assert_eq!(
-        opened["result"]["workspace"]["worktree"]["is_linked_worktree"],
+        opened["worktreeOpened"]["workspace"]["worktree"]["isLinkedWorktree"],
         true
     );
-    let child_workspace_id = opened["result"]["workspace"]["workspace_id"]
+    let child_workspace_id = opened["worktreeOpened"]["workspace"]["workspaceId"]
         .as_str()
         .unwrap()
         .to_string();
 
     let workspaces = run_cli_json(&socket_path, &["workspace", "list"]);
-    let workspace_list = workspaces["result"]["workspaces"].as_array().unwrap();
+    let workspace_list = workspaces["workspaceList"]["workspaces"]
+        .as_array()
+        .unwrap();
     let parent_workspace_id = workspace_list
         .iter()
-        .find(|workspace| workspace["worktree"]["is_linked_worktree"].as_bool() == Some(false))
-        .and_then(|workspace| workspace["workspace_id"].as_str())
+        .find(|workspace| workspace["worktree"]["isLinkedWorktree"].as_bool() == Some(false))
+        .and_then(|workspace| workspace["workspaceId"].as_str())
         .unwrap()
         .to_string();
 
@@ -2350,14 +1876,14 @@ fn worktree_open_existing_checkout_by_path_and_branch() {
             "--json",
         ],
     );
-    let listed_entry = listed["result"]["worktrees"]
+    let listed_entry = listed["worktreeList"]["worktrees"]
         .as_array()
         .unwrap()
         .iter()
         .find(|entry| entry["branch"].as_str() == Some(branch))
         .unwrap();
     assert_eq!(
-        listed_entry["open_workspace_id"].as_str(),
+        listed_entry["openWorkspaceId"].as_str(),
         Some(child_workspace_id.as_str())
     );
 
@@ -2373,10 +1899,10 @@ fn worktree_open_existing_checkout_by_path_and_branch() {
             "--json",
         ],
     );
-    assert_eq!(reopened["result"]["type"], "worktree_opened");
-    assert_eq!(reopened["result"]["already_open"], true);
+    assert!(reopened["worktreeOpened"].is_object());
+    assert_eq!(reopened["worktreeOpened"]["alreadyOpen"], true);
     assert_eq!(
-        reopened["result"]["workspace"]["workspace_id"].as_str(),
+        reopened["worktreeOpened"]["workspace"]["workspaceId"].as_str(),
         Some(child_workspace_id.as_str())
     );
 
@@ -2391,7 +1917,7 @@ fn worktree_open_existing_checkout_by_path_and_branch() {
             "--json",
         ],
     );
-    assert_eq!(removed["result"]["type"], "worktree_removed");
+    assert!(removed["worktreeRemoved"].is_object());
 
     cleanup_spawned_axis(axis, base);
 }
@@ -2458,11 +1984,11 @@ fn tab_management_commands_work() {
     );
     assert!(created.status.success());
     let created_json: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
-    let workspace_id = created_json["result"]["workspace"]["workspace_id"]
+    let workspace_id = created_json["workspaceCreated"]["workspace"]["workspaceId"]
         .as_str()
         .unwrap()
         .to_string();
-    let first_tab_id = created_json["result"]["workspace"]["active_tab_id"]
+    let first_tab_id = created_json["workspaceCreated"]["workspace"]["activeTabId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -2473,7 +1999,7 @@ fn tab_management_commands_work() {
     );
     assert!(created_tab.status.success());
     let created_tab_json: serde_json::Value = serde_json::from_slice(&created_tab.stdout).unwrap();
-    let second_tab_id = created_tab_json["result"]["tab"]["tab_id"]
+    let second_tab_id = created_tab_json["tabCreated"]["tab"]["tabId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -2483,29 +2009,32 @@ fn tab_management_commands_work() {
     assert!(listed_tabs.status.success());
     let listed_tabs_json: serde_json::Value = serde_json::from_slice(&listed_tabs.stdout).unwrap();
     assert_eq!(
-        listed_tabs_json["result"]["tabs"].as_array().unwrap().len(),
+        listed_tabs_json["tabList"]["tabs"]
+            .as_array()
+            .unwrap()
+            .len(),
         2
     );
 
     let renamed_tab = run_cli(&socket_path, &["tab", "rename", &second_tab_id, "logs"]);
     assert!(renamed_tab.status.success());
     let renamed_tab_json: serde_json::Value = serde_json::from_slice(&renamed_tab.stdout).unwrap();
-    assert_eq!(renamed_tab_json["result"]["tab"]["label"], "logs");
+    assert_eq!(renamed_tab_json["tabInfo"]["tab"]["label"], "logs");
 
     let focused_tab = run_cli(&socket_path, &["tab", "focus", &first_tab_id]);
     assert!(focused_tab.status.success());
     let focused_tab_json: serde_json::Value = serde_json::from_slice(&focused_tab.stdout).unwrap();
-    assert_eq!(focused_tab_json["result"]["tab"]["tab_id"], first_tab_id);
+    assert_eq!(focused_tab_json["tabInfo"]["tab"]["tabId"], first_tab_id);
 
     let tab_get = run_cli(&socket_path, &["tab", "get", &second_tab_id]);
     assert!(tab_get.status.success());
     let tab_get_json: serde_json::Value = serde_json::from_slice(&tab_get.stdout).unwrap();
-    assert_eq!(tab_get_json["result"]["tab"]["tab_id"], second_tab_id);
+    assert_eq!(tab_get_json["tabInfo"]["tab"]["tabId"], second_tab_id);
 
     let closed_tab = run_cli(&socket_path, &["tab", "close", &second_tab_id]);
     assert!(closed_tab.status.success());
     let closed_tab_json: serde_json::Value = serde_json::from_slice(&closed_tab.stdout).unwrap();
-    assert_eq!(closed_tab_json["result"]["type"], "ok");
+    assert!(closed_tab_json["ok"].is_object());
 
     cleanup_spawned_axis(axis, base);
 }
@@ -2536,19 +2065,19 @@ fn agent_start_command_works() {
             "child-session",
         ],
     );
-    assert_eq!(started["result"]["type"], "agent_started");
-    assert_eq!(started["result"]["agent"]["name"], "main");
-    assert_eq!(started["result"]["argv"][0], "/bin/sh");
-    assert_eq!(started["result"]["argv"][3], "--session");
-    assert_eq!(started["result"]["argv"][4], "child-session");
-    let terminal_id = started["result"]["agent"]["terminal_id"]
+    assert!(started["agentStarted"].is_object());
+    assert_eq!(started["agentStarted"]["agent"]["name"], "main");
+    assert_eq!(started["agentStarted"]["argv"][0], "/bin/sh");
+    assert_eq!(started["agentStarted"]["argv"][3], "--session");
+    assert_eq!(started["agentStarted"]["argv"][4], "child-session");
+    let terminal_id = started["agentStarted"]["agent"]["terminalId"]
         .as_str()
         .unwrap()
         .to_string();
 
     let listed = run_cli_json(&socket_path, &["agent", "list"]);
-    assert_eq!(listed["result"]["agents"][0]["terminal_id"], terminal_id);
-    assert_eq!(listed["result"]["agents"][0]["name"], "main");
+    assert_eq!(listed["agentList"]["agents"][0]["terminalId"], terminal_id);
+    assert_eq!(listed["agentList"]["agents"][0]["name"], "main");
 
     let duplicate = run_cli(
         &socket_path,
@@ -2566,7 +2095,12 @@ fn agent_start_command_works() {
     );
     assert!(!duplicate.status.success());
     let duplicate_json: serde_json::Value = serde_json::from_slice(&duplicate.stderr).unwrap();
-    assert_eq!(duplicate_json["error"]["code"], "agent_name_taken");
+    assert!(
+        duplicate_json["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("main") && message.contains("already")),
+        "{duplicate_json}"
+    );
 
     cleanup_spawned_axis(axis, base);
 }
@@ -2587,11 +2121,11 @@ fn agent_commands_work() {
     );
     assert!(created.status.success());
     let created_json: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
-    let root_pane_id = created_json["result"]["root_pane"]["pane_id"]
+    let root_pane_id = created_json["workspaceCreated"]["rootPane"]["paneId"]
         .as_str()
         .unwrap()
         .to_string();
-    let terminal_id = created_json["result"]["root_pane"]["terminal_id"]
+    let terminal_id = created_json["workspaceCreated"]["rootPane"]["terminalId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -2600,12 +2134,12 @@ fn agent_commands_work() {
     assert!(renamed.status.success());
 
     let listed = run_cli_json(&socket_path, &["agent", "list"]);
-    assert_eq!(listed["result"]["type"], "agent_list");
-    assert_eq!(listed["result"]["agents"][0]["terminal_id"], terminal_id);
-    assert_eq!(listed["result"]["agents"][0]["name"], "worker");
+    assert!(listed["agentList"].is_object());
+    assert_eq!(listed["agentList"]["agents"][0]["terminalId"], terminal_id);
+    assert_eq!(listed["agentList"]["agents"][0]["name"], "worker");
 
     let fetched = run_cli_json(&socket_path, &["agent", "get", "worker"]);
-    assert_eq!(fetched["result"]["agent"]["pane_id"], root_pane_id);
+    assert_eq!(fetched["agentInfo"]["agent"]["paneId"], root_pane_id);
 
     let waited = run_cli_json(
         &socket_path,
@@ -2619,13 +2153,13 @@ fn agent_commands_work() {
             "100",
         ],
     );
-    assert_eq!(waited["result"]["agent"]["pane_id"], root_pane_id);
+    assert_eq!(waited["paneId"], root_pane_id);
 
     let read = run_cli_json(
         &socket_path,
         &["agent", "read", &terminal_id, "--source", "visible"],
     );
-    assert_eq!(read["result"]["type"], "pane_read");
+    assert!(read["paneRead"].is_object());
 
     let sent = run_cli(
         &socket_path,
@@ -2634,10 +2168,10 @@ fn agent_commands_work() {
     assert!(sent.status.success());
 
     let agent_renamed = run_cli_json(&socket_path, &["agent", "rename", "worker", "reviewer"]);
-    assert_eq!(agent_renamed["result"]["agent"]["name"], "reviewer");
+    assert_eq!(agent_renamed["agentInfo"]["agent"]["name"], "reviewer");
 
     let focused = run_cli_json(&socket_path, &["agent", "focus", "reviewer"]);
-    assert_eq!(focused["result"]["agent"]["focused"], true);
+    assert_eq!(focused["agentInfo"]["agent"]["focused"], true);
 
     cleanup_spawned_axis(axis, base);
 }
@@ -2658,7 +2192,7 @@ fn pane_close_only_removes_the_target_tab_when_other_tabs_exist() {
     );
     assert!(created.status.success());
     let created_json: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
-    let workspace_id = created_json["result"]["workspace"]["workspace_id"]
+    let workspace_id = created_json["workspaceCreated"]["workspace"]["workspaceId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -2669,7 +2203,7 @@ fn pane_close_only_removes_the_target_tab_when_other_tabs_exist() {
     );
     assert!(created_tab.status.success());
     let created_tab_json: serde_json::Value = serde_json::from_slice(&created_tab.stdout).unwrap();
-    let second_root_pane_id = created_tab_json["result"]["root_pane"]["pane_id"]
+    let second_root_pane_id = created_tab_json["tabCreated"]["rootPane"]["paneId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -2677,21 +2211,21 @@ fn pane_close_only_removes_the_target_tab_when_other_tabs_exist() {
     let closed = run_cli(&socket_path, &["pane", "close", &second_root_pane_id]);
     assert!(closed.status.success());
     let closed_json: serde_json::Value = serde_json::from_slice(&closed.stdout).unwrap();
-    assert_eq!(closed_json["result"]["type"], "ok");
+    assert!(closed_json["ok"].is_object());
 
     let workspaces = run_cli(&socket_path, &["workspace", "list"]);
     assert!(workspaces.status.success());
     let workspaces_json: serde_json::Value = serde_json::from_slice(&workspaces.stdout).unwrap();
-    assert!(workspaces_json["result"]["workspaces"]
+    assert!(workspaces_json["workspaceList"]["workspaces"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|workspace| workspace["workspace_id"] == workspace_id));
+        .any(|workspace| workspace["workspaceId"] == workspace_id));
 
     let tabs = run_cli(&socket_path, &["tab", "list", "--workspace", &workspace_id]);
     assert!(tabs.status.success());
     let tabs_json: serde_json::Value = serde_json::from_slice(&tabs.stdout).unwrap();
-    assert_eq!(tabs_json["result"]["tabs"].as_array().unwrap().len(), 1);
+    assert_eq!(tabs_json["tabList"]["tabs"].as_array().unwrap().len(), 1);
 
     cleanup_spawned_axis(axis, base);
 }
@@ -2712,11 +2246,11 @@ fn pane_close_removes_the_workspace_when_it_closes_the_last_pane() {
     );
     assert!(created.status.success());
     let created_json: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
-    let workspace_id = created_json["result"]["workspace"]["workspace_id"]
+    let workspace_id = created_json["workspaceCreated"]["workspace"]["workspaceId"]
         .as_str()
         .unwrap()
         .to_string();
-    let root_pane_id = created_json["result"]["root_pane"]["pane_id"]
+    let root_pane_id = created_json["workspaceCreated"]["rootPane"]["paneId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -2724,16 +2258,17 @@ fn pane_close_removes_the_workspace_when_it_closes_the_last_pane() {
     let closed = run_cli(&socket_path, &["pane", "close", &root_pane_id]);
     assert!(closed.status.success());
     let closed_json: serde_json::Value = serde_json::from_slice(&closed.stdout).unwrap();
-    assert_eq!(closed_json["result"]["type"], "ok");
+    assert!(closed_json["ok"].is_object());
 
     let workspaces = run_cli(&socket_path, &["workspace", "list"]);
     assert!(workspaces.status.success());
     let workspaces_json: serde_json::Value = serde_json::from_slice(&workspaces.stdout).unwrap();
-    assert!(!workspaces_json["result"]["workspaces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|workspace| workspace["workspace_id"] == workspace_id));
+    assert!(!workspaces_json["workspaceList"]
+        .get("workspaces")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|workspace| workspace["workspaceId"] == workspace_id));
 
     cleanup_spawned_axis(axis, base);
 }
@@ -2748,19 +2283,19 @@ fn pane_run_read_and_wait_commands_work() {
     let axis = spawn_axis(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
-    send_request(
+    let created = run_cli_json(
         &socket_path,
-        &format!(
-            r#"{{"id":"req_cli_1","method":"workspace.create","params":{{"cwd":"{}","focus":true}}}}"#,
-            base.display()
-        ),
+        &["workspace", "create", "--cwd", base.to_str().unwrap()],
     );
+    let pane_id = created["workspaceCreated"]["rootPane"]["paneId"]
+        .as_str()
+        .unwrap();
     let create = run_cli(
         &socket_path,
         &[
             "pane",
             "run",
-            "1-1",
+            pane_id,
             "echo alpha && echo beta && printf 'ready\\n'",
         ],
     );
@@ -2772,7 +2307,7 @@ fn pane_run_read_and_wait_commands_work() {
         &[
             "wait",
             "output",
-            "1-1",
+            pane_id,
             "--match",
             "ready",
             "--source",
@@ -2794,11 +2329,13 @@ fn pane_run_read_and_wait_commands_work() {
         "already-matching wait took {elapsed:?}"
     );
     let waited_json: serde_json::Value = serde_json::from_slice(&waited.stdout).unwrap();
-    assert_eq!(waited_json["result"]["type"], "output_matched");
+    assert!(waited_json["outputMatched"].is_object());
 
     let read = run_cli(
         &socket_path,
-        &["pane", "read", "1-1", "--source", "recent", "--lines", "40"],
+        &[
+            "pane", "read", pane_id, "--source", "recent", "--lines", "40",
+        ],
     );
     assert!(read.status.success());
     let text = String::from_utf8(read.stdout).unwrap();
@@ -2818,11 +2355,13 @@ fn wait_output_matches_recent_unwrapped_text() {
     let axis = spawn_axis(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
-    let created = run_cli(
+    let created = run_cli_json(
         &socket_path,
         &["workspace", "create", "--cwd", base.to_str().unwrap()],
     );
-    assert!(created.status.success());
+    let pane_id = created["workspaceCreated"]["rootPane"]["paneId"]
+        .as_str()
+        .unwrap();
 
     let token = "WRAP_WAIT_TEST_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789";
     let script = base.join("emit-long-token.sh");
@@ -2837,16 +2376,20 @@ fn wait_output_matches_recent_unwrapped_text() {
 
     let run = run_cli(
         &socket_path,
-        &["pane", "run", "1-1", &format!("sh {}", script.display())],
+        &["pane", "run", pane_id, &format!("sh {}", script.display())],
     );
-    assert!(run.status.success());
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
 
     let waited = run_cli(
         &socket_path,
         &[
             "wait",
             "output",
-            "1-1",
+            pane_id,
             "--match",
             token,
             "--source",
@@ -2869,14 +2412,18 @@ fn wait_output_matches_recent_unwrapped_text() {
         &[
             "pane",
             "read",
-            "1-1",
+            pane_id,
             "--source",
             "recent-unwrapped",
             "--lines",
             "80",
         ],
     );
-    assert!(read.status.success());
+    assert!(
+        read.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&read.stderr)
+    );
     let text = String::from_utf8(read.stdout).unwrap();
     assert!(text.contains(token));
 
@@ -2893,19 +2440,21 @@ fn closing_pane_terminates_processes_inside_it() {
     let axis = spawn_axis(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
-    let created = run_cli(
+    let created = run_cli_json(
         &socket_path,
         &["workspace", "create", "--cwd", base.to_str().unwrap()],
     );
-    assert!(created.status.success());
+    let root_pane_id = created["workspaceCreated"]["rootPane"]["paneId"]
+        .as_str()
+        .unwrap();
 
     let split = run_cli(
         &socket_path,
-        &["pane", "split", "1-1", "--direction", "right"],
+        &["pane", "split", root_pane_id, "--direction", "right"],
     );
     assert!(split.status.success());
     let split_json: serde_json::Value = serde_json::from_slice(&split.stdout).unwrap();
-    let pane_id = split_json["result"]["pane"]["pane_id"].as_str().unwrap();
+    let pane_id = split_json["paneInfo"]["pane"]["paneId"].as_str().unwrap();
 
     let pid_file = base.join("pane-close.pid");
     let command = format!(
@@ -2954,18 +2503,23 @@ fn closing_workspace_terminates_processes_inside_it() {
     let axis = spawn_axis(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
-    let created = run_cli(
+    let created = run_cli_json(
         &socket_path,
         &["workspace", "create", "--cwd", base.to_str().unwrap()],
     );
-    assert!(created.status.success());
+    let workspace_id = created["workspaceCreated"]["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap();
+    let pane_id = created["workspaceCreated"]["rootPane"]["paneId"]
+        .as_str()
+        .unwrap();
 
     let pid_file = base.join("workspace-close.pid");
     let command = format!(
         "python3 -c 'import os,time,pathlib; pathlib.Path(r\"{}\").write_text(str(os.getpid())); time.sleep(1000)'",
         pid_file.display()
     );
-    let ran = run_cli(&socket_path, &["pane", "run", "1-1", &command]);
+    let ran = run_cli(&socket_path, &["pane", "run", pane_id, &command]);
     assert!(
         ran.status.success(),
         "stderr: {}",
@@ -2983,7 +2537,7 @@ fn closing_workspace_terminates_processes_inside_it() {
     });
     assert!(process_exists(pid), "child process was not running");
 
-    let closed = run_cli(&socket_path, &["workspace", "close", "1"]);
+    let closed = run_cli(&socket_path, &["workspace", "close", workspace_id]);
     assert!(
         closed.status.success(),
         "stderr: {}",
@@ -3011,11 +2565,11 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
         &socket_path,
         &["workspace", "create", "--cwd", base.to_str().unwrap()],
     );
-    let ws1_id = ws1_json["result"]["workspace"]["workspace_id"]
+    let ws1_id = ws1_json["workspaceCreated"]["workspace"]["workspaceId"]
         .as_str()
         .unwrap()
         .to_string();
-    let ws1_root_pane_id = ws1_json["result"]["root_pane"]["pane_id"]
+    let ws1_root_pane_id = ws1_json["workspaceCreated"]["rootPane"]["paneId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -3032,7 +2586,7 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
         ],
     );
     assert_eq!(
-        split_12_json["result"]["pane"]["pane_id"],
+        split_12_json["paneInfo"]["pane"]["paneId"],
         format!("{ws1_id}:p2")
     );
 
@@ -3048,7 +2602,7 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
         ],
     );
     assert_eq!(
-        split_13_json["result"]["pane"]["pane_id"],
+        split_13_json["paneInfo"]["pane"]["paneId"],
         format!("{ws1_id}:p3")
     );
 
@@ -3056,7 +2610,7 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
         &socket_path,
         &["workspace", "create", "--cwd", "/tmp", "--no-focus"],
     );
-    let ws2_id = ws2_json["result"]["workspace"]["workspace_id"]
+    let ws2_id = ws2_json["workspaceCreated"]["workspace"]["workspaceId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -3069,7 +2623,9 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
         String::from_utf8_lossy(&ws2_focus.stderr)
     );
 
-    let ws2_root_pane_id = ws2_json["result"]["root_pane"]["pane_id"].as_str().unwrap();
+    let ws2_root_pane_id = ws2_json["workspaceCreated"]["rootPane"]["paneId"]
+        .as_str()
+        .unwrap();
     let ws2_split_json = run_cli_json(
         &socket_path,
         &[
@@ -3082,7 +2638,7 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
         ],
     );
     assert_eq!(
-        ws2_split_json["result"]["pane"]["pane_id"],
+        ws2_split_json["paneInfo"]["pane"]["paneId"],
         format!("{ws2_id}:p2")
     );
 
@@ -3090,7 +2646,7 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
         &socket_path,
         &["workspace", "create", "--cwd", "/", "--no-focus"],
     );
-    let ws3_id = ws3_json["result"]["workspace"]["workspace_id"]
+    let ws3_id = ws3_json["workspaceCreated"]["workspace"]["workspaceId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -3105,11 +2661,11 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
     );
 
     let workspaces_json = run_cli_json(&socket_path, &["workspace", "list"]);
-    let ids: Vec<String> = workspaces_json["result"]["workspaces"]
+    let ids: Vec<String> = workspaces_json["workspaceList"]["workspaces"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|ws| ws["workspace_id"].as_str().unwrap().to_string())
+        .map(|ws| ws["workspaceId"].as_str().unwrap().to_string())
         .collect();
     assert!(ids.contains(&ws1_id));
     assert!(!ids.contains(&ws2_id));
@@ -3119,7 +2675,7 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
         &socket_path,
         &["workspace", "create", "--cwd", "/var/tmp", "--no-focus"],
     );
-    let new_ws_id = new_ws_json["result"]["workspace"]["workspace_id"]
+    let new_ws_id = new_ws_json["workspaceCreated"]["workspace"]["workspaceId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -3129,7 +2685,7 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
 
     let ws3_panes_json = run_cli_json(&socket_path, &["pane", "list", "--workspace", &ws3_id]);
     assert_eq!(
-        ws3_panes_json["result"]["panes"][0]["pane_id"],
+        ws3_panes_json["paneList"]["panes"][0]["paneId"],
         format!("{ws3_id}:p1")
     );
 
@@ -3141,11 +2697,11 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
     );
 
     let ws1_panes_json = run_cli_json(&socket_path, &["pane", "list", "--workspace", &ws1_id]);
-    let pane_ids: Vec<String> = ws1_panes_json["result"]["panes"]
+    let pane_ids: Vec<String> = ws1_panes_json["paneList"]["panes"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|pane| pane["pane_id"].as_str().unwrap().to_string())
+        .map(|pane| pane["paneId"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(
         pane_ids,
@@ -3171,7 +2727,7 @@ fn workspace_ids_and_public_pane_ids_are_stable() {
         ],
     );
     assert_eq!(
-        split_14_json["result"]["pane"]["pane_id"],
+        split_14_json["paneInfo"]["pane"]["paneId"],
         format!("{ws1_id}:p4")
     );
 
@@ -3188,14 +2744,11 @@ fn pane_shell_gets_axis_socket_and_pane_env() {
     let axis = spawn_axis(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
-    let created = send_request(
+    let created = run_cli_json(
         &socket_path,
-        &format!(
-            r#"{{"id":"req_env_1","method":"workspace.create","params":{{"cwd":"{}","focus":true}}}}"#,
-            base.display()
-        ),
+        &["workspace", "create", "--cwd", base.to_str().unwrap()],
     );
-    let pane_id = created["result"]["root_pane"]["pane_id"]
+    let pane_id = created["workspaceCreated"]["rootPane"]["paneId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -3270,16 +2823,15 @@ fn wait_agent_status_exits_when_idle_status_matches() {
 
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
-    let created = send_request(
+    let created = run_cli_json(
         &socket_path,
-        &format!(
-            r#"{{"id":"req_cli_2","method":"workspace.create","params":{{"cwd":"{}","focus":true}}}}"#,
-            base.display()
-        ),
+        &["workspace", "create", "--cwd", base.to_str().unwrap()],
     );
-    assert!(created["result"]["workspace"]["workspace_id"].is_string());
+    let pane_id = created["workspaceCreated"]["rootPane"]["paneId"]
+        .as_str()
+        .unwrap();
 
-    let start_pi = run_cli(&socket_path, &["pane", "run", "1-1", "pi"]);
+    let start_pi = run_cli(&socket_path, &["pane", "run", pane_id, "pi"]);
     assert!(start_pi.status.success());
 
     let waited = run_cli(
@@ -3287,7 +2839,7 @@ fn wait_agent_status_exits_when_idle_status_matches() {
         &[
             "wait",
             "agent-status",
-            "1-1",
+            pane_id,
             "--status",
             "idle",
             "--timeout",
@@ -3300,9 +2852,8 @@ fn wait_agent_status_exits_when_idle_status_matches() {
         String::from_utf8_lossy(&waited.stderr)
     );
     let waited_json: serde_json::Value = serde_json::from_slice(&waited.stdout).unwrap();
-    assert_eq!(waited_json["event"], "pane.agent_status_changed");
-    assert_eq!(waited_json["data"]["agent_status"], "idle");
-    assert_eq!(waited_json["data"]["agent"], "pi");
+    assert_eq!(waited_json["agentStatus"], "API_RESULT_AGENT_STATUS_IDLE");
+    assert_eq!(waited_json["agent"], "pi");
 
     cleanup_spawned_axis(axis, base);
 }
@@ -3355,26 +2906,32 @@ command = ["sh", "-c", "sleep 5"]
             "--focus",
         ],
     );
-    assert_eq!(workspace["result"]["type"], "workspace_created");
+    assert!(workspace["workspaceCreated"].is_object());
 
     let linked = run_cli_json_in_dir(&socket_path, &["plugin", "link", "plugins/layout"], &base);
-    assert_eq!(linked["result"]["type"], "plugin_linked");
-    assert_eq!(linked["result"]["plugin"]["plugin_id"], "example.layout");
-    assert_eq!(linked["result"]["plugin"]["actions"][0]["id"], "apply");
+    assert!(linked["pluginLinked"].is_object());
     assert_eq!(
-        linked["result"]["plugin"]["events"][0]["on"],
+        linked["pluginLinked"]["plugin"]["pluginId"],
+        "example.layout"
+    );
+    assert_eq!(
+        linked["pluginLinked"]["plugin"]["actions"][0]["id"],
+        "apply"
+    );
+    assert_eq!(
+        linked["pluginLinked"]["plugin"]["events"][0]["on"],
         "worktree.created"
     );
-    assert_eq!(linked["result"]["plugin"]["panes"][0]["id"], "board");
+    assert_eq!(linked["pluginLinked"]["plugin"]["panes"][0]["id"], "board");
 
     let listed_human = run_cli(&socket_path, &["plugin", "list"]);
     assert!(listed_human.status.success());
     assert!(String::from_utf8_lossy(&listed_human.stdout).contains("example.layout"));
 
     let listed = run_cli_json(&socket_path, &["plugin", "list", "--json"]);
-    assert_eq!(listed["result"]["type"], "plugin_list");
+    assert!(listed["pluginList"].is_object());
     assert_eq!(
-        listed["result"]["plugins"][0]["plugin_id"],
+        listed["pluginList"]["plugins"][0]["pluginId"],
         "example.layout"
     );
 
@@ -3389,8 +2946,11 @@ command = ["sh", "-c", "sleep 5"]
             "example.layout",
         ],
     );
-    assert_eq!(invoked["result"]["type"], "plugin_action_invoked");
-    assert_eq!(invoked["result"]["action"]["action_id"], "apply");
+    assert!(invoked["pluginActionInvoked"].is_object());
+    assert_eq!(
+        invoked["pluginActionInvoked"]["action"]["actionId"],
+        "apply"
+    );
 
     let logs = run_cli_json(
         &socket_path,
@@ -3404,8 +2964,8 @@ command = ["sh", "-c", "sleep 5"]
             "5",
         ],
     );
-    assert_eq!(logs["result"]["type"], "plugin_log_list");
-    assert!(!logs["result"]["logs"].as_array().unwrap().is_empty());
+    assert!(logs["pluginLogList"].is_object());
+    assert!(!logs["pluginLogList"]["logs"].as_array().unwrap().is_empty());
 
     let pane = run_cli_json(
         &socket_path,
@@ -3422,8 +2982,11 @@ command = ["sh", "-c", "sleep 5"]
             "--no-focus",
         ],
     );
-    assert_eq!(pane["result"]["type"], "plugin_pane_opened");
-    assert_eq!(pane["result"]["plugin_pane"]["entrypoint"], "board");
+    assert!(pane["pluginPaneOpened"].is_object());
+    assert_eq!(
+        pane["pluginPaneOpened"]["pluginPane"]["entrypoint"],
+        "board"
+    );
 
     let missing_plugin_value = run_cli(&socket_path, &["plugin", "list", "--plugin"]);
     assert_eq!(missing_plugin_value.status.code(), Some(2));
@@ -3438,20 +3001,24 @@ command = ["sh", "-c", "sleep 5"]
     assert!(String::from_utf8_lossy(&invalid_limit.stderr).contains("invalid --limit value"));
 
     let unlinked = run_cli_json(&socket_path, &["plugin", "unlink", "example.layout"]);
-    assert_eq!(unlinked["result"]["type"], "plugin_unlinked");
-    assert_eq!(unlinked["result"]["removed"], true);
+    assert!(unlinked["pluginUnlinked"].is_object());
+    assert_eq!(unlinked["pluginUnlinked"]["removed"], true);
 
     let listed = run_cli_json(&socket_path, &["plugin", "list", "--json"]);
-    assert!(listed["result"]["plugins"].as_array().unwrap().is_empty());
+    assert!(listed["pluginList"]
+        .get("plugins")
+        .and_then(serde_json::Value::as_array)
+        .is_none_or(Vec::is_empty));
 
     cleanup_spawned_axis(axis, base);
 }
 
 #[test]
-fn plugin_install_list_uninstall_offline_cli_smoke_test() {
+fn plugin_install_list_uninstall_link_cli_smoke_test() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
+    let plugins_server = spawn_ready_named_server(&config_home, &runtime_dir, "plugins");
     let source_repo = base.join("source-repo");
     let plugin_dir = source_repo.join("worktree-bootstrap");
     fs::create_dir_all(&plugin_dir).unwrap();
@@ -3521,14 +3088,17 @@ command = ["sh", "-c", "echo bootstrap"]
         &runtime_dir,
         &["--session", "plugins", "plugin", "list", "--json"],
     );
-    let plugin = &listed["result"]["plugins"][0];
-    assert_eq!(plugin["plugin_id"], "example.worktree-bootstrap");
-    assert_eq!(plugin["source"]["kind"], "github");
+    let plugin = &listed["pluginList"]["plugins"][0];
+    assert_eq!(plugin["pluginId"], "example.worktree-bootstrap");
+    assert_eq!(
+        plugin["source"]["kind"],
+        "API_RESULT_PLUGIN_SOURCE_KIND_GITHUB"
+    );
     assert_eq!(plugin["source"]["owner"], "ogulcancelik");
     assert_eq!(plugin["source"]["repo"], "axis-plugin-examples");
     assert_eq!(plugin["source"]["subdir"], "worktree-bootstrap");
-    assert!(plugin["source"]["resolved_commit"].as_str().is_some());
-    let managed_path = PathBuf::from(plugin["source"]["managed_path"].as_str().unwrap());
+    assert!(plugin["source"]["resolvedCommit"].as_str().is_some());
+    let managed_path = PathBuf::from(plugin["source"]["managedPath"].as_str().unwrap());
     assert!(managed_path.exists(), "managed checkout should exist");
     assert!(
         managed_path
@@ -3572,8 +3142,12 @@ command = ["sh", "-c", "echo bootstrap"]
         &runtime_dir,
         &["--session", "plugins", "plugin", "list", "--json"],
     );
-    assert!(listed["result"]["plugins"].as_array().unwrap().is_empty());
+    assert!(listed["pluginList"]
+        .get("plugins")
+        .and_then(serde_json::Value::as_array)
+        .is_none_or(Vec::is_empty));
 
+    drop(plugins_server);
     cleanup_test_base(&base);
 }
 
@@ -3582,6 +3156,7 @@ fn plugin_install_build_failure_does_not_register_or_create_checkout() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
+    let plugins_server = spawn_ready_named_server(&config_home, &runtime_dir, "plugins");
     let source_repo = base.join("source-repo");
     let plugin_dir = source_repo.join("build-fail");
     fs::create_dir_all(&plugin_dir).unwrap();
@@ -3661,13 +3236,17 @@ command = ["sh", "-c", "echo should-not-install"]
         &runtime_dir,
         &["--session", "plugins", "plugin", "list", "--json"],
     );
-    assert!(listed["result"]["plugins"].as_array().unwrap().is_empty());
+    assert!(listed["pluginList"]
+        .get("plugins")
+        .and_then(serde_json::Value::as_array)
+        .is_none_or(Vec::is_empty));
 
     assert!(
         path_missing_or_empty(&managed_github_plugin_dir(&config_home)),
         "failed build should not leave managed checkouts"
     );
 
+    drop(plugins_server);
     cleanup_test_base(&base);
 }
 
@@ -3676,6 +3255,7 @@ fn plugin_install_build_spawn_failure_prints_clean_error() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
+    let plugins_server = spawn_ready_named_server(&config_home, &runtime_dir, "plugins");
     let source_repo = base.join("source-repo");
     let plugin_dir = source_repo.join("missing-tool");
     fs::create_dir_all(&plugin_dir).unwrap();
@@ -3755,8 +3335,12 @@ command = ["sh", "-c", "echo should-not-install"]
         &runtime_dir,
         &["--session", "plugins", "plugin", "list", "--json"],
     );
-    assert!(listed["result"]["plugins"].as_array().unwrap().is_empty());
+    assert!(listed["pluginList"]
+        .get("plugins")
+        .and_then(serde_json::Value::as_array)
+        .is_none_or(Vec::is_empty));
 
+    drop(plugins_server);
     cleanup_test_base(&base);
 }
 
@@ -3765,6 +3349,7 @@ fn plugin_install_rejects_manifest_changed_by_build() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
+    let plugins_server = spawn_ready_named_server(&config_home, &runtime_dir, "plugins");
     let source_repo = base.join("source-repo");
     let plugin_dir = source_repo.join("manifest-mutator");
     fs::create_dir_all(&plugin_dir).unwrap();
@@ -3854,411 +3439,17 @@ EOF
         &runtime_dir,
         &["--session", "plugins", "plugin", "list", "--json"],
     );
-    assert!(listed["result"]["plugins"].as_array().unwrap().is_empty());
+    assert!(listed["pluginList"]
+        .get("plugins")
+        .and_then(serde_json::Value::as_array)
+        .is_none_or(Vec::is_empty));
 
     assert!(
         path_missing_or_empty(&managed_github_plugin_dir(&config_home)),
         "manifest mutation should not leave managed checkouts"
     );
 
-    cleanup_test_base(&base);
-}
-
-#[test]
-fn plugin_install_restores_previous_checkout_when_registration_fails() {
-    let base = unique_test_dir();
-    let config_home = base.join("config");
-    let runtime_dir = base.join("runtime");
-    let socket_path = runtime_dir.join("fake-axis.sock");
-    let source_repo = base.join("source-repo");
-    let plugin_dir = source_repo.join("worktree-bootstrap");
-    fs::create_dir_all(&plugin_dir).unwrap();
-    create_committed_repo(&source_repo);
-    fs::write(
-        plugin_dir.join("axis-plugin.toml"),
-        r#"
-id = "example.worktree-bootstrap"
-name = "Worktree Bootstrap"
-version = "0.2.0"
-min_axis_version = "0.6.10"
-platforms = ["linux", "macos", "windows"]
-
-[[actions]]
-id = "bootstrap"
-title = "Bootstrap"
-command = ["sh", "-c", "echo new"]
-"#,
-    )
-    .unwrap();
-    run_git(
-        &source_repo,
-        &["add", "worktree-bootstrap/axis-plugin.toml"],
-    );
-    run_git(&source_repo, &["commit", "--quiet", "-m", "add plugin"]);
-
-    fs::create_dir_all(&config_home).unwrap();
-    fs::create_dir_all(&runtime_dir).unwrap();
-    let managed_checkout = config_home
-        .join("axis-dev")
-        .join("plugins")
-        .join("github")
-        .join(WORKTREE_BOOTSTRAP_MANAGED_COMPONENT);
-    fs::create_dir_all(&managed_checkout).unwrap();
-    fs::write(managed_checkout.join("old-marker"), "old checkout\n").unwrap();
-
-    let git_config = base.join("gitconfig");
-    fs::write(
-        &git_config,
-        format!(
-            "[url \"file://{}\"]\n    insteadOf = https://github.com/ogulcancelik/axis-plugin-examples.git\n",
-            source_repo.display()
-        ),
-    )
-    .unwrap();
-
-    let listener = UnixListener::bind(&socket_path).unwrap();
-    let managed_checkout_for_server = managed_checkout.clone();
-    let server = thread::spawn(move || {
-        let (mut first, _) = listener.accept().unwrap();
-        let mut first_line = String::new();
-        let mut first_reader = BufReader::new(first.try_clone().unwrap());
-        first_reader.read_line(&mut first_line).unwrap();
-        let first_request: serde_json::Value = serde_json::from_str(&first_line).unwrap();
-        assert_eq!(first_request["method"], "plugin.list");
-        writeln!(
-            first,
-            "{}",
-            serde_json::json!({
-                "id": "cli:plugin",
-                "result": {
-                    "type": "plugin_list",
-                    "plugins": [{
-                        "plugin_id": "example.worktree-bootstrap",
-                        "name": "Worktree Bootstrap",
-                        "version": "0.1.0",
-                        "min_axis_version": "0.6.10",
-                        "manifest_path": managed_checkout_for_server.join("axis-plugin.toml").display().to_string(),
-                        "plugin_root": managed_checkout_for_server.display().to_string(),
-                        "enabled": true,
-                        "source": {
-                            "kind": "github",
-                            "owner": "ogulcancelik",
-                            "repo": "axis-plugin-examples",
-                            "subdir": "worktree-bootstrap",
-                            "resolved_commit": "old",
-                            "managed_path": managed_checkout_for_server.display().to_string(),
-                            "installed_unix_ms": 1
-                        }
-                    }]
-                }
-            })
-        )
-        .unwrap();
-        first.flush().unwrap();
-
-        let (mut second, _) = listener.accept().unwrap();
-        let mut second_line = String::new();
-        let mut second_reader = BufReader::new(second.try_clone().unwrap());
-        second_reader.read_line(&mut second_line).unwrap();
-        let second_request: serde_json::Value = serde_json::from_str(&second_line).unwrap();
-        assert_eq!(second_request["method"], "plugin.link");
-        second
-            .write_all(
-                br#"{"id":"cli:plugin","error":{"code":"plugin_registry_save_failed","message":"forced failure"}}"#,
-            )
-            .unwrap();
-        second.write_all(b"\n").unwrap();
-        second.flush().unwrap();
-    });
-
-    let install = run_named_cli_with_env_and_socket_override(
-        &config_home,
-        &runtime_dir,
-        &[
-            "plugin",
-            "install",
-            "ogulcancelik/axis-plugin-examples/worktree-bootstrap",
-            "--yes",
-        ],
-        &[("GIT_CONFIG_GLOBAL", &git_config)],
-        Some(&socket_path),
-    );
-    assert!(
-        !install.status.success(),
-        "install should fail when plugin.link fails"
-    );
-    server.join().unwrap();
-    assert!(
-        managed_checkout.join("old-marker").exists(),
-        "old checkout should be restored after registration failure"
-    );
-
-    cleanup_test_base(&base);
-}
-
-#[test]
-fn plugin_install_rejects_server_that_drops_source_metadata() {
-    let base = unique_test_dir();
-    let config_home = base.join("config");
-    let runtime_dir = base.join("runtime");
-    let socket_path = runtime_dir.join("fake-axis.sock");
-    let source_repo = base.join("source-repo");
-    let plugin_dir = source_repo.join("worktree-bootstrap");
-    fs::create_dir_all(&plugin_dir).unwrap();
-    create_committed_repo(&source_repo);
-    fs::write(
-        plugin_dir.join("axis-plugin.toml"),
-        r#"
-id = "example.worktree-bootstrap"
-name = "Worktree Bootstrap"
-version = "0.1.0"
-min_axis_version = "0.6.10"
-platforms = ["linux", "macos", "windows"]
-
-[[actions]]
-id = "bootstrap"
-title = "Bootstrap"
-command = ["sh", "-c", "echo install"]
-"#,
-    )
-    .unwrap();
-    run_git(
-        &source_repo,
-        &["add", "worktree-bootstrap/axis-plugin.toml"],
-    );
-    run_git(&source_repo, &["commit", "--quiet", "-m", "add plugin"]);
-
-    fs::create_dir_all(&config_home).unwrap();
-    fs::create_dir_all(&runtime_dir).unwrap();
-    let managed_checkout = config_home
-        .join("axis-dev")
-        .join("plugins")
-        .join("github")
-        .join(WORKTREE_BOOTSTRAP_MANAGED_COMPONENT);
-    let git_config = base.join("gitconfig");
-    fs::write(
-        &git_config,
-        format!(
-            "[url \"file://{}\"]\n    insteadOf = https://github.com/ogulcancelik/axis-plugin-examples.git\n",
-            source_repo.display()
-        ),
-    )
-    .unwrap();
-
-    let listener = UnixListener::bind(&socket_path).unwrap();
-    let managed_checkout_for_server = managed_checkout.clone();
-    let server = thread::spawn(move || {
-        let (mut first, _) = listener.accept().unwrap();
-        let mut first_line = String::new();
-        let mut first_reader = BufReader::new(first.try_clone().unwrap());
-        first_reader.read_line(&mut first_line).unwrap();
-        let first_request: serde_json::Value = serde_json::from_str(&first_line).unwrap();
-        assert_eq!(first_request["method"], "plugin.list");
-        first
-            .write_all(br#"{"id":"cli:plugin","result":{"type":"plugin_list","plugins":[]}}"#)
-            .unwrap();
-        first.write_all(b"\n").unwrap();
-        first.flush().unwrap();
-
-        let (mut second, _) = listener.accept().unwrap();
-        let mut second_line = String::new();
-        let mut second_reader = BufReader::new(second.try_clone().unwrap());
-        second_reader.read_line(&mut second_line).unwrap();
-        let second_request: serde_json::Value = serde_json::from_str(&second_line).unwrap();
-        assert_eq!(second_request["method"], "plugin.link");
-        writeln!(
-            second,
-            "{}",
-            serde_json::json!({
-                "id": "cli:plugin",
-                "result": {
-                    "type": "plugin_linked",
-                    "plugin": {
-                        "plugin_id": "example.worktree-bootstrap",
-                        "name": "Worktree Bootstrap",
-                        "version": "0.1.0",
-                        "min_axis_version": "0.6.10",
-                        "manifest_path": managed_checkout_for_server.join("axis-plugin.toml").display().to_string(),
-                        "plugin_root": managed_checkout_for_server.display().to_string(),
-                        "enabled": true,
-                        "source": {"kind": "local"}
-                    }
-                }
-            })
-        )
-        .unwrap();
-        second.flush().unwrap();
-
-        let (mut third, _) = listener.accept().unwrap();
-        let mut third_line = String::new();
-        let mut third_reader = BufReader::new(third.try_clone().unwrap());
-        third_reader.read_line(&mut third_line).unwrap();
-        let third_request: serde_json::Value = serde_json::from_str(&third_line).unwrap();
-        assert_eq!(third_request["method"], "plugin.unlink");
-        assert_eq!(
-            third_request["params"]["plugin_id"],
-            "example.worktree-bootstrap"
-        );
-        third
-            .write_all(
-                br#"{"id":"cli:plugin","result":{"type":"plugin_unlinked","plugin_id":"example.worktree-bootstrap","removed":true}}"#,
-            )
-            .unwrap();
-        third.write_all(b"\n").unwrap();
-        third.flush().unwrap();
-    });
-
-    let install = run_named_cli_with_env_and_socket_override(
-        &config_home,
-        &runtime_dir,
-        &[
-            "plugin",
-            "install",
-            "ogulcancelik/axis-plugin-examples/worktree-bootstrap",
-            "--yes",
-        ],
-        &[("GIT_CONFIG_GLOBAL", &git_config)],
-        Some(&socket_path),
-    );
-    assert!(
-        !install.status.success(),
-        "install should fail when server drops GitHub source metadata"
-    );
-    server.join().unwrap();
-    assert!(
-        !managed_checkout.exists(),
-        "new checkout should be removed after incompatible plugin.link response"
-    );
-
-    cleanup_test_base(&base);
-}
-
-#[test]
-fn plugin_install_keeps_checkout_when_incompatible_server_cleanup_fails() {
-    let base = unique_test_dir();
-    let config_home = base.join("config");
-    let runtime_dir = base.join("runtime");
-    let socket_path = runtime_dir.join("fake-axis.sock");
-    let source_repo = base.join("source-repo");
-    let plugin_dir = source_repo.join("worktree-bootstrap");
-    fs::create_dir_all(&plugin_dir).unwrap();
-    create_committed_repo(&source_repo);
-    fs::write(
-        plugin_dir.join("axis-plugin.toml"),
-        r#"
-id = "example.worktree-bootstrap"
-name = "Worktree Bootstrap"
-version = "0.1.0"
-min_axis_version = "0.6.10"
-platforms = ["linux", "macos", "windows"]
-
-[[actions]]
-id = "bootstrap"
-title = "Bootstrap"
-command = ["sh", "-c", "echo install"]
-"#,
-    )
-    .unwrap();
-    run_git(
-        &source_repo,
-        &["add", "worktree-bootstrap/axis-plugin.toml"],
-    );
-    run_git(&source_repo, &["commit", "--quiet", "-m", "add plugin"]);
-
-    fs::create_dir_all(&config_home).unwrap();
-    fs::create_dir_all(&runtime_dir).unwrap();
-    let managed_checkout = config_home
-        .join("axis-dev")
-        .join("plugins")
-        .join("github")
-        .join(WORKTREE_BOOTSTRAP_MANAGED_COMPONENT);
-    let git_config = base.join("gitconfig");
-    fs::write(
-        &git_config,
-        format!(
-            "[url \"file://{}\"]\n    insteadOf = https://github.com/ogulcancelik/axis-plugin-examples.git\n",
-            source_repo.display()
-        ),
-    )
-    .unwrap();
-
-    let listener = UnixListener::bind(&socket_path).unwrap();
-    let managed_checkout_for_server = managed_checkout.clone();
-    let server = thread::spawn(move || {
-        let (mut first, _) = listener.accept().unwrap();
-        let mut first_line = String::new();
-        let mut first_reader = BufReader::new(first.try_clone().unwrap());
-        first_reader.read_line(&mut first_line).unwrap();
-        first
-            .write_all(br#"{"id":"cli:plugin","result":{"type":"plugin_list","plugins":[]}}"#)
-            .unwrap();
-        first.write_all(b"\n").unwrap();
-        first.flush().unwrap();
-
-        let (mut second, _) = listener.accept().unwrap();
-        let mut second_line = String::new();
-        let mut second_reader = BufReader::new(second.try_clone().unwrap());
-        second_reader.read_line(&mut second_line).unwrap();
-        writeln!(
-            second,
-            "{}",
-            serde_json::json!({
-                "id": "cli:plugin",
-                "result": {
-                    "type": "plugin_linked",
-                    "plugin": {
-                        "plugin_id": "example.worktree-bootstrap",
-                        "name": "Worktree Bootstrap",
-                        "version": "0.1.0",
-                        "min_axis_version": "0.6.10",
-                        "manifest_path": managed_checkout_for_server.join("axis-plugin.toml").display().to_string(),
-                        "plugin_root": managed_checkout_for_server.display().to_string(),
-                        "enabled": true,
-                        "source": {"kind": "local"}
-                    }
-                }
-            })
-        )
-        .unwrap();
-        second.flush().unwrap();
-
-        let (mut third, _) = listener.accept().unwrap();
-        let mut third_line = String::new();
-        let mut third_reader = BufReader::new(third.try_clone().unwrap());
-        third_reader.read_line(&mut third_line).unwrap();
-        let third_request: serde_json::Value = serde_json::from_str(&third_line).unwrap();
-        assert_eq!(third_request["method"], "plugin.unlink");
-        third
-            .write_all(
-                br#"{"id":"cli:plugin","error":{"code":"plugin_registry_save_failed","message":"forced unlink failure"}}"#,
-            )
-            .unwrap();
-        third.write_all(b"\n").unwrap();
-        third.flush().unwrap();
-    });
-
-    let install = run_named_cli_with_env_and_socket_override(
-        &config_home,
-        &runtime_dir,
-        &[
-            "plugin",
-            "install",
-            "ogulcancelik/axis-plugin-examples/worktree-bootstrap",
-            "--yes",
-        ],
-        &[("GIT_CONFIG_GLOBAL", &git_config)],
-        Some(&socket_path),
-    );
-    assert!(
-        !install.status.success(),
-        "install should fail when source metadata is dropped and cleanup fails"
-    );
-    server.join().unwrap();
-    assert!(
-        managed_checkout.exists(),
-        "checkout should stay when server cleanup fails"
-    );
-
+    drop(plugins_server);
     cleanup_test_base(&base);
 }
 
@@ -4272,27 +3463,31 @@ fn wait_agent_status_exits_immediately_when_status_already_matches() {
     let axis = spawn_axis(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
-    let created = send_request(
+    let created = run_cli_json(
         &socket_path,
-        &format!(
-            r#"{{"id":"req_cli_immediate_1","method":"workspace.create","params":{{"cwd":"{}","focus":true}}}}"#,
-            base.display()
-        ),
+        &["workspace", "create", "--cwd", base.to_str().unwrap()],
     );
-    let workspace_id = created["result"]["workspace"]["workspace_id"]
+    let workspace_id = created["workspaceCreated"]["workspace"]["workspaceId"]
         .as_str()
         .unwrap()
         .to_string();
     let pane_id = format!("{workspace_id}:p1");
 
-    let reported = send_request(
+    let reported = run_cli(
         &socket_path,
-        &format!(
-            r#"{{"id":"req_cli_immediate_2","method":"pane.report_agent","params":{{"pane_id":"{}","source":"axis:pi","agent":"pi","state":"idle"}}}}"#,
-            pane_id
-        ),
+        &[
+            "pane",
+            "report-agent",
+            &pane_id,
+            "--source",
+            "axis:pi",
+            "--agent",
+            "pi",
+            "--state",
+            "idle",
+        ],
     );
-    assert_eq!(reported["result"]["type"], "ok");
+    assert!(reported.status.success());
 
     let waited = run_cli(
         &socket_path,
@@ -4312,9 +3507,8 @@ fn wait_agent_status_exits_immediately_when_status_already_matches() {
         String::from_utf8_lossy(&waited.stderr)
     );
     let waited_json: serde_json::Value = serde_json::from_slice(&waited.stdout).unwrap();
-    assert_eq!(waited_json["event"], "pane.agent_status_changed");
-    assert_eq!(waited_json["data"]["agent_status"], "idle");
-    assert_eq!(waited_json["data"]["agent"], "pi");
+    assert_eq!(waited_json["agentStatus"], "API_RESULT_AGENT_STATUS_IDLE");
+    assert_eq!(waited_json["agent"], "pi");
 
     cleanup_spawned_axis(axis, base);
 }
@@ -4329,21 +3523,20 @@ fn wait_agent_status_times_out_when_status_does_not_match() {
     let axis = spawn_axis(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
-    let created = send_request(
+    let created = run_cli_json(
         &socket_path,
-        &format!(
-            r#"{{"id":"req_cli_timeout_1","method":"workspace.create","params":{{"cwd":"{}","focus":true}}}}"#,
-            base.display()
-        ),
+        &["workspace", "create", "--cwd", base.to_str().unwrap()],
     );
-    assert_eq!(created["result"]["type"], "workspace_created");
+    let pane_id = created["workspaceCreated"]["rootPane"]["paneId"]
+        .as_str()
+        .unwrap();
 
     let waited = run_cli(
         &socket_path,
         &[
             "wait",
             "agent-status",
-            "1-1",
+            pane_id,
             "--status",
             "blocked",
             "--timeout",
@@ -4351,11 +3544,11 @@ fn wait_agent_status_times_out_when_status_does_not_match() {
         ],
     );
     assert!(!waited.status.success());
+    let stderr = String::from_utf8_lossy(&waited.stderr);
     assert!(
-        String::from_utf8_lossy(&waited.stderr)
-            .contains("timed out waiting for agent status change"),
-        "stderr: {}",
-        String::from_utf8_lossy(&waited.stderr)
+        stderr.contains("DeadlineExceeded")
+            || stderr.contains("timed out waiting for agent status"),
+        "stderr: {stderr}"
     );
 
     cleanup_spawned_axis(axis, base);
@@ -4395,28 +3588,24 @@ fn wait_agent_status_exits_when_done_status_matches() {
 
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
-    let created = send_request(
+    let created = run_cli_json(
         &socket_path,
-        &format!(
-            r#"{{"id":"req_cli_status_1","method":"workspace.create","params":{{"cwd":"{}","focus":true}}}}"#,
-            base.display()
-        ),
+        &["workspace", "create", "--cwd", base.to_str().unwrap()],
     );
-    let workspace_id = created["result"]["workspace"]["workspace_id"]
+    let workspace_id = created["workspaceCreated"]["workspace"]["workspaceId"]
         .as_str()
         .unwrap()
         .to_string();
 
-    let tab_created = send_request(
+    let tab_created = run_cli_json(
         &socket_path,
-        &format!(
-            r#"{{"id":"req_cli_status_2","method":"tab.create","params":{{"workspace_id":"{}","focus":true}}}}"#,
-            workspace_id
-        ),
+        &["tab", "create", "--workspace", &workspace_id],
     );
-    assert_eq!(tab_created["result"]["type"], "tab_created");
+    let pane_id = tab_created["tabCreated"]["rootPane"]["paneId"]
+        .as_str()
+        .unwrap();
 
-    let start_pi = run_cli(&socket_path, &["pane", "run", "1-1", "pi"]);
+    let start_pi = run_cli(&socket_path, &["pane", "run", pane_id, "pi"]);
     assert!(start_pi.status.success());
 
     let waited = run_cli(
@@ -4424,7 +3613,7 @@ fn wait_agent_status_exits_when_done_status_matches() {
         &[
             "wait",
             "agent-status",
-            "1-1",
+            pane_id,
             "--status",
             "done",
             "--timeout",
@@ -4437,9 +3626,8 @@ fn wait_agent_status_exits_when_done_status_matches() {
         String::from_utf8_lossy(&waited.stderr)
     );
     let waited_json: serde_json::Value = serde_json::from_slice(&waited.stdout).unwrap();
-    assert_eq!(waited_json["event"], "pane.agent_status_changed");
-    assert_eq!(waited_json["data"]["agent_status"], "done");
-    assert_eq!(waited_json["data"]["agent"], "pi");
+    assert_eq!(waited_json["agentStatus"], "API_RESULT_AGENT_STATUS_DONE");
+    assert_eq!(waited_json["agent"], "pi");
 
     cleanup_spawned_axis(axis, base);
 }

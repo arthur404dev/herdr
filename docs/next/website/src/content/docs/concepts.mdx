@@ -21,7 +21,7 @@ A workspace owns tabs and panes. Its sidebar state rolls up from the agents insi
 
 A tab is a layout inside a workspace. Use tabs to separate views like `agents`, `logs`, `server`, or `review`.
 
-Tabs are addressable from the CLI and socket API.
+Tabs are addressable from fixed CLI and Axis Link operations.
 
 ## Pane
 
@@ -56,7 +56,7 @@ Agent states are:
 
 ## Attention
 
-Attention is one queue built from projected pane activity and explicit items raised through the CLI or socket API. Agent rows include a bounded summary of ongoing processes in their pane. A non-agent pane appears while it has ongoing commands. In detailed density, focusing the pane expands its process tree; Linux labels processes placed in Axis's owned pane cgroup as `owned`, while macOS and Windows currently label ancestry/session snapshots as `observed`. Completed commands disappear without creating notifications.
+Attention is one queue built from projected pane activity and explicit items raised through fixed CLI or Axis Link operations. Agent rows include a bounded summary of ongoing processes in their pane. A non-agent pane appears while it has ongoing commands. In detailed density, focusing the pane expands its process tree; Linux labels processes placed in Axis's owned pane cgroup as `owned`, while macOS and Windows currently label ancestry/session snapshots as `observed`. Completed commands disappear without creating notifications.
 
 Priority mode deterministically combines agent state with explicit `critical`, `warning`, and `info` severity; grouped mode keeps pane activity in workspace order. Process activity does not outrank blocked or unseen agents. Optional workspace, tab, or pane targets make an explicit item focusable. Untargeted items do not invent a navigation destination.
 

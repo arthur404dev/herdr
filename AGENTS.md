@@ -91,6 +91,12 @@ just check              # formatting check + cargo nextest + maintenance script 
 
 Run `just check` before committing unless Can explicitly accepts narrower validation. Do not bypass failing checks; fix the failure or explain exactly why a narrower check is enough.
 
+### Validation cadence
+
+Keep the iteration loop focused during implementation. Run the narrowest relevant tests after small edits and consolidate review findings into one correction pass. For a multi-task feature, run broad independent review, full cross-platform validation, and `just check` once per coherent feature or meaningful checkpoint—not after every internal task or small verifier-driven correction.
+
+Repeat a broad gate immediately only when the latest change crosses the schema or wire-compatibility contract, a security or trust boundary, persisted identity/state, a data-loss boundary, or another release-risk surface. Otherwise, use focused regression tests until the next checkpoint. This cadence does not weaken the required final `just check`, release checks, or the rule against bypassing failures.
+
 Unit tests live next to the code (`#[cfg(test)] mod tests`). New `AppState` or `Workspace` behavior should be testable with `AppState::test_new()` and `Workspace::test_new()` without PTYs.
 
 For broad refactors or release-risk regressions, classify the risk before editing. Treat changes as refactor-risk when they touch two or more core surfaces, persisted state, protocol/API IDs, workspace/tab/pane identity, restore/handoff, agent detection authority, or UI/input state projection. Before moving code, identify the protected behavior and add or name characterization tests. Identity/state refactors should use the test-only invariants `AppState::assert_invariants_for_test()` or `Workspace::assert_invariants_for_test()` with adversarial state from `AppState::test_with_adversarial_identity_state()` or `Workspace::test_adversarial_identity_state()`. Run a roundtable for broad refactors and release-risk regressions, not for routine local fixes.
@@ -101,7 +107,7 @@ binary talks to the debug `axis-dev` server instead of the installed stable
 server:
 
 ```bash
-env -u AXIS_SOCKET_PATH -u AXIS_CLIENT_SOCKET_PATH cargo run -- <command>
+env -u AXIS_SOCKET_PATH cargo run -- <command>
 ```
 
 ## Local Can Machine Workflow
@@ -182,7 +188,7 @@ Do not use GitHub closing keywords like `fixes #<issue-number>`, `closes #<issue
 - Rust platform-specific code must be compile-gated. Put OS APIs and substantial OS behavior in `src/platform/`; when platform checks are needed elsewhere, use `#[cfg(windows)]`, `#[cfg(unix)]`, or target-specific `#[cfg(...)]` on imports, fields, functions, impls, and match arms so Windows-only code does not compile into Unix builds and Unix-only code does not compile into Windows builds. Use `cfg!(...)` only for pure cross-platform policy constants whose branches both compile on every target.
 - Don't add dependencies without a reason. Check whether existing dependencies cover the need first.
 - Integration asset versions (`AXIS_INTEGRATION_VERSION` markers and matching `*_INTEGRATION_VERSION` constants) are migration versions relative to the latest released tag, not per-commit counters on `master`. If an integration asset changes multiple times between releases, bump it once from the version in the latest release.
-- When changing the server/client wire protocol, compare `src/protocol/wire.rs::PROTOCOL_VERSION` against the latest released tag. Bump it only if the current source protocol is not already greater than the latest released protocol. Update hardcoded protocol expectations and manual protocol fixtures in tests.
+- When changing Axis Link, compare `src/protocol/axis_link_v1.rs::generated::PROTOCOL_MAJOR` against the latest released tag. Bump it only if the current source protocol is not already greater than the latest released protocol. Update hardcoded protocol expectations and protocol fixtures in tests.
 
 ## Release Channels
 

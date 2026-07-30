@@ -28,6 +28,8 @@ pub(super) fn command() -> Command {
         .subcommand(status_command())
         .subcommand(config_command())
         .subcommand(connection_command())
+        .subcommand(link_command())
+        .subcommand(port_command())
         .subcommand(catalog_command())
         .subcommand(channel_command())
         .subcommand(server_command())
@@ -121,6 +123,36 @@ fn connection_command() -> Command {
                 .about("Attach to a connection")
                 .arg(required("name", "NAME"))
                 .arg(option("session", "NAME")),
+        )
+}
+
+fn link_command() -> Command {
+    Command::new("link")
+        .about("Inspect Axis Link runtime state")
+        .subcommand(Command::new("peers").about("List active Link peers"))
+        .subcommand(Command::new("inspect").about("Inspect the Link runtime"))
+        .subcommand(Command::new("capabilities").about("Show negotiated Link capabilities"))
+        .subcommand(Command::new("domains").about("Show Link state domains"))
+        .subcommand(Command::new("streams").about("Show active Link streams"))
+        .subcommand(Command::new("events").about("Show recent Link events"))
+        .subcommand(Command::new("doctor").about("Diagnose Link runtime health"))
+}
+
+fn port_command() -> Command {
+    Command::new("port")
+        .about("Manage Axis Link port mappings")
+        .subcommand(Command::new("list").about("List published ports"))
+        .subcommand(Command::new("mappings").about("List active port mappings"))
+        .subcommand(
+            Command::new("publish")
+                .about("Publish a TCP listener")
+                .arg(required("port", "PORT"))
+                .arg(Arg::new("address").value_name("ADDRESS")),
+        )
+        .subcommand(
+            Command::new("unpublish")
+                .about("Remove a published TCP listener")
+                .arg(required("listener_id", "LISTENER_ID")),
         )
 }
 
@@ -392,8 +424,7 @@ fn browser_command() -> Command {
         .subcommand(
             Command::new("open")
                 .about("Open a URL on the attached local client")
-                .arg(required("url", "URL"))
-                .arg(option("callback-port", "PORT")),
+                .arg(required("url", "URL")),
         )
 }
 
@@ -1048,6 +1079,38 @@ mod tests {
     }
 
     #[test]
+    fn spec_includes_link_and_port_commands() {
+        let cmd = super::command();
+        let link = command_path(&cmd, &["link"]);
+        assert!(link.get_subcommands().map(Command::get_name).eq([
+            "peers",
+            "inspect",
+            "capabilities",
+            "domains",
+            "streams",
+            "events",
+            "doctor",
+        ]));
+
+        let port = command_path(&cmd, &["port"]);
+        assert!(port.get_subcommands().map(Command::get_name).eq([
+            "list",
+            "mappings",
+            "publish",
+            "unpublish"
+        ]));
+        let publish = command_path(port, &["publish"]);
+        assert!(publish
+            .get_arguments()
+            .find(|arg| arg.get_id() == "port")
+            .is_some_and(|arg| arg.is_required_set()));
+        assert!(publish
+            .get_arguments()
+            .find(|arg| arg.get_id() == "address")
+            .is_some_and(|arg| !arg.is_required_set()));
+    }
+
+    #[test]
     fn spec_includes_nested_plugin_pane_open_options() {
         let cmd = super::command();
         let open = command_path(&cmd, &["plugin", "pane", "open"]);
@@ -1133,6 +1196,8 @@ mod tests {
         assert!(script.contains("'completion:Generate shell completion scripts'"));
         assert!(script.contains("bash elvish fish powershell zsh"));
         assert!(script.contains("'pane:Control terminal panes'"));
+        assert!(script.contains("'link:Inspect Axis Link runtime state'"));
+        assert!(script.contains("'port:Manage Axis Link port mappings'"));
         assert!(script.contains("'attention:Manage explicit runtime attention items'"));
         assert!(script.contains("info warning critical"));
         assert!(script.contains("idle working blocked done unknown"));

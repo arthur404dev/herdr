@@ -6,11 +6,16 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::api::schema::{
-    InstalledPluginInfo, Method, PluginActionInvokeParams, PluginActionListParams,
-    PluginInvocationContext, PluginLinkParams, PluginListParams, PluginLogListParams,
-    PluginPaneCloseParams, PluginPaneFocusParams, PluginPaneOpenParams, PluginPanePlacement,
-    PluginPlatform, PluginSetEnabledParams, PluginSourceInfo, PluginSourceKind, PluginUnlinkParams,
-    Request, ResponseResult, SplitDirection, SuccessResponse,
+    InstalledPluginInfo, PluginPanePlacement, PluginPlatform, PluginSourceInfo, PluginSourceKind,
+    SplitDirection,
+};
+use crate::protocol::axis_link_v1::generated::{
+    api_operation_arguments, ApiRequestPluginActionInvokeParams, ApiRequestPluginActionListParams,
+    ApiRequestPluginInvocationContext, ApiRequestPluginLinkParams, ApiRequestPluginListParams,
+    ApiRequestPluginLogListParams, ApiRequestPluginPaneCloseParams,
+    ApiRequestPluginPaneFocusParams, ApiRequestPluginPaneOpenParams, ApiRequestPluginPanePlacement,
+    ApiRequestPluginSetEnabledParams, ApiRequestPluginSourceInfo, ApiRequestPluginSourceKind,
+    ApiRequestPluginUnlinkParams, ApiRequestSplitDirection, OperationCode,
 };
 
 const PLUGIN_BUILD_OUTPUT_MAX_BYTES: usize = 64 * 1024;
@@ -68,11 +73,14 @@ fn plugin_link(args: &[String]) -> std::io::Result<i32> {
             }
         }
     }
-    print_plugin_response(Method::PluginLink(PluginLinkParams {
-        path,
-        enabled,
-        source: None,
-    }))
+    print_plugin_response(
+        OperationCode::OperationPluginLink,
+        api_operation_arguments::Value::PluginLink(ApiRequestPluginLinkParams {
+            path: Some(path),
+            enabled: Some(enabled),
+            source: None,
+        }),
+    )
 }
 
 fn plugin_config_dir_command(args: &[String]) -> std::io::Result<i32> {
@@ -112,19 +120,42 @@ fn plugin_list(args: &[String]) -> std::io::Result<i32> {
             }
         }
     }
-    let params = PluginListParams { plugin_id };
-    let response = match super::send_request(&Request {
-        id: "cli:plugin".into(),
-        method: Method::PluginList(params.clone()),
-    }) {
-        Ok(response) => response,
-        Err(err) if is_connection_error(&err) => offline_plugin_list_response(&params)?,
-        Err(err) => return Err(err),
+    let mut client = crate::api::client::ApiClient::connect().map_err(std::io::Error::other)?;
+    let result = client
+        .request(
+            OperationCode::OperationPluginList,
+            super::api_operation_arguments(api_operation_arguments::Value::PluginList(
+                ApiRequestPluginListParams { plugin_id },
+            )),
+            crate::api::client::DEFAULT_API_IO_TIMEOUT,
+        )
+        .map_err(std::io::Error::other)?;
+    let Some(crate::protocol::axis_link_v1::generated::operation_result::Value::Api(api)) =
+        result.value
+    else {
+        return Err(std::io::Error::other("expected plugin list result"));
     };
     if json {
-        return super::print_response(&response);
+        println!(
+            "{}",
+            serde_json::to_string(&api).map_err(std::io::Error::other)?
+        );
+        return Ok(0);
     }
-    print_plugin_list_human(&response)
+    let Some(crate::protocol::axis_link_v1::generated::api_operation_result::Value::PluginList(
+        plugins,
+    )) = api.value
+    else {
+        return Err(std::io::Error::other("expected plugin list result"));
+    };
+    if plugins.plugins.is_empty() {
+        println!("No plugins installed.");
+    } else {
+        for plugin in plugins.plugins {
+            println!("{}", plugin.plugin_id.unwrap_or_default());
+        }
+    }
+    Ok(0)
 }
 
 fn plugin_unlink(args: &[String]) -> std::io::Result<i32> {
@@ -136,9 +167,52 @@ fn plugin_unlink(args: &[String]) -> std::io::Result<i32> {
         eprintln!("usage: axis plugin unlink <plugin_id>");
         return Ok(2);
     }
-    print_plugin_response(Method::PluginUnlink(PluginUnlinkParams {
-        plugin_id: plugin_id.clone(),
-    }))
+    print_plugin_response(
+        OperationCode::OperationPluginUnlink,
+        api_operation_arguments::Value::PluginUnlink(ApiRequestPluginUnlinkParams {
+            plugin_id: Some(plugin_id.clone()),
+        }),
+    )
+}
+
+fn request_plugin_if_running(
+    operation: OperationCode,
+    value: api_operation_arguments::Value,
+) -> Result<bool, crate::api::client::ApiClientError> {
+    let mut client = match crate::api::client::ApiClient::connect() {
+        Ok(client) => client,
+        Err(crate::api::client::ApiClientError::Io(error))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    client.request(
+        operation,
+        super::api_operation_arguments(value),
+        crate::api::client::DEFAULT_API_IO_TIMEOUT,
+    )?;
+    Ok(true)
+}
+
+fn plugin_source_request(source: &PluginSourceInfo) -> ApiRequestPluginSourceInfo {
+    ApiRequestPluginSourceInfo {
+        installed_unix_ms: source.installed_unix_ms,
+        kind: Some(match source.kind {
+            PluginSourceKind::Local => ApiRequestPluginSourceKind::Local as i32,
+            PluginSourceKind::Github => ApiRequestPluginSourceKind::Github as i32,
+        }),
+        managed_path: source.managed_path.clone(),
+        owner: source.owner.clone(),
+        repo: source.repo.clone(),
+        requested_ref: source.requested_ref.clone(),
+        resolved_commit: source.resolved_commit.clone(),
+        subdir: source.subdir.clone(),
+    }
 }
 
 fn plugin_install(args: &[String]) -> std::io::Result<i32> {
@@ -226,6 +300,23 @@ fn plugin_install(args: &[String]) -> std::io::Result<i32> {
                 .map_err(InstallFailure::Rollback)?;
             plugin.source = source_info.clone();
             register_installed_plugin(plugin.clone(), source_info.clone())?;
+            let sync = request_plugin_if_running(
+                OperationCode::OperationPluginLink,
+                api_operation_arguments::Value::PluginLink(ApiRequestPluginLinkParams {
+                    path: Some(final_manifest_root.display().to_string()),
+                    enabled: Some(plugin.enabled),
+                    source: Some(plugin_source_request(&source_info)),
+                }),
+            );
+            if let Err(error) = sync {
+                let mut plugins = crate::persist::plugin_registry::load();
+                plugins.retain(|installed| installed.plugin_id != plugin.plugin_id);
+                crate::persist::plugin_registry::save(&plugins)
+                    .map_err(InstallFailure::Rollback)?;
+                return Err(InstallFailure::Rollback(std::io::Error::other(format!(
+                    "failed to register installed plugin with Axis Link: {error}"
+                ))));
+            }
             Ok::<InstalledPluginInfo, InstallFailure>(plugin)
         })();
         let plugin = match install_attempt {
@@ -237,7 +328,6 @@ fn plugin_install(args: &[String]) -> std::io::Result<i32> {
                 }
                 return Err(err);
             }
-            Err(InstallFailure::KeepCheckout(err)) => return Err(err),
         };
         println!("Installed {} from {}.", plugin.plugin_id, source.display());
         println!(
@@ -269,42 +359,30 @@ fn plugin_uninstall(args: &[String]) -> std::io::Result<i32> {
             };
             (existing.plugin_id.clone(), Some(existing))
         }
-        Err(_) => {
-            let existing = match live_installed_plugin_info(target) {
-                Ok(plugin) => plugin,
-                Err(err) if is_connection_error(&err) => registry_plugin_info(target),
-                Err(err) => return Err(err),
-            };
-            (target.clone(), existing)
-        }
+        Err(_) => (target.clone(), registry_plugin_info(target)),
     };
 
-    match super::send_request(&Request {
-        id: "cli:plugin".into(),
-        method: Method::PluginUnlink(PluginUnlinkParams {
-            plugin_id: plugin_id.clone(),
+    let server_synced = match request_plugin_if_running(
+        OperationCode::OperationPluginUnlink,
+        api_operation_arguments::Value::PluginUnlink(ApiRequestPluginUnlinkParams {
+            plugin_id: Some(plugin_id.clone()),
         }),
-    }) {
-        Ok(response) => {
-            if response.get("error").is_some() {
-                return super::print_response(&response);
-            }
-            if response["result"]["removed"].as_bool() == Some(false) {
-                eprintln!("plugin not installed: {target}");
-                return Ok(1);
-            }
+    ) {
+        Ok(synced) => synced,
+        Err(error) => {
+            eprintln!("failed to unregister plugin through Axis Link: {error}");
+            return Ok(1);
         }
-        Err(err) if is_connection_error(&err) => {
-            let mut plugins = crate::persist::plugin_registry::load();
-            let before = plugins.len();
-            plugins.retain(|plugin| plugin.plugin_id != plugin_id);
-            if before == plugins.len() {
-                eprintln!("plugin not installed: {target}");
-                return Ok(1);
-            }
-            crate::persist::plugin_registry::save(&plugins)?;
+    };
+    if !server_synced {
+        let mut plugins = crate::persist::plugin_registry::load();
+        let before = plugins.len();
+        plugins.retain(|plugin| plugin.plugin_id != plugin_id);
+        if before == plugins.len() {
+            eprintln!("plugin not installed: {target}");
+            return Ok(1);
         }
-        Err(err) => return Err(err),
+        crate::persist::plugin_registry::save(&plugins)?;
     }
 
     if let Some(plugin) = existing.as_ref() {
@@ -329,13 +407,19 @@ fn plugin_set_enabled(args: &[String], enabled: bool) -> std::io::Result<i32> {
         );
         return Ok(2);
     }
-    let params = PluginSetEnabledParams {
-        plugin_id: plugin_id.clone(),
+    let params = ApiRequestPluginSetEnabledParams {
+        plugin_id: Some(plugin_id.clone()),
     };
     if enabled {
-        print_plugin_response(Method::PluginEnable(params))
+        print_plugin_response(
+            OperationCode::OperationPluginEnable,
+            api_operation_arguments::Value::PluginEnable(params),
+        )
     } else {
-        print_plugin_response(Method::PluginDisable(params))
+        print_plugin_response(
+            OperationCode::OperationPluginDisable,
+            api_operation_arguments::Value::PluginDisable(params),
+        )
     }
 }
 
@@ -368,10 +452,13 @@ fn plugin_log_list(args: &[String]) -> std::io::Result<i32> {
             }
         }
     }
-    print_plugin_response(Method::PluginLogList(PluginLogListParams {
-        plugin_id,
-        limit,
-    }))
+    print_plugin_response(
+        OperationCode::OperationPluginLogList,
+        api_operation_arguments::Value::PluginLogList(ApiRequestPluginLogListParams {
+            plugin_id,
+            limit: limit.map(|value| value as u32),
+        }),
+    )
 }
 
 fn run_plugin_action_command(args: &[String]) -> std::io::Result<i32> {
@@ -412,9 +499,12 @@ fn plugin_action_list(args: &[String]) -> std::io::Result<i32> {
         }
     }
 
-    print_plugin_response(Method::PluginActionList(PluginActionListParams {
-        plugin_id,
-    }))
+    print_plugin_response(
+        OperationCode::OperationPluginActionList,
+        api_operation_arguments::Value::PluginActionList(ApiRequestPluginActionListParams {
+            plugin_id,
+        }),
+    )
 }
 
 fn plugin_action_invoke(args: &[String]) -> std::io::Result<i32> {
@@ -439,27 +529,17 @@ fn plugin_action_invoke(args: &[String]) -> std::io::Result<i32> {
         }
     }
 
-    print_plugin_response(Method::PluginActionInvoke(PluginActionInvokeParams {
-        action_id: action_id.clone(),
-        plugin_id,
-        context: Some(PluginInvocationContext {
-            workspace_id: None,
-            workspace_label: None,
-            workspace_cwd: None,
-            worktree: None,
-            tab_id: None,
-            tab_label: None,
-            focused_pane_id: None,
-            focused_pane_cwd: None,
-            focused_pane_agent: None,
-            focused_pane_status: None,
-            selected_text: None,
-            invocation_source: Some("cli".into()),
-            correlation_id: None,
-            clicked_url: None,
-            link_handler_id: None,
+    print_plugin_response(
+        OperationCode::OperationPluginActionInvoke,
+        api_operation_arguments::Value::PluginActionInvoke(ApiRequestPluginActionInvokeParams {
+            action_id: Some(action_id.clone()),
+            plugin_id,
+            context: Some(ApiRequestPluginInvocationContext {
+                invocation_source: Some("cli".into()),
+                ..Default::default()
+            }),
         }),
-    }))
+    )
 }
 
 fn run_plugin_pane_command(args: &[String]) -> std::io::Result<i32> {
@@ -582,17 +662,20 @@ fn plugin_pane_open(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     };
 
-    print_plugin_response(Method::PluginPaneOpen(PluginPaneOpenParams {
-        plugin_id,
-        entrypoint,
-        placement,
-        workspace_id,
-        target_pane_id,
-        direction,
-        cwd,
-        focus,
-        env,
-    }))
+    print_plugin_response(
+        OperationCode::OperationPluginPaneOpen,
+        api_operation_arguments::Value::PluginPaneOpen(ApiRequestPluginPaneOpenParams {
+            plugin_id: Some(plugin_id),
+            entrypoint: Some(entrypoint),
+            placement: placement.map(plugin_pane_placement_argument),
+            workspace_id,
+            target_pane_id,
+            direction: direction.map(split_direction_argument),
+            cwd,
+            focus: Some(focus),
+            env,
+        }),
+    )
 }
 
 fn plugin_pane_focus(args: &[String]) -> std::io::Result<i32> {
@@ -604,9 +687,12 @@ fn plugin_pane_focus(args: &[String]) -> std::io::Result<i32> {
         eprintln!("usage: axis plugin pane focus <pane_id>");
         return Ok(2);
     }
-    print_plugin_response(Method::PluginPaneFocus(PluginPaneFocusParams {
-        pane_id: super::normalize_pane_id(pane_id),
-    }))
+    print_plugin_response(
+        OperationCode::OperationPluginPaneFocus,
+        api_operation_arguments::Value::PluginPaneFocus(ApiRequestPluginPaneFocusParams {
+            pane_id: Some(super::normalize_pane_id(pane_id)),
+        }),
+    )
 }
 
 fn plugin_pane_close(args: &[String]) -> std::io::Result<i32> {
@@ -618,9 +704,12 @@ fn plugin_pane_close(args: &[String]) -> std::io::Result<i32> {
         eprintln!("usage: axis plugin pane close <pane_id>");
         return Ok(2);
     }
-    print_plugin_response(Method::PluginPaneClose(PluginPaneCloseParams {
-        pane_id: super::normalize_pane_id(pane_id),
-    }))
+    print_plugin_response(
+        OperationCode::OperationPluginPaneClose,
+        api_operation_arguments::Value::PluginPaneClose(ApiRequestPluginPaneCloseParams {
+            pane_id: Some(super::normalize_pane_id(pane_id)),
+        }),
+    )
 }
 
 fn required_value(args: &[String], index: &mut usize, flag: &str) -> Option<String> {
@@ -862,142 +951,32 @@ fn register_installed_plugin(
     plugin: InstalledPluginInfo,
     source: PluginSourceInfo,
 ) -> Result<(), InstallFailure> {
-    let request = Request {
-        id: "cli:plugin".into(),
-        method: Method::PluginLink(PluginLinkParams {
-            path: plugin.manifest_path.clone(),
-            enabled: plugin.enabled,
-            source: Some(source.clone()),
-        }),
-    };
-    match super::send_request(&request) {
-        Ok(response) => {
-            if response.get("error").is_some() {
-                return Err(InstallFailure::Rollback(std::io::Error::other(
-                    serde_json::to_string(&response).unwrap(),
-                )));
-            }
-            if let Err(err) =
-                verify_plugin_link_source_response(response, &plugin.plugin_id, &source)
-            {
-                let unlink = super::send_request(&Request {
-                    id: "cli:plugin".into(),
-                    method: Method::PluginUnlink(PluginUnlinkParams {
-                        plugin_id: plugin.plugin_id.clone(),
-                    }),
-                });
-                match unlink {
-                    Ok(response) if response.get("error").is_none() => {
-                        return Err(InstallFailure::Rollback(err));
-                    }
-                    Ok(response) => {
-                        return Err(InstallFailure::KeepCheckout(std::io::Error::other(
-                            format!(
-                                "{err}; failed to undo incompatible plugin registration: {}",
-                                serde_json::to_string(&response).unwrap()
-                            ),
-                        )));
-                    }
-                    Err(unlink_err) => {
-                        return Err(InstallFailure::KeepCheckout(std::io::Error::other(
-                            format!(
-                                "{err}; failed to undo incompatible plugin registration: {unlink_err}"
-                            ),
-                        )));
-                    }
-                }
-            }
-            Ok(())
-        }
-        Err(err) if is_connection_error(&err) => {
-            let mut plugins = crate::persist::plugin_registry::load();
-            plugins.retain(|entry| entry.plugin_id != plugin.plugin_id);
-            crate::plugin_paths::ensure_plugin_user_dirs(&plugin.plugin_id)
-                .map_err(InstallFailure::Rollback)?;
-            plugins.push(plugin);
-            crate::persist::plugin_registry::save(&plugins).map_err(InstallFailure::Rollback)
-        }
-        Err(err) => Err(InstallFailure::Rollback(err)),
+    if plugin.source != source {
+        return Err(InstallFailure::Rollback(std::io::Error::other(
+            "plugin source metadata changed before registration",
+        )));
     }
+    let mut plugins = crate::persist::plugin_registry::load();
+    plugins.retain(|entry| entry.plugin_id != plugin.plugin_id);
+    crate::plugin_paths::ensure_plugin_user_dirs(&plugin.plugin_id)
+        .map_err(InstallFailure::Rollback)?;
+    plugins.push(plugin);
+    crate::persist::plugin_registry::save(&plugins).map_err(InstallFailure::Rollback)
 }
 
 #[derive(Debug)]
 enum InstallFailure {
     Rollback(std::io::Error),
-    KeepCheckout(std::io::Error),
-}
-
-fn verify_plugin_link_source_response(
-    response: serde_json::Value,
-    plugin_id: &str,
-    expected: &PluginSourceInfo,
-) -> std::io::Result<()> {
-    let parsed: SuccessResponse =
-        serde_json::from_value(response).map_err(std::io::Error::other)?;
-    let ResponseResult::PluginLinked { plugin } = parsed.result else {
-        return Err(std::io::Error::other("expected plugin_linked response"));
-    };
-    if plugin.plugin_id != plugin_id
-        || plugin.source.kind != PluginSourceKind::Github
-        || plugin.source.owner != expected.owner
-        || plugin.source.repo != expected.repo
-        || plugin.source.subdir != expected.subdir
-        || plugin.source.requested_ref != expected.requested_ref
-        || plugin.source.resolved_commit != expected.resolved_commit
-        || plugin.source.managed_path != expected.managed_path
-    {
-        return Err(std::io::Error::other(
-            "running Axis server did not persist GitHub plugin source metadata",
-        ));
-    }
-    Ok(())
 }
 
 fn installed_plugin_info(plugin_id: &str) -> std::io::Result<Option<InstalledPluginInfo>> {
-    match live_installed_plugin_info(plugin_id) {
-        Ok(plugin) => Ok(plugin),
-        Err(err) if is_connection_error(&err) => Ok(registry_plugin_info(plugin_id)),
-        Err(err) => Err(err),
-    }
-}
-
-fn live_installed_plugin_info(plugin_id: &str) -> std::io::Result<Option<InstalledPluginInfo>> {
-    let response = super::send_request(&Request {
-        id: "cli:plugin".into(),
-        method: Method::PluginList(PluginListParams {
-            plugin_id: Some(plugin_id.to_string()),
-        }),
-    })?;
-    if response.get("error").is_some() {
-        return Err(std::io::Error::other(
-            serde_json::to_string(&response).unwrap(),
-        ));
-    }
-    plugin_info_from_list_response(response)
+    Ok(registry_plugin_info(plugin_id))
 }
 
 fn installed_plugin_by_github_source(
     source: &GithubPluginSource,
 ) -> std::io::Result<Option<InstalledPluginInfo>> {
-    let plugins = match live_installed_plugins() {
-        Ok(plugins) => plugins,
-        Err(err) if is_connection_error(&err) => registry_plugins(),
-        Err(err) => return Err(err),
-    };
-    Ok(plugin_by_github_source(plugins, source))
-}
-
-fn live_installed_plugins() -> std::io::Result<Vec<InstalledPluginInfo>> {
-    let response = super::send_request(&Request {
-        id: "cli:plugin".into(),
-        method: Method::PluginList(PluginListParams { plugin_id: None }),
-    })?;
-    if response.get("error").is_some() {
-        return Err(std::io::Error::other(
-            serde_json::to_string(&response).unwrap(),
-        ));
-    }
-    plugin_list_from_response(response)
+    Ok(plugin_by_github_source(registry_plugins(), source))
 }
 
 fn registry_plugin_info(plugin_id: &str) -> Option<InstalledPluginInfo> {
@@ -1008,25 +987,6 @@ fn registry_plugin_info(plugin_id: &str) -> Option<InstalledPluginInfo> {
 
 fn registry_plugins() -> Vec<InstalledPluginInfo> {
     crate::persist::plugin_registry::load()
-}
-
-fn plugin_info_from_list_response(
-    response: serde_json::Value,
-) -> std::io::Result<Option<InstalledPluginInfo>> {
-    let mut plugins = plugin_list_from_response(response)?;
-    Ok(plugins.pop())
-}
-
-fn plugin_list_from_response(
-    response: serde_json::Value,
-) -> std::io::Result<Vec<InstalledPluginInfo>> {
-    let parsed: SuccessResponse =
-        serde_json::from_value(response).map_err(std::io::Error::other)?;
-    let ResponseResult::PluginList { mut plugins } = parsed.result else {
-        return Err(std::io::Error::other("expected plugin_list response"));
-    };
-    plugins.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
-    Ok(plugins)
 }
 
 fn plugin_by_github_source(
@@ -1043,76 +1003,6 @@ fn plugin_matches_github_source(plugin: &InstalledPluginInfo, source: &GithubPlu
         && plugin.source.owner.as_deref() == Some(source.owner.as_str())
         && plugin.source.repo.as_deref() == Some(source.repo.as_str())
         && plugin.source.subdir.as_deref() == source.subdir.as_deref()
-}
-
-fn offline_plugin_list_response(params: &PluginListParams) -> std::io::Result<serde_json::Value> {
-    let entries = crate::persist::plugin_registry::load();
-    let mut plugins =
-        crate::persist::plugin_registry::reload_manifests(entries, |path, enabled| {
-            crate::app::load_plugin_manifest(path, enabled).map_err(|(_, msg)| msg)
-        })
-        .into_iter()
-        .filter(|plugin| {
-            params
-                .plugin_id
-                .as_deref()
-                .is_none_or(|plugin_id| plugin.plugin_id == plugin_id)
-        })
-        .collect::<Vec<_>>();
-    plugins.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
-    serde_json::to_value(SuccessResponse {
-        id: "cli:plugin".into(),
-        result: ResponseResult::PluginList { plugins },
-    })
-    .map_err(std::io::Error::other)
-}
-
-fn print_plugin_list_human(response: &serde_json::Value) -> std::io::Result<i32> {
-    if response.get("error").is_some() {
-        return super::print_response(response);
-    }
-    let parsed: SuccessResponse =
-        serde_json::from_value(response.clone()).map_err(std::io::Error::other)?;
-    let ResponseResult::PluginList { plugins } = parsed.result else {
-        return super::print_response(response);
-    };
-    if plugins.is_empty() {
-        println!("No plugins installed.");
-        return Ok(0);
-    }
-    println!(
-        "{} plugin{} installed:",
-        plugins.len(),
-        if plugins.len() == 1 { "" } else { "s" }
-    );
-    for plugin in plugins {
-        let enabled = if plugin.enabled {
-            "enabled"
-        } else {
-            "disabled"
-        };
-        let warning = if plugin.warnings.is_empty() {
-            String::new()
-        } else {
-            format!("; {} warning(s)", plugin.warnings.len())
-        };
-        println!(
-            "- {} ({}) {} [{}{}]",
-            plugin.plugin_id,
-            plugin.name,
-            enabled,
-            source_display(&plugin),
-            warning
-        );
-        println!(
-            "  config: {}",
-            crate::plugin_paths::plugin_config_dir(&plugin.plugin_id).display()
-        );
-        for warning in plugin.warnings {
-            println!("  warning: {warning}");
-        }
-    }
-    Ok(0)
 }
 
 fn source_display(plugin: &InstalledPluginInfo) -> String {
@@ -1438,7 +1328,6 @@ fn read_tail_capped_output(mut reader: impl Read, cap: usize) -> CappedOutput {
 fn scrub_axis_runtime_env(command: &mut Command) {
     for key in [
         crate::api::SOCKET_PATH_ENV_VAR,
-        crate::server::socket_paths::CLIENT_SOCKET_PATH_ENV_VAR,
         crate::session::SESSION_ENV_VAR,
         "AXIS_BIN_PATH",
         "AXIS_ENV",
@@ -1563,22 +1452,27 @@ fn current_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn is_connection_error(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        std::io::ErrorKind::NotFound
-            | std::io::ErrorKind::ConnectionRefused
-            | std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::BrokenPipe
-    )
+fn plugin_pane_placement_argument(value: PluginPanePlacement) -> i32 {
+    match value {
+        PluginPanePlacement::Overlay => ApiRequestPluginPanePlacement::Overlay as i32,
+        PluginPanePlacement::Split => ApiRequestPluginPanePlacement::Split as i32,
+        PluginPanePlacement::Tab => ApiRequestPluginPanePlacement::Tab as i32,
+        PluginPanePlacement::Zoomed => ApiRequestPluginPanePlacement::Zoomed as i32,
+    }
 }
 
-fn print_plugin_response(method: Method) -> std::io::Result<i32> {
-    super::print_response(&super::send_request(&Request {
-        id: "cli:plugin".into(),
-        method,
-    })?)
+fn split_direction_argument(value: SplitDirection) -> i32 {
+    match value {
+        SplitDirection::Right => ApiRequestSplitDirection::Right as i32,
+        SplitDirection::Down => ApiRequestSplitDirection::Down as i32,
+    }
+}
+
+fn print_plugin_response(
+    operation: OperationCode,
+    value: api_operation_arguments::Value,
+) -> std::io::Result<i32> {
+    super::print_api_operation(operation, value)
 }
 
 fn print_plugin_help() {
@@ -1612,6 +1506,34 @@ fn print_plugin_pane_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_pane_arguments_map_to_generated_values() {
+        assert_eq!(
+            plugin_pane_placement_argument(PluginPanePlacement::Overlay),
+            ApiRequestPluginPanePlacement::Overlay as i32
+        );
+        assert_eq!(
+            plugin_pane_placement_argument(PluginPanePlacement::Split),
+            ApiRequestPluginPanePlacement::Split as i32
+        );
+        assert_eq!(
+            plugin_pane_placement_argument(PluginPanePlacement::Tab),
+            ApiRequestPluginPanePlacement::Tab as i32
+        );
+        assert_eq!(
+            plugin_pane_placement_argument(PluginPanePlacement::Zoomed),
+            ApiRequestPluginPanePlacement::Zoomed as i32
+        );
+        assert_eq!(
+            split_direction_argument(SplitDirection::Right),
+            ApiRequestSplitDirection::Right as i32
+        );
+        assert_eq!(
+            split_direction_argument(SplitDirection::Down),
+            ApiRequestSplitDirection::Down as i32
+        );
+    }
 
     fn unique_plugin_id(label: &str) -> String {
         let nanos = SystemTime::now()

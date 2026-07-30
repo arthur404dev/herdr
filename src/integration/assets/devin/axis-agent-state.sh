@@ -18,7 +18,7 @@ case "$action" in
 esac
 
 [ "${AXIS_ENV:-}" = "1" ] || exit 0
-[ -n "${AXIS_SOCKET_PATH:-}" ] || exit 0
+[ -n "${AXIS_BIN_PATH:-}" ] || exit 0
 [ -n "${AXIS_PANE_ID:-}" ] || exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
 
@@ -28,7 +28,7 @@ from __future__ import annotations
 import json
 import os
 import random
-import socket
+import subprocess
 import subprocess
 import time
 
@@ -135,11 +135,11 @@ def resolve_session_id(project_dir: str, hook_input: dict) -> str | None:
 
 
 pane_id = os.environ.get("AXIS_PANE_ID")
-socket_path = os.environ.get("AXIS_SOCKET_PATH")
+axis_bin = os.environ.get("AXIS_BIN_PATH")
 project_dir = os.environ.get("DEVIN_PROJECT_DIR") or os.getcwd()
 hook_input = load_hook_input(os.environ.get("AXIS_HOOK_INPUT_FILE"))
 
-if not pane_id or not socket_path:
+if not pane_id or not axis_bin:
     raise SystemExit(0)
 
 request_id = f"{SOURCE}:{int(time.time() * 1000)}:{random.randrange(1_000_000):06d}"
@@ -161,15 +161,11 @@ request = {
 }
 
 try:
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    client.settimeout(0.5)
-    client.connect(socket_path)
-    client.sendall((json.dumps(request) + "\n").encode())
-    try:
-        client.recv(4096)
-    except Exception:
-        pass
-    client.close()
+    subprocess.run([axis_bin, "pane", "report-agent-session", pane_id,
+                    "--source", SOURCE, "--agent", AGENT, "--seq", str(report_seq),
+                    "--agent-session-id", session_id], stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=2, check=False)
 except Exception:
     pass
 PY

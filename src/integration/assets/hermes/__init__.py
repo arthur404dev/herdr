@@ -5,10 +5,8 @@
 
 from __future__ import annotations
 
-import json
 import os
-import random
-import socket
+import subprocess
 import time
 
 _SOURCE = "axis:hermes"
@@ -19,39 +17,24 @@ def _base_params() -> tuple[str, str] | None:
     if os.environ.get("AXIS_ENV") != "1":
         return None
     pane_id = os.environ.get("AXIS_PANE_ID", "").strip()
-    socket_path = os.environ.get("AXIS_SOCKET_PATH", "").strip()
-    if not pane_id or not socket_path:
-        return None
-    return pane_id, socket_path
+    axis_bin = os.environ.get("AXIS_BIN_PATH", "").strip()
+    return (pane_id, axis_bin) if pane_id and axis_bin else None
 
 
-def _send(method: str, params: dict) -> None:
+def _send(operation: str, params: dict) -> None:
     base = _base_params()
     if base is None:
         return
-    pane_id, socket_path = base
-    params = {
-        "pane_id": pane_id,
-        "source": _SOURCE,
-        "agent": _AGENT,
-        "seq": time.time_ns(),
-        **params,
-    }
-    request = {
-        "id": f"{_SOURCE}:{int(time.time() * 1000)}:{random.randrange(1_000_000):06d}",
-        "method": method,
-        "params": params,
-    }
+    pane_id, axis_bin = base
+    args = [axis_bin, "pane", operation, pane_id, "--source", _SOURCE,
+            "--agent", _AGENT, "--seq", str(time.time_ns())]
+    if state := params.get("state"):
+        args += ["--state", state]
+    if session_id := params.get("agent_session_id"):
+        args += ["--agent-session-id", session_id]
     try:
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        client.settimeout(0.5)
-        client.connect(socket_path)
-        client.sendall((json.dumps(request) + "\n").encode("utf-8"))
-        try:
-            client.recv(4096)
-        except Exception:
-            pass
-        client.close()
+        subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=2, check=False)
     except Exception:
         pass
 
@@ -68,7 +51,7 @@ def _report(state: str, **kwargs) -> None:
     session_id = _session_id(kwargs)
     if session_id:
         params["agent_session_id"] = session_id
-    _send("pane.report_agent", params)
+    _send("report-agent", params)
 
 
 def _working(**kwargs) -> None:

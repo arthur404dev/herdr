@@ -1,11 +1,17 @@
 use crate::api::schema::{
-    Method, PaneCurrentParams, PaneDirection, PaneEdgesParams, PaneFocusDirectionParams,
-    PaneLayoutParams, PaneListParams, PaneMoveDestination, PaneMoveParams, PaneNeighborParams,
-    PaneProcessInfoParams, PaneReadParams, PaneReleaseAgentParams, PaneRenameParams,
-    PaneReportAgentParams, PaneReportAgentSessionParams, PaneReportMetadataParams,
-    PaneResizeParams, PaneSendInputParams, PaneSendKeysParams, PaneSendTextParams, PaneSplitParams,
-    PaneSwapParams, PaneTarget, PaneZoomMode, PaneZoomParams, ReadFormat, ReadSource, Request,
-    SplitDirection,
+    PaneDirection, PaneFocusDirectionParams, PaneMoveDestination, PaneMoveParams,
+    PaneNeighborParams, PaneResizeParams, PaneSplitParams, PaneSwapParams, PaneZoomMode,
+    PaneZoomParams, ReadFormat, ReadSource, SplitDirection,
+};
+use crate::protocol::axis_link_v1::generated::{
+    api_operation_arguments::Value, operation_arguments, ApiRequestPaneAgentState,
+    ApiRequestPaneCurrentParams, ApiRequestPaneListParams, ApiRequestPaneProcessInfoParams,
+    ApiRequestPaneReadParams, ApiRequestPaneReleaseAgentParams, ApiRequestPaneRenameParams,
+    ApiRequestPaneReportAgentParams, ApiRequestPaneReportAgentSessionParams,
+    ApiRequestPaneReportMetadataParams, ApiRequestPaneSendInputParams,
+    ApiRequestPaneSendKeysParams, ApiRequestPaneSendTextParams, ApiRequestPaneTarget,
+    ApiRequestPaneZoomMode, ApiRequestReadFormat, ApiRequestReadSource, ApiRequestSplitDirection,
+    Direction, OperationArguments, OperationCode, ResourceSelector,
 };
 
 pub(super) fn run_pane_command(args: &[String]) -> std::io::Result<i32> {
@@ -70,10 +76,10 @@ fn pane_list(args: &[String]) -> std::io::Result<i32> {
         }
     }
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:pane:list".into(),
-        method: Method::PaneList(PaneListParams { workspace_id }),
-    })?)
+    super::print_api_operation(
+        OperationCode::OperationPaneList,
+        Value::PaneList(ApiRequestPaneListParams { workspace_id }),
+    )
 }
 
 fn pane_get(args: &[String]) -> std::io::Result<i32> {
@@ -86,12 +92,11 @@ fn pane_get(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:pane:get".into(),
-        method: Method::PaneGet(PaneTarget {
-            pane_id: super::normalize_pane_id(raw_pane_id),
-        }),
-    })?)
+    pane_target_operation(
+        OperationCode::OperationPaneGet,
+        Value::PaneGet,
+        super::normalize_pane_id(raw_pane_id),
+    )
 }
 
 fn pane_current(args: &[String]) -> std::io::Result<i32> {
@@ -106,10 +111,10 @@ fn pane_current(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:pane:current".into(),
-        method: Method::PaneCurrent(PaneCurrentParams { caller_pane_id }),
-    })?)
+    super::print_api_operation(
+        OperationCode::OperationPaneCurrent,
+        Value::PaneCurrent(ApiRequestPaneCurrentParams { caller_pane_id }),
+    )
 }
 
 fn parse_pane_current_args(
@@ -146,10 +151,15 @@ fn pane_layout(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:pane:layout".into(),
-        method: Method::PaneLayout(PaneLayoutParams { pane_id }),
-    })?)
+    print_closed_operation(
+        OperationCode::OperationPaneLayout,
+        OperationArguments {
+            value: Some(operation_arguments::Value::Selector(ResourceSelector {
+                pane_id,
+                ..Default::default()
+            })),
+        },
+    )
 }
 
 fn pane_process_info(args: &[String]) -> std::io::Result<i32> {
@@ -161,10 +171,10 @@ fn pane_process_info(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:pane:process_info".into(),
-        method: Method::PaneProcessInfo(PaneProcessInfoParams { pane_id }),
-    })?)
+    super::print_api_operation(
+        OperationCode::OperationPaneProcessInfo,
+        Value::PaneProcessInfo(ApiRequestPaneProcessInfoParams { pane_id }),
+    )
 }
 
 fn pane_edges(args: &[String]) -> std::io::Result<i32> {
@@ -176,10 +186,15 @@ fn pane_edges(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:pane:edges".into(),
-        method: Method::PaneEdges(PaneEdgesParams { pane_id }),
-    })?)
+    print_closed_operation(
+        OperationCode::OperationPaneEdges,
+        OperationArguments {
+            value: Some(operation_arguments::Value::Selector(ResourceSelector {
+                pane_id,
+                ..Default::default()
+            })),
+        },
+    )
 }
 
 fn pane_neighbor(args: &[String]) -> std::io::Result<i32> {
@@ -191,10 +206,20 @@ fn pane_neighbor(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:pane:neighbor".into(),
-        method: Method::PaneNeighbor(params),
-    })?)
+    print_closed_operation(
+        OperationCode::OperationPaneNeighbor,
+        OperationArguments {
+            value: Some(operation_arguments::Value::PaneNeighbor(
+                crate::protocol::axis_link_v1::generated::PaneNeighborArguments {
+                    target: Some(ResourceSelector {
+                        pane_id: params.pane_id,
+                        ..Default::default()
+                    }),
+                    direction: direction(params.direction) as i32,
+                },
+            )),
+        },
+    )
 }
 
 fn pane_focus(args: &[String]) -> std::io::Result<i32> {
@@ -206,7 +231,20 @@ fn pane_focus(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    super::runtime::pane_focus(params)
+    print_closed_operation(
+        OperationCode::OperationPaneFocusDirection,
+        OperationArguments {
+            value: Some(operation_arguments::Value::PaneFocusDirection(
+                crate::protocol::axis_link_v1::generated::PaneFocusDirectionArguments {
+                    target: Some(ResourceSelector {
+                        pane_id: params.pane_id,
+                        ..Default::default()
+                    }),
+                    direction: direction(params.direction) as i32,
+                },
+            )),
+        },
+    )
 }
 
 fn pane_resize(args: &[String]) -> std::io::Result<i32> {
@@ -218,7 +256,21 @@ fn pane_resize(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    super::runtime::pane_resize(params)
+    print_closed_operation(
+        OperationCode::OperationPaneResize,
+        OperationArguments {
+            value: Some(operation_arguments::Value::PaneDirectionalResize(
+                crate::protocol::axis_link_v1::generated::PaneDirectionalResizeArguments {
+                    target: Some(ResourceSelector {
+                        pane_id: params.pane_id,
+                        ..Default::default()
+                    }),
+                    direction: direction(params.direction) as i32,
+                    amount: params.amount,
+                },
+            )),
+        },
+    )
 }
 
 fn parse_optional_current_pane_args(args: &[String]) -> Result<Option<String>, String> {
@@ -357,7 +409,15 @@ fn pane_zoom(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    super::runtime::pane_zoom(params)
+    super::print_api_operation(
+        OperationCode::OperationPaneZoom,
+        Value::PaneZoom(
+            crate::protocol::axis_link_v1::generated::ApiRequestPaneZoomParams {
+                pane_id: params.pane_id,
+                mode: Some(pane_zoom_mode(params.mode) as i32),
+            },
+        ),
+    )
 }
 
 fn parse_pane_zoom_args(args: &[String]) -> Result<PaneZoomParams, String> {
@@ -432,10 +492,13 @@ fn pane_rename(args: &[String]) -> std::io::Result<i32> {
         Some(args[1..].join(" "))
     };
 
-    super::runtime::pane_rename(PaneRenameParams {
-        pane_id: super::normalize_pane_id(raw_pane_id),
-        label,
-    })
+    super::print_api_operation(
+        OperationCode::OperationPaneRename,
+        Value::PaneRename(ApiRequestPaneRenameParams {
+            pane_id: Some(super::normalize_pane_id(raw_pane_id)),
+            label,
+        }),
+    )
 }
 
 fn pane_read(args: &[String]) -> std::io::Result<i32> {
@@ -493,24 +556,41 @@ fn pane_read(args: &[String]) -> std::io::Result<i32> {
         }
     }
 
-    let response = super::send_request(&Request {
-        id: "cli:pane:read".into(),
-        method: Method::PaneRead(PaneReadParams {
-            pane_id,
-            source,
+    let result = match super::send_operation(
+        OperationCode::OperationPaneRead,
+        super::api_operation_arguments(Value::PaneRead(ApiRequestPaneReadParams {
+            pane_id: Some(pane_id),
+            source: Some(read_source(source) as i32),
             lines,
-            format,
-            strip_ansi,
-        }),
-    })?;
-
-    if let Some(error) = response.get("error") {
-        eprintln!("{}", serde_json::to_string(error).unwrap());
-        return Ok(1);
-    }
-
-    if let Some(text) = response["result"]["read"]["text"].as_str() {
-        print!("{text}");
+            format: Some(read_format(format) as i32),
+            strip_ansi: Some(strip_ansi),
+        })),
+    ) {
+        Ok(result) => result,
+        Err(err) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({ "error": { "message": err.to_string() } })
+            );
+            return Ok(1);
+        }
+    };
+    let Some(crate::protocol::axis_link_v1::generated::operation_result::Value::Api(api)) =
+        result.value
+    else {
+        return Err(std::io::Error::other("pane read returned a non-API result"));
+    };
+    let Some(crate::protocol::axis_link_v1::generated::api_operation_result::Value::PaneRead(read)) =
+        api.value
+    else {
+        return Err(std::io::Error::other(
+            "pane read returned an unexpected result",
+        ));
+    };
+    if let Some(read) = read.read {
+        if let Some(text) = read.text {
+            print!("{text}");
+        }
     }
     Ok(0)
 }
@@ -527,7 +607,20 @@ fn pane_split(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    super::runtime::pane_split(params)
+    super::print_api_operation(
+        OperationCode::OperationPaneSplit,
+        Value::PaneSplit(
+            crate::protocol::axis_link_v1::generated::ApiRequestPaneSplitParams {
+                workspace_id: params.workspace_id,
+                target_pane_id: params.target_pane_id,
+                direction: Some(split_direction(params.direction) as i32),
+                ratio: params.ratio.map(f64::from),
+                cwd: params.cwd,
+                focus: Some(params.focus),
+                env: params.env,
+            },
+        ),
+    )
 }
 
 fn parse_pane_split_args(
@@ -637,7 +730,17 @@ fn pane_swap(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    super::runtime::pane_swap(params)
+    super::print_api_operation(
+        OperationCode::OperationPaneSwap,
+        Value::PaneSwap(
+            crate::protocol::axis_link_v1::generated::ApiRequestPaneSwapParams {
+                pane_id: params.pane_id,
+                direction: params.direction.map(|value| direction(value) as i32),
+                source_pane_id: params.source_pane_id,
+                target_pane_id: params.target_pane_id,
+            },
+        ),
+    )
 }
 
 fn pane_move(args: &[String]) -> std::io::Result<i32> {
@@ -649,7 +752,10 @@ fn pane_move(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    super::runtime::pane_move(params)
+    super::print_api_operation(
+        OperationCode::OperationPaneMove,
+        Value::PaneMove(pane_move_arguments(params)),
+    )
 }
 
 fn parse_pane_move_args(args: &[String]) -> Result<PaneMoveParams, String> {
@@ -900,7 +1006,11 @@ fn pane_close(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::runtime::pane_close(super::normalize_pane_id(raw_pane_id))
+    pane_target_operation(
+        OperationCode::OperationPaneClose,
+        Value::PaneClose,
+        super::normalize_pane_id(raw_pane_id),
+    )
 }
 
 fn pane_send_text(args: &[String]) -> std::io::Result<i32> {
@@ -911,7 +1021,14 @@ fn pane_send_text(args: &[String]) -> std::io::Result<i32> {
 
     let pane_id = super::normalize_pane_id(&args[0]);
     let text = args[1..].join(" ");
-    super::send_ok_request(Method::PaneSendText(PaneSendTextParams { pane_id, text }))
+    super::print_authorized_api_operation(
+        OperationCode::OperationPaneSendText,
+        Value::PaneSendText(ApiRequestPaneSendTextParams {
+            pane_id: Some(pane_id.clone()),
+            text: Some(text),
+        }),
+        &pane_id,
+    )
 }
 
 fn pane_send_keys(args: &[String]) -> std::io::Result<i32> {
@@ -922,7 +1039,14 @@ fn pane_send_keys(args: &[String]) -> std::io::Result<i32> {
 
     let pane_id = super::normalize_pane_id(&args[0]);
     let keys = args[1..].to_vec();
-    super::send_ok_request(Method::PaneSendKeys(PaneSendKeysParams { pane_id, keys }))
+    super::print_authorized_api_operation(
+        OperationCode::OperationPaneSendKeys,
+        Value::PaneSendKeys(ApiRequestPaneSendKeysParams {
+            pane_id: Some(pane_id.clone()),
+            keys,
+        }),
+        &pane_id,
+    )
 }
 
 fn pane_run(args: &[String]) -> std::io::Result<i32> {
@@ -933,11 +1057,15 @@ fn pane_run(args: &[String]) -> std::io::Result<i32> {
 
     let pane_id = super::normalize_pane_id(&args[0]);
     let text = args[1..].join(" ");
-    super::send_ok_request(Method::PaneSendInput(PaneSendInputParams {
-        pane_id,
-        text,
-        keys: vec!["Enter".into()],
-    }))
+    super::print_authorized_api_operation(
+        OperationCode::OperationPaneSendInput,
+        Value::PaneSendInput(ApiRequestPaneSendInputParams {
+            pane_id: Some(pane_id.clone()),
+            text: Some(text),
+            keys: vec!["Enter".into()],
+        }),
+        &pane_id,
+    )
 }
 
 fn pane_report_agent(args: &[String]) -> std::io::Result<i32> {
@@ -1046,17 +1174,25 @@ fn pane_report_agent(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     };
 
-    super::send_ok_request(Method::PaneReportAgent(PaneReportAgentParams {
-        pane_id,
-        source,
-        agent,
-        state,
-        message,
-        custom_status,
-        seq,
-        agent_session_id,
-        agent_session_path,
-    }))
+    super::print_api_operation(
+        OperationCode::OperationPaneReportAgent,
+        Value::PaneReportAgent(ApiRequestPaneReportAgentParams {
+            pane_id: Some(pane_id),
+            source: Some(source),
+            agent: Some(agent),
+            state: Some(match state {
+                crate::api::schema::PaneAgentState::Idle => ApiRequestPaneAgentState::Idle,
+                crate::api::schema::PaneAgentState::Working => ApiRequestPaneAgentState::Working,
+                crate::api::schema::PaneAgentState::Blocked => ApiRequestPaneAgentState::Blocked,
+                crate::api::schema::PaneAgentState::Unknown => ApiRequestPaneAgentState::Unknown,
+            } as i32),
+            message,
+            custom_status,
+            seq,
+            agent_session_id,
+            agent_session_path,
+        }),
+    )
 }
 
 fn pane_report_agent_session(args: &[String]) -> std::io::Result<i32> {
@@ -1143,17 +1279,18 @@ fn pane_report_agent_session(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     };
 
-    super::send_ok_request(Method::PaneReportAgentSession(
-        PaneReportAgentSessionParams {
-            pane_id,
-            source,
-            agent,
+    super::print_api_operation(
+        OperationCode::OperationPaneReportAgentSession,
+        Value::PaneReportAgentSession(ApiRequestPaneReportAgentSessionParams {
+            pane_id: Some(pane_id),
+            source: Some(source),
+            agent: Some(agent),
             seq,
             agent_session_id,
             agent_session_path,
             session_start_source,
-        },
-    ))
+        }),
+    )
 }
 
 fn pane_release_agent(args: &[String]) -> std::io::Result<i32> {
@@ -1213,12 +1350,16 @@ fn pane_release_agent(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     };
 
-    super::send_ok_request(Method::PaneReleaseAgent(PaneReleaseAgentParams {
-        pane_id,
-        source,
-        agent,
-        seq,
-    }))
+    super::print_authorized_api_operation(
+        OperationCode::OperationPaneReleaseAgent,
+        Value::PaneReleaseAgent(ApiRequestPaneReleaseAgentParams {
+            pane_id: Some(pane_id.clone()),
+            source: Some(source),
+            agent: Some(agent),
+            seq,
+        }),
+        &pane_id,
+    )
 }
 
 fn pane_report_metadata(args: &[String]) -> std::io::Result<i32> {
@@ -1387,22 +1528,144 @@ fn pane_report_metadata(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::send_ok_request(Method::PaneReportMetadata(PaneReportMetadataParams {
-        pane_id,
-        source,
-        agent,
-        applies_to_source,
-        title,
-        display_agent,
-        custom_status,
-        state_labels,
-        clear_title,
-        clear_display_agent,
-        clear_custom_status,
-        clear_state_labels,
-        seq,
-        ttl_ms,
-    }))
+    super::print_api_operation(
+        OperationCode::OperationPaneReportMetadata,
+        Value::PaneReportMetadata(ApiRequestPaneReportMetadataParams {
+            pane_id: Some(pane_id),
+            source: Some(source),
+            agent,
+            applies_to_source,
+            title,
+            display_agent,
+            custom_status,
+            state_labels,
+            clear_title: Some(clear_title),
+            clear_display_agent: Some(clear_display_agent),
+            clear_custom_status: Some(clear_custom_status),
+            clear_state_labels: Some(clear_state_labels),
+            seq,
+            ttl_ms,
+        }),
+    )
+}
+
+fn read_source(value: ReadSource) -> ApiRequestReadSource {
+    match value {
+        ReadSource::Visible => ApiRequestReadSource::Visible,
+        ReadSource::Recent => ApiRequestReadSource::Recent,
+        ReadSource::RecentUnwrapped => ApiRequestReadSource::RecentUnwrapped,
+        ReadSource::Detection => ApiRequestReadSource::Detection,
+    }
+}
+
+fn read_format(value: ReadFormat) -> ApiRequestReadFormat {
+    match value {
+        ReadFormat::Text => ApiRequestReadFormat::Text,
+        ReadFormat::Ansi => ApiRequestReadFormat::Ansi,
+    }
+}
+
+fn split_direction(value: SplitDirection) -> ApiRequestSplitDirection {
+    match value {
+        SplitDirection::Right => ApiRequestSplitDirection::Right,
+        SplitDirection::Down => ApiRequestSplitDirection::Down,
+    }
+}
+
+fn pane_zoom_mode(value: PaneZoomMode) -> ApiRequestPaneZoomMode {
+    match value {
+        PaneZoomMode::Toggle => ApiRequestPaneZoomMode::Toggle,
+        PaneZoomMode::On => ApiRequestPaneZoomMode::On,
+        PaneZoomMode::Off => ApiRequestPaneZoomMode::Off,
+    }
+}
+
+fn direction(value: PaneDirection) -> Direction {
+    match value {
+        PaneDirection::Left => Direction::Left,
+        PaneDirection::Right => Direction::Right,
+        PaneDirection::Up => Direction::Up,
+        PaneDirection::Down => Direction::Down,
+    }
+}
+
+fn pane_move_arguments(
+    params: PaneMoveParams,
+) -> crate::protocol::axis_link_v1::generated::ApiRequestPaneMoveParams {
+    use crate::protocol::axis_link_v1::generated::{
+        api_request_pane_move_destination::Value as DestinationValue,
+        ApiRequestPaneMoveDestination, ApiRequestPaneMoveDestinationNewTab,
+        ApiRequestPaneMoveDestinationNewWorkspace, ApiRequestPaneMoveDestinationTab,
+        ApiRequestPaneMoveParams,
+    };
+    let destination = match params.destination {
+        PaneMoveDestination::Tab {
+            tab_id,
+            target_pane_id,
+            split,
+            ratio,
+        } => DestinationValue::Tab(ApiRequestPaneMoveDestinationTab {
+            tab_id: Some(tab_id),
+            target_pane_id,
+            split: Some(split_direction(split) as i32),
+            ratio: ratio.map(f64::from),
+        }),
+        PaneMoveDestination::NewTab {
+            workspace_id,
+            label,
+        } => DestinationValue::NewTab(ApiRequestPaneMoveDestinationNewTab {
+            workspace_id,
+            label,
+        }),
+        PaneMoveDestination::NewWorkspace { label, tab_label } => {
+            DestinationValue::NewWorkspace(ApiRequestPaneMoveDestinationNewWorkspace {
+                label,
+                tab_label,
+            })
+        }
+    };
+    ApiRequestPaneMoveParams {
+        pane_id: Some(params.pane_id),
+        destination: Some(ApiRequestPaneMoveDestination {
+            value: Some(destination),
+        }),
+        focus: Some(params.focus),
+    }
+}
+
+fn pane_target_operation(
+    operation: OperationCode,
+    value: fn(ApiRequestPaneTarget) -> Value,
+    pane_id: String,
+) -> std::io::Result<i32> {
+    super::print_api_operation(
+        operation,
+        value(ApiRequestPaneTarget {
+            pane_id: Some(pane_id),
+        }),
+    )
+}
+
+fn print_closed_operation(
+    operation: OperationCode,
+    arguments: OperationArguments,
+) -> std::io::Result<i32> {
+    match super::send_operation(operation, arguments) {
+        Ok(result) => {
+            println!(
+                "{}",
+                serde_json::to_string(&result).map_err(std::io::Error::other)?
+            );
+            Ok(0)
+        }
+        Err(err) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({ "error": { "message": err.to_string() } })
+            );
+            Ok(1)
+        }
+    }
 }
 
 fn print_pane_help() {
@@ -1670,6 +1933,39 @@ mod tests {
 
         assert_eq!(params.pane_id, None);
         assert_eq!(params.direction, PaneDirection::Up);
+    }
+
+    #[test]
+    fn maps_cli_enums_to_exact_generated_values() {
+        assert_eq!(
+            read_source(ReadSource::Detection),
+            ApiRequestReadSource::Detection
+        );
+        assert_eq!(read_format(ReadFormat::Ansi), ApiRequestReadFormat::Ansi);
+        assert_eq!(
+            split_direction(SplitDirection::Right),
+            ApiRequestSplitDirection::Right
+        );
+        assert_eq!(direction(PaneDirection::Down), Direction::Down);
+        assert_eq!(pane_zoom_mode(PaneZoomMode::On), ApiRequestPaneZoomMode::On);
+    }
+
+    #[test]
+    fn pane_move_result_uses_closed_destination_variant() {
+        let params = parse_pane_move_args(&args(&[
+            "issue-1",
+            "--new-tab",
+            "--workspace",
+            "issue-2",
+            "--label",
+            "work",
+        ]))
+        .unwrap();
+        let generated = pane_move_arguments(params);
+        assert!(matches!(
+            generated.destination.and_then(|destination| destination.value),
+            Some(crate::protocol::axis_link_v1::generated::api_request_pane_move_destination::Value::NewTab(_))
+        ));
     }
 
     #[test]

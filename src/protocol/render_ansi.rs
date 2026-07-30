@@ -62,14 +62,6 @@ impl BlitEncoder {
         self.encode_inner(frame, force_full, false)
     }
 
-    pub(crate) fn encode_with_suppressed_visible_cursor(
-        &self,
-        frame: &FrameData,
-        force_full: bool,
-    ) -> EncodedBlit {
-        self.encode_inner(frame, force_full, true)
-    }
-
     fn encode_inner(
         &self,
         frame: &FrameData,
@@ -131,19 +123,6 @@ impl BlitEncoder {
     pub(crate) fn last_frame(&self) -> Option<&FrameData> {
         self.last_frame.as_ref()
     }
-}
-
-pub(crate) fn frame_with_drawn_cursor(mut frame: FrameData) -> FrameData {
-    if let Some(cursor) = frame.cursor.as_ref().filter(|cursor| cursor.visible) {
-        let (x, y) = clamp_cursor_position(&frame, cursor.x, cursor.y);
-        let idx = (y as usize)
-            .saturating_mul(frame.width as usize)
-            .saturating_add(x as usize);
-        if let Some(cell) = frame.cells.get_mut(idx) {
-            cell.modifier ^= REVERSED_MODIFIER;
-        }
-    }
-    frame
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1129,62 +1108,6 @@ mod tests {
             trailing_cursor, "",
             "should not expose a post-sync cursor repeat when the target terminal flickers on it"
         );
-    }
-
-    #[test]
-    fn drawn_cursor_reverses_visible_cursor_cell() {
-        let frame = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0); 9],
-            width: 3,
-            height: 3,
-            cursor: Some(CursorState {
-                x: 2,
-                y: 1,
-                visible: true,
-                shape: 6,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-        };
-        let drawn = frame_with_drawn_cursor(frame.clone());
-
-        assert_eq!(drawn.cells[5].modifier, REVERSED_MODIFIER);
-        assert_eq!(frame.cells[5].modifier, 0);
-
-        let encoded = BlitEncoder::new().encode_with_suppressed_visible_cursor(&drawn, false);
-        let output_str = String::from_utf8(encoded.bytes).unwrap();
-
-        assert!(
-            output_str.contains("\x1b[2;3H\x1b[6 q\x1b[?25l"),
-            "drawn cursor mode should park the host cursor hidden at the focused cursor position"
-        );
-        assert!(
-            !output_str.contains("\x1b[?25h"),
-            "drawn cursor mode should not show the host cursor"
-        );
-        assert!(
-            output_str.contains("\x1b[0;7;39;49mA"),
-            "drawn cursor should be emitted as reverse-video cell content"
-        );
-    }
-
-    #[test]
-    fn drawn_cursor_ignores_hidden_cursor() {
-        let frame = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: Some(CursorState {
-                x: 0,
-                y: 0,
-                visible: false,
-                shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-        };
-
-        assert_eq!(frame_with_drawn_cursor(frame.clone()), frame);
     }
 
     #[test]

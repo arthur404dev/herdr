@@ -1,6 +1,7 @@
 //! Build identity helpers.
 
 pub const BASE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const TARGET_TRIPLE: &str = env!("AXIS_TARGET_TRIPLE");
 
 pub fn channel() -> &'static str {
     non_empty(option_env!("AXIS_BUILD_CHANNEL")).unwrap_or("stable")
@@ -40,5 +41,6 @@ mod tests {
     #[test]
     fn stable_version_defaults_to_cargo_version() {
         assert!(!super::version().is_empty());
+        assert_eq!(super::TARGET_TRIPLE, env!("AXIS_TARGET_TRIPLE"));
     }
 }

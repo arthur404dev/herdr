@@ -136,15 +136,17 @@ axis channel set stable
 
 Windows 测试版构建目前仅限预览通道。在稳定的 Windows 发布可用之前,Windows 上的 `axis channel set stable` 会被拒绝。
 
-默认情况下,`axis update` 安装新二进制文件,并不打扰兼容的运行中会话。如果某次更新改变了 Axis 的客户端/服务器协议,Axis 会在安装后询问是否停止旧服务器。要使用新版本,请停止旧服务器。停止会退出窗格进程。对于默认会话,运行 `axis server stop`,再运行 `axis`。对于命名会话,运行 `axis session stop <name>`,再运行 `axis session attach <name>`。
+客户端/服务器兼容性由协商的 Axis Link 协议范围决定，而不是 Axis 的语义版本。此预览版使用 Axis Link 主版本 `1`；不兼容的对等端会被拒绝，并且只能使用有限的签名引导安装器。语义版本不同但协议兼容的两端可以保持连接。
 
-要对受支持的运行中会话启用实验性的实时服务器交接,运行:
+`axis update` 需要已签名的发布元数据，并通过 Axis Link 传输兼容更新。每个运行中会话会暂存完全一致的已签名产物，然后由服务器协调排空、实时描述符交接、提交、所有权和精确回滚。未签名、目标或通道错误、已过期、损坏或版本未递增的发布会在激活可执行文件前被拒绝。
 
-```bash
-axis update --handoff
-```
+Homebrew、mise 和 Nix 安装仍由包管理器管理。直接安装请在 Axis 窗格外运行 `axis update`。已移除的机群标志（如 `--target`、`--source` 和 `--handoff`）会被拒绝，而不会选择后备传输。
 
-实时交接不适用于 Homebrew、mise 或 Nix 的包管理器更新。这些安装先用包管理器更新,然后在准备好使用新服务器时重启那个 Axis 会话。如果运行中的会话仍在使用旧服务器,用 `axis server stop` 或 `axis session stop <name>` 停止它,再重新运行 Axis。
+### 服务器不兼容或缺失
+
+只有在规范 Axis Link 端点缺失或不兼容时，远程附加才使用有限的签名引导。远程主机必须已经安装经过审计的 Axis 启动器。引导只接受固定的操作系统、架构和通道枚举以及有界的签名字节；它不能运行命令、选择路径、检查运行时状态或保持连接。没有启动器的主机会报告不支持，而不是通过 shell 下载。
+
+在原生端点所有权转移可用之前，Windows 直接激活保持安全关闭。`axis update` 不会回退到 PowerShell 安装器。
 
 ## 系统要求
 

@@ -1,5 +1,10 @@
-use crate::api::schema::{Method, NotificationShowParams, NotificationShowSound, Request};
+use crate::api::schema::{NotificationShowParams, NotificationShowSound};
 use crate::config::ToastAxisPosition;
+use crate::protocol::axis_link_v1::generated::{
+    api_operation_arguments, operation_arguments, ApiOperationArguments,
+    ApiRequestNotificationShowParams, ApiRequestNotificationShowSound, ApiRequestToastAxisPosition,
+    OperationArguments, OperationCode,
+};
 
 pub(super) fn run_notification_command(args: &[String]) -> std::io::Result<i32> {
     let Some(subcommand) = args.first().map(|arg| arg.as_str()) else {
@@ -35,10 +40,50 @@ fn notification_show(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:notification:show".into(),
-        method: Method::NotificationShow(params),
-    })?)
+    let position = params.position.map(|position| match position {
+        ToastAxisPosition::TopLeft => ApiRequestToastAxisPosition::TopLeft as i32,
+        ToastAxisPosition::TopRight => ApiRequestToastAxisPosition::TopRight as i32,
+        ToastAxisPosition::BottomLeft => ApiRequestToastAxisPosition::BottomLeft as i32,
+        ToastAxisPosition::BottomRight => ApiRequestToastAxisPosition::BottomRight as i32,
+    });
+    let sound = match params.sound {
+        NotificationShowSound::None => ApiRequestNotificationShowSound::None,
+        NotificationShowSound::Done => ApiRequestNotificationShowSound::Done,
+        NotificationShowSound::Request => ApiRequestNotificationShowSound::Request,
+    };
+    let mut client = crate::api::client::ApiClient::connect().map_err(std::io::Error::other)?;
+    match client.request(
+        OperationCode::OperationNotificationShow,
+        OperationArguments {
+            value: Some(operation_arguments::Value::Api(ApiOperationArguments {
+                authority: None,
+                value: Some(api_operation_arguments::Value::NotificationShow(
+                    ApiRequestNotificationShowParams {
+                        title: Some(params.title),
+                        body: params.body,
+                        position,
+                        sound: Some(sound as i32),
+                    },
+                )),
+            })),
+        },
+        crate::api::client::DEFAULT_API_IO_TIMEOUT,
+    ) {
+        Ok(result) => {
+            println!(
+                "{}",
+                serde_json::to_string(&result).map_err(std::io::Error::other)?
+            );
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({"error": {"message": error.to_string()}})
+            );
+            Ok(1)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

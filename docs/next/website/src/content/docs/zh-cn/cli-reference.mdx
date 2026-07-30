@@ -3,9 +3,9 @@ title: CLI 参考
 description: 用于会话、工作区、标签页、窗格、通知、智能体、等待、集成和状态的 Axis 命令。
 ---
 
-Axis 的 CLI 通过与集成和智能体相同的本地 socket API 与运行中的服务器通信。
+Axis 的 CLI 以 Automation 角色连接到集成和智能体所用的同一个类型化 Axis Link 端点。
 
-大多数命令输出 JSON 响应。需要确定性自动化时,从脚本中使用它们。
+大多数命令输出与 ProtoJSON 兼容的 JSON 响应。命令映射到固定的 Link 操作；不存在任意方法或载荷隧道。
 
 ## 启动与状态
 
@@ -17,14 +17,15 @@ axis --remote workbox --remote-keybindings server
 axis --remote workbox --handoff
 axis --no-session            # 单进程逃生舱
 axis --default-config        # 打印默认配置
-axis update                  # 从配置的通道下载并安装
-axis update --handoff        # 对受支持的运行中服务器启用实时交接
+axis update                  # 通过 Axis Link 执行已签名更新
 axis completion zsh          # 生成 zsh 补全脚本
 axis channel show            # 打印 stable 或 preview
 axis channel set preview     # 启用预览构建
 axis channel set stable      # 把 Linux/macOS 直接安装切回稳定版
 axis --version               # 打印版本
 ```
+
+更新来源、目标、交接和回滚标志已被移除。兼容会话通过 Axis Link 更新；远程服务器不兼容或缺失时，远程附加只使用固定的签名引导。
 
 状态命令:
 
@@ -34,15 +35,24 @@ axis status server
 axis status client
 ```
 
-API schema 命令:
+API 命令:
 
 ```bash
+axis api snapshot
 axis api schema
 axis api schema --json
 axis api schema --output axis-api.schema.json
+axis link peers
+axis link inspect
+axis link capabilities
+axis link domains
+axis link streams
+axis link events
+axis link doctor
+axis port list --json
 ```
 
-`axis api schema` 会打印安装的二进制中包含的 socket 协议 schema 简短摘要。需要完整 JSON Schema 文档时使用 `--json`;要写入文件则使用 `--output PATH`。
+`axis api snapshot` 请求固定的会话快照操作。`axis api schema` 打印内置封闭操作 schema 的元数据；`--json` 输出该 schema，`--output PATH` 将其写入文件。每个 `axis link` 可观测性命令都是独立命令并直接输出 ProtoJSON；它们都不接受 `--json`。`axis api` 不接受动态方法名。直接类型化客户端使用 `proto/generated/axis_link_v1_descriptor.bin`，规范 ProtoJSON schema 位于 `docs/next/schema/axis-link-v1.schema.json`。
 
 ## Shell 补全
 
@@ -97,21 +107,56 @@ axis notification show <title> [--body TEXT] [--position top-left|top-right|bott
 
 `notification show` 使用配置的 `[ui.toast]` 投递方式。`--position` 只影响 Axis 应用内的 toast。`--sound` 默认为 `none`;`done` 和 `request` 只在通知实际显示时播放已有的完成音和需要关注音。
 
-## 会话
+## 浏览器
 
 ```bash
-axis session list [--json]
-axis session attach <name>
-axis session stop <name> [--json]
-axis session delete <name> [--json]
+axis browser open <url>
 ```
 
-需要显式停止默认会话时,把会话名写成 `default`。
+在 Axis 窗格内，通过 Axis Link 把符合策略的 HTTPS URL 或仅限回环地址的 HTTP URL 提交给恰好拥有该窗格和工作区的前台 FullApp 附加实例。该所有者不可用或发生变化时请求会安全失败；不会回退到最近客户端或本地浏览器。Axis 保留继承和窗格专用的 `BROWSER` 值；否则把 `BROWSER` 设为私有的单可执行文件辅助程序。在 Linux 上，同一辅助程序也会拦截 `xdg-open`（包括 ACLI 1.3.22），并通过同一关联 Link 操作进行路由。
+
+## Attention
+
+```bash
+axis attention raise <key> [title] [--source SOURCE] [--body TEXT] [--severity info|warning|critical] [--global | --workspace ID | --tab ID | --pane ID]
+axis attention clear <key> [--source SOURCE]
+axis attention list
+```
+
+上报一个有目标的构建失败、查看当前显式项目，然后清除它：
+
+```bash
+axis attention raise build "Build failed" --source ci --body "Inspect the test log" --severity critical --pane w1:p1
+axis attention list
+axis attention clear build --source ci
+```
+
+`raise` 按 `(source, key)` 更新或插入一个项目。CLI 默认 `source` 为 `cli`、严重程度为 `warning`。标题可作为一个位置参数提供，也可省略并从 stdin 管道传入恰好一行非空文本。在 Axis 窗格内，省略目标时通过 `AXIS_PANE_ID` 默认指向该窗格；用 `--global` 明确表示无目标。显式 `--workspace`、`--tab` 或 `--pane` 目标优先。它们与 `--global` 最多只能使用一个。`clear` 是幂等的，且必须使用相同的来源和键。
+
+该列表由服务器所有，最多包含 256 个显式项目。项目会保留到被清除或服务器停止；Axis 不持久化它们，也不提供 TTL、过期或历史记录。
+
+## 连接与会话
+
+```bash
+axis connection list [--json]
+axis connection show <name> [--json]
+axis connection check <name> [--timeout MS] [--json]
+axis connection attach <name> [--session <name>]
+axis catalog --json
+
+axis session list [--connection <name>] [--json]
+axis session create <name|connection/name> [--root PATH] [--connection <name>] [--json]
+axis session inspect|attach|stop <name|connection/name> [--connection <name>] [--json]
+axis session reset|delete <name|connection/name> [--connection <name>] [--force] [--json]
+```
+
+本地会话的 list/create/start，以及停止会话的 reset/delete/default/refresh，使用进程内文件系统和进程操作。运行中会话的 status、inspect、stop、reset 和 handoff 使用明确选定会话的 Axis Link 端点。远程管理只支持通过透明 Link 载体访问明确选定且可达的会话。冷启动的主机级远程列表、停止会话的 inspect、create-root，以及没有运行端点时的 start 均有意不受支持；Axis 不会回退到 JSON、stdin RPC 或语义化远程 shell。reset 和 delete 需要交互确认或 `--force`。载体配置见[远程控制平面](/zh-cn/docs/remote-control-plane/)。
 
 ## 工作区
 
 ```bash
 axis workspace list
+axis workspace candidates [--root PATH] [--max-depth N] [--limit N] [--json]
 axis workspace create [--cwd PATH] [--label TEXT] [--env KEY=VALUE] [--focus] [--no-focus]
 axis workspace get <workspace_id>
 axis workspace focus <workspace_id>
@@ -172,6 +217,8 @@ axis pane move <pane_id> --new-workspace [--label TEXT] [--tab-label TEXT] [--fo
 axis pane close <pane_id>
 ```
 
+对于接受 `--current` 的窗格命令，在 Axis 窗格内运行时，Axis 使用调用窗格的 `AXIS_PANE_ID`。对于 `pane split`，显式窗格 id 或 `--pane ID` 会分割该窗格，`--current` 分割调用窗格，省略目标则继续使用 UI 当前聚焦的窗格。
+
 读取输出:
 
 ```bash
@@ -209,6 +256,10 @@ axis pane report-agent <pane_id> \
 当官方集成上报了原生会话引用时,`pane get`、`pane list`、`agent get` 和 `agent list` 会包含一个只读的 `agent_session` 对象。没有存储原生会话引用时,该字段被省略。
 
 当 Axis 能解析控制窗格的前台进程的 cwd 时,这些命令会包含 `foreground_cwd`。已有的 `cwd` 字段仍然是用于标签和 follow-cwd 行为的窗格/工作区 cwd。
+
+终端滚动指标可用时，`pane get` 和 `pane list` 会包含 `scroll`。`scroll.offset_from_bottom == 0` 表示窗格位于回滚底部。
+
+`pane process-info` 除已有的前台作业详情外，还包含有界的 `processes` 快照，其中有父进程 id、可执行文件名和树深度。只有 Linux cgroup 成员关系能证明窗格所有权时，`process_snapshot_authoritative` 才为 true；macOS 和 Windows 会返回有用的观测快照，但不声称包含关系。`process_snapshot_complete = false` 表示平台拒绝了部分观测或达到了上限。进程树有意排除完整参数，因为命令行可能包含秘密。
 
 上报仅用于展示的窗格元数据,而不接管语义状态:
 
@@ -260,11 +311,15 @@ axis agent explain --file PATH --agent LABEL [--json|--verbose]
 
 ```bash
 axis terminal attach <terminal_id> [--takeover]
+axis terminal session control <target> [--takeover] [--cols N] [--rows N]
+axis terminal session observe <target> [--cols N] [--rows N]
 axis terminal title set <title>
 axis terminal title clear
 ```
 
 从直接附加中用 `ctrl+b q` 分离。用 `ctrl+b ctrl+b` 发送字面的 `ctrl+b`。
+`terminal session control` 为窗格、终端或智能体目标打开可写的实时终端流。它输出与观察模式相同的换行分隔 `terminal.frame` 和 `terminal.closed` 记录，并从 stdin 读取换行分隔的 JSON 命令：`terminal.input`、`terminal.resize`、`terminal.scroll` 和 `terminal.release`。同一时间只有一个控制器可拥有终端；用 `--takeover` 替换它。
+`terminal session observe` 为窗格、终端或智能体目标打开只读实时终端流。它输出换行分隔的 `terminal.frame` 记录（ANSI 字节使用 base64 编码），服务器关闭流时再输出一条 `terminal.closed`。多个观察者可以同时观看同一终端，而不能输入、调整大小、滚动或接管权限。
 `terminal title clear` 恢复 Axis 默认的外层终端窗口标题。
 
 ## 等待
@@ -385,6 +440,19 @@ axis plugin pane close <pane_id>
 | `recent` | 带终端折行的最近回滚内容。 |
 | `recent-unwrapped` | 不带软折行的最近回滚内容。最适合日志。 |
 | `detection` | 智能体屏幕检测使用的底部缓冲区快照。 |
+
+## 工作区进程生命周期
+
+```bash
+axis workspace resources <workspace_id>
+axis workspace pin <workspace_id>
+axis workspace unpin <workspace_id>
+axis workspace extend <workspace_id> --for <seconds>
+axis workspace collect <workspace_id>
+axis workspace stop <workspace_id>
+```
+
+Axis 会在自动收集已过期且未固定的工作区前发出警告。活动和权威的工作中智能体会续期绝对截止时间。收集只使用 Axis 拥有的 cgroup，从不扫描进程名，也不删除源文件、worktree、镜像或卷。新的 Git 检查会安全失败：脏文件、未跟踪文件、领先或未知状态会被保留并显示为 Attention。`pin` 和 `extend` 是逃生机制。显式 `stop` 保持独立：它会有意覆盖 pin，并且只停止已拥有的进程组。
 
 ## 环境变量
 

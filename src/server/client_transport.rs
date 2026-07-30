@@ -1,337 +1,657 @@
-//! Blocking client socket transport for the headless server.
+//! Axis Link transport for live TUI and terminal attachments.
 //!
-//! This module owns the thin-client handshake, read loop, and writer loop.
-//! It converts socket I/O into [`ServerEvent`] values consumed by
-//! `HeadlessServer`.
 
-use std::collections::VecDeque;
-use std::io::{self, Write};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{SendError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
-use interprocess::local_socket::traits::Stream as _;
-use interprocess::TryClone as _;
+use prost::Message as _;
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::debug;
 
-use crate::ipc::LocalStream;
-use crate::protocol::{
-    self, AttachScrollDirection, AttachScrollSource, ClientInputEvent, ClientKeybindings,
-    ClientLaunchMode, ClientMessage, RenderEncoding, ServerMessage, MAX_CLIPBOARD_IMAGE_PAYLOAD,
-    MAX_FRAME_SIZE, MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
+#[cfg(unix)]
+use crate::protocol::axis_link_v1::attachment::{LifecycleError, RandomSource};
+use crate::protocol::axis_link_v1::carrier::LocalConnection;
+use crate::protocol::axis_link_v1::client_runtime::{production_limits, serve_initial_handshake};
+use crate::protocol::axis_link_v1::generated::{
+    self, envelope, input_event, presentation_baseline, Domain, PresentationBaseline,
+    PresentationEncoding, Role,
 };
+use crate::protocol::axis_link_v1::request::SystemClock;
+use crate::protocol::axis_link_v1::runtime::{
+    CanonicalRuntime, GraphicsBlob, GraphicsPresentation, RuntimeError, StreamDispatch,
+};
+use crate::protocol::axis_link_v1::terminal::TerminalDispatch;
 
-/// Minimum accepted attached client size.
-///
-/// Narrow observers must be allowed to drive narrow renders, otherwise the
-/// server wraps pane content against a wider width and the client sees the
-/// right edge clipped.
-const MIN_CLIENT_COLS: u16 = 1;
-const MIN_CLIENT_ROWS: u16 = 1;
+pub(crate) type SharedLinkRuntime = Arc<Mutex<CanonicalRuntime<SystemClock>>>;
+const MAX_SERVER_STREAM_EVENTS: usize = 256;
 
-/// How long to wait for a client handshake before closing the connection.
-/// Set to 4 seconds (rather than 5) to guarantee the connection is closed
-/// within the 5-second deadline, even with OS timer slack, thread scheduling,
-/// and cleanup overhead.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
-
-/// Maximum input payload size (bytes) for a single `ClientMessage::Input`.
-const MAX_INPUT_PAYLOAD: usize = 1024 * 1024; // 1 MB
-/// Maximum structured input events accepted in one client message.
-const MAX_INPUT_EVENT_BATCH: usize = 4096;
-
-/// Channels owned by the server side of a client writer thread.
+// Consumed by the Task 8 owner-thread relay in a later implementation slice.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
-pub(crate) struct ClientWriter {
-    /// Reliable control messages such as shutdown, notifications, and clipboard writes.
-    pub(crate) control: ClientControlWriter,
-    /// Droppable render messages. Capacity is one so slow clients cannot build lag.
-    pub(crate) render: ClientRenderWriter,
+pub(crate) struct ServerStreamEvent {
+    pub(crate) client_id: u64,
+    pub(crate) attachment_id: [u8; 16],
+    pub(crate) dispatch: StreamDispatch,
+}
+
+fn stream_events() -> &'static (
+    std::sync::mpsc::SyncSender<ServerStreamEvent>,
+    Mutex<std::sync::mpsc::Receiver<ServerStreamEvent>>,
+) {
+    static EVENTS: std::sync::OnceLock<(
+        std::sync::mpsc::SyncSender<ServerStreamEvent>,
+        Mutex<std::sync::mpsc::Receiver<ServerStreamEvent>>,
+    )> = std::sync::OnceLock::new();
+    EVENTS.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(MAX_SERVER_STREAM_EVENTS);
+        (sender, Mutex::new(receiver))
+    })
+}
+
+// Consumed by the Task 8 owner-thread relay in a later implementation slice.
+#[allow(dead_code)]
+pub(crate) fn try_take_stream_event() -> Option<ServerStreamEvent> {
+    stream_events().1.lock().ok()?.try_recv().ok()
+}
+
+fn emit_stream_event(event: ServerStreamEvent) -> io::Result<()> {
+    stream_events()
+        .0
+        .try_send(event)
+        .map_err(|error| match error {
+            std::sync::mpsc::TrySendError::Full(_) => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Axis Link stream event queue full",
+            ),
+            std::sync::mpsc::TrySendError::Disconnected(_) => io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Axis Link stream event owner stopped",
+            ),
+        })
+}
+
+#[cfg(unix)]
+const RECONNECT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TransferableReconnectPlan {
+    transfer: generated::TransferableReconnectNonce,
+    expires_at: Instant,
+}
+
+#[cfg(unix)]
+impl TransferableReconnectPlan {
+    pub(crate) fn into_transfer(mut self) -> Option<generated::TransferableReconnectNonce> {
+        let remaining = self.expires_at.checked_duration_since(Instant::now())?;
+        let ttl_ms = u32::try_from(remaining.as_millis()).ok()?.max(1);
+        self.transfer.issue.as_mut()?.ttl_ms = ttl_ms;
+        Some(self.transfer)
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReconnectDrainOutcome {
+    Ready,
+    TimedOut,
+    WriteFailed,
+}
+
+#[cfg(unix)]
+struct SystemRandom(std::fs::File);
+
+#[cfg(unix)]
+impl SystemRandom {
+    fn open() -> io::Result<Self> {
+        Ok(Self(std::fs::File::open("/dev/urandom")?))
+    }
+}
+
+#[cfg(unix)]
+impl RandomSource for SystemRandom {
+    fn fill(&mut self, bytes: &mut [u8]) -> Result<(), LifecycleError> {
+        use std::io::Read as _;
+        self.0
+            .read_exact(bytes)
+            .map_err(|_| LifecycleError::Unavailable)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum LinkOutbound {
+    Body(Box<envelope::Body>),
+    Baseline(Box<PresentationBaseline>),
+    Frame(Box<generated::PresentationFrame>),
+    Graphics {
+        blobs: Vec<GraphicsBlob>,
+        presentation: Box<GraphicsPresentation>,
+    },
+    #[cfg(test)]
+    Legacy(Vec<u8>),
+}
+
+impl LinkOutbound {
+    pub(crate) fn body(body: envelope::Body) -> Self {
+        Self::Body(Box::new(body))
+    }
+
+    pub(crate) fn baseline(baseline: PresentationBaseline) -> Self {
+        Self::Baseline(Box::new(baseline))
+    }
+
+    pub(crate) fn frame(frame: generated::PresentationFrame) -> Self {
+        Self::Frame(Box::new(frame))
+    }
+
+    pub(crate) fn graphics(blobs: Vec<GraphicsBlob>, presentation: GraphicsPresentation) -> Self {
+        Self::Graphics {
+            blobs,
+            presentation: Box::new(presentation),
+        }
+    }
 }
 
 #[cfg(test)]
+impl From<Vec<u8>> for LinkOutbound {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Legacy(bytes)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ClientWriter {
+    pub(crate) control: ClientControlWriter,
+    pub(crate) render: ClientRenderWriter,
+}
+
 impl ClientWriter {
+    pub(crate) fn wake_link_outbound(&self) {
+        match &self.control.target {
+            ClientControlTarget::Link(shared) => shared.wake(),
+            #[cfg(test)]
+            ClientControlTarget::Test(_) => {}
+        }
+    }
+
+    pub(crate) fn drain_ack(&self) -> std::sync::mpsc::Receiver<io::Result<()>> {
+        match &self.control.target {
+            ClientControlTarget::Link(shared) => shared.arm_response_drain_ack(),
+            #[cfg(test)]
+            ClientControlTarget::Test(_) => {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let _ = sender.send(Ok(()));
+                receiver
+            }
+        }
+    }
+
+    pub(crate) fn attachment_id(&self) -> Option<[u8; 16]> {
+        match &self.control.target {
+            ClientControlTarget::Link(shared) => Some(shared.attachment_id),
+            #[cfg(test)]
+            ClientControlTarget::Test(_) => None,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_channel(
         control: std::sync::mpsc::Sender<Vec<u8>>,
         render: std::sync::mpsc::SyncSender<Vec<u8>>,
     ) -> Self {
         Self {
             control: ClientControlWriter {
-                target: ClientControlTarget::Channel(control),
+                target: ClientControlTarget::Test(control),
             },
             render: ClientRenderWriter {
-                target: ClientRenderTarget::Channel(render),
+                target: ClientRenderTarget::Test(render),
             },
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_outbound_channel(sender: std::sync::mpsc::SyncSender<LinkOutbound>) -> Self {
+        let (control, _receiver) = std::sync::mpsc::channel();
+        Self {
+            control: ClientControlWriter {
+                target: ClientControlTarget::Test(control),
+            },
+            render: ClientRenderWriter {
+                target: ClientRenderTarget::TestOutbound(sender),
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn prepare_reconnect_drain(
+        &self,
+        destination_server_lineage: Vec<u8>,
+        target_context_id: String,
+    ) -> io::Result<TransferableReconnectPlan> {
+        #[cfg(not(test))]
+        let ClientControlTarget::Link(shared) = &self.control.target;
+        #[cfg(test)]
+        let shared = match &self.control.target {
+            ClientControlTarget::Link(shared) => shared,
+            ClientControlTarget::Test(_) => {
+                return Err(io::Error::other(
+                    "reconnect drain requires an Axis Link writer",
+                ));
+            }
+        };
+        let expires_at = Instant::now() + crate::protocol::axis_link_v1::attachment::RECONNECT_TTL;
+        let mut rng = SystemRandom::open()?;
+        let issue = shared
+            .runtime
+            .lock()
+            .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?
+            .prepare_transferable_reconnect_drain(
+                shared.attachment_id,
+                destination_server_lineage,
+                target_context_id,
+                RECONNECT_DRAIN_TIMEOUT.as_millis() as u32,
+                &mut rng,
+            )
+            .map_err(runtime_io)?;
+        let mut state = shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.drain = DrainStatus::Waiting;
+        state.wake = true;
+        shared.ready.notify_all();
+        Ok(TransferableReconnectPlan {
+            transfer: issue,
+            expires_at,
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn wait_reconnect_drain(&self) -> ReconnectDrainOutcome {
+        #[cfg(not(test))]
+        let ClientControlTarget::Link(shared) = &self.control.target;
+        #[cfg(test)]
+        let shared = match &self.control.target {
+            ClientControlTarget::Link(shared) => shared,
+            ClientControlTarget::Test(_) => return ReconnectDrainOutcome::WriteFailed,
+        };
+        shared.wait_for_drain(RECONNECT_DRAIN_TIMEOUT)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_test_channel(&self) -> bool {
+        matches!(self.control.target, ClientControlTarget::Test(_))
+    }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ClientControlWriter {
     target: ClientControlTarget,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum ClientControlTarget {
-    Queue(Arc<ClientWriterQueue>),
+    Link(Arc<LinkWriterShared>),
     #[cfg(test)]
-    Channel(std::sync::mpsc::Sender<Vec<u8>>),
+    Test(std::sync::mpsc::Sender<Vec<u8>>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ClientRenderWriter {
     target: ClientRenderTarget,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum ClientRenderTarget {
-    Queue(Arc<ClientWriterQueue>),
+    Link(Arc<LinkWriterShared>),
     #[cfg(test)]
-    Channel(std::sync::mpsc::SyncSender<Vec<u8>>),
+    Test(std::sync::mpsc::SyncSender<Vec<u8>>),
+    #[cfg(test)]
+    TestOutbound(std::sync::mpsc::SyncSender<LinkOutbound>),
 }
 
-impl Clone for ClientControlWriter {
-    fn clone(&self) -> Self {
-        match &self.target {
-            ClientControlTarget::Queue(queue) => {
-                queue.add_sender();
-                Self {
-                    target: ClientControlTarget::Queue(queue.clone()),
-                }
-            }
-            #[cfg(test)]
-            ClientControlTarget::Channel(sender) => Self {
-                target: ClientControlTarget::Channel(sender.clone()),
-            },
-        }
+struct LinkWriterShared {
+    runtime: SharedLinkRuntime,
+    attachment_id: [u8; 16],
+    state: Mutex<LinkWriterState>,
+    ready: Condvar,
+}
+
+/// Narrow owner handle for waking an Automation attachment's transport writer.
+#[derive(Clone, Debug)]
+pub(crate) struct AutomationWriterWake(Arc<LinkWriterShared>);
+
+impl AutomationWriterWake {
+    pub(crate) fn wake(&self) {
+        self.0.wake();
+    }
+
+    pub(crate) fn drain_ack(&self) -> std::sync::mpsc::Receiver<io::Result<()>> {
+        self.0.arm_response_drain_ack()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_new(runtime: SharedLinkRuntime, attachment_id: [u8; 16]) -> Self {
+        Self(Arc::new(LinkWriterShared {
+            runtime,
+            attachment_id,
+            state: Mutex::new(LinkWriterState::default()),
+            ready: Condvar::new(),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn was_woken(&self) -> bool {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .wake
     }
 }
 
-impl Drop for ClientControlWriter {
-    fn drop(&mut self) {
-        match &self.target {
-            ClientControlTarget::Queue(queue) => queue.remove_sender(),
-            #[cfg(test)]
-            ClientControlTarget::Channel(_) => {}
-        }
+impl LinkWriterShared {
+    fn arm_response_drain_ack(&self) -> std::sync::mpsc::Receiver<io::Result<()>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.response_drain_ack = Some(sender);
+        state.wake = true;
+        self.ready.notify_one();
+        receiver
     }
+}
+
+impl std::fmt::Debug for LinkWriterShared {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LinkWriterShared")
+            .field("attachment_id", &self.attachment_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DrainStatus {
+    #[default]
+    Idle,
+    Waiting,
+    Ready,
+    WriteFailed,
+}
+
+#[derive(Debug, Default)]
+struct LinkWriterState {
+    stopped: bool,
+    wake: bool,
+    drain: DrainStatus,
+    response_drain_ack: Option<std::sync::mpsc::Sender<io::Result<()>>>,
 }
 
 impl ClientControlWriter {
-    fn queue(queue: Arc<ClientWriterQueue>) -> Self {
-        queue.add_sender();
-        Self {
-            target: ClientControlTarget::Queue(queue),
-        }
-    }
-
-    pub(crate) fn send(&self, data: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
+    pub(crate) fn send<T: Into<LinkOutbound>>(
+        &self,
+        outbound: T,
+    ) -> Result<(), std::sync::mpsc::SendError<LinkOutbound>> {
+        let outbound = outbound.into();
         match &self.target {
-            ClientControlTarget::Queue(queue) => queue.send_control(data),
-            #[cfg(test)]
-            ClientControlTarget::Channel(sender) => sender.send(data),
-        }
-    }
-}
-
-impl Clone for ClientRenderWriter {
-    fn clone(&self) -> Self {
-        match &self.target {
-            ClientRenderTarget::Queue(queue) => {
-                queue.add_sender();
-                Self {
-                    target: ClientRenderTarget::Queue(queue.clone()),
-                }
+            ClientControlTarget::Link(shared) => {
+                shared.publish(outbound).map_err(std::sync::mpsc::SendError)
             }
             #[cfg(test)]
-            ClientRenderTarget::Channel(sender) => Self {
-                target: ClientRenderTarget::Channel(sender.clone()),
+            ClientControlTarget::Test(sender) => match outbound {
+                LinkOutbound::Legacy(bytes) => sender
+                    .send(bytes)
+                    .map_err(|error| std::sync::mpsc::SendError(LinkOutbound::Legacy(error.0))),
+                outbound => Err(std::sync::mpsc::SendError(outbound)),
             },
-        }
-    }
-}
-
-impl Drop for ClientRenderWriter {
-    fn drop(&mut self) {
-        match &self.target {
-            ClientRenderTarget::Queue(queue) => queue.remove_sender(),
-            #[cfg(test)]
-            ClientRenderTarget::Channel(_) => {}
         }
     }
 }
 
 impl ClientRenderWriter {
-    fn queue(queue: Arc<ClientWriterQueue>) -> Self {
-        queue.add_sender();
-        Self {
-            target: ClientRenderTarget::Queue(queue),
-        }
+    /// Success means Link admitted every blob stream and its referencing presentation.
+    pub(crate) fn try_publish_graphics(
+        &self,
+        blobs: Vec<GraphicsBlob>,
+        presentation: GraphicsPresentation,
+    ) -> Result<(), std::sync::mpsc::TrySendError<LinkOutbound>> {
+        self.try_send(LinkOutbound::graphics(blobs, presentation))
     }
 
-    pub(crate) fn try_send(&self, data: Vec<u8>) -> Result<(), TrySendError<Vec<u8>>> {
+    pub(crate) fn try_send<T: Into<LinkOutbound>>(
+        &self,
+        outbound: T,
+    ) -> Result<(), std::sync::mpsc::TrySendError<LinkOutbound>> {
+        let outbound = outbound.into();
         match &self.target {
-            ClientRenderTarget::Queue(queue) => queue.try_send_render(data),
-            #[cfg(test)]
-            ClientRenderTarget::Channel(sender) => sender.try_send(data),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct ClientWriterQueue {
-    state: Mutex<ClientWriterQueueState>,
-    ready: Condvar,
-}
-
-#[derive(Debug, Default)]
-struct ClientWriterQueueState {
-    control: VecDeque<Vec<u8>>,
-    render: Option<Vec<u8>>,
-    senders: usize,
-    writer_alive: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ClientWriteItem {
-    Control(Vec<u8>),
-    Render(Vec<u8>),
-}
-
-impl ClientWriterQueue {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(ClientWriterQueueState {
-                writer_alive: true,
-                ..ClientWriterQueueState::default()
+            ClientRenderTarget::Link(shared) => shared.publish(outbound).map_err(|outbound| {
+                if shared.stopped() {
+                    std::sync::mpsc::TrySendError::Disconnected(outbound)
+                } else {
+                    std::sync::mpsc::TrySendError::Full(outbound)
+                }
             }),
-            ready: Condvar::new(),
-        })
-    }
-
-    fn add_sender(&self) {
-        let mut state = self.lock_state();
-        state.senders = state.senders.saturating_add(1);
-    }
-
-    fn remove_sender(&self) {
-        let mut state = self.lock_state();
-        state.senders = state.senders.saturating_sub(1);
-        self.ready.notify_one();
-    }
-
-    fn send_control(&self, data: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
-        let mut state = self.lock_state();
-        if !state.writer_alive {
-            return Err(SendError(data));
+            #[cfg(test)]
+            ClientRenderTarget::Test(sender) => match outbound {
+                LinkOutbound::Legacy(bytes) => {
+                    sender.try_send(bytes).map_err(|error| match error {
+                        std::sync::mpsc::TrySendError::Full(bytes) => {
+                            std::sync::mpsc::TrySendError::Full(LinkOutbound::Legacy(bytes))
+                        }
+                        std::sync::mpsc::TrySendError::Disconnected(bytes) => {
+                            std::sync::mpsc::TrySendError::Disconnected(LinkOutbound::Legacy(bytes))
+                        }
+                    })
+                }
+                outbound => Err(std::sync::mpsc::TrySendError::Disconnected(outbound)),
+            },
+            #[cfg(test)]
+            ClientRenderTarget::TestOutbound(sender) => sender.try_send(outbound),
         }
-        state.control.push_back(data);
+    }
+}
+
+impl LinkWriterShared {
+    fn wake(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.wake = true;
         self.ready.notify_one();
+    }
+
+    fn publish(&self, outbound: LinkOutbound) -> Result<(), LinkOutbound> {
+        if self.stopped() {
+            return Err(outbound);
+        }
+        let result = self
+            .runtime
+            .lock()
+            .map_err(|_| ())
+            .and_then(|mut runtime| match &outbound {
+                LinkOutbound::Body(body) => runtime
+                    .publish_outbound_body(self.attachment_id, body.as_ref().clone())
+                    .map_err(|_| ()),
+                LinkOutbound::Baseline(baseline) => runtime
+                    .publish_presentation_baseline(self.attachment_id, baseline.as_ref().clone())
+                    .map_err(|_| ()),
+                LinkOutbound::Frame(frame) => runtime
+                    .publish_presentation_frame(self.attachment_id, frame.as_ref().clone())
+                    .map_err(|_| ()),
+                LinkOutbound::Graphics {
+                    blobs,
+                    presentation,
+                } => runtime
+                    .publish_graphics(
+                        self.attachment_id,
+                        blobs.clone(),
+                        presentation.as_ref().clone(),
+                    )
+                    .map(|_| ())
+                    .map_err(|_| ()),
+                #[cfg(test)]
+                LinkOutbound::Legacy(_) => Err(()),
+            });
+        if result.is_err() {
+            return Err(outbound);
+        }
+        self.wake();
         Ok(())
     }
 
-    fn try_send_render(&self, data: Vec<u8>) -> Result<(), TrySendError<Vec<u8>>> {
-        let mut state = self.lock_state();
-        if !state.writer_alive {
-            return Err(TrySendError::Disconnected(data));
-        }
-        if state.render.is_some() {
-            return Err(TrySendError::Full(data));
-        }
-        state.render = Some(data);
-        self.ready.notify_one();
-        Ok(())
-    }
-
-    fn recv(&self) -> Option<ClientWriteItem> {
-        let mut state = self.lock_state();
-        loop {
-            if let Some(data) = state.control.pop_front() {
-                return Some(ClientWriteItem::Control(data));
-            }
-            if let Some(data) = state.render.take() {
-                self.ready.notify_one();
-                return Some(ClientWriteItem::Render(data));
-            }
-            if state.senders == 0 {
-                return None;
-            }
+    fn wait(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        while !state.stopped && !state.wake {
             state = self
                 .ready
                 .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        state.wake = false;
+        !state.stopped
+    }
+
+    fn record_drain_ready(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.drain == DrainStatus::Waiting {
+            state.drain = DrainStatus::Ready;
+            self.ready.notify_all();
         }
     }
 
-    fn close_writer(&self) {
-        let mut state = self.lock_state();
-        state.writer_alive = false;
+    #[cfg(unix)]
+    fn wait_for_drain(&self, timeout: Duration) -> ReconnectDrainOutcome {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        while state.drain == DrainStatus::Waiting {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return ReconnectDrainOutcome::TimedOut;
+            }
+            let (next, result) = self
+                .ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            state = next;
+            if result.timed_out() && state.drain == DrainStatus::Waiting {
+                return ReconnectDrainOutcome::TimedOut;
+            }
+        }
+        match state.drain {
+            DrainStatus::Ready => ReconnectDrainOutcome::Ready,
+            _ => ReconnectDrainOutcome::WriteFailed,
+        }
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.stopped = true;
+        if state.drain == DrainStatus::Waiting {
+            state.drain = DrainStatus::WriteFailed;
+        }
+        if let Some(ack) = state.response_drain_ack.take() {
+            let _ = ack.send(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Axis Link writer stopped before response drained",
+            )));
+        }
         self.ready.notify_all();
     }
 
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, ClientWriterQueueState> {
+    fn acknowledge_response_drain(&self) -> bool {
+        let ack = self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .response_drain_ack
+            .take();
+        if let Some(ack) = ack {
+            let _ = ack.send(Ok(()));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn stopped(&self) -> bool {
         self.state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|error| error.into_inner())
+            .stopped
     }
 }
 
-/// Internal event sent from client transport threads to the main event loop.
+/// Internal typed events delivered to the existing headless runtime loop.
+// Later clipboard/API migrations still construct a bounded subset outside the live Link TUI path.
+#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) enum ServerEvent {
-    /// A new client completed the handshake.
+    AutomationConnected {
+        attachment_id: [u8; 16],
+        owner_id: u64,
+        wake: AutomationWriterWake,
+        ack: std::sync::mpsc::SyncSender<()>,
+    },
+    AutomationDisconnected {
+        attachment_id: [u8; 16],
+        owner_id: u64,
+    },
+    ResponseDrained,
     ClientConnected {
         client_id: u64,
         cols: u16,
         rows: u16,
         cell_width_px: u32,
         cell_height_px: u32,
-        render_encoding: RenderEncoding,
+        render_encoding: crate::protocol::RenderEncoding,
         keybindings: Option<Box<crate::config::LiveKeybindConfig>>,
         direct_attach_requested: bool,
         provisional_reconnect: bool,
         writer: ClientWriter,
     },
-    /// A client sent an input message.
-    ClientInput { client_id: u64, data: Vec<u8> },
-    /// A client sent structured input events.
+    ClientInput {
+        client_id: u64,
+        data: Vec<u8>,
+    },
     ClientInputEvents {
         client_id: u64,
         events: Vec<crate::protocol::ClientInputEvent>,
     },
-    /// A client sent local clipboard image bytes to paste into a remote pane.
-    ClientClipboardImage {
+    ClientLinkInputEvents {
         client_id: u64,
-        extension: String,
-        data: Vec<u8>,
+        events: Vec<generated::InputEvent>,
     },
-    /// A client requested direct attach to one terminal.
     ClientAttachTerminal {
         client_id: u64,
         terminal_id: String,
         takeover: bool,
     },
-    /// A client requested read-only observation of one terminal.
-    ClientObserveTerminal { client_id: u64, target: String },
-    /// A client requested writable control of one terminal.
+    ClientObserveTerminal {
+        client_id: u64,
+        target: String,
+    },
     ClientControlTerminal {
         client_id: u64,
         target: String,
         takeover: bool,
     },
-    /// A direct terminal attach client requested scrollback movement.
+    ClientScrollAttach {
+        client_id: u64,
+        pane_id: String,
+        attached: bool,
+        ownership_generation: u64,
+    },
     ClientAttachScroll {
         client_id: u64,
-        source: AttachScrollSource,
-        direction: AttachScrollDirection,
+        source: crate::protocol::AttachScrollSource,
+        direction: crate::protocol::AttachScrollDirection,
         lines: u16,
         column: Option<u16>,
         row: Option<u16>,
         modifiers: u8,
     },
-    /// A client sent a resize message.
     ClientResize {
         client_id: u64,
         cols: u16,
@@ -339,12 +659,10 @@ pub(crate) enum ServerEvent {
         cell_width_px: u32,
         cell_height_px: u32,
     },
-    /// A reconnected client supplied the destination control-plane context.
     ClientReconnectArrived {
         client_id: u64,
         target: crate::control_plane::ReconnectTarget,
     },
-    /// A client completed or failed a server-requested transport switch.
     ClientReconnectResult {
         client_id: u64,
         claimed_client_id: u64,
@@ -352,7 +670,6 @@ pub(crate) enum ServerEvent {
         target: crate::control_plane::ReconnectTarget,
         error: Option<String>,
     },
-    /// A thin client completed one client-owned Sessions operation.
     ClientControlPlaneResult {
         client_id: u64,
         claimed_client_id: u64,
@@ -362,1280 +679,1267 @@ pub(crate) enum ServerEvent {
         reconnect: Option<crate::control_plane::SessionRef>,
         error: Option<String>,
     },
-    /// A client completed a correlated local browser-open request.
-    ClientBrowserOpenResult {
+    ClientDetach {
         client_id: u64,
-        claimed_client_id: u64,
-        request_id: u64,
-        error: Option<String>,
     },
-    /// A client detached gracefully.
-    ClientDetach { client_id: u64 },
-    /// A client connection was lost.
-    ClientDisconnected { client_id: u64 },
-    /// A client writer drained its render slot and can accept another render.
-    ClientWriterDrained { client_id: u64 },
-    /// Grant a memory-only capability to this attachment.
-    #[cfg(unix)]
-    GatewayGrant {
+    ClientDisconnected {
         client_id: u64,
-        lease: crate::protocol::PortForwardLease,
-        reply: std::sync::mpsc::SyncSender<bool>,
     },
-    /// A validated gateway handshake needs a fresh authoritative listener resolve.
-    #[cfg(unix)]
-    GatewayResolve {
-        pane_id: String,
-        listener_id: String,
-        reply: std::sync::mpsc::SyncSender<Result<std::net::SocketAddr, ()>>,
+    ClientWriterDrained {
+        client_id: u64,
     },
-    /// Ctrl+C or external shutdown signal received.
+    ClientDrainReady {
+        client_id: u64,
+        ready: generated::DrainReady,
+    },
     ShutdownSignal(crate::platform::ServerShutdownSignal),
 }
 
-/// Clamp client-reported terminal dimensions to a minimum viable size.
-pub(crate) fn clamp_terminal_size(cols: u16, rows: u16) -> (u16, u16) {
-    let clamped_cols = cols.max(MIN_CLIENT_COLS);
-    let clamped_rows = rows.max(MIN_CLIENT_ROWS);
-    (clamped_cols, clamped_rows)
-}
+struct LinkCleanup;
 
-fn parse_client_keybindings(
-    keybindings: ClientKeybindings,
-) -> Result<Option<Box<crate::config::LiveKeybindConfig>>, String> {
-    match keybindings {
-        ClientKeybindings::Server => Ok(None),
-        ClientKeybindings::Local { keys_toml } => {
-            let mut config = toml::from_str::<crate::config::Config>(&keys_toml)
-                .map_err(|err| format!("invalid client keybindings: {err}"))?;
-            config.keys.command.clear();
-            Ok(Some(Box::new(crate::config::LiveKeybindConfig {
-                prefix: config.prefix_key(),
-                keybinds: config.keybinds(),
-            })))
-        }
+impl crate::protocol::axis_link_v1::runtime::RuntimeCleanupService for LinkCleanup {
+    fn abort_stream(
+        &self,
+        _: [u8; 16],
+        _: u64,
+    ) -> Result<(), crate::protocol::axis_link_v1::attachment::LifecycleError> {
+        Ok(())
+    }
+
+    fn unsubscribe(
+        &self,
+        _: [u8; 16],
+        _: i32,
+    ) -> Result<(), crate::protocol::axis_link_v1::attachment::LifecycleError> {
+        Ok(())
+    }
+
+    fn unmap_port(
+        &self,
+        _: [u8; 16],
+        _: u64,
+    ) -> Result<(), crate::protocol::axis_link_v1::attachment::LifecycleError> {
+        Ok(())
+    }
+
+    fn cancel_job(
+        &self,
+        _: [u8; 16],
+        _: u64,
+    ) -> Result<(), crate::protocol::axis_link_v1::attachment::LifecycleError> {
+        Ok(())
     }
 }
 
-fn input_events_within_limits(events: &[ClientInputEvent]) -> bool {
-    if events.len() > MAX_INPUT_EVENT_BATCH {
-        return false;
-    }
-
-    let mut paste_bytes = 0usize;
-    for event in events {
-        if let ClientInputEvent::Paste { text } = event {
-            paste_bytes = paste_bytes.saturating_add(text.len());
-            if paste_bytes > MAX_INPUT_PAYLOAD {
-                return false;
-            }
-        }
-    }
-
-    true
+pub(crate) fn new_shared_runtime(session_id: String) -> io::Result<SharedLinkRuntime> {
+    let mut runtime = CanonicalRuntime::with_system_clock(
+        next_server_identity(0x51),
+        next_server_identity(0xa7),
+        session_id.clone(),
+    )
+    .map_err(runtime_io)?;
+    install_production_stream_storage(&mut runtime, &session_id)?;
+    runtime.register_cleanup_service(Arc::new(LinkCleanup));
+    Ok(Arc::new(Mutex::new(runtime)))
 }
 
-#[cfg(windows)]
-fn set_client_recv_timeout(
-    stream: &LocalStream,
-    timeout: Option<Duration>,
-    context: &'static str,
-    client_id: u64,
+pub(crate) fn install_production_stream_storage(
+    runtime: &mut CanonicalRuntime<SystemClock>,
+    session_id: &str,
 ) -> io::Result<()> {
-    match stream.set_recv_timeout(timeout) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            debug!(client_id, err = %err, context, "client socket receive timeout unavailable");
-            Ok(())
-        }
-        Err(err) => Err(err),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let session = (session_id != crate::session::DEFAULT_SESSION_NAME).then_some(session_id);
+        let root = crate::session::data_dir_for(session).join("axis-link-blobs");
+        let storage = crate::protocol::axis_link_v1::staging::FileStreamStorage::open(root)
+            .map_err(|error| {
+                io::Error::other(format!("secure stream storage unavailable: {error:?}"))
+            })?;
+        runtime
+            .install_stream_storage(Box::new(storage))
+            .map_err(runtime_io)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        // Clipboard/file blob streams remain fail-closed through the runtime's
+        // unavailable storage, but ordinary Axis Link startup stays supported.
+        let _ = (runtime, session_id);
+        Ok(())
     }
 }
 
-#[cfg(not(windows))]
-fn set_client_recv_timeout(
-    stream: &LocalStream,
-    timeout: Option<Duration>,
-    _context: &'static str,
-    _client_id: u64,
-) -> io::Result<()> {
-    stream.set_recv_timeout(timeout)
+pub(crate) fn seed_runtime(
+    runtime: &SharedLinkRuntime,
+    state: &crate::app::state::AppState,
+    terminal_runtimes: &crate::terminal::TerminalRuntimeRegistry,
+    session_id: &str,
+    session_name: &str,
+) -> io::Result<(
+    Vec<crate::protocol::axis_link_v1::generated::Snapshot>,
+    crate::server::link_runtime_state::Generations,
+)> {
+    let mut runtime = runtime
+        .lock()
+        .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?;
+    let [session_ownership, workspace_ownership, pane_ownership, layout_ownership] = runtime
+        .initial_ownership_generations()
+        .map_err(runtime_io)?;
+    let generations = crate::server::link_runtime_state::Generations {
+        session_ownership,
+        workspace_ownership,
+        pane_ownership,
+        layout_ownership,
+    };
+    let snapshots = crate::server::link_runtime_state::snapshots(
+        state,
+        terminal_runtimes,
+        session_id,
+        session_name,
+        generations,
+        runtime.server_instance_id().map_err(runtime_io)?,
+    );
+    runtime
+        .install_initial_snapshots(snapshots.clone())
+        .map_err(runtime_io)?;
+    Ok((snapshots, generations))
 }
 
-#[cfg(unix)]
-fn random_gateway_capability() -> Option<String> {
-    use std::io::Read as _;
-    let mut bytes = [0_u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .ok()?;
-    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+fn read_client_keybindings(
+    envelope: generated::Envelope,
+    runtime: &mut CanonicalRuntime<SystemClock>,
+    attachment_id: [u8; 16],
+) -> io::Result<Option<Box<crate::config::LiveKeybindConfig>>> {
+    runtime
+        .validate_client_envelope(attachment_id, &envelope)
+        .map_err(runtime_io)?;
+    let Some(envelope::Body::PresentationControl(generated::PresentationControl {
+        control: Some(generated::presentation_control::Control::KeybindingConfig(config)),
+    })) = envelope.body
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected Axis Link keybinding selection",
+        ));
+    };
+    parse_keybinding_revision(&config.revision)
 }
 
-/// Handles the client handshake on a blocking thread.
-///
-/// Reads the `Hello` message, validates the version, sends `Welcome`,
-/// and then enters a read loop forwarding messages to the server event channel.
+fn parse_keybinding_revision(
+    revision: &str,
+) -> io::Result<Option<Box<crate::config::LiveKeybindConfig>>> {
+    if revision.is_empty() {
+        return Ok(None);
+    }
+    if revision.len() > 4096 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Axis Link keybinding revision exceeds limit",
+        ));
+    }
+    let config = toml::from_str::<crate::config::Config>(revision)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let (keybindings, _) = config
+        .live_keybinds_with_diagnostics()
+        .map_err(|errors| io::Error::new(io::ErrorKind::InvalidData, errors.join("; ")))?;
+    Ok(Some(Box::new(keybindings)))
+}
+
 pub(crate) fn handle_client_handshake(
-    mut stream: LocalStream,
+    mut connection: LocalConnection,
     client_id: u64,
+    runtime: SharedLinkRuntime,
     server_event_tx: &mpsc::Sender<ServerEvent>,
     should_quit: &Arc<AtomicBool>,
 ) -> io::Result<()> {
-    // Reset to blocking mode — the accept loop sets nonblocking but
-    // the handshake thread needs blocking I/O for read_message/write_message.
-    stream.set_nonblocking(false)?;
-
-    set_client_recv_timeout(
-        &stream,
-        Some(HANDSHAKE_TIMEOUT),
-        "client handshake read timeout unavailable",
-        client_id,
-    )?;
-
-    // Read the Hello message.
-    let hello: ClientMessage = match protocol::read_message(&mut stream, MAX_FRAME_SIZE) {
-        Ok(msg) => msg,
-        Err(protocol::FramingError::UnexpectedEof) => {
-            debug!(client_id, "client disconnected before handshake");
-            return Ok(());
+    let baseline = blank_baseline(1, 80, 24);
+    let attachment_id = {
+        let mut runtime = runtime
+            .lock()
+            .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?;
+        let attachment_id = serve_initial_handshake(
+            &mut connection,
+            &mut runtime,
+            &[
+                (Domain::Session, 0),
+                (Domain::Workspaces, 0),
+                (Domain::Tabs, 0),
+                (Domain::Panes, 0),
+                (Domain::Terminals, 0),
+                (Domain::PortCatalog, 0),
+            ],
+            baseline,
+            production_limits(),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
+        if runtime.attachment_role(attachment_id).map_err(runtime_io)? == Role::FullApp {
+            // Use the canonical claim transition so a released focused target
+            // advances its ownership generation instead of replaying the
+            // snapshot generation and failing the attachment handshake.
+            runtime
+                .claim_focused_target_if_available(attachment_id)
+                .map_err(runtime_io)?;
         }
-        Err(protocol::FramingError::Oversized { claimed, max }) => {
-            warn!(client_id, claimed, max, "oversized handshake from client");
-            return Ok(());
-        }
-        Err(err) => {
-            debug!(client_id, err = %err, "failed to read client hello");
-            return Ok(());
-        }
+        flush_initial_outbound(&mut connection, &mut runtime, attachment_id)?;
+        attachment_id
     };
 
-    let (
-        client_cols,
-        client_rows,
-        cell_width_px,
-        cell_height_px,
-        render_encoding,
-        keybindings,
-        direct_attach_requested,
-        provisional_reconnect,
-        auto_forward_ports,
-    ) = match hello {
-        ClientMessage::Hello {
-            version,
-            cols,
-            rows,
-            cell_width_px,
-            cell_height_px,
-            requested_encoding,
-            keybindings,
-            launch_mode,
-            auto_forward_ports,
-        } => {
-            // Version check.
-            match protocol::check_client_version(version) {
-                protocol::VersionCheck::Compatible => {}
-                protocol::VersionCheck::Incompatible(reason) => {
-                    // Send rejection Welcome.
-                    let welcome = ServerMessage::Welcome {
-                        version: PROTOCOL_VERSION,
-                        encoding: RenderEncoding::SemanticFrame,
-                        error: Some(reason),
-                        port_forward: None,
-                    };
-                    let _ = protocol::write_message(&mut stream, &welcome);
-                    return Ok(());
-                }
+    let role = runtime
+        .lock()
+        .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?
+        .attachment_role(attachment_id)
+        .map_err(runtime_io)?;
+    if role == Role::Automation {
+        let writer_connection = connection.try_clone()?;
+        let shared = Arc::new(LinkWriterShared {
+            runtime: runtime.clone(),
+            attachment_id,
+            state: Mutex::new(LinkWriterState::default()),
+            ready: Condvar::new(),
+        });
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
+        server_event_tx
+            .blocking_send(ServerEvent::AutomationConnected {
+                attachment_id,
+                owner_id: client_id,
+                wake: AutomationWriterWake(shared.clone()),
+                ack: ack_tx,
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "headless server stopped"))?;
+        if ack_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+            if let Ok(mut runtime) = runtime.lock() {
+                runtime.disconnect(attachment_id);
             }
-
-            let keybindings = match parse_client_keybindings(keybindings) {
-                Ok(keybindings) => keybindings,
-                Err(error) => {
-                    let welcome = ServerMessage::Welcome {
-                        version: PROTOCOL_VERSION,
-                        encoding: RenderEncoding::SemanticFrame,
-                        error: Some(error),
-                        port_forward: None,
-                    };
-                    let _ = protocol::write_message(&mut stream, &welcome);
-                    return Ok(());
-                }
-            };
-
-            // Clamp size.
-            let (clamped_cols, clamped_rows) = clamp_terminal_size(cols, rows);
-            (
-                clamped_cols,
-                clamped_rows,
-                cell_width_px,
-                cell_height_px,
-                requested_encoding,
-                keybindings,
-                launch_mode == ClientLaunchMode::TerminalAttach,
-                launch_mode == ClientLaunchMode::ProvisionalReconnect,
-                auto_forward_ports,
-            )
+            shared.stop();
+            let _ = server_event_tx.blocking_send(ServerEvent::AutomationDisconnected {
+                attachment_id,
+                owner_id: client_id,
+            });
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Automation owner registration timed out",
+            ));
         }
-        _ => {
-            // First message must be Hello.
-            debug!(client_id, "first message was not Hello, closing");
-            let welcome = ServerMessage::Welcome {
-                version: PROTOCOL_VERSION,
-                encoding: RenderEncoding::SemanticFrame,
-                error: Some("expected Hello as first message".to_owned()),
-                port_forward: None,
-            };
-            let _ = protocol::write_message(&mut stream, &welcome);
-            return Ok(());
-        }
+        let writer_tx = server_event_tx.clone();
+        let disconnect_shared = shared.clone();
+        std::thread::spawn(move || writer_loop(writer_connection, client_id, shared, writer_tx));
+        return automation_read_loop(
+            connection,
+            client_id,
+            attachment_id,
+            runtime,
+            disconnect_shared,
+            server_event_tx,
+            should_quit,
+        );
+    }
+
+    let Some(keybinding_envelope) = connection.read_envelope()? else {
+        runtime
+            .lock()
+            .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?
+            .disconnect(attachment_id);
+        return Ok(());
+    };
+    let (render_encoding, keybindings) = {
+        let mut runtime = runtime
+            .lock()
+            .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?;
+        let render_encoding = runtime
+            .attachment_presentation_encoding(attachment_id)
+            .map_err(runtime_io)?;
+        let keybindings =
+            read_client_keybindings(keybinding_envelope, &mut runtime, attachment_id)?;
+        (render_encoding, keybindings)
     };
 
-    #[cfg(not(unix))]
-    let _ = auto_forward_ports;
-    #[cfg(unix)]
-    let port_forward_lease = if !direct_attach_requested && auto_forward_ports {
-        random_gateway_capability().and_then(|capability| {
-            let lease = crate::protocol::PortForwardLease { capability };
-            let (reply, accepted) = std::sync::mpsc::sync_channel(1);
-            server_event_tx
-                .try_send(ServerEvent::GatewayGrant {
-                    client_id,
-                    lease: lease.clone(),
-                    reply,
-                })
-                .ok()
-                .and_then(|()| accepted.recv_timeout(HANDSHAKE_TIMEOUT).ok())
-                .filter(|accepted| *accepted)
-                .map(|_| lease)
-        })
-    } else {
-        None
-    };
-    #[cfg(not(unix))]
-    let port_forward_lease = None;
-    // Send Welcome.
-    let welcome = ServerMessage::Welcome {
-        version: PROTOCOL_VERSION,
-        encoding: render_encoding,
-        error: None,
-        port_forward: port_forward_lease.clone(),
-    };
-    protocol::write_message(&mut stream, &welcome).map_err(|e| io::Error::other(e.to_string()))?;
-
-    set_client_recv_timeout(
-        &stream,
-        None,
-        "failed to clear client handshake read timeout",
-        client_id,
-    )?;
-
-    // Create separate channels for reliable control messages and droppable renders.
-    let writer_queue = ClientWriterQueue::new();
+    let writer_connection = connection.try_clone()?;
+    let shared = Arc::new(LinkWriterShared {
+        runtime: runtime.clone(),
+        attachment_id,
+        state: Mutex::new(LinkWriterState::default()),
+        ready: Condvar::new(),
+    });
     let writer = ClientWriter {
-        control: ClientControlWriter::queue(writer_queue.clone()),
-        render: ClientRenderWriter::queue(writer_queue.clone()),
+        control: ClientControlWriter {
+            target: ClientControlTarget::Link(shared.clone()),
+        },
+        render: ClientRenderWriter {
+            target: ClientRenderTarget::Link(shared.clone()),
+        },
     };
+    let writer_tx = server_event_tx.clone();
+    let disconnect_shared = shared.clone();
+    std::thread::spawn(move || writer_loop(writer_connection, client_id, shared, writer_tx));
 
-    // Spawn a writer thread that forwards messages from the channels to the stream.
-    let write_stream = stream.try_clone()?;
-    let writer_event_tx = server_event_tx.clone();
-    std::thread::spawn(move || {
-        client_writer_loop(write_stream, client_id, writer_queue, writer_event_tx);
-    });
+    server_event_tx
+        .blocking_send(ServerEvent::ClientConnected {
+            client_id,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            render_encoding: match render_encoding {
+                PresentationEncoding::SemanticCells => {
+                    crate::protocol::RenderEncoding::SemanticFrame
+                }
+                PresentationEncoding::AnsiBytes => crate::protocol::RenderEncoding::TerminalAnsi,
+                PresentationEncoding::Unspecified => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unspecified Link presentation encoding",
+                    ));
+                }
+            },
+            keybindings,
+            direct_attach_requested: role != Role::FullApp,
+            provisional_reconnect: false,
+            writer,
+        })
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "headless server stopped"))?;
 
-    // Notify the main loop about the new client.
-    let _ = server_event_tx.blocking_send(ServerEvent::ClientConnected {
+    read_loop(
+        connection,
         client_id,
-        cols: client_cols,
-        rows: client_rows,
-        cell_width_px,
-        cell_height_px,
-        render_encoding,
-        keybindings,
-        direct_attach_requested,
-        provisional_reconnect,
-        writer,
-    });
-
-    // Enter read loop — read client messages and forward to main loop.
-    client_read_loop(stream, client_id, server_event_tx, should_quit)
+        attachment_id,
+        runtime,
+        disconnect_shared,
+        server_event_tx,
+        should_quit,
+    )
 }
 
-/// The client writer loop — prioritizes control messages over render frames.
-fn client_writer_loop(
-    mut stream: LocalStream,
+fn automation_read_loop(
+    mut connection: LocalConnection,
     client_id: u64,
-    writer_queue: Arc<ClientWriterQueue>,
-    server_event_tx: mpsc::Sender<ServerEvent>,
-) {
-    while let Some(item) = writer_queue.recv() {
-        match item {
-            ClientWriteItem::Control(data) => {
-                if !write_framed_bytes(&mut stream, &data) {
-                    break;
+    attachment_id: [u8; 16],
+    runtime: SharedLinkRuntime,
+    writer_shared: Arc<LinkWriterShared>,
+    server_event_tx: &mpsc::Sender<ServerEvent>,
+    should_quit: &Arc<AtomicBool>,
+) -> io::Result<()> {
+    let result = (|| {
+        while !should_quit.load(Ordering::Acquire) {
+            let Some(envelope) = connection.read_envelope()? else {
+                break;
+            };
+            let mut detach = false;
+            let mut stream_dispatch = None;
+            {
+                let mut runtime = runtime
+                    .lock()
+                    .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?;
+                runtime
+                    .validate_client_envelope(attachment_id, &envelope)
+                    .map_err(runtime_io)?;
+                match envelope.body {
+                    Some(envelope::Body::Ping(ping)) => runtime
+                        .publish_outbound_body(
+                            attachment_id,
+                            envelope::Body::Pong(generated::Pong { token: ping.token }),
+                        )
+                        .map_err(runtime_io)?,
+                    Some(envelope::Body::Pong(_)) => {}
+                    Some(envelope::Body::Request(request)) => {
+                        runtime.handle_request(attachment_id, request);
+                    }
+                    Some(envelope::Body::Cancel(cancel)) => {
+                        runtime.cancel_request(attachment_id, cancel.request_id);
+                    }
+                    Some(envelope::Body::Subscribe(subscribe)) => {
+                        let domain = Domain::try_from(subscribe.domain).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid subscription domain",
+                            )
+                        })?;
+                        runtime
+                            .subscribe_state(attachment_id, domain)
+                            .map_err(runtime_io)?;
+                        if subscribe.after_revision != 0 {
+                            runtime
+                                .resume_state(attachment_id, domain, subscribe.after_revision)
+                                .map_err(runtime_io)?;
+                        }
+                    }
+                    Some(
+                        body @ (envelope::Body::StreamOpen(_)
+                        | envelope::Body::StreamAccept(_)
+                        | envelope::Body::StreamData(_)
+                        | envelope::Body::StreamCredit(_)
+                        | envelope::Body::StreamHalfClose(_)
+                        | envelope::Body::StreamFinish(_)
+                        | envelope::Body::StreamComplete(_)
+                        | envelope::Body::StreamAbort(_)),
+                    ) => {
+                        stream_dispatch = Some(
+                            runtime
+                                .stream_message(
+                                    attachment_id,
+                                    crate::protocol::axis_link_v1::stream::StreamPeer::Remote,
+                                    stream_message_from_body(body),
+                                )
+                                .map_err(runtime_io)?,
+                        );
+                    }
+                    Some(envelope::Body::DrainReady(ready)) if ready.ready => {}
+                    Some(envelope::Body::Detach(_)) | Some(envelope::Body::Close(_)) => {
+                        detach = true
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unsupported Automation Axis Link message",
+                        ));
+                    }
                 }
             }
-            ClientWriteItem::Render(data) => {
-                let _ =
-                    server_event_tx.blocking_send(ServerEvent::ClientWriterDrained { client_id });
-                if !write_framed_bytes(&mut stream, &data) {
-                    break;
-                }
+            writer_shared.wake();
+            if let Some(dispatch) = stream_dispatch {
+                emit_stream_event(ServerStreamEvent {
+                    client_id,
+                    attachment_id,
+                    dispatch,
+                })?;
+            }
+            if detach {
+                break;
             }
         }
-    }
-    writer_queue.close_writer();
-    debug!("client writer thread exiting");
+        Ok(())
+    })();
+    cleanup_attachment(client_id, attachment_id, &runtime)?;
+    writer_shared.wake();
+    writer_shared.stop();
+    let _ = server_event_tx.blocking_send(ServerEvent::AutomationDisconnected {
+        attachment_id,
+        owner_id: client_id,
+    });
+    result
 }
 
-fn write_framed_bytes(stream: &mut LocalStream, data: &[u8]) -> bool {
-    if let Err(err) = stream.write_all(data) {
-        debug!(err = %err, "client write failed, closing writer");
-        return false;
-    }
-    if let Err(err) = stream.flush() {
-        debug!(err = %err, "client flush failed, closing writer");
-        return false;
-    }
-    true
-}
-
-/// The client read loop — reads messages from the client and forwards to the server event channel.
-fn client_read_loop(
-    mut stream: LocalStream,
+fn read_loop(
+    mut connection: LocalConnection,
     client_id: u64,
+    attachment_id: [u8; 16],
+    runtime: SharedLinkRuntime,
+    writer_shared: Arc<LinkWriterShared>,
     server_event_tx: &mpsc::Sender<ServerEvent>,
     should_quit: &Arc<AtomicBool>,
 ) -> io::Result<()> {
     while !should_quit.load(Ordering::Acquire) {
-        let msg: ClientMessage = match protocol::read_message(&mut stream, MAX_GRAPHICS_FRAME_SIZE)
-        {
-            Ok(msg) => msg,
-            Err(protocol::FramingError::UnexpectedEof) => {
-                // Client disconnected.
-                let _ =
-                    server_event_tx.blocking_send(ServerEvent::ClientDisconnected { client_id });
-                break;
-            }
-            Err(protocol::FramingError::Oversized { claimed, max }) => {
-                warn!(
-                    client_id,
-                    claimed, max, "oversized message from client, closing"
-                );
-                let _ =
-                    server_event_tx.blocking_send(ServerEvent::ClientDisconnected { client_id });
-                break;
-            }
-            Err(err) => {
-                debug!(client_id, err = %err, "client read error, closing");
-                let _ =
-                    server_event_tx.blocking_send(ServerEvent::ClientDisconnected { client_id });
-                break;
-            }
+        let Some(envelope) = connection.read_envelope()? else {
+            break;
         };
-
-        let event = match msg {
-            ClientMessage::Input { data } => {
-                // Validate input size.
-                if data.len() > MAX_INPUT_PAYLOAD {
-                    warn!(
-                        client_id,
-                        size = data.len(),
-                        "oversized input from client, closing"
-                    );
-                    let _ = server_event_tx
-                        .blocking_send(ServerEvent::ClientDisconnected { client_id });
-                    break;
-                } else {
-                    ServerEvent::ClientInput { client_id, data }
-                }
-            }
-            ClientMessage::InputEvents { events } => {
-                if !input_events_within_limits(&events) {
-                    warn!(
-                        client_id,
-                        count = events.len(),
-                        "oversized input events from client, closing"
-                    );
-                    let _ = server_event_tx
-                        .blocking_send(ServerEvent::ClientDisconnected { client_id });
-                    break;
-                } else {
-                    ServerEvent::ClientInputEvents { client_id, events }
-                }
-            }
-            ClientMessage::ObserveTerminal { target } => {
-                ServerEvent::ClientObserveTerminal { client_id, target }
-            }
-            ClientMessage::ControlTerminal { target, takeover } => {
-                ServerEvent::ClientControlTerminal {
-                    client_id,
-                    target,
-                    takeover,
-                }
-            }
-            ClientMessage::ClipboardImage { extension, data } => {
-                if data.len() > MAX_CLIPBOARD_IMAGE_PAYLOAD {
-                    warn!(
-                        client_id,
-                        size = data.len(),
-                        "oversized clipboard image from client, closing"
-                    );
-                    let _ = server_event_tx
-                        .blocking_send(ServerEvent::ClientDisconnected { client_id });
-                    break;
-                } else {
-                    ServerEvent::ClientClipboardImage {
-                        client_id,
-                        extension,
-                        data,
+        let mut stream_dispatch = None;
+        let dispatch = {
+            let mut runtime = runtime
+                .lock()
+                .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?;
+            runtime
+                .validate_client_envelope(attachment_id, &envelope)
+                .map_err(runtime_io)?;
+            match envelope.body {
+                Some(envelope::Body::InputBatch(batch)) => {
+                    let dispatch = runtime.dispatch_input_batch(attachment_id, batch);
+                    if let Err(error) = &dispatch {
+                        tracing::debug!(?error, "FullApp Axis Link input batch rejected");
                     }
+                    Some(dispatch.map_err(runtime_io)?)
                 }
-            }
-            ClientMessage::Resize {
-                cols,
-                rows,
-                cell_width_px,
-                cell_height_px,
-            } => {
-                let (clamped_cols, clamped_rows) = clamp_terminal_size(cols, rows);
-                ServerEvent::ClientResize {
-                    client_id,
-                    cols: clamped_cols,
-                    rows: clamped_rows,
-                    cell_width_px,
-                    cell_height_px,
+                Some(envelope::Body::ClientEffectResult(result)) => {
+                    runtime.complete_client_effect(attachment_id, result);
+                    writer_shared.wake();
+                    None
                 }
-            }
-            ClientMessage::Detach => ServerEvent::ClientDetach { client_id },
-            ClientMessage::ReconnectArrived { target } => {
-                ServerEvent::ClientReconnectArrived { client_id, target }
-            }
-            ClientMessage::ReconnectResult {
-                client_id: claimed_client_id,
-                epoch,
-                target,
-                error,
-            } => ServerEvent::ClientReconnectResult {
-                client_id,
-                claimed_client_id,
-                epoch,
-                target,
-                error,
-            },
-            ClientMessage::ControlPlaneResult {
-                client_id: claimed_client_id,
-                epoch,
-                request_id,
-                catalog,
-                reconnect,
-                error,
-            } => ServerEvent::ClientControlPlaneResult {
-                client_id,
-                claimed_client_id,
-                epoch,
-                request_id,
-                catalog,
-                reconnect,
-                error,
-            },
-            ClientMessage::BrowserOpenResult {
-                client_id: claimed_client_id,
-                request_id,
-                error,
-            } => ServerEvent::ClientBrowserOpenResult {
-                client_id,
-                claimed_client_id,
-                request_id,
-                error,
-            },
-            ClientMessage::AttachTerminal {
-                terminal_id,
-                takeover,
-            } => ServerEvent::ClientAttachTerminal {
-                client_id,
-                terminal_id,
-                takeover,
-            },
-            ClientMessage::AttachScroll {
-                source,
-                direction,
-                lines,
-                column,
-                row,
-                modifiers,
-            } => ServerEvent::ClientAttachScroll {
-                client_id,
-                source,
-                direction,
-                lines,
-                column,
-                row,
-                modifiers,
-            },
-            ClientMessage::Hello { .. } => {
-                // Duplicate Hello — ignore.
-                continue;
+                Some(envelope::Body::PresentationControl(control)) => {
+                    let dispatch = runtime.dispatch_presentation_control(attachment_id, control);
+                    if let Err(error) = &dispatch {
+                        tracing::debug!(?error, "FullApp Axis Link presentation control rejected");
+                    }
+                    Some(dispatch.map_err(runtime_io)?)
+                }
+                Some(envelope::Body::DrainReady(ready)) => {
+                    if !ready.ready {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "client rejected reconnect drain",
+                        ));
+                    }
+                    writer_shared.record_drain_ready();
+                    let _ = server_event_tx
+                        .blocking_send(ServerEvent::ClientDrainReady { client_id, ready });
+                    None
+                }
+                Some(envelope::Body::Detach(_)) => {
+                    let _ = server_event_tx.blocking_send(ServerEvent::ClientDetach { client_id });
+                    break;
+                }
+                Some(envelope::Body::Ping(ping)) => {
+                    runtime
+                        .publish_outbound_body(
+                            attachment_id,
+                            envelope::Body::Pong(generated::Pong { token: ping.token }),
+                        )
+                        .map_err(runtime_io)?;
+                    None
+                }
+                Some(
+                    body @ (envelope::Body::StreamOpen(_)
+                    | envelope::Body::StreamAccept(_)
+                    | envelope::Body::StreamData(_)
+                    | envelope::Body::StreamCredit(_)
+                    | envelope::Body::StreamHalfClose(_)
+                    | envelope::Body::StreamFinish(_)
+                    | envelope::Body::StreamComplete(_)
+                    | envelope::Body::StreamAbort(_)),
+                ) => {
+                    let stream = runtime.stream_message(
+                        attachment_id,
+                        crate::protocol::axis_link_v1::stream::StreamPeer::Remote,
+                        stream_message_from_body(body),
+                    );
+                    if let Err(error) = &stream {
+                        tracing::debug!(?error, "FullApp Axis Link stream message rejected");
+                    }
+                    stream_dispatch = Some(stream.map_err(runtime_io)?);
+                    None
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unsupported live TUI Axis Link message",
+                    ));
+                }
             }
         };
-
-        if server_event_tx.blocking_send(event).is_err() {
-            break; // Main loop gone.
+        if let Some(dispatch) = dispatch {
+            emit_terminal_dispatch(client_id, dispatch, server_event_tx)?;
+        }
+        if let Some(dispatch) = stream_dispatch {
+            emit_stream_event(ServerStreamEvent {
+                client_id,
+                attachment_id,
+                dispatch,
+            })?;
         }
     }
-
-    debug!(client_id, "client read thread exiting");
+    cleanup_attachment(client_id, attachment_id, &runtime)?;
+    writer_shared.wake();
+    writer_shared.stop();
+    let _ = server_event_tx.blocking_send(ServerEvent::ClientDisconnected { client_id });
     Ok(())
+}
+
+fn cleanup_attachment(
+    client_id: u64,
+    attachment_id: [u8; 16],
+    runtime: &SharedLinkRuntime,
+) -> io::Result<()> {
+    let dispatches = {
+        let mut runtime = runtime
+            .lock()
+            .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?;
+        let dispatches = runtime
+            .abort_attachment_streams(attachment_id)
+            .unwrap_or_default();
+        runtime.disconnect(attachment_id);
+        dispatches
+    };
+    for dispatch in dispatches {
+        emit_stream_event(ServerStreamEvent {
+            client_id,
+            attachment_id,
+            dispatch,
+        })?;
+    }
+    Ok(())
+}
+
+fn stream_message_from_body(
+    body: envelope::Body,
+) -> crate::protocol::axis_link_v1::stream::StreamMessage {
+    use crate::protocol::axis_link_v1::stream::StreamMessage;
+    match body {
+        envelope::Body::StreamOpen(value) => StreamMessage::Open(value),
+        envelope::Body::StreamAccept(value) => StreamMessage::Accept(value),
+        envelope::Body::StreamData(value) => StreamMessage::Data(value),
+        envelope::Body::StreamCredit(value) => StreamMessage::Credit(value),
+        envelope::Body::StreamHalfClose(value) => StreamMessage::HalfClose(value),
+        envelope::Body::StreamFinish(value) => StreamMessage::Finish(value),
+        envelope::Body::StreamComplete(value) => StreamMessage::Complete(value),
+        envelope::Body::StreamAbort(value) => StreamMessage::Abort(value),
+        _ => unreachable!("caller admits only canonical stream messages"),
+    }
+}
+
+fn flush_initial_outbound(
+    connection: &mut LocalConnection,
+    runtime: &mut CanonicalRuntime<SystemClock>,
+    attachment_id: [u8; 16],
+) -> io::Result<()> {
+    let mut envelopes = Vec::new();
+    while let Some(bytes) = runtime.writer_dequeue(attachment_id) {
+        envelopes.push(
+            generated::Envelope::decode(bytes.as_slice())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid envelope"))?,
+        );
+    }
+    envelopes.sort_by_key(|envelope| envelope.message_id);
+    for envelope in envelopes {
+        connection.write_envelope(&envelope)?;
+    }
+    Ok(())
+}
+
+fn emit_terminal_dispatch(
+    client_id: u64,
+    dispatch: TerminalDispatch,
+    server_event_tx: &mpsc::Sender<ServerEvent>,
+) -> io::Result<()> {
+    match dispatch {
+        TerminalDispatch::Input { events, .. } => {
+            let mut remaining = Vec::new();
+            for event in events {
+                if let Some(input_event::Event::Resize(resize)) = event.event.as_ref() {
+                    let dimensions = resize.dimensions.as_ref().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "resize has no dimensions")
+                    })?;
+                    server_event_tx
+                        .blocking_send(ServerEvent::ClientResize {
+                            client_id,
+                            cols: dimensions.columns.min(u16::MAX as u32) as u16,
+                            rows: dimensions.rows.min(u16::MAX as u32) as u16,
+                            cell_width_px: dimensions
+                                .pixel_width
+                                .checked_div(dimensions.columns)
+                                .unwrap_or(0),
+                            cell_height_px: dimensions
+                                .pixel_height
+                                .checked_div(dimensions.rows)
+                                .unwrap_or(0),
+                        })
+                        .map_err(|_| {
+                            io::Error::new(io::ErrorKind::BrokenPipe, "headless server stopped")
+                        })?;
+                } else {
+                    remaining.push(event);
+                }
+            }
+            if !remaining.is_empty() {
+                server_event_tx
+                    .blocking_send(ServerEvent::ClientLinkInputEvents {
+                        client_id,
+                        events: remaining,
+                    })
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "headless server stopped")
+                    })?;
+            }
+        }
+        TerminalDispatch::Attach {
+            pane_id,
+            ownership_generation: _,
+        } => server_event_tx
+            .blocking_send(ServerEvent::ClientAttachTerminal {
+                client_id,
+                terminal_id: pane_id,
+                takeover: false,
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "headless server stopped"))?,
+        TerminalDispatch::Observe { pane_id } => server_event_tx
+            .blocking_send(ServerEvent::ClientObserveTerminal {
+                client_id,
+                target: pane_id,
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "headless server stopped"))?,
+        TerminalDispatch::Takeover {
+            pane_id,
+            ownership_generation: _,
+        } => server_event_tx
+            .blocking_send(ServerEvent::ClientControlTerminal {
+                client_id,
+                target: pane_id,
+                takeover: true,
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "headless server stopped"))?,
+        TerminalDispatch::ScrollAttach {
+            pane_id,
+            attached,
+            ownership_generation,
+        } => server_event_tx
+            .blocking_send(ServerEvent::ClientScrollAttach {
+                client_id,
+                pane_id,
+                attached,
+                ownership_generation,
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "headless server stopped"))?,
+    }
+    Ok(())
+}
+
+fn writer_loop(
+    mut connection: LocalConnection,
+    client_id: u64,
+    shared: Arc<LinkWriterShared>,
+    server_event_tx: mpsc::Sender<ServerEvent>,
+) {
+    while shared.wait() {
+        loop {
+            let envelope = {
+                let Ok(mut runtime) = shared.runtime.lock() else {
+                    shared.stop();
+                    return;
+                };
+                runtime
+                    .writer_dequeue(shared.attachment_id)
+                    .and_then(|bytes| generated::Envelope::decode(bytes.as_slice()).ok())
+            };
+            let Some(envelope) = envelope else {
+                if shared.acknowledge_response_drain() {
+                    let _ = server_event_tx.blocking_send(ServerEvent::ResponseDrained);
+                }
+                break;
+            };
+            if connection.write_envelope(&envelope).is_err() {
+                shared.stop();
+                let _ =
+                    server_event_tx.blocking_send(ServerEvent::ClientDisconnected { client_id });
+                return;
+            }
+            if matches!(
+                envelope.body,
+                Some(
+                    envelope::Body::PresentationBaseline(_) | envelope::Body::PresentationFrame(_)
+                )
+            ) {
+                let _ =
+                    server_event_tx.blocking_send(ServerEvent::ClientWriterDrained { client_id });
+            }
+        }
+    }
+    debug!(client_id, "Axis Link writer stopped");
+}
+
+fn blank_baseline(sequence: u64, cols: u16, rows: u16) -> PresentationBaseline {
+    PresentationBaseline {
+        sequence,
+        dimensions: Some(generated::Dimensions {
+            columns: u32::from(cols),
+            rows: u32::from(rows),
+            pixel_width: 0,
+            pixel_height: 0,
+        }),
+        encoding: PresentationEncoding::AnsiBytes as i32,
+        graphics: Vec::new(),
+        content: Some(presentation_baseline::Content::Ansi(
+            b"\x1b[2J\x1b[H".to_vec(),
+        )),
+    }
+}
+
+fn runtime_io(error: RuntimeError) -> io::Error {
+    let kind = if error == RuntimeError::PermissionDenied {
+        io::ErrorKind::PermissionDenied
+    } else {
+        io::ErrorKind::InvalidData
+    };
+    io::Error::new(kind, format!("Axis Link runtime error: {error:?}"))
+}
+
+pub(crate) fn next_server_identity(tag: u8) -> [u8; 16] {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut id = nanos.to_be_bytes();
+    id[0] ^= tag;
+    if id == [0; 16] {
+        id[15] = tag.max(1);
+    }
+    id
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use interprocess::local_socket::traits::Listener as _;
-    use std::path::PathBuf;
 
-    struct TestSocketPath(PathBuf);
-
-    impl Drop for TestSocketPath {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    fn unique_test_path(name: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let filename = format!("h{}-{nanos}.sock", std::process::id());
-        #[cfg(unix)]
-        {
-            let _ = name;
-            PathBuf::from("/tmp").join(filename)
-        }
-        #[cfg(windows)]
-        {
-            std::env::temp_dir().join(format!("axis-{name}-{filename}"))
-        }
-    }
-
-    fn local_stream_pair(name: &str) -> (LocalStream, LocalStream, TestSocketPath) {
-        let path = unique_test_path(name);
-        let _ = std::fs::remove_file(&path);
-        let listener = crate::ipc::bind_local_listener(&path).unwrap();
-        let client = crate::ipc::connect_local_stream(&path).unwrap();
-        let server = listener.accept().unwrap();
-        (client, server, TestSocketPath(path))
-    }
-
-    fn test_queue_writer() -> (ClientWriter, Arc<ClientWriterQueue>) {
-        let queue = ClientWriterQueue::new();
-        (
-            ClientWriter {
-                control: ClientControlWriter::queue(queue.clone()),
-                render: ClientRenderWriter::queue(queue.clone()),
+    #[test]
+    fn canonical_stream_data_and_half_close_have_bounded_typed_handoff() {
+        use crate::protocol::axis_link_v1::stream::{StreamEffect, StreamMessage};
+        while try_take_stream_event().is_some() {}
+        assert!(matches!(
+            stream_message_from_body(envelope::Body::StreamData(generated::StreamData {
+                stream_id: 4,
+                offset: 7,
+                data: b"x".to_vec(),
+            })),
+            StreamMessage::Data(generated::StreamData {
+                stream_id: 4,
+                offset: 7,
+                ..
+            })
+        ));
+        assert!(matches!(
+            stream_message_from_body(envelope::Body::StreamHalfClose(
+                generated::StreamHalfClose {
+                    stream_id: 4,
+                    direction: generated::HalfCloseDirection::SenderToReceiver as i32,
+                }
+            )),
+            StreamMessage::HalfClose(generated::StreamHalfClose { stream_id: 4, .. })
+        ));
+        emit_stream_event(ServerStreamEvent {
+            client_id: 8,
+            attachment_id: [9; 16],
+            dispatch: StreamDispatch {
+                effect: StreamEffect::None,
+                outbound_queued: 0,
+                finalized: None,
+                port: None,
             },
-            queue,
-        )
-    }
-
-    fn frame_server_message(message: &ServerMessage) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        protocol::write_message(&mut bytes, message).expect("frame server message");
-        bytes
-    }
-
-    #[test]
-    fn client_writer_queue_keeps_render_slot_bounded() {
-        let (writer, _queue) = test_queue_writer();
-        let first = frame_server_message(&ServerMessage::WindowTitle {
-            title: Some("first".into()),
-        });
-        let second = frame_server_message(&ServerMessage::WindowTitle {
-            title: Some("second".into()),
-        });
-
-        writer.render.try_send(first).expect("first render fits");
-        assert!(matches!(
-            writer.render.try_send(second),
-            Err(TrySendError::Full(_))
-        ));
-    }
-
-    #[test]
-    fn client_writer_prioritizes_control_and_reports_render_drain() {
-        let (mut client_stream, server_stream, _path) = local_stream_pair("client-writer-priority");
-        let (writer, queue) = test_queue_writer();
-        writer
-            .render
-            .try_send(frame_server_message(&ServerMessage::WindowTitle {
-                title: Some("render".into()),
-            }))
-            .expect("queue render");
-        writer
-            .control
-            .send(frame_server_message(&ServerMessage::ReloadSoundConfig))
-            .expect("queue control");
-
-        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
-        let handle = std::thread::spawn(move || {
-            client_writer_loop(server_stream, 9, queue, server_event_tx);
-        });
-
-        match protocol::read_message(&mut client_stream, MAX_FRAME_SIZE).expect("read control") {
-            ServerMessage::ReloadSoundConfig => {}
-            other => panic!("expected control message first, got {other:?}"),
-        }
-        match protocol::read_message(&mut client_stream, MAX_FRAME_SIZE).expect("read render") {
-            ServerMessage::WindowTitle { title } => assert_eq!(title.as_deref(), Some("render")),
-            other => panic!("expected render message second, got {other:?}"),
-        }
-        match server_event_rx
-            .blocking_recv()
-            .expect("writer drained render slot")
-        {
-            ServerEvent::ClientWriterDrained { client_id } => assert_eq!(client_id, 9),
-            other => panic!("expected writer drained event, got {other:?}"),
-        }
-
-        drop(writer);
-        handle.join().expect("writer exits after senders drop");
-    }
-
-    #[test]
-    fn client_writer_exits_when_all_writer_handles_drop() {
-        let (_client_stream, server_stream, _path) = local_stream_pair("client-writer-drop");
-        let (writer, queue) = test_queue_writer();
-        let (server_event_tx, _server_event_rx) = mpsc::channel(4);
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            client_writer_loop(server_stream, 11, queue, server_event_tx);
-            let _ = done_tx.send(());
-        });
-
-        drop(writer);
-        done_rx
-            .recv_timeout(Duration::from_millis(100))
-            .expect("writer exits without polling after senders drop");
-    }
-
-    #[test]
-    fn client_writer_clone_keeps_loop_alive_until_final_drop() {
-        let (mut client_stream, server_stream, _path) =
-            local_stream_pair("client-writer-clone-drop");
-        let (writer, queue) = test_queue_writer();
-        let cloned_writer = writer.clone();
-        let (server_event_tx, _server_event_rx) = mpsc::channel(4);
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            client_writer_loop(server_stream, 12, queue, server_event_tx);
-            let _ = done_tx.send(());
-        });
-
-        drop(writer);
-        cloned_writer
-            .control
-            .send(frame_server_message(&ServerMessage::ReloadSoundConfig))
-            .expect("cloned writer still sends after original drops");
-        match protocol::read_message(&mut client_stream, MAX_FRAME_SIZE)
-            .expect("read control from cloned writer")
-        {
-            ServerMessage::ReloadSoundConfig => {}
-            other => panic!("expected cloned control message, got {other:?}"),
-        }
-        assert!(
-            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
-            "writer exited while cloned handles were still alive"
-        );
-
-        drop(cloned_writer);
-        done_rx
-            .recv_timeout(Duration::from_millis(100))
-            .expect("writer exits after final cloned writer drops");
-    }
-
-    #[test]
-    fn client_writer_closes_queue_after_socket_write_failure() {
-        let (client_stream, server_stream, _path) =
-            local_stream_pair("client-writer-socket-failure");
-        #[cfg(not(windows))]
-        server_stream
-            .set_send_timeout(Some(Duration::from_millis(100)))
-            .expect("set test send timeout");
-        let (writer, queue) = test_queue_writer();
-        let (server_event_tx, _server_event_rx) = mpsc::channel(4);
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            client_writer_loop(server_stream, 13, queue, server_event_tx);
-            let _ = done_tx.send(());
-        });
-
-        drop(client_stream);
-        writer
-            .control
-            .send(vec![b'x'; 1024 * 1024])
-            .expect("message is accepted before the writer observes socket failure");
-        done_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("writer exits after socket write failure");
-
-        assert!(matches!(writer.control.send(vec![b'y']), Err(SendError(_))));
-        assert!(matches!(
-            writer.render.try_send(vec![b'z']),
-            Err(TrySendError::Disconnected(_))
-        ));
-    }
-
-    #[test]
-    fn clamp_terminal_size_zero_zero() {
-        assert_eq!(
-            clamp_terminal_size(0, 0),
-            (MIN_CLIENT_COLS, MIN_CLIENT_ROWS)
-        );
-    }
-
-    #[test]
-    fn clamp_terminal_size_one_one() {
-        assert_eq!(clamp_terminal_size(1, 1), (1, 1));
-    }
-
-    #[test]
-    fn clamp_terminal_size_preserves_narrow_client_size() {
-        assert_eq!(clamp_terminal_size(40, 12), (40, 12));
-    }
-
-    #[test]
-    fn clamp_terminal_size_valid() {
-        assert_eq!(clamp_terminal_size(120, 40), (120, 40));
-    }
-
-    #[test]
-    fn clamp_terminal_size_exact_minimum() {
-        assert_eq!(
-            clamp_terminal_size(MIN_CLIENT_COLS, MIN_CLIENT_ROWS),
-            (MIN_CLIENT_COLS, MIN_CLIENT_ROWS)
-        );
-    }
-
-    #[test]
-    fn parse_client_keybindings_accepts_local_profile() {
-        let keybindings = parse_client_keybindings(ClientKeybindings::Local {
-            keys_toml: r#"
-[keys]
-prefix = "ctrl+a"
-new_tab = "prefix+t"
-
-[[keys.command]]
-key = "prefix+g"
-command = "lazygit"
-"#
-            .to_owned(),
         })
-        .expect("valid client keybindings")
-        .expect("local profile");
+        .unwrap();
+        let event = try_take_stream_event().unwrap();
+        assert_eq!((event.client_id, event.attachment_id), (8, [9; 16]));
+        assert_eq!(event.dispatch.effect, StreamEffect::None);
+    }
 
-        assert_eq!(keybindings.prefix.0, crossterm::event::KeyCode::Char('a'));
-        assert!(keybindings
+    #[test]
+    fn keybinding_selection_preserves_server_mode_and_prefers_local_prefix() {
+        assert!(parse_keybinding_revision("").unwrap().is_none());
+        let local =
+            parse_keybinding_revision("[keys]\nprefix = \"ctrl+a\"\nnew_tab = \"prefix+n\"\n")
+                .unwrap()
+                .unwrap();
+        assert_eq!(crate::config::format_key_combo(local.prefix), "ctrl+a");
+        assert!(local
             .keybinds
             .new_tab
-            .bindings
-            .iter()
-            .any(|binding| binding.label == "prefix+t"));
-        assert!(keybindings.keybinds.custom_commands.is_empty());
+            .matches_prefix(&crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('n'),
+                crossterm::event::KeyModifiers::empty(),
+            )));
     }
 
     #[test]
-    fn parse_client_keybindings_tolerates_disabled_bindings() {
-        let keybindings = parse_client_keybindings(ClientKeybindings::Local {
-            keys_toml: r#"
-[keys]
-new_tab = "ctrl+notakey"
-"#
-            .to_owned(),
-        })
-        .expect("diagnostic-only client keybindings should be accepted")
-        .expect("local profile");
-
-        assert!(keybindings.keybinds.new_tab.bindings.is_empty());
-        assert!(keybindings
-            .keybinds
-            .next_tab
-            .bindings
-            .iter()
-            .any(|binding| binding.label == "prefix+n"));
-    }
-
-    #[test]
-    fn handshake_negotiates_terminal_ansi_encoding() {
-        let (mut client_stream, server_stream, _path) = local_stream_pair("client-handshake-ansi");
-        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
-        let should_quit = Arc::new(AtomicBool::new(false));
-        let handshake_quit = should_quit.clone();
-        let handle = std::thread::spawn(move || {
-            handle_client_handshake(server_stream, 42, &server_event_tx, &handshake_quit)
-        });
-
-        protocol::write_message(
-            &mut client_stream,
-            &ClientMessage::Hello {
-                version: PROTOCOL_VERSION,
-                cols: 100,
-                rows: 30,
-                cell_width_px: 8,
-                cell_height_px: 16,
-                requested_encoding: RenderEncoding::TerminalAnsi,
-                keybindings: ClientKeybindings::Server,
-                launch_mode: ClientLaunchMode::App,
-                auto_forward_ports: false,
-            },
-        )
-        .expect("write hello");
-
-        let welcome: ServerMessage =
-            protocol::read_message(&mut client_stream, MAX_FRAME_SIZE).expect("read welcome");
-        match welcome {
-            ServerMessage::Welcome {
-                version,
-                encoding,
-                error,
-                ..
-            } => {
-                assert_eq!(version, PROTOCOL_VERSION);
-                assert_eq!(encoding, RenderEncoding::TerminalAnsi);
-                assert_eq!(error, None);
-            }
-            other => panic!("expected Welcome, got {other:?}"),
-        }
-
-        match server_event_rx
-            .blocking_recv()
-            .expect("client connected event")
-        {
-            ServerEvent::ClientConnected {
-                client_id,
-                cols,
-                rows,
-                cell_width_px,
-                cell_height_px,
-                render_encoding,
-                keybindings,
-                direct_attach_requested,
-                provisional_reconnect,
-                writer,
-            } => {
-                assert_eq!(client_id, 42);
-                assert_eq!((cols, rows), (100, 30));
-                assert_eq!((cell_width_px, cell_height_px), (8, 16));
-                assert_eq!(render_encoding, RenderEncoding::TerminalAnsi);
-                assert!(keybindings.is_none());
-                assert!(!direct_attach_requested);
-                assert!(!provisional_reconnect);
-                drop(writer);
-            }
-            other => panic!("expected ClientConnected, got {other:?}"),
-        }
-
-        drop(client_stream);
-        should_quit.store(true, Ordering::Release);
-        handle
-            .join()
-            .expect("handshake thread join")
-            .expect("handshake thread result");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn handshake_grants_redacted_attachment_capability_when_requested() {
-        let (mut client_stream, server_stream, _path) =
-            local_stream_pair("client-handshake-port-forward");
-        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
-        let should_quit = Arc::new(AtomicBool::new(false));
-        let handshake_quit = should_quit.clone();
-        let handle = std::thread::spawn(move || {
-            handle_client_handshake(server_stream, 42, &server_event_tx, &handshake_quit)
-        });
-        protocol::write_message(
-            &mut client_stream,
-            &ClientMessage::Hello {
-                version: PROTOCOL_VERSION,
-                cols: 100,
-                rows: 30,
-                cell_width_px: 8,
-                cell_height_px: 16,
-                requested_encoding: RenderEncoding::TerminalAnsi,
-                keybindings: ClientKeybindings::Server,
-                launch_mode: ClientLaunchMode::App,
-                auto_forward_ports: true,
-            },
-        )
-        .unwrap();
-        let granted = match server_event_rx.blocking_recv().unwrap() {
-            ServerEvent::GatewayGrant {
-                client_id,
-                lease,
-                reply,
-            } => {
-                assert_eq!(client_id, 42);
-                reply.send(true).unwrap();
-                lease
-            }
-            event => panic!("expected gateway grant, got {event:?}"),
-        };
-        let welcome: ServerMessage =
-            protocol::read_message(&mut client_stream, MAX_FRAME_SIZE).unwrap();
-        let lease = match welcome {
-            ServerMessage::Welcome {
-                port_forward: Some(lease),
-                error: None,
-                ..
-            } => lease,
-            other => panic!("expected port-forward lease, got {other:?}"),
-        };
-        assert_eq!(lease.capability.len(), 64);
-        assert_eq!(granted.capability, lease.capability);
-        assert!(!format!("{lease:?}").contains(&lease.capability));
-        assert!(matches!(
-            server_event_rx.blocking_recv().unwrap(),
-            ServerEvent::ClientConnected { client_id: 42, .. }
-        ));
-        drop(client_stream);
-        should_quit.store(true, Ordering::Release);
-        handle.join().unwrap().unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rejected_gateway_grant_disables_forwarding_without_rejecting_attachment() {
-        let (mut client_stream, server_stream, _path) =
-            local_stream_pair("client-handshake-port-forward-rejected");
-        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
-        let should_quit = Arc::new(AtomicBool::new(false));
-        let handshake_quit = should_quit.clone();
-        let handle = std::thread::spawn(move || {
-            handle_client_handshake(server_stream, 43, &server_event_tx, &handshake_quit)
-        });
-        protocol::write_message(
-            &mut client_stream,
-            &ClientMessage::Hello {
-                version: PROTOCOL_VERSION,
-                cols: 100,
-                rows: 30,
-                cell_width_px: 8,
-                cell_height_px: 16,
-                requested_encoding: RenderEncoding::TerminalAnsi,
-                keybindings: ClientKeybindings::Server,
-                launch_mode: ClientLaunchMode::App,
-                auto_forward_ports: true,
-            },
-        )
-        .unwrap();
-        let ServerEvent::GatewayGrant { reply, .. } = server_event_rx.blocking_recv().unwrap()
-        else {
-            panic!("expected gateway grant");
-        };
-        reply.send(false).unwrap();
-        assert!(matches!(
-            protocol::read_message::<_, ServerMessage>(&mut client_stream, MAX_FRAME_SIZE).unwrap(),
-            ServerMessage::Welcome {
-                error: None,
-                port_forward: None,
-                ..
-            }
-        ));
-        assert!(matches!(
-            server_event_rx.blocking_recv().unwrap(),
-            ServerEvent::ClientConnected { client_id: 43, .. }
-        ));
-        drop(client_stream);
-        should_quit.store(true, Ordering::Release);
-        handle.join().unwrap().unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn saturated_server_queue_disables_forwarding_without_rejecting_attachment() {
-        let (mut client_stream, server_stream, _path) =
-            local_stream_pair("client-handshake-port-forward-full");
-        let (server_event_tx, mut server_event_rx) = mpsc::channel(1);
-        server_event_tx
-            .try_send(ServerEvent::ShutdownSignal(
-                crate::platform::ServerShutdownSignal {
-                    number: None,
-                    name: "TEST",
-                    sender_pid: None,
-                    sender_uid: None,
-                },
-            ))
-            .expect("fill server queue");
-        let should_quit = Arc::new(AtomicBool::new(false));
-        let handle = std::thread::spawn(move || {
-            handle_client_handshake(server_stream, 42, &server_event_tx, &should_quit)
-        });
-        protocol::write_message(
-            &mut client_stream,
-            &ClientMessage::Hello {
-                version: PROTOCOL_VERSION,
-                cols: 100,
-                rows: 30,
-                cell_width_px: 8,
-                cell_height_px: 16,
-                requested_encoding: RenderEncoding::TerminalAnsi,
-                keybindings: ClientKeybindings::Server,
-                launch_mode: ClientLaunchMode::App,
-                auto_forward_ports: true,
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            protocol::read_message::<_, ServerMessage>(&mut client_stream, MAX_FRAME_SIZE).unwrap(),
-            ServerMessage::Welcome {
-                error: None,
-                port_forward: None,
-                ..
-            }
-        ));
-        assert!(matches!(
-            server_event_rx.blocking_recv().unwrap(),
-            ServerEvent::ShutdownSignal(_)
-        ));
-        assert!(matches!(
-            server_event_rx.blocking_recv().unwrap(),
-            ServerEvent::ClientConnected { client_id: 42, .. }
-        ));
-        drop(client_stream);
-        handle.join().unwrap().unwrap();
-    }
-
-    #[test]
-    fn handshake_marks_terminal_attach_launch_mode() {
-        let (mut client_stream, server_stream, _path) =
-            local_stream_pair("client-handshake-terminal-attach");
-        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
-        let should_quit = Arc::new(AtomicBool::new(false));
-        let handshake_quit = should_quit.clone();
-        let handle = std::thread::spawn(move || {
-            handle_client_handshake(server_stream, 42, &server_event_tx, &handshake_quit)
-        });
-
-        protocol::write_message(
-            &mut client_stream,
-            &ClientMessage::Hello {
-                version: PROTOCOL_VERSION,
-                cols: 100,
-                rows: 30,
-                cell_width_px: 8,
-                cell_height_px: 16,
-                requested_encoding: RenderEncoding::TerminalAnsi,
-                keybindings: ClientKeybindings::Server,
-                launch_mode: ClientLaunchMode::TerminalAttach,
-                auto_forward_ports: false,
-            },
-        )
-        .expect("write hello");
-
-        let welcome: ServerMessage =
-            protocol::read_message(&mut client_stream, MAX_FRAME_SIZE).expect("read welcome");
-        match welcome {
-            ServerMessage::Welcome {
-                version,
-                encoding,
-                error,
-                ..
-            } => {
-                assert_eq!(version, PROTOCOL_VERSION);
-                assert_eq!(encoding, RenderEncoding::TerminalAnsi);
-                assert_eq!(error, None);
-            }
-            other => panic!("expected Welcome, got {other:?}"),
-        }
-
-        match server_event_rx
-            .blocking_recv()
-            .expect("client connected event")
-        {
-            ServerEvent::ClientConnected {
-                direct_attach_requested,
-                writer,
-                ..
-            } => {
-                assert!(direct_attach_requested);
-                drop(writer);
-            }
-            other => panic!("expected ClientConnected, got {other:?}"),
-        }
-
-        drop(client_stream);
-        should_quit.store(true, Ordering::Release);
-        handle
-            .join()
-            .expect("handshake thread join")
-            .expect("handshake thread result");
-    }
-
-    #[test]
-    fn client_read_loop_rejects_oversized_input() {
-        let (mut client_stream, server_stream, _path) = local_stream_pair("client-read-oversized");
-        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
-        let should_quit = Arc::new(AtomicBool::new(false));
-        let read_quit = should_quit.clone();
-        let handle = std::thread::spawn(move || {
-            client_read_loop(server_stream, 7, &server_event_tx, &read_quit)
-        });
-
-        protocol::write_message(
-            &mut client_stream,
-            &ClientMessage::Input {
-                data: vec![b'x'; MAX_INPUT_PAYLOAD + 1],
-            },
-        )
-        .expect("write oversized input");
-
-        match server_event_rx
-            .blocking_recv()
-            .expect("client disconnected event")
-        {
-            ServerEvent::ClientDisconnected { client_id } => assert_eq!(client_id, 7),
-            other => panic!("expected ClientDisconnected, got {other:?}"),
-        }
-
-        drop(client_stream);
-        should_quit.store(true, Ordering::Release);
-        handle
-            .join()
-            .expect("read thread join")
-            .expect("read thread result");
-    }
-
-    #[test]
-    fn client_read_loop_forwards_input_events() {
-        let (mut client_stream, server_stream, _path) = local_stream_pair("client-read-events");
-        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
-        let should_quit = Arc::new(AtomicBool::new(false));
-        let read_quit = should_quit.clone();
-        let handle = std::thread::spawn(move || {
-            client_read_loop(server_stream, 7, &server_event_tx, &read_quit)
-        });
-        let events = vec![
-            ClientInputEvent::Key {
-                code: crate::protocol::ClientKeyCode::Enter,
-                modifiers: 0,
-                kind: crate::protocol::ClientKeyKind::Press,
-            },
-            ClientInputEvent::FocusGained,
-        ];
-
-        protocol::write_message(
-            &mut client_stream,
-            &ClientMessage::InputEvents {
-                events: events.clone(),
-            },
-        )
-        .expect("write input events");
-
-        match server_event_rx
-            .blocking_recv()
-            .expect("client input events event")
-        {
-            ServerEvent::ClientInputEvents {
-                client_id,
-                events: actual,
-            } => {
-                assert_eq!(client_id, 7);
-                assert_eq!(actual, events);
-            }
-            other => panic!("expected ClientInputEvents, got {other:?}"),
-        }
-
-        drop(client_stream);
-        should_quit.store(true, Ordering::Release);
-        handle
-            .join()
-            .expect("read thread join")
-            .expect("read thread result");
-    }
-
-    #[test]
-    fn client_read_loop_rejects_oversized_input_event_batch() {
-        let (mut client_stream, server_stream, _path) =
-            local_stream_pair("client-read-oversized-events");
-        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
-        let should_quit = Arc::new(AtomicBool::new(false));
-        let read_quit = should_quit.clone();
-        let handle = std::thread::spawn(move || {
-            client_read_loop(server_stream, 7, &server_event_tx, &read_quit)
-        });
-
-        protocol::write_message(
-            &mut client_stream,
-            &ClientMessage::InputEvents {
-                events: vec![ClientInputEvent::FocusGained; MAX_INPUT_EVENT_BATCH + 1],
-            },
-        )
-        .expect("write oversized input events");
-
-        match server_event_rx
-            .blocking_recv()
-            .expect("client disconnected event")
-        {
-            ServerEvent::ClientDisconnected { client_id } => assert_eq!(client_id, 7),
-            other => panic!("expected ClientDisconnected, got {other:?}"),
-        }
-
-        drop(client_stream);
-        should_quit.store(true, Ordering::Release);
-        handle
-            .join()
-            .expect("read thread join")
-            .expect("read thread result");
-    }
-
-    #[test]
-    fn client_read_loop_rejects_oversized_input_event_paste() {
-        let (mut client_stream, server_stream, _path) =
-            local_stream_pair("client-read-oversized-paste");
-        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
-        let should_quit = Arc::new(AtomicBool::new(false));
-        let read_quit = should_quit.clone();
-        let handle = std::thread::spawn(move || {
-            client_read_loop(server_stream, 7, &server_event_tx, &read_quit)
-        });
-
-        protocol::write_message(
-            &mut client_stream,
-            &ClientMessage::InputEvents {
-                events: vec![ClientInputEvent::Paste {
-                    text: "x".repeat(MAX_INPUT_PAYLOAD + 1),
-                }],
-            },
-        )
-        .expect("write oversized paste event");
-
-        match server_event_rx
-            .blocking_recv()
-            .expect("client disconnected event")
-        {
-            ServerEvent::ClientDisconnected { client_id } => assert_eq!(client_id, 7),
-            other => panic!("expected ClientDisconnected, got {other:?}"),
-        }
-
-        drop(client_stream);
-        should_quit.store(true, Ordering::Release);
-        handle
-            .join()
-            .expect("read thread join")
-            .expect("read thread result");
-    }
-
-    #[test]
-    fn handshake_timeout_is_within_five_second_deadline() {
-        // The handshake timeout must be short enough that
-        // the connection is guaranteed to close within 5 seconds even with
-        // OS overhead (thread scheduling, timer slack, cleanup).
-        assert!(
-            HANDSHAKE_TIMEOUT < Duration::from_secs(5),
-            "HANDSHAKE_TIMEOUT ({:?}) must be less than 5 seconds to guarantee \
-             connection close within the 5-second deadline",
-            HANDSHAKE_TIMEOUT
+    fn keybinding_selection_rejects_malformed_and_oversized_revisions() {
+        assert_eq!(
+            parse_keybinding_revision("[keys\nprefix = nope")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
         );
+        assert_eq!(
+            parse_keybinding_revision(&"x".repeat(4097))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn reconnect_drain_wait_has_explicit_timeout_and_write_failure() {
+        let shared = LinkWriterShared {
+            runtime: new_shared_runtime("wait-test".into()).unwrap(),
+            attachment_id: [1; 16],
+            state: Mutex::new(LinkWriterState {
+                drain: DrainStatus::Waiting,
+                ..Default::default()
+            }),
+            ready: Condvar::new(),
+        };
+        assert_eq!(
+            shared.wait_for_drain(Duration::ZERO),
+            ReconnectDrainOutcome::TimedOut
+        );
+        shared.stop();
+        assert_eq!(
+            shared.wait_for_drain(Duration::ZERO),
+            ReconnectDrainOutcome::WriteFailed
+        );
+    }
+
+    #[test]
+    fn blank_live_baseline_is_ansi_and_bounded() {
+        let baseline = blank_baseline(1, 80, 24);
+        assert_eq!(baseline.encoding, PresentationEncoding::AnsiBytes as i32);
+        assert!(baseline.encoded_len() < crate::protocol::axis_link_v1::core::MAX_FRAME_BYTES);
+    }
+
+    #[tokio::test]
+    async fn compatibility_probes_do_not_claim_ownership_before_full_app_baseline() {
+        use crate::protocol::axis_link_v1::client_runtime::ClientLinkRuntime;
+        use crate::protocol::axis_link_v1::generated::{
+            input_event, snapshot, RawInput, ResizeEvent,
+        };
+
+        let path = std::env::temp_dir().join(format!(
+            "axis-link-live-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let endpoint =
+            crate::protocol::axis_link_v1::carrier::LocalEndpoint::bind_at(path.clone()).unwrap();
+        let session = format!("live-test-{}", std::process::id());
+        let runtime = new_shared_runtime(session.clone()).unwrap();
+        let mut state = crate::app::state::AppState::test_new();
+        state.view.terminal_area = ratatui::layout::Rect::new(0, 0, 120, 40);
+        state
+            .workspaces
+            .push(crate::workspace::Workspace::test_new("first"));
+        state
+            .workspaces
+            .push(crate::workspace::Workspace::test_new("second"));
+        state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        state.workspaces[1].test_split(ratatui::layout::Direction::Horizontal);
+        state.active = Some(0);
+        state.ensure_test_terminals();
+        let mut terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
+        for workspace in &state.workspaces {
+            for tab in &workspace.tabs {
+                for pane in tab.layout.panes(state.view.terminal_area) {
+                    terminal_runtimes.insert(
+                        tab.terminal_id(pane.id).unwrap().clone(),
+                        crate::terminal::TerminalRuntime::test_with_screen_bytes(
+                            pane.rect.width,
+                            pane.rect.height,
+                            b"axis",
+                        ),
+                    );
+                }
+            }
+        }
+        seed_runtime(&runtime, &state, &terminal_runtimes, &session, &session).unwrap();
+        let (input_workspace, input_target, input_generation) = runtime
+            .lock()
+            .unwrap()
+            .focused_input_target()
+            .unwrap()
+            .unwrap();
+        {
+            let runtime = runtime.lock().unwrap();
+            for domain in [
+                Domain::Session,
+                Domain::Workspaces,
+                Domain::Tabs,
+                Domain::Panes,
+                Domain::Terminals,
+            ] {
+                let snapshot = runtime.snapshot(domain).unwrap();
+                assert_eq!(snapshot.revision, 1);
+                assert!(snapshot.complete);
+            }
+            let snapshot::Value::Workspaces(workspaces) =
+                runtime.snapshot(Domain::Workspaces).unwrap().value.unwrap()
+            else {
+                panic!()
+            };
+            let snapshot::Value::Tabs(tabs) =
+                runtime.snapshot(Domain::Tabs).unwrap().value.unwrap()
+            else {
+                panic!()
+            };
+            let snapshot::Value::Panes(panes) =
+                runtime.snapshot(Domain::Panes).unwrap().value.unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(workspaces.workspaces.len(), 2);
+            assert_eq!(tabs.tabs.len(), 2);
+            assert_eq!(panes.panes.len(), 4);
+            assert!(!panes.panes.iter().any(|pane| pane.pane_id == "missing:p1"));
+        }
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let should_quit = Arc::new(AtomicBool::new(false));
+        let server_runtime = runtime.clone();
+        let server_quit = should_quit.clone();
+        let server = std::thread::spawn(move || {
+            for client_id in 1..=2 {
+                let connection = endpoint.accept().unwrap();
+                connection
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let (probe_tx, mut probe_rx) = mpsc::channel(8);
+                let owner = std::thread::spawn(move || {
+                    let ServerEvent::AutomationConnected { ack, .. } =
+                        probe_rx.blocking_recv().unwrap()
+                    else {
+                        panic!("expected Automation owner registration")
+                    };
+                    ack.send(()).unwrap();
+                });
+                handle_client_handshake(
+                    connection,
+                    client_id,
+                    server_runtime.clone(),
+                    &probe_tx,
+                    &server_quit,
+                )
+                .unwrap();
+                owner.join().unwrap();
+            }
+            let connection = endpoint.accept().unwrap();
+            connection
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            handle_client_handshake(
+                connection,
+                6,
+                server_runtime.clone(),
+                &event_tx,
+                &server_quit,
+            )
+            .unwrap();
+            let connection = endpoint.accept().unwrap();
+            connection
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            handle_client_handshake(connection, 7, server_runtime, &event_tx, &server_quit)
+                .unwrap();
+        });
+
+        for _ in 0..2 {
+            assert!(crate::server::autodetect::link_endpoint_accepts_hello(&path).unwrap());
+            let runtime = runtime.lock().unwrap();
+            assert_eq!(
+                runtime.focused_input_target().unwrap(),
+                Some((
+                    input_workspace.clone(),
+                    input_target.clone(),
+                    input_generation
+                )),
+            );
+            assert!(runtime
+                .target_ownership_for_test(&input_workspace, &input_target)
+                .unwrap()
+                .is_none());
+        }
+
+        let mut automation =
+            crate::protocol::axis_link_v1::automation_client::AutomationClient::connect_at(&path)
+                .unwrap();
+        let ServerEvent::AutomationConnected { ack, .. } = event_rx.recv().await.unwrap() else {
+            panic!("expected Automation owner registration")
+        };
+        ack.send(()).unwrap();
+        let empty = generated::OperationArguments {
+            value: Some(generated::operation_arguments::Value::Empty(
+                Default::default(),
+            )),
+        };
+        let inspection = automation
+            .request(
+                generated::OperationCode::OperationLinkInspect,
+                empty.clone(),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert!(matches!(
+            inspection.value,
+            Some(generated::operation_result::Value::LinkInspection(_))
+        ));
+        assert_eq!(
+            automation
+                .subscribe(Domain::Session, 0, Duration::from_secs(2))
+                .unwrap()
+                .domain,
+            Domain::Session as i32
+        );
+        // Port operations execute on the HeadlessServer owner loop, which this
+        // transport-only compatibility fixture intentionally does not run.
+        // Their role/capability matrix and owner-loop behavior are covered by
+        // the dedicated authorization and port integration tests.
+        let _ = empty;
+        automation.ping(Duration::from_secs(2)).unwrap();
+        automation.close().unwrap();
+        while let Ok(event) = event_rx.try_recv() {
+            assert!(!matches!(event, ServerEvent::ClientConnected { .. }));
+        }
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .target_ownership_for_test(&input_workspace, &input_target)
+            .unwrap()
+            .is_none());
+
+        let mut connection = LocalConnection::connect_at(&path).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let attachment = [7; 16];
+        let mut client = ClientLinkRuntime::new(
+            attachment,
+            attachment,
+            Role::FullApp,
+            vec![PresentationEncoding::AnsiBytes],
+        )
+        .unwrap();
+        connection
+            .write_envelope(&client.hello_envelope(None))
+            .unwrap();
+        for _ in 0..8 {
+            let envelope = connection.read_envelope().unwrap().unwrap();
+            client.accept_server_envelope(envelope).unwrap();
+            while let Some(envelope) = client.take_stream_outbound() {
+                connection.write_envelope(&envelope).unwrap();
+            }
+            if client.negotiated_encoding() == Some(PresentationEncoding::AnsiBytes)
+                && !client.presentation.baseline_required()
+            {
+                break;
+            }
+        }
+        assert!(!client.presentation.baseline_required());
+        assert_eq!(
+            runtime
+                .lock()
+                .unwrap()
+                .target_ownership_for_test(&input_workspace, &input_target)
+                .unwrap()
+                .unwrap()
+                .generation,
+            input_generation,
+        );
+        connection
+            .write_envelope(
+                &client
+                    .presentation_control(generated::PresentationControl {
+                        control: Some(generated::presentation_control::Control::KeybindingConfig(
+                            generated::KeybindingConfig {
+                                revision: "[keys]\nprefix = \"ctrl+a\"\n".into(),
+                            },
+                        )),
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.lock().unwrap().dispatch_presentation_control(
+                attachment,
+                generated::PresentationControl {
+                    control: Some(generated::presentation_control::Control::TerminalAttach(
+                        generated::TerminalAttach {
+                            pane_id: "missing:p1".into(),
+                        },
+                    )),
+                },
+            ),
+            Err(RuntimeError::NotFound),
+        );
+
+        let writer = loop {
+            match tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ServerEvent::ClientConnected {
+                    client_id: 7,
+                    render_encoding: crate::protocol::RenderEncoding::TerminalAnsi,
+                    keybindings: Some(keybindings),
+                    writer,
+                    ..
+                } => {
+                    assert_eq!(
+                        crate::config::format_key_combo(keybindings.prefix),
+                        "ctrl+a"
+                    );
+                    break writer;
+                }
+                ServerEvent::AutomationDisconnected { owner_id: 6, .. } => {}
+                event => panic!("unexpected event: {event:?}"),
+            }
+        };
+        let resize = generated::InputEvent {
+            event: Some(input_event::Event::Resize(ResizeEvent {
+                dimensions: Some(generated::Dimensions {
+                    columns: 101,
+                    rows: 37,
+                    pixel_width: 808,
+                    pixel_height: 592,
+                }),
+            })),
+        };
+        connection
+            .write_envelope(
+                &client
+                    .input_batch(input_target.clone(), input_generation, vec![resize])
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            ServerEvent::ClientResize {
+                client_id: 7,
+                cols: 101,
+                rows: 37,
+                cell_width_px: 8,
+                cell_height_px: 16,
+            }
+        ));
+
+        let input = generated::InputEvent {
+            event: Some(input_event::Event::Raw(RawInput {
+                data: b"x".to_vec(),
+            })),
+        };
+        connection
+            .write_envelope(
+                &client
+                    .input_batch(input_target, input_generation, vec![input])
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            ServerEvent::ClientLinkInputEvents { client_id: 7, events }
+                if matches!(events.as_slice(), [generated::InputEvent { event: Some(input_event::Event::Raw(RawInput { data })), .. }] if data == b"x")
+        ));
+
+        writer
+            .render
+            .try_send(LinkOutbound::frame(generated::PresentationFrame {
+                sequence: 2,
+                baseline_sequence: 1,
+                dimensions: Some(generated::Dimensions {
+                    columns: 80,
+                    rows: 24,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                }),
+                encoding: PresentationEncoding::AnsiBytes as i32,
+                graphics: Vec::new(),
+                content: Some(generated::presentation_frame::Content::Ansi(
+                    b"\x1b[2J".to_vec(),
+                )),
+            }))
+            .unwrap();
+        let envelope = connection.read_envelope().unwrap().unwrap();
+        client.accept_server_envelope(envelope).unwrap();
+        assert_eq!(client.presentation.frame_sequence(), 2);
+
+        drop(connection);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            ServerEvent::ClientWriterDrained { client_id: 7 }
+                | ServerEvent::ClientDisconnected { client_id: 7 }
+        ));
+        should_quit.store(true, Ordering::Release);
+        drop(writer);
+        server.join().unwrap();
+        let _ = std::fs::remove_file(path);
     }
 }

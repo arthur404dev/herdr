@@ -1,0 +1,185 @@
+---
+title: リモートコントロールプレーン
+description: ホストの設定、セッションとワークスペースの管理、ワークスペースプロセスのガバナンスを行います。
+---
+
+Axis では、プロジェクトコンテナを常に **workspace** と呼び、「space」とは呼びません。セッションはワークスペースを含み、ワークスペースはタブ、ペイン、エージェントを含みます。
+
+サーバー API が権威を持ちます。TUI と公開 CLI は同じランタイム契約のクライアントなので、自動化では TUI の状態を再現せずに JSON 出力と API メソッドを利用できます。
+
+## 接続の設定
+
+接続は `~/.config/axis/config.toml` に保存される、名前と型を持つレコードです。Axis は未知のフィールドとコマンドテンプレートを拒否します。例にはパスワード、トークン、秘密鍵、インライン認証情報を含めていません。認証は Axis の外で OpenSSH と NetBird が処理します。
+
+Axis はデフォルトのローカルセッションを使う組み込みの `local` 接続を常に提供します。設定は不要で、コントロールプレーンの先頭に表示されます。その横に名前付きリモート接続を追加します:
+
+```toml
+[connections.dev]
+type = "remote"
+transport = "openssh"
+target = "dev-host"
+default_session = "main"
+propagate_keybindings = true
+
+[connections.mesh]
+type = "remote"
+transport = "netbird"
+target = "mesh-host"
+default_session = "main"
+```
+
+`openssh` は OpenSSH の設定を通じて `target` を解決します。`netbird` は到達可能な NetBird ピア名を要求し、NetBird のネイティブ SSH トランスポートを使います。名前付きリモート接続はデフォルトで接続元クライアントのキーバインドを伝播します。接続先サーバーのバインドを使うには `propagate_keybindings = false` を設定するか、`axis connection add ... --keybindings server` を使います。リモートのフルアプリクライアントはデフォルトでペインのループバックリスナーをマッピングします。無効にするには `--no-port-map-loopback` で起動します。ブラウザー要求は、呼び出し元のペインとワークスペースを所有する正確なフォアグラウンド FullApp アタッチメントにだけルーティングされ、所有者が利用不能または変更された場合はフェイルクローズします。未対応のリモートプラットフォームやローカルの bind 競合は致命的ではありません。
+
+どちらのトランスポートも固定の `axis __bootstrap probe --format axis-bootstrap-v1` ランチャー操作だけを呼び出します。Link サーバーが存在しないか互換性がない場合、Axis は署名済みリリースメタデータをローカルで取得・検証し、閉じた target/channel enum を持つ固定の `axis __bootstrap install` 操作を呼び、境界付きの署名済みエンベロープとアーティファクトフレームだけを stdin に流します。互換性のあるピアではブートストラップを省略して Link の upload/stage/activate を続行します。リモートシェルインストーラー、配置先パス、実行ファイルの上書き、チェックサムだけの権威はありません。初回インストールには、監査済みの `axis` ランチャーが事前に必要です。現在のパッケージには独立した安定ランチャーがないため、`axis` のないホストはシェルからダウンロードせず unsupported を返します。NetBird コマンドも設定可能なテンプレートではなく固定 Axis 操作です。互換性のある実行中サーバーは更新時にハンドオフされます。安全にハンドオフできないトランスポートでは、暗黙にプロセスを停止せず unsupported と報告します。アタッチ前にレコードを確認してください:
+
+```bash
+axis connection list
+axis connection show dev --json
+axis connection check dev --timeout 5000 --json
+axis connection attach dev
+axis connection attach mesh --session review
+```
+
+組み込みの local 接続にはトランスポートもターゲットもなく、削除できません。リモートレコードには両方が必要です。設定はライブリロードされ、無効な接続設定は部分適用されずセクション全体が拒否されます。
+
+## セッションの管理
+
+ホストをまたぐ操作では標準の `connection/session` 名を使います。対応するコマンドでは `--connection` も同等です。
+
+```bash
+axis session list --connection dev --json
+axis session create dev/review
+axis session create dev/experiment --root ~/Workspace/experiments/experiment
+axis session inspect dev/review --json
+axis session attach dev/review
+axis session stop dev/review
+axis session delete dev/review --force
+```
+
+既存のセッションを create すると競合になります。stop と delete は冪等です。対話的な delete は確認を求め、無人の自動化では `--force` が必要です。`axis session list` のような単純なローカル形式はプロセス内のセッションオーケストレーションを使います。選択した実行中セッションへの操作は、既存の人間向け出力と JSON 出力を保ったまま型付き Axis Link 要求を使います。
+
+リモートの status、stop、handoff、attach は暗黙のデフォルトサーバーではなく、選択した名前付きセッションを対象にします。既存のリモートサーバーへアタッチする前に、Axis はサーバーが観測済みの永続的所有権を報告していることを検証します。開始したログインスコープとともに消えうる非永続ターゲットには暗黙に接続せず拒否します。安全なハンドオフまたは再起動を承認するには対話的に実行してください。
+
+従来の一時的なアタッチも引き続き利用できます:
+
+```bash
+axis --remote dev-host
+axis --remote ssh://dev-host:2222 --session review
+```
+
+一度限りの OpenSSH ターゲットには `--remote` を使います。検証、NetBird、反復可能なセッション操作、コントロールプレーンには名前付き接続を使います。既存のリモートキーバインド、ハンドオフ、`--no-session` の挙動は変わりません。
+
+## コマンドパレット
+
+`prefix+p`（デフォルトのプレフィックスは `ctrl+b`）でコマンドパレットを開きます。選択行を移動しても検索は維持され、印字可能文字と Backspace で絞り込みを続けられます。**All** ビューはコマンド、接続、セッション、ワークスペース、ライブアクティビティ、Axis の移動先を件数付きでグループ化し、**Commands** は実行可能コマンドだけを表示します。`[ui.command_palette].search_order` で All のグループ優先順を設定できます。デフォルトは Workspaces、Live Activity、Sessions、Connections、Commands、Axis です。これは All の結果順だけを変え、タブやスコープ付きセクションは変えません。タブには **Connections**、**Sessions**、**Workspaces**、**Live Activity**、**Axis** もあります。クエリ先頭のスコープトークンは `>` 接続、`:` セッション、`#` ワークスペース、`*` アクティビティ、`;` コマンド、`@` Axis の設定とツールです。トークン自体はフィルターに含まれず、削除すると **All** に戻ります。
+
+**Axis** スコープでは、テーマ、サウンド通知、通知ポップアップ、ペインラベル、セッション復元、キーバインド、インテグレーション、実験機能、設定リロード、リリースノート、デタッチを同じ検索可能なパレットにまとめます。真偽値設定はその場で切り替わり、テーマと通知は子パレットを開き、キーバインドは検索可能な読み取り専用です。インテグレーションの状態と既存のインストール操作も表示されます。これらは **All** にも含まれます。
+
+Up/Down または行のクリックで検索フォーカスを離れず選択を移動します。通常の `a` は検索文字として残ります。`Ctrl+N` は作成、`Ctrl+R` は更新、`Ctrl+A` は選択行のアクションパネル、`Ctrl+?` はヘルプです。その他の操作はアクションパネルから利用でき、Enter は選択先を開くか操作を実行し、Esc はパレット（先にパネル）を閉じます。フッターとパネルは同じ文脈依存の操作とキーを表示し、マウスでは表示ラベルを直接クリックできます。
+
+以前 `prefix+p` は前のタブを選択していましたが、意図的にパレット用へ移行し、前のタブは `prefix+shift+left` になりました。パレットの入口は `[keys.command_palette]` のクエリバインドです。組み込みの空クエリは All、`:` は Sessions を開きます。値は 1 個のバインド文字列またはリストで、`""` は無効化です。**Axis → Settings → Input & keybindings → Command palette bindings** から設定、キャプチャ、リセット、削除できます。
+
+## ワークスペースの検出とオープン
+
+`prefix+f` で現在のセッションのワークスペース、ディレクトリ、ライブアクティビティを検索します。**All** では、開いているワークスペース、セッションの解決済みルートにあるディレクトリ候補、ライブアクティビティの順です。セッションルートはワークスペースとは独立して永続化され、新しいワークスペースはデフォルトで継承します。入力して曖昧検索し、Enter で開いているワークスペースやアクティビティへフォーカスするか、選択ディレクトリにワークスペースを作成します。`[discovery.workspaces]` がデフォルトのルートと深さを制御し、`[sessions.<name>.workspaces]` で置き換えられます。設定したルート順が権威を持ち、各ルートでは Git リポジトリと worktree、深さ、名前、パスの順で並びます。
+
+`prefix+s` は **Sessions** でパレットを開き、接続、実行中または設定済みセッション、検出されたセッションディレクトリをまとめます。停止中セッションで Enter を押すと起動し、ホストが期待するセッションを確認してから切り替えます。失敗やルート競合ではパレットを開いたままにします。永続的な名前付き環境と境界付き検出を設定できます:
+
+```toml
+[sessions.tao]
+root = "~/Workspace/work/tao"
+
+[sessions.daloopa]
+root = "~/Workspace/work/daloopa"
+
+[discovery.sessions]
+roots = ["~/Workspace/work"]
+max_depth = 1
+
+[discovery.workspaces]
+roots = ["."]
+max_depth = 4
+
+[sessions.tao.workspaces]
+roots = [".", "./tools"]
+max_depth = 3
+```
+
+永続化または設定されたセッションは停止中も表示され、選択時に起動します。Axis は先に起動しません。検出ルート直下の子は候補として表示され、選択すると通常の永続セッションになります。検索を離れず `Ctrl+N` で作成、`Ctrl+R` で更新でき、停止、削除などは `Ctrl+A` のアクションパネルから使えます。Sessions では `+` でリモート接続を追加し、`Ctrl+N` で選択中または現在の接続にセッションを作成します。公開 CLI でも同じ操作を行えます:
+
+```bash
+axis connection add build-host --transport netbird --target developer@build-host.example
+```
+
+コントロールプレーンは公開ライブスナップショットを使い、TUI をランタイム権威にせず loading、disconnected、mutation の結果を報告します。デスクトップとモバイルの表示には常にアクティブな接続とセッションが表示されます。ローカルは `● local · default`、リモートは `◆ connection · session` です。設定は `prefix+shift+s` に移りました。
+
+ワークスペース検出は明示的で境界があります:
+
+```bash
+axis workspace candidates --root ~/Projects --max-depth 3 --limit 50 --json
+axis workspace create --cwd ~/Projects/example --label example
+```
+
+API ではディレクトリルートが必須です。CLI は `--root` がなければ現在のディレクトリを使います。検出はルート数、深さ、探索量、経過時間、候補数で制限されます。クライアントは利用前に `capabilities.methods` を確認してください。`axis catalog --json` は機械クライアント向けの接続/セッション統合カタログを返します。ワークスペース、タブ、ペイン、エージェント、リソース、ライフサイクル操作は固定の型付き操作を通じて CLI/Axis Link の同等性を保ちます。
+
+## ワークスペースプロセスの所有権
+
+委任された systemd user cgroup v2 を持つ対応 Linux ホストでは、Axis は通常のペインプロセスとその通常の子孫を、子ペインスコープを持つ 1 つの集約ワークスペースグループへ配置します。これにより境界付きの使用量報告と分離停止ができます:
+
+```bash
+axis workspace resources <workspace_id>
+axis workspace stop <workspace_id>
+```
+
+任意のワークスペース制限はデフォルトで無効です:
+
+```toml
+[resources]
+enabled = true
+memory_high = 1073741824
+memory_max = 2147483648
+cpu_quota = 200
+tasks_max = 512
+idle_timeout = 86400 # 警告までの秒数
+grace = 3600         # 収集までの警告秒数
+pinning = false      # すべてのワークスペースを自動収集から固定
+```
+
+値はバイト、CPU パーセント（1–10000）、タスク数、秒です。制限と期間は 0 より大きく、`memory_high` は `memory_max` 以下でなければなりません。リロードは変更した制限とライフサイクル時間を即時適用します。`pinning` は新しいワークスペースと明示的な選択のないレコードのデフォルトだけを設定します。`workspace pin` と `workspace unpin` は、リロードや設定削除でも上書きされないワークスペース単位の選択を永続化します。`enabled` は制限と自動収集だけを制御します。対応ホストでは false でもプロセスをグループ化し、帰属、計測、明示的な分離停止を利用できます。
+
+能力フィールドは計測、強制、停止が実際に対応しているかを報告します。未対応ホストでは通常の PTY 動作を保ち、強制を偽らず理由を返します。権限付き `sudo` の子孫、Docker コンテナ、システムサービスなど、意図的に Axis の所有権を離れたプロセスは集約計測と停止の対象外です。Axis はプロセス名で検索・kill せず、Docker のイメージやボリュームを削除しません。
+
+## アイドル収集と回避手段
+
+固定されていないワークスペースは次のように進みます:
+
+```text
+active → idle → warning → eligible → collecting → stopped
+```
+
+アクティビティと権威あるアクティブなエージェントは期限を更新します。warning は収集前の猶予です。レジストリとタイマーには境界があり、再起動からの復旧は決定的です。期限超過の復旧では各中間遷移を順に発行します。自動収集は Axis 所有のワークスペースプロセスグループだけを対象にし、`[resources].enabled = true` のときだけ動作します。
+
+メンテナーは `just live-governance-test` で分離されたライブ統合を実行できます。リポジトリのテストバイナリ、一意な一時 user unit、密閉された XDG/socket パス、Zig 0.15.2 を使い、インストール済み Axis は呼び出しません。
+
+復元後、Axis は完全なワークスペース集合を一度照合します。空の所有 orphan グループは削除します。復元された所有権メタデータのない使用中グループは盲目的に kill しません。現在の委任ルートと正確なライブワークスペース識別子で所有権を検証できる場合は、保持された orphan warning/Attention として採用し、オペレーター要求の明示停止を許可します。それ以外は触れません。
+
+```bash
+axis workspace pin <workspace_id>
+axis workspace unpin <workspace_id>
+axis workspace extend <workspace_id> --for 3600
+axis workspace collect <workspace_id>
+```
+
+pin は自動収集を防ぎ、unpin は適格性を戻し、extend は期限を延長し、collect は適格かつ安全な場合にだけ収集を要求します。明示的な `workspace stop` は別操作で、意図的に pin を上書きします。
+
+自動収集前に、Axis は新しいフェイルクローズの Git チェックを行います。dirty、未追跡、未 push/ahead、不明の状態は保持され Attention として通知されます。収集が停止するのはプロセスだけで、ソースファイル、リポジトリ、worktree、ブランチ、イメージ、ボリュームを削除しません。
+
+## トラブルシューティングとオフライン安全性
+
+- `axis connection check <name> --json` は設定、トランスポート、プロトコル、リモートホストの失敗を区別します。
+- `axis workspace resources <id>` は対応状況と配置エラーを正確に報告します。
+- メンテナンスや長時間の非アクティブ状態の前にワークスペースを pin または extend してください。
+- Git の保護で収集が止まった場合は、自分で確認して commit、stash、push してください。Axis はチェックアウトを変更しません。
+- リモートホストがメソッドを拒否したら両端を更新してください。クライアントは公開されたメソッドを使い、未知のレスポンスフィールドを許容する必要があります。
+
+**毎日のオフライン安全スナップショットは Axis とは別です。** ソースとリポジトリの復旧には自分のバックアップツールまたは定期ファイルシステムスナップショットを使ってください。Axis のセッションスナップショットはランタイムの形状とメタデータを復元するもので、プロジェクトファイルのバックアップではなく、オフラインコピーを代替しません。

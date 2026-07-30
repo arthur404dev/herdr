@@ -1,0 +1,3890 @@
+{
+  "entry_count": 647,
+  "mappings": {
+    "message:api_event:AttentionCleared": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.attention.AttentionDelta.removed_ids"
+    },
+    "message:api_event:AttentionRaised": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.attention.AttentionDelta.upserted"
+    },
+    "message:api_event:AttentionUpdated": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.attention.AttentionDelta.upserted"
+    },
+    "message:api_event:LayoutUpdated": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.panes.PaneDelta.upserted"
+    },
+    "message:api_event:PaneAgentDetected": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.panes.PaneDelta.upserted"
+    },
+    "message:api_event:PaneAgentStatusChanged": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.panes.PaneDelta.upserted"
+    },
+    "message:api_event:PaneClosed": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.panes.PaneDelta.removed_ids"
+    },
+    "message:api_event:PaneCreated": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.panes.PaneDelta.upserted"
+    },
+    "message:api_event:PaneExited": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.panes.PaneDelta.upserted"
+    },
+    "message:api_event:PaneFocused": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.panes.PaneDelta.upserted"
+    },
+    "message:api_event:PaneMoved": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.panes.PaneDelta.upserted"
+    },
+    "message:api_event:PaneOutputChanged": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.terminals.TerminalDelta.upserted"
+    },
+    "message:api_event:PaneTcpListenersChanged": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.port_catalog.PortCatalogDelta"
+    },
+    "message:api_event:TabClosed": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.tabs.TabDelta.removed_ids"
+    },
+    "message:api_event:TabCreated": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.tabs.TabDelta.upserted"
+    },
+    "message:api_event:TabFocused": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.tabs.TabDelta.upserted"
+    },
+    "message:api_event:TabMoved": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.tabs.TabDelta.upserted"
+    },
+    "message:api_event:TabRenamed": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.tabs.TabDelta.upserted"
+    },
+    "message:api_event:WorkspaceClosed": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.workspaces.WorkspaceDelta.removed_ids"
+    },
+    "message:api_event:WorkspaceCreated": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_event:WorkspaceFocused": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_event:WorkspaceLifecycleChanged": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_event:WorkspaceMoved": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_event:WorkspacePinChanged": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_event:WorkspaceRenamed": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_event:WorkspaceResourcesChanged": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_event:WorkspaceUpdated": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_event:WorktreeCreated": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.workspaces.WorkspaceDelta.worktrees_upserted"
+    },
+    "message:api_event:WorktreeOpened": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.workspaces.WorkspaceDelta.worktrees_upserted"
+    },
+    "message:api_event:WorktreeRemoved": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_event",
+      "target": "Delta.workspaces.WorkspaceDelta.removed_worktree_ids"
+    },
+    "message:api_method:AgentExplain": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_AGENT_EXPLAIN"
+    },
+    "message:api_method:AgentFocus": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_AGENT_FOCUS"
+    },
+    "message:api_method:AgentGet": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_AGENT_GET"
+    },
+    "message:api_method:AgentList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_AGENT_LIST"
+    },
+    "message:api_method:AgentRead": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_AGENT_READ"
+    },
+    "message:api_method:AgentRename": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_AGENT_RENAME"
+    },
+    "message:api_method:AgentSend": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_AGENT_SEND"
+    },
+    "message:api_method:AgentStart": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_AGENT_START"
+    },
+    "message:api_method:AttentionClear": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_ATTENTION_CLEAR"
+    },
+    "message:api_method:AttentionList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_ATTENTION_LIST"
+    },
+    "message:api_method:AttentionRaise": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_ATTENTION_RAISE"
+    },
+    "message:api_method:BrowserOpen": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_BROWSER_OPEN"
+    },
+    "message:api_method:ClientWindowTitleClear": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_CLIENT_WINDOW_TITLE_CLEAR"
+    },
+    "message:api_method:ClientWindowTitleSet": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_CLIENT_WINDOW_TITLE_SET"
+    },
+    "message:api_method:EventsSubscribe": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_EVENTS_SUBSCRIBE"
+    },
+    "message:api_method:EventsWait": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_EVENTS_WAIT"
+    },
+    "message:api_method:IntegrationInstall": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_INTEGRATION_INSTALL"
+    },
+    "message:api_method:IntegrationUninstall": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_INTEGRATION_UNINSTALL"
+    },
+    "message:api_method:LayoutApply": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_LAYOUT_APPLY"
+    },
+    "message:api_method:LayoutExport": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_LAYOUT_EXPORT"
+    },
+    "message:api_method:LayoutSetSplitRatio": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_LAYOUT_SET_SPLIT_RATIO"
+    },
+    "message:api_method:NotificationShow": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_NOTIFICATION_SHOW"
+    },
+    "message:api_method:PaneClearAgentAuthority": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_CLEAR_AGENT_AUTHORITY"
+    },
+    "message:api_method:PaneClose": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_CLOSE"
+    },
+    "message:api_method:PaneCurrent": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_CURRENT"
+    },
+    "message:api_method:PaneEdges": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_EDGES"
+    },
+    "message:api_method:PaneFocus": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_FOCUS"
+    },
+    "message:api_method:PaneFocusDirection": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_FOCUS_DIRECTION"
+    },
+    "message:api_method:PaneGet": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_GET"
+    },
+    "message:api_method:PaneLayout": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_LAYOUT"
+    },
+    "message:api_method:PaneList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_LIST"
+    },
+    "message:api_method:PaneMove": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_MOVE"
+    },
+    "message:api_method:PaneNeighbor": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_NEIGHBOR"
+    },
+    "message:api_method:PaneProcessInfo": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_PROCESS_INFO"
+    },
+    "message:api_method:PaneRead": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_READ"
+    },
+    "message:api_method:PaneReleaseAgent": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_RELEASE_AGENT"
+    },
+    "message:api_method:PaneRename": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_RENAME"
+    },
+    "message:api_method:PaneReportAgent": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_REPORT_AGENT"
+    },
+    "message:api_method:PaneReportAgentSession": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_REPORT_AGENT_SESSION"
+    },
+    "message:api_method:PaneReportMetadata": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_REPORT_METADATA"
+    },
+    "message:api_method:PaneResize": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_RESIZE"
+    },
+    "message:api_method:PaneSendInput": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_SEND_INPUT"
+    },
+    "message:api_method:PaneSendKeys": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_SEND_KEYS"
+    },
+    "message:api_method:PaneSendText": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_SEND_TEXT"
+    },
+    "message:api_method:PaneSplit": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_SPLIT"
+    },
+    "message:api_method:PaneSwap": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_SWAP"
+    },
+    "message:api_method:PaneTcpListenerResolve": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_TCP_LISTENER_RESOLVE"
+    },
+    "message:api_method:PaneTcpListeners": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_TCP_LISTENERS"
+    },
+    "message:api_method:PaneWaitForOutput": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_WAIT_FOR_OUTPUT"
+    },
+    "message:api_method:PaneZoom": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PANE_ZOOM"
+    },
+    "message:api_method:Ping": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PING"
+    },
+    "message:api_method:PluginActionInvoke": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PLUGIN_ACTION_INVOKE"
+    },
+    "message:api_method:PluginActionList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PLUGIN_ACTION_LIST"
+    },
+    "message:api_method:PluginDisable": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PLUGIN_DISABLE"
+    },
+    "message:api_method:PluginEnable": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PLUGIN_ENABLE"
+    },
+    "message:api_method:PluginLink": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PLUGIN_LINK"
+    },
+    "message:api_method:PluginList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PLUGIN_LIST"
+    },
+    "message:api_method:PluginLogList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PLUGIN_LOG_LIST"
+    },
+    "message:api_method:PluginPaneClose": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PLUGIN_PANE_CLOSE"
+    },
+    "message:api_method:PluginPaneFocus": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PLUGIN_PANE_FOCUS"
+    },
+    "message:api_method:PluginPaneOpen": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PLUGIN_PANE_OPEN"
+    },
+    "message:api_method:PluginUnlink": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_PLUGIN_UNLINK"
+    },
+    "message:api_method:ServerAgentManifests": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_SERVER_AGENT_MANIFESTS"
+    },
+    "message:api_method:ServerLiveHandoff": {
+      "classification": "LINK_CONTROL",
+      "disposition": "Link request that triggers handoff; carrier exception is separate",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_SERVER_LIVE_HANDOFF"
+    },
+    "message:api_method:ServerReloadAgentManifests": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_SERVER_RELOAD_AGENT_MANIFESTS"
+    },
+    "message:api_method:ServerReloadConfig": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_SERVER_RELOAD_CONFIG"
+    },
+    "message:api_method:ServerStop": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_SERVER_STOP"
+    },
+    "message:api_method:SessionSnapshot": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_SESSION_SNAPSHOT"
+    },
+    "message:api_method:TabClose": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_TAB_CLOSE"
+    },
+    "message:api_method:TabCreate": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_TAB_CREATE"
+    },
+    "message:api_method:TabFocus": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_TAB_FOCUS"
+    },
+    "message:api_method:TabGet": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_TAB_GET"
+    },
+    "message:api_method:TabList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_TAB_LIST"
+    },
+    "message:api_method:TabMove": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_TAB_MOVE"
+    },
+    "message:api_method:TabRename": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_TAB_RENAME"
+    },
+    "message:api_method:WorkspaceCandidates": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKSPACE_CANDIDATES"
+    },
+    "message:api_method:WorkspaceClose": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKSPACE_CLOSE"
+    },
+    "message:api_method:WorkspaceCollect": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKSPACE_COLLECT"
+    },
+    "message:api_method:WorkspaceCreate": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKSPACE_CREATE"
+    },
+    "message:api_method:WorkspaceExtend": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKSPACE_EXTEND"
+    },
+    "message:api_method:WorkspaceFocus": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKSPACE_FOCUS"
+    },
+    "message:api_method:WorkspaceGet": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKSPACE_GET"
+    },
+    "message:api_method:WorkspaceList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKSPACE_LIST"
+    },
+    "message:api_method:WorkspaceMove": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKSPACE_MOVE"
+    },
+    "message:api_method:WorkspacePin": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKSPACE_PIN"
+    },
+    "message:api_method:WorkspaceRename": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKSPACE_RENAME"
+    },
+    "message:api_method:WorkspaceResources": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKSPACE_RESOURCES"
+    },
+    "message:api_method:WorkspaceStop": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKSPACE_STOP"
+    },
+    "message:api_method:WorkspaceUnpin": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKSPACE_UNPIN"
+    },
+    "message:api_method:WorktreeCreate": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKTREE_CREATE"
+    },
+    "message:api_method:WorktreeList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKTREE_LIST"
+    },
+    "message:api_method:WorktreeOpen": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKTREE_OPEN"
+    },
+    "message:api_method:WorktreeRemove": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed operation",
+      "kind": "api_method",
+      "target": "request.operation.OPERATION_WORKTREE_REMOVE"
+    },
+    "message:api_result:AgentExplain": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_AGENT_EXPLAIN"
+    },
+    "message:api_result:AgentInfo": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_AGENT_INFO"
+    },
+    "message:api_result:AgentList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_AGENT_LIST"
+    },
+    "message:api_result:AgentManifestReload": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_AGENT_MANIFEST_RELOAD"
+    },
+    "message:api_result:AgentManifestStatus": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_AGENT_MANIFEST_STATUS"
+    },
+    "message:api_result:AgentStarted": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_AGENT_STARTED"
+    },
+    "message:api_result:AttentionCleared": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_ATTENTION_CLEARED"
+    },
+    "message:api_result:AttentionList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_ATTENTION_LIST"
+    },
+    "message:api_result:AttentionRaised": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_ATTENTION_RAISED"
+    },
+    "message:api_result:ClientWindowTitle": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_CLIENT_WINDOW_TITLE"
+    },
+    "message:api_result:ConfigReload": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_CONFIG_RELOAD"
+    },
+    "message:api_result:IntegrationInstall": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_INTEGRATION_INSTALL"
+    },
+    "message:api_result:IntegrationUninstall": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_INTEGRATION_UNINSTALL"
+    },
+    "message:api_result:LayoutApply": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_LAYOUT_APPLY"
+    },
+    "message:api_result:LayoutExport": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_LAYOUT_EXPORT"
+    },
+    "message:api_result:LayoutSplitRatioSet": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_LAYOUT_SPLIT_RATIO_SET"
+    },
+    "message:api_result:NotificationShow": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_NOTIFICATION_SHOW"
+    },
+    "message:api_result:Ok": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_OK"
+    },
+    "message:api_result:OutputMatched": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_OUTPUT_MATCHED"
+    },
+    "message:api_result:PaneCurrent": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PANE_CURRENT"
+    },
+    "message:api_result:PaneEdges": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PANE_EDGES"
+    },
+    "message:api_result:PaneFocusDirection": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PANE_FOCUS_DIRECTION"
+    },
+    "message:api_result:PaneInfo": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PANE_INFO"
+    },
+    "message:api_result:PaneLayout": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PANE_LAYOUT"
+    },
+    "message:api_result:PaneList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PANE_LIST"
+    },
+    "message:api_result:PaneMove": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PANE_MOVE"
+    },
+    "message:api_result:PaneNeighbor": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PANE_NEIGHBOR"
+    },
+    "message:api_result:PaneProcessInfo": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PANE_PROCESS_INFO"
+    },
+    "message:api_result:PaneRead": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PANE_READ"
+    },
+    "message:api_result:PaneResize": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PANE_RESIZE"
+    },
+    "message:api_result:PaneSwap": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PANE_SWAP"
+    },
+    "message:api_result:PaneTcpListenerResolved": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PANE_TCP_LISTENER_RESOLVED"
+    },
+    "message:api_result:PaneTcpListeners": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PANE_TCP_LISTENERS"
+    },
+    "message:api_result:PaneZoom": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PANE_ZOOM"
+    },
+    "message:api_result:PluginActionInvoked": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PLUGIN_ACTION_INVOKED"
+    },
+    "message:api_result:PluginActionList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PLUGIN_ACTION_LIST"
+    },
+    "message:api_result:PluginDisabled": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PLUGIN_DISABLED"
+    },
+    "message:api_result:PluginEnabled": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PLUGIN_ENABLED"
+    },
+    "message:api_result:PluginLinked": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PLUGIN_LINKED"
+    },
+    "message:api_result:PluginList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PLUGIN_LIST"
+    },
+    "message:api_result:PluginLogList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PLUGIN_LOG_LIST"
+    },
+    "message:api_result:PluginPaneClosed": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PLUGIN_PANE_CLOSED"
+    },
+    "message:api_result:PluginPaneFocused": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PLUGIN_PANE_FOCUSED"
+    },
+    "message:api_result:PluginPaneOpened": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PLUGIN_PANE_OPENED"
+    },
+    "message:api_result:PluginUnlinked": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PLUGIN_UNLINKED"
+    },
+    "message:api_result:Pong": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_PONG"
+    },
+    "message:api_result:SessionSnapshot": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_SESSION_SNAPSHOT"
+    },
+    "message:api_result:SubscriptionStarted": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_SUBSCRIPTION_STARTED"
+    },
+    "message:api_result:TabCreated": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_TAB_CREATED"
+    },
+    "message:api_result:TabInfo": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_TAB_INFO"
+    },
+    "message:api_result:TabList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_TAB_LIST"
+    },
+    "message:api_result:WaitMatched": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_WAIT_MATCHED"
+    },
+    "message:api_result:WorkspaceCandidates": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_WORKSPACE_CANDIDATES"
+    },
+    "message:api_result:WorkspaceCreated": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_WORKSPACE_CREATED"
+    },
+    "message:api_result:WorkspaceInfo": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_WORKSPACE_INFO"
+    },
+    "message:api_result:WorkspaceList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_WORKSPACE_LIST"
+    },
+    "message:api_result:WorkspaceResources": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_WORKSPACE_RESOURCES"
+    },
+    "message:api_result:WorktreeCreated": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_WORKTREE_CREATED"
+    },
+    "message:api_result:WorktreeList": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_WORKTREE_LIST"
+    },
+    "message:api_result:WorktreeOpened": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_WORKTREE_OPENED"
+    },
+    "message:api_result:WorktreeRemoved": {
+      "classification": "LINK_REQUEST",
+      "disposition": "typed correlated result/status/error",
+      "kind": "api_result",
+      "target": "response.result.RESULT_WORKTREE_REMOVED"
+    },
+    "message:api_subscription:AttentionCleared": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.attention.AttentionDelta.removed_ids"
+    },
+    "message:api_subscription:AttentionRaised": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.attention.AttentionDelta.upserted"
+    },
+    "message:api_subscription:AttentionUpdated": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.attention.AttentionDelta.upserted"
+    },
+    "message:api_subscription:LayoutUpdated": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.panes.PaneDelta.upserted"
+    },
+    "message:api_subscription:PaneAgentDetected": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.panes.PaneDelta.upserted"
+    },
+    "message:api_subscription:PaneAgentStatusChanged": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.panes.PaneDelta.upserted"
+    },
+    "message:api_subscription:PaneClosed": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.panes.PaneDelta.removed_ids"
+    },
+    "message:api_subscription:PaneCreated": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.panes.PaneDelta.upserted"
+    },
+    "message:api_subscription:PaneExited": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.panes.PaneDelta.upserted"
+    },
+    "message:api_subscription:PaneFocused": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.panes.PaneDelta.upserted"
+    },
+    "message:api_subscription:PaneMoved": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.panes.PaneDelta.upserted"
+    },
+    "message:api_subscription:PaneOutputMatched": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "ResultCode.RESULT_OUTPUT_MATCHED"
+    },
+    "message:api_subscription:PaneScrollChanged": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.terminals.TerminalDelta.upserted"
+    },
+    "message:api_subscription:PaneTcpListenersChanged": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.port_catalog.PortCatalogDelta"
+    },
+    "message:api_subscription:TabClosed": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.tabs.TabDelta.removed_ids"
+    },
+    "message:api_subscription:TabCreated": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.tabs.TabDelta.upserted"
+    },
+    "message:api_subscription:TabFocused": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.tabs.TabDelta.upserted"
+    },
+    "message:api_subscription:TabMoved": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.tabs.TabDelta.upserted"
+    },
+    "message:api_subscription:TabRenamed": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.tabs.TabDelta.upserted"
+    },
+    "message:api_subscription:WorkspaceClosed": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.workspaces.WorkspaceDelta.removed_ids"
+    },
+    "message:api_subscription:WorkspaceCreated": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_subscription:WorkspaceFocused": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_subscription:WorkspaceLifecycleChanged": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_subscription:WorkspaceMoved": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_subscription:WorkspacePinChanged": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_subscription:WorkspaceRenamed": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_subscription:WorkspaceResourcesChanged": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_subscription:WorkspaceUpdated": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.workspaces.WorkspaceDelta.upserted"
+    },
+    "message:api_subscription:WorktreeCreated": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.workspaces.WorkspaceDelta.worktrees_upserted"
+    },
+    "message:api_subscription:WorktreeOpened": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.workspaces.WorkspaceDelta.worktrees_upserted"
+    },
+    "message:api_subscription:WorktreeRemoved": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "api_subscription",
+      "target": "Delta.workspaces.WorkspaceDelta.removed_worktree_ids"
+    },
+    "message:attachment_state:Connected": {
+      "classification": "LINK_CONTROL",
+      "disposition": "attachment lifecycle state",
+      "kind": "attachment_state",
+      "target": "attachment_state.connected"
+    },
+    "message:attachment_state:Disconnected": {
+      "classification": "LINK_CONTROL",
+      "disposition": "attachment lifecycle state",
+      "kind": "attachment_state",
+      "target": "attachment_state.disconnected"
+    },
+    "message:subscription_event_kind:PaneAgentStatusChanged": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "subscription_event_kind",
+      "target": "Delta.panes.PaneDelta.upserted"
+    },
+    "message:subscription_event_kind:PaneOutputMatched": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "subscription_event_kind",
+      "target": "ResultCode.RESULT_OUTPUT_MATCHED"
+    },
+    "message:subscription_event_kind:ScrollChanged": {
+      "classification": "LINK_STREAM",
+      "disposition": "typed subscription event/data",
+      "kind": "subscription_event_kind",
+      "target": "Delta.terminals.TerminalDelta.upserted"
+    },
+    "semantic:src/api/schema.rs:Method": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.Method"
+    },
+    "semantic:src/api/schema.rs:Request": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.Request"
+    },
+    "semantic:src/api/schema/agents.rs:AgentInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.AgentInfo"
+    },
+    "semantic:src/api/schema/agents.rs:AgentReadParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.AgentReadParams"
+    },
+    "semantic:src/api/schema/agents.rs:AgentRenameParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.AgentRenameParams"
+    },
+    "semantic:src/api/schema/agents.rs:AgentSendParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.AgentSendParams"
+    },
+    "semantic:src/api/schema/agents.rs:AgentSessionInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.AgentSessionInfo"
+    },
+    "semantic:src/api/schema/agents.rs:AgentStartParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.AgentStartParams"
+    },
+    "semantic:src/api/schema/attention.rs:AttentionClearParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.AttentionClearParams"
+    },
+    "semantic:src/api/schema/attention.rs:AttentionRaiseParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.AttentionRaiseParams"
+    },
+    "semantic:src/api/schema/common.rs:AgentStatus": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.AgentStatus"
+    },
+    "semantic:src/api/schema/common.rs:AgentTarget": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.AgentTarget"
+    },
+    "semantic:src/api/schema/common.rs:BrowserOpenParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.BrowserOpenParams"
+    },
+    "semantic:src/api/schema/common.rs:ClientWindowTitleReason": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.ClientWindowTitleReason"
+    },
+    "semantic:src/api/schema/common.rs:ClientWindowTitleSetParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.ClientWindowTitleSetParams"
+    },
+    "semantic:src/api/schema/common.rs:EmptyParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.EmptyParams"
+    },
+    "semantic:src/api/schema/common.rs:NotificationShowParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.NotificationShowParams"
+    },
+    "semantic:src/api/schema/common.rs:NotificationShowReason": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.NotificationShowReason"
+    },
+    "semantic:src/api/schema/common.rs:NotificationShowSound": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.NotificationShowSound"
+    },
+    "semantic:src/api/schema/common.rs:PaneAgentState": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneAgentState"
+    },
+    "semantic:src/api/schema/common.rs:PaneTarget": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneTarget"
+    },
+    "semantic:src/api/schema/common.rs:ReadFormat": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.ReadFormat"
+    },
+    "semantic:src/api/schema/common.rs:ReadSource": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.ReadSource"
+    },
+    "semantic:src/api/schema/common.rs:SplitDirection": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.SplitDirection"
+    },
+    "semantic:src/api/schema/common.rs:TabTarget": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.TabTarget"
+    },
+    "semantic:src/api/schema/common.rs:WorkspaceTarget": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorkspaceTarget"
+    },
+    "semantic:src/api/schema/events.rs:EventData": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.EventData"
+    },
+    "semantic:src/api/schema/events.rs:EventEnvelope": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.EventEnvelope"
+    },
+    "semantic:src/api/schema/events.rs:EventKind": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.EventKind"
+    },
+    "semantic:src/api/schema/events.rs:EventMatch": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.EventMatch"
+    },
+    "semantic:src/api/schema/events.rs:EventsSubscribeParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.EventsSubscribeParams"
+    },
+    "semantic:src/api/schema/events.rs:EventsWaitParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.EventsWaitParams"
+    },
+    "semantic:src/api/schema/events.rs:OutputMatch": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.OutputMatch"
+    },
+    "semantic:src/api/schema/events.rs:PaneAgentStatusChangedEvent": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneAgentStatusChangedEvent"
+    },
+    "semantic:src/api/schema/events.rs:PaneOutputMatchedEvent": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneOutputMatchedEvent"
+    },
+    "semantic:src/api/schema/events.rs:PaneScrollChangedEvent": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneScrollChangedEvent"
+    },
+    "semantic:src/api/schema/events.rs:PaneWaitForOutputParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneWaitForOutputParams"
+    },
+    "semantic:src/api/schema/events.rs:Subscription": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.Subscription"
+    },
+    "semantic:src/api/schema/events.rs:SubscriptionEventData": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.SubscriptionEventData"
+    },
+    "semantic:src/api/schema/events.rs:SubscriptionEventEnvelope": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.SubscriptionEventEnvelope"
+    },
+    "semantic:src/api/schema/events.rs:SubscriptionEventKind": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.SubscriptionEventKind"
+    },
+    "semantic:src/api/schema/integrations.rs:IntegrationInstallParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.IntegrationInstallParams"
+    },
+    "semantic:src/api/schema/integrations.rs:IntegrationInstallResult": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.IntegrationInstallResult"
+    },
+    "semantic:src/api/schema/integrations.rs:IntegrationTarget": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.IntegrationTarget"
+    },
+    "semantic:src/api/schema/integrations.rs:IntegrationUninstallParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.IntegrationUninstallParams"
+    },
+    "semantic:src/api/schema/integrations.rs:IntegrationUninstallResult": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.IntegrationUninstallResult"
+    },
+    "semantic:src/api/schema/panes.rs:LayoutApplyParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.LayoutApplyParams"
+    },
+    "semantic:src/api/schema/panes.rs:LayoutDescription": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.LayoutDescription"
+    },
+    "semantic:src/api/schema/panes.rs:LayoutExportParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.LayoutExportParams"
+    },
+    "semantic:src/api/schema/panes.rs:LayoutNode": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.LayoutNode"
+    },
+    "semantic:src/api/schema/panes.rs:LayoutPane": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.LayoutPane"
+    },
+    "semantic:src/api/schema/panes.rs:LayoutSetSplitRatioParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.LayoutSetSplitRatioParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneClearAgentAuthorityParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneClearAgentAuthorityParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneCurrentParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneCurrentParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneDirection": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneDirection"
+    },
+    "semantic:src/api/schema/panes.rs:PaneEdgesParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneEdgesParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneEdgesResult": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneEdgesResult"
+    },
+    "semantic:src/api/schema/panes.rs:PaneFocusDirectionParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneFocusDirectionParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneFocusDirectionReason": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneFocusDirectionReason"
+    },
+    "semantic:src/api/schema/panes.rs:PaneFocusDirectionResult": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneFocusDirectionResult"
+    },
+    "semantic:src/api/schema/panes.rs:PaneInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneInfo"
+    },
+    "semantic:src/api/schema/panes.rs:PaneLayoutPane": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneLayoutPane"
+    },
+    "semantic:src/api/schema/panes.rs:PaneLayoutParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneLayoutParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneLayoutRect": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneLayoutRect"
+    },
+    "semantic:src/api/schema/panes.rs:PaneLayoutSnapshot": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneLayoutSnapshot"
+    },
+    "semantic:src/api/schema/panes.rs:PaneLayoutSplit": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneLayoutSplit"
+    },
+    "semantic:src/api/schema/panes.rs:PaneListParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneListParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneMoveDestination": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneMoveDestination"
+    },
+    "semantic:src/api/schema/panes.rs:PaneMoveParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneMoveParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneMoveReason": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneMoveReason"
+    },
+    "semantic:src/api/schema/panes.rs:PaneMoveResult": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneMoveResult"
+    },
+    "semantic:src/api/schema/panes.rs:PaneNeighborParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneNeighborParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneNeighborResult": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneNeighborResult"
+    },
+    "semantic:src/api/schema/panes.rs:PaneProcess": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneProcess"
+    },
+    "semantic:src/api/schema/panes.rs:PaneProcessInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneProcessInfo"
+    },
+    "semantic:src/api/schema/panes.rs:PaneProcessInfoParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneProcessInfoParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneProcessInfoProcess": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneProcessInfoProcess"
+    },
+    "semantic:src/api/schema/panes.rs:PaneReadParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneReadParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneReadResult": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneReadResult"
+    },
+    "semantic:src/api/schema/panes.rs:PaneReleaseAgentParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneReleaseAgentParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneRenameParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneRenameParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneReportAgentParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneReportAgentParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneReportAgentSessionParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneReportAgentSessionParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneReportMetadataParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneReportMetadataParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneResizeParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneResizeParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneResizeReason": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneResizeReason"
+    },
+    "semantic:src/api/schema/panes.rs:PaneResizeResult": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneResizeResult"
+    },
+    "semantic:src/api/schema/panes.rs:PaneScrollInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneScrollInfo"
+    },
+    "semantic:src/api/schema/panes.rs:PaneSendInputParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneSendInputParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneSendKeysParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneSendKeysParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneSendTextParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneSendTextParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneSplitParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneSplitParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneSwapParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneSwapParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneSwapReason": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneSwapReason"
+    },
+    "semantic:src/api/schema/panes.rs:PaneSwapResult": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneSwapResult"
+    },
+    "semantic:src/api/schema/panes.rs:PaneTcpDialEndpoint": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneTcpDialEndpoint"
+    },
+    "semantic:src/api/schema/panes.rs:PaneTcpListener": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneTcpListener"
+    },
+    "semantic:src/api/schema/panes.rs:PaneTcpListenerResolveParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneTcpListenerResolveParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneTcpListenerSnapshot": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneTcpListenerSnapshot"
+    },
+    "semantic:src/api/schema/panes.rs:PaneTcpListenersParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneTcpListenersParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneZoomMode": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneZoomMode"
+    },
+    "semantic:src/api/schema/panes.rs:PaneZoomParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneZoomParams"
+    },
+    "semantic:src/api/schema/panes.rs:PaneZoomReason": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneZoomReason"
+    },
+    "semantic:src/api/schema/panes.rs:PaneZoomResult": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PaneZoomResult"
+    },
+    "semantic:src/api/schema/panes.rs:TcpListenerBind": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.TcpListenerBind"
+    },
+    "semantic:src/api/schema/panes.rs:TcpListenerFamily": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.TcpListenerFamily"
+    },
+    "semantic:src/api/schema/plugins.rs:InstalledPluginInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.InstalledPluginInfo"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginActionContext": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginActionContext"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginActionInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginActionInfo"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginActionInvokeParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginActionInvokeParams"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginActionListParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginActionListParams"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginCommandLogInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginCommandLogInfo"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginCommandStatus": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginCommandStatus"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginInvocationContext": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginInvocationContext"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginLinkParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginLinkParams"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginListParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginListParams"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginLogListParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginLogListParams"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginManifestAction": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginManifestAction"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginManifestBuild": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginManifestBuild"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginManifestEventHook": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginManifestEventHook"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginManifestLinkHandler": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginManifestLinkHandler"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginManifestPane": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginManifestPane"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginPaneCloseParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginPaneCloseParams"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginPaneFocusParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginPaneFocusParams"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginPaneInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginPaneInfo"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginPaneOpenParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginPaneOpenParams"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginPanePlacement": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginPanePlacement"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginPlatform": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginPlatform"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginSetEnabledParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginSetEnabledParams"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginSourceInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginSourceInfo"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginSourceKind": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginSourceKind"
+    },
+    "semantic:src/api/schema/plugins.rs:PluginUnlinkParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PluginUnlinkParams"
+    },
+    "semantic:src/api/schema/response.rs:AgentManifestInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.AgentManifestInfo"
+    },
+    "semantic:src/api/schema/response.rs:ErrorBody": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.ErrorBody"
+    },
+    "semantic:src/api/schema/response.rs:ErrorResponse": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.ErrorResponse"
+    },
+    "semantic:src/api/schema/response.rs:ResponseResult": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.ResponseResult"
+    },
+    "semantic:src/api/schema/response.rs:SuccessResponse": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.SuccessResponse"
+    },
+    "semantic:src/api/schema/server.rs:PingParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.PingParams"
+    },
+    "semantic:src/api/schema/server.rs:ServerCapabilities": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.ServerCapabilities"
+    },
+    "semantic:src/api/schema/server.rs:ServerLiveHandoffParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.ServerLiveHandoffParams"
+    },
+    "semantic:src/api/schema/session.rs:SessionSnapshot": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.SessionSnapshot"
+    },
+    "semantic:src/api/schema/tabs.rs:TabCreateParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.TabCreateParams"
+    },
+    "semantic:src/api/schema/tabs.rs:TabInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.TabInfo"
+    },
+    "semantic:src/api/schema/tabs.rs:TabListParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.TabListParams"
+    },
+    "semantic:src/api/schema/tabs.rs:TabMoveParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.TabMoveParams"
+    },
+    "semantic:src/api/schema/tabs.rs:TabRenameParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.TabRenameParams"
+    },
+    "semantic:src/api/schema/workspaces.rs:WorkspaceCandidate": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorkspaceCandidate"
+    },
+    "semantic:src/api/schema/workspaces.rs:WorkspaceCandidatesParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorkspaceCandidatesParams"
+    },
+    "semantic:src/api/schema/workspaces.rs:WorkspaceCreateParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorkspaceCreateParams"
+    },
+    "semantic:src/api/schema/workspaces.rs:WorkspaceExtendParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorkspaceExtendParams"
+    },
+    "semantic:src/api/schema/workspaces.rs:WorkspaceInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorkspaceInfo"
+    },
+    "semantic:src/api/schema/workspaces.rs:WorkspaceMoveParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorkspaceMoveParams"
+    },
+    "semantic:src/api/schema/workspaces.rs:WorkspaceRenameParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorkspaceRenameParams"
+    },
+    "semantic:src/api/schema/workspaces.rs:WorkspaceResources": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorkspaceResources"
+    },
+    "semantic:src/api/schema/workspaces.rs:WorkspaceWorktreeInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorkspaceWorktreeInfo"
+    },
+    "semantic:src/api/schema/worktrees.rs:WorktreeCreateParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorktreeCreateParams"
+    },
+    "semantic:src/api/schema/worktrees.rs:WorktreeInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorktreeInfo"
+    },
+    "semantic:src/api/schema/worktrees.rs:WorktreeListParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorktreeListParams"
+    },
+    "semantic:src/api/schema/worktrees.rs:WorktreeOpenParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorktreeOpenParams"
+    },
+    "semantic:src/api/schema/worktrees.rs:WorktreeRemoveParams": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorktreeRemoveParams"
+    },
+    "semantic:src/api/schema/worktrees.rs:WorktreeSourceInfo": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.WorktreeSourceInfo"
+    },
+    "semantic:src/connection.rs:AttachmentState": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.AttachmentState"
+    },
+    "semantic:src/connection.rs:ClientAttachment": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.ClientAttachment"
+    },
+    "semantic:src/connection.rs:ConnectionError": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.ConnectionError"
+    },
+    "semantic:src/connection.rs:ConnectionReadiness": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.ConnectionReadiness"
+    },
+    "semantic:src/connection.rs:ConnectionRecord": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.ConnectionRecord"
+    },
+    "semantic:src/connection.rs:ConnectionService": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.ConnectionService"
+    },
+    "semantic:src/connection.rs:RuntimeApiClient": {
+      "classification": "SCHEMA_INPUT",
+      "disposition": "supporting type declaration",
+      "kind": "semantic_type",
+      "target": "schema_input.supporting_type.RuntimeApiClient"
+    },
+    "source:src/api/mod.rs:module:endpoint_env:128c808fcb80:1": {
+      "classification": "LINK_REQUEST",
+      "disposition": "physical carrier for Link request/stream semantics",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/api/mod.rs:module:endpoint_env:d979eef5ec4b:1": {
+      "classification": "LINK_REQUEST",
+      "disposition": "physical carrier for Link request/stream semantics",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/app/api/plugins/mod.rs:link_plugin_pane_launch_env:endpoint_env:8f6535ec0c1b:1": {
+      "classification": "LINK_CONTROL",
+      "disposition": "injects the sole canonical Axis Link endpoint into a bounded plugin pane child",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/app/api/plugins/mod.rs:link_plugin_pane_protected_env_key:endpoint_env:a3332a4addc3:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "in-process policy check that prevents plugin override of the canonical Link endpoint",
+      "kind": "source_site",
+      "target": "in_process.endpoint_env"
+    },
+    "source:src/app/api/plugins/panes.rs:plugin_pane_launch_env:endpoint_env:8f6535ec0c1b:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.endpoint_env"
+    },
+    "source:src/app/api/plugins/panes.rs:plugin_pane_protected_env_key:endpoint_env:a3332a4addc3:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.endpoint_env"
+    },
+    "source:src/app/api/plugins/runtime.rs:start_plugin_command:child_stdio:3474ab04e0d0:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/app/api/plugins/runtime.rs:start_plugin_command:child_stdio:7b2a892e1d4c:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/app/api/plugins/runtime.rs:start_plugin_command:child_stdio:d1a87c0f7719:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/app/api/plugins/runtime.rs:start_plugin_command:endpoint_env:8f6535ec0c1b:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.endpoint_env"
+    },
+    "source:src/app/input/navigate.rs:custom_command_env:endpoint_env:8f6535ec0c1b:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.endpoint_env"
+    },
+    "source:src/app/input/navigate.rs:write_scrollback_temp_file:framing_write:5c18274a80ea:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/app/mod.rs:begin:framing_write:5578d5c33d22:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/app/mod.rs:drop:framing_write:d0312398e516:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/app/theme_sync.rs:query_host_terminal_theme:framing_write:f2916a4c2b54:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/bootstrap.rs:read_block:framing_read:a82570845033:1": {
+      "classification": "BOOTSTRAP_EXCEPTION",
+      "disposition": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "kind": "source_site",
+      "target": "exception.bootstrap.framing_read"
+    },
+    "source:src/bootstrap.rs:read_len:framing_read:74f9db44eb86:1": {
+      "classification": "BOOTSTRAP_EXCEPTION",
+      "disposition": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "kind": "source_site",
+      "target": "exception.bootstrap.framing_read"
+    },
+    "source:src/cli/completion.rs:run_completion_command:framing_write:c0b560c38b0e:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/cli/plugin.rs:git_output:process_spawn:337a5da3a6a7:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/cli/plugin.rs:run_git:process_spawn:337a5da3a6a7:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/cli/plugin.rs:run_plugin_build_command:child_stdio:3474ab04e0d0:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/cli/plugin.rs:run_plugin_build_command:child_stdio:7b2a892e1d4c:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/cli/plugin.rs:run_plugin_build_command:child_stdio:d1a87c0f7719:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/cli/plugin.rs:scrub_axis_runtime_env:endpoint_env:bb49373297d9:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "scrubs inherited runtime identity from a local plugin installer child",
+      "kind": "source_site",
+      "target": "in_process.endpoint_env"
+    },
+    "source:src/client/mod.rs:drop:framing_write:736c505cf3a0:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/client/mod.rs:impl_Write:framing_write:51939b9ee73f:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/client/mod.rs:impl_Write:framing_write:91a6a630d86e:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/client/mod.rs:impl_Write:framing_write:d39e6237c9c7:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/client/mod.rs:impl_Write:framing_write:de87b7a25d56:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/client/mod.rs:render_projection:framing_write:ff4eceb0c673:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/client/port_loopback.rs:reconcile:tcp_socket:bd3052b7c6ab:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/client/port_loopback.rs:tick:listener_accept:43889f0984ca:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/config/io.rs:create_remote_connection:framing_write:5c18274a80ea:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/config/io.rs:delete_remote_connection:framing_write:f7cc557ca2d1:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/config/io.rs:write_config_candidate:framing_write:c11f155edbd8:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/detect/manifest_update.rs:atomic_write:framing_write:de87b7a25d56:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/detect/manifest_update.rs:fetch_text:child_stdio:3474ab04e0d0:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/detect/manifest_update.rs:fetch_text:child_stdio:67303c034622:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/integration/env.rs:apply_pane_base_env:endpoint_env:66c52c9c495c:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.endpoint_env"
+    },
+    "source:src/integration/version.rs:enforce_agent_version:process_spawn:02ebc6b52c9a:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/ipc.rs:bind_local_listener:interprocess_socket:6d1cf0fa6b94:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/ipc.rs:bind_local_listener:interprocess_socket:6d1cf0fa6b94:2": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/ipc.rs:bind_local_listener:interprocess_socket:82977e04950a:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/ipc.rs:bind_local_listener:interprocess_socket:82977e04950a:2": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/ipc.rs:connect_local_stream:interprocess_socket:075c275bf1d7:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/ipc.rs:connect_local_stream:interprocess_socket:075c275bf1d7:2": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/ipc.rs:connect_local_stream:interprocess_socket:bc06387294d9:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/ipc.rs:connect_local_stream:interprocess_socket:bc06387294d9:2": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/kitty_graphics.rs:clear_all_host_graphics:framing_write:d3ff90eb8562:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/kitty_graphics.rs:paint_local_pane_graphics:framing_write:981445715cf7:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/main.rs:main:framing_write:59b9e7fc2fe8:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/main.rs:main:framing_write:5dcd1628655a:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/main.rs:main:framing_write:8eeb9c3e7ca4:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/main.rs:set_host_color_scheme_reports:framing_write:3e7f0929f9df:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/pane.rs:from_handoff_fd:inherited_fd:5f1ad1de86cc:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.inherited_fd"
+    },
+    "source:src/platform/fallback.rs:detached_custom_command_process_platform:process_spawn:55c7e837cbef:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/platform/linux.rs:detached_custom_command_process_platform:process_spawn:55c7e837cbef:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/platform/linux.rs:exec_staged_client_platform:process_spawn:f5f05bdd0562:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/platform/linux.rs:impl_Fn:framing_read:74f9db44eb86:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_read"
+    },
+    "source:src/platform/linux.rs:impl_Fn:inherited_fd:6d29786fdff8:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.inherited_fd"
+    },
+    "source:src/platform/linux.rs:read_clipboard_image_with_spawned_command_max:child_stdio:3474ab04e0d0:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/platform/linux.rs:read_clipboard_image_with_spawned_command_max:child_stdio:d1a87c0f7719:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/platform/linux.rs:read_clipboard_text_with_command:child_stdio:3474ab04e0d0:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/platform/linux.rs:read_clipboard_text_with_command:child_stdio:d1a87c0f7719:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/platform/linux.rs:run_clipboard_command:child_stdio:95eb105ddf47:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/platform/linux.rs:run_clipboard_command:child_stdio:e5ed18108d8e:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/platform/linux.rs:run_clipboard_command:framing_write:de87b7a25d56:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/platform/linux.rs:run_clipboard_image_command:child_stdio:95eb105ddf47:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/platform/linux.rs:run_clipboard_image_command:child_stdio:e5ed18108d8e:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/platform/linux.rs:run_clipboard_image_command:framing_write:de87b7a25d56:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/platform/linux.rs:write_managed_live_handoff_drop_in:framing_write:be72912f4f4f:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/platform/macos.rs:detached_custom_command_process_platform:process_spawn:55c7e837cbef:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/platform/macos.rs:exec_staged_client_platform:process_spawn:f5f05bdd0562:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/platform/macos.rs:impl_Fn:framing_read:74f9db44eb86:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_read"
+    },
+    "source:src/platform/macos.rs:impl_Fn:inherited_fd:6d29786fdff8:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.inherited_fd"
+    },
+    "source:src/platform/macos.rs:open_url:process_spawn:8303ab00c435:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/platform/macos.rs:read_clipboard_image:process_spawn:960c82203401:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/platform/macos.rs:read_clipboard_text:child_stdio:3474ab04e0d0:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/platform/macos.rs:read_clipboard_text:child_stdio:d1a87c0f7719:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/platform/macos.rs:read_clipboard_text:process_spawn:d3fafb0ede45:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/platform/macos.rs:run_clipboard_command:child_stdio:95eb105ddf47:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/platform/macos.rs:run_clipboard_command:child_stdio:e5ed18108d8e:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.child_stdio"
+    },
+    "source:src/platform/macos.rs:run_clipboard_command:framing_write:de87b7a25d56:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/platform/macos.rs:run_clipboard_command:process_spawn:e1b6ce5862b2:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/platform/macos.rs:show_desktop_notification:process_spawn:05a7d5f9569c:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/platform/macos.rs:write_clipboard_image:framing_write:de87b7a25d56:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/platform/macos.rs:write_clipboard_image:process_spawn:960c82203401:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/platform/mod.rs:acquire_with_timeout:framing_write:b8a5fa7dc530:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/platform/mod.rs:attest_managed_server_child:framing_write:2f6380257e85:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/platform/mod.rs:terminate_managed_daemon:process_spawn:531a2700630b:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/platform/windows.rs:detached_custom_command_process_with_comspec:process_spawn:72ed5dbf038f:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/plugin_command.rs:command_for_program:process_spawn:05a7d5f9569c:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/plugin_command.rs:command_for_program:process_spawn:67ff42cafba6:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/plugin_command.rs:command_for_program:process_spawn:ca78767147ed:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/protocol/axis_link_v1/carrier.rs:accept:listener_accept:43889f0984ca:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/axis_link_v1/carrier.rs:bridge_unchanged:framing_write:fb1a01d3368b:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/axis_link_v1/carrier.rs:spawn_tasks:framing_write:e55576538169:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/axis_link_v1/carrier.rs:write_envelope:framing_write:e55576538169:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:delete_finalized:filesystem_unlinkat:878f27027742:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_unlinkat"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:link_anonymous_payload:filesystem_linkat:bd256f29cd72:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_linkat"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_create_file:filesystem_openat:6a11196b1436:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_openat"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_create_file:inherited_fd:13dd9b917e21:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.inherited_fd"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_link:filesystem_linkat:8a6947c2cf50:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_linkat"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_open_directory:filesystem_openat:41b3528a17ae:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_openat"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_open_directory:inherited_fd:13dd9b917e21:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.inherited_fd"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_open_file:filesystem_openat:7b9d4dbf668a:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_openat"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_open_file:inherited_fd:13dd9b917e21:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.inherited_fd"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_open_root:filesystem_mkdirat:8008e122d5de:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_mkdirat"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_open_root:inherited_fd:13dd9b917e21:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.inherited_fd"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_read_dir_names:filesystem_dirfd:388be43bbc9d:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_dirfd"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_read_dir_names:filesystem_dirfd:7a26aa7c0d36:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_dirfd"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_read_dir_names:filesystem_dirfd:c4778682cfd7:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_dirfd"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_read_dir_names:filesystem_openat:65223e581624:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_openat"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_unlink_exact:filesystem_unlinkat:2ae797097bea:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_unlinkat"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:open_anonymous_payload:filesystem_openat:4107bcf9e98c:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_openat"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:open_anonymous_payload:inherited_fd:13dd9b917e21:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.inherited_fd"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:open_root:filesystem_mkdirat:93925077fdba:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_mkdirat"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:open_root:filesystem_openat:0cc607758353:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_openat"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:open_root:inherited_fd:13dd9b917e21:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.inherited_fd"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:openat_directory:filesystem_openat:41b3528a17ae:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_openat"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:openat_directory:inherited_fd:13dd9b917e21:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.inherited_fd"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:openat_file:filesystem_openat:65f883efedf3:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_openat"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:openat_file:inherited_fd:13dd9b917e21:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.inherited_fd"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:read_dir_names:filesystem_dirfd:388be43bbc9d:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_dirfd"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:read_dir_names:filesystem_dirfd:7a26aa7c0d36:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_dirfd"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:read_dir_names:filesystem_dirfd:c4778682cfd7:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_dirfd"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:read_dir_names:filesystem_openat:51761cb77ad1:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.filesystem_openat"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:write:framing_write:de87b7a25d56:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/protocol/render_ansi.rs:close_hyperlink:framing_write:6072126a86ff:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:08429fd90c2c:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:3a7534f665b7:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:5578d5c33d22:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:6072126a86ff:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:6072126a86ff:2": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:719b687ae6cb:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:d0312398e516:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:fffb646e9164:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:write_all_cells:framing_write:08429fd90c2c:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:write_all_cells:framing_write:a9aab158f92e:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:write_all_cells:framing_write:fffb646e9164:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:write_changed_cells:framing_write:a9aab158f92e:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:write_host_cursor_state:framing_write:719b687ae6cb:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:write_host_cursor_state:framing_write:9d52ae16260d:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:write_ime_anchor_cursor_state:framing_write:719b687ae6cb:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/protocol/render_ansi.rs:write_ime_anchor_cursor_state:framing_write:9d52ae16260d:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/pty/actor.rs:write_all_locked:framing_write:de87b7a25d56:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/pty/backend/unix.rs:spawn_with_portable_pty:inherited_fd:ccf237dd7f76:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "explicit PTY-internal allowlist",
+      "kind": "source_site",
+      "target": "in_process.inherited_fd"
+    },
+    "source:src/pty/fd.rs:create_wake_pipe:inherited_fd:690544dbc894:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "explicit PTY-internal allowlist",
+      "kind": "source_site",
+      "target": "in_process.inherited_fd"
+    },
+    "source:src/pty/fd.rs:create_wake_pipe:inherited_fd:6d29786fdff8:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "explicit PTY-internal allowlist",
+      "kind": "source_site",
+      "target": "in_process.inherited_fd"
+    },
+    "source:src/remote/bridge.rs:bridge_command_process:process_spawn:bc05e2cc1408:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "transparent OpenSSH/NetBird Axis Link carrier",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/remote/bridge.rs:bridge_command_process:process_spawn:bc3d871eb0b6:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "transparent OpenSSH/NetBird Axis Link carrier",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/remote/bridge.rs:bridge_connection:child_stdio:95eb105ddf47:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "carrier/helper; application protocol migrates to Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/remote/bridge.rs:bridge_connection:child_stdio:d1a87c0f7719:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "carrier/helper; application protocol migrates to Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/remote/bridge.rs:copy_flush_counted:framing_write:8e4ccc8a3504:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "carrier/helper; application protocol migrates to Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/remote/bridge.rs:copy_flush_until_exit:framing_write:8e4ccc8a3504:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "carrier/helper; application protocol migrates to Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/remote/bridge.rs:impl_FnOnce:endpoint_env:24d7f35c05b9:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "passes the canonical local endpoint to a transparent Axis Link client carrier",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/remote/bridge.rs:impl_FnOnce:process_spawn:e078c0ea21bd:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "carrier/helper; application protocol migrates to Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/remote/bridge.rs:spawn_bridge_child:child_stdio:3474ab04e0d0:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "carrier/helper; application protocol migrates to Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/remote/bridge.rs:spawn_bridge_child:child_stdio:e5ed18108d8e:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "carrier/helper; application protocol migrates to Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/remote/bridge.rs:start:listener_accept:43889f0984ca:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "carrier/helper; application protocol migrates to Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/remote/bridge.rs:start:unix_socket:60bab16295db:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "carrier/helper; application protocol migrates to Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/remote/bridge.rs:write_managed_ssh_config:framing_write:c6cc57c568fe:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "carrier/helper; application protocol migrates to Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/remote/host.rs:base_command:process_spawn:bc3d871eb0b6:1": {
+      "classification": "BOOTSTRAP_EXCEPTION",
+      "disposition": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "kind": "source_site",
+      "target": "exception.bootstrap.process_spawn"
+    },
+    "source:src/remote/host.rs:command:process_spawn:bc05e2cc1408:1": {
+      "classification": "BOOTSTRAP_EXCEPTION",
+      "disposition": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "kind": "source_site",
+      "target": "exception.bootstrap.process_spawn"
+    },
+    "source:src/remote/host.rs:run_bootstrap_command:child_stdio:3474ab04e0d0:1": {
+      "classification": "BOOTSTRAP_EXCEPTION",
+      "disposition": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "kind": "source_site",
+      "target": "exception.bootstrap.child_stdio"
+    },
+    "source:src/remote/host.rs:run_bootstrap_command:child_stdio:7b2a892e1d4c:1": {
+      "classification": "BOOTSTRAP_EXCEPTION",
+      "disposition": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "kind": "source_site",
+      "target": "exception.bootstrap.child_stdio"
+    },
+    "source:src/remote/host.rs:run_bootstrap_command:child_stdio:95eb105ddf47:1": {
+      "classification": "BOOTSTRAP_EXCEPTION",
+      "disposition": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "kind": "source_site",
+      "target": "exception.bootstrap.child_stdio"
+    },
+    "source:src/remote/host.rs:run_bootstrap_command:child_stdio:e5ed18108d8e:1": {
+      "classification": "BOOTSTRAP_EXCEPTION",
+      "disposition": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "kind": "source_site",
+      "target": "exception.bootstrap.child_stdio"
+    },
+    "source:src/remote/unix.rs:run_remote_client_bridge:unix_socket:1e264d1f1039:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "carrier/helper; application protocol migrates to Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/selection.rs:write_osc52_bytes:framing_write:3e7f0929f9df:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/server/autodetect.rs:build_server_daemon_command:endpoint_env:65c4028d2c34:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local daemon/session orchestration; not a client-server protocol",
+      "kind": "source_site",
+      "target": "in_process.endpoint_env"
+    },
+    "source:src/server/autodetect.rs:build_server_daemon_command:process_spawn:5ed2b05bc206:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local daemon/session orchestration; not a client-server protocol",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/server/client_transport.rs:fill:framing_read:5b5846d2bd50:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "OS entropy read for typed reconnect nonce; not client-server IPC",
+      "kind": "source_site",
+      "target": "in_process.framing_read"
+    },
+    "source:src/server/handoff.rs:accept_and_validate_on:framing_write:ff4eceb0c673:1": {
+      "classification": "SERVER_HANDOFF_EXCEPTION",
+      "disposition": "finite reviewed live-server handoff operation",
+      "kind": "source_site",
+      "target": "exception.server_handoff.framing_write"
+    },
+    "source:src/server/handoff.rs:accept_with_timeout:listener_accept:43889f0984ca:1": {
+      "classification": "SERVER_HANDOFF_EXCEPTION",
+      "disposition": "finite reviewed live-server handoff operation",
+      "kind": "source_site",
+      "target": "exception.server_handoff.listener_accept"
+    },
+    "source:src/server/handoff.rs:bind_listener:unix_socket:12143bcca95a:1": {
+      "classification": "SERVER_HANDOFF_EXCEPTION",
+      "disposition": "finite reviewed live-server handoff operation",
+      "kind": "source_site",
+      "target": "exception.server_handoff.unix_socket"
+    },
+    "source:src/server/handoff.rs:receive:framing_write:2b8144716312:1": {
+      "classification": "SERVER_HANDOFF_EXCEPTION",
+      "disposition": "finite reviewed live-server handoff operation",
+      "kind": "source_site",
+      "target": "exception.server_handoff.framing_write"
+    },
+    "source:src/server/handoff.rs:receive:framing_write:42b719957551:1": {
+      "classification": "SERVER_HANDOFF_EXCEPTION",
+      "disposition": "finite reviewed live-server handoff operation",
+      "kind": "source_site",
+      "target": "exception.server_handoff.framing_write"
+    },
+    "source:src/server/handoff.rs:receive:framing_write:ff4eceb0c673:1": {
+      "classification": "SERVER_HANDOFF_EXCEPTION",
+      "disposition": "finite reviewed live-server handoff operation",
+      "kind": "source_site",
+      "target": "exception.server_handoff.framing_write"
+    },
+    "source:src/server/handoff.rs:receive:unix_socket:2ba41579b3ca:1": {
+      "classification": "SERVER_HANDOFF_EXCEPTION",
+      "disposition": "finite reviewed live-server handoff operation",
+      "kind": "source_site",
+      "target": "exception.server_handoff.unix_socket"
+    },
+    "source:src/server/handoff.rs:report_committed:framing_write:ece0da2c98a9:1": {
+      "classification": "SERVER_HANDOFF_EXCEPTION",
+      "disposition": "finite reviewed live-server handoff operation",
+      "kind": "source_site",
+      "target": "exception.server_handoff.framing_write"
+    },
+    "source:src/server/handoff.rs:report_owned:framing_write:b7067de991f5:1": {
+      "classification": "SERVER_HANDOFF_EXCEPTION",
+      "disposition": "finite reviewed live-server handoff operation",
+      "kind": "source_site",
+      "target": "exception.server_handoff.framing_write"
+    },
+    "source:src/server/handoff.rs:report_ready:framing_write:99dd3af1f2ec:1": {
+      "classification": "SERVER_HANDOFF_EXCEPTION",
+      "disposition": "finite reviewed live-server handoff operation",
+      "kind": "source_site",
+      "target": "exception.server_handoff.framing_write"
+    },
+    "source:src/server/handoff.rs:report_restored:framing_write:2c75c073c4b4:1": {
+      "classification": "SERVER_HANDOFF_EXCEPTION",
+      "disposition": "finite reviewed live-server handoff operation",
+      "kind": "source_site",
+      "target": "exception.server_handoff.framing_write"
+    },
+    "source:src/server/handoff.rs:spawn_handoff_import:process_spawn:5ed2b05bc206:1": {
+      "classification": "SERVER_HANDOFF_EXCEPTION",
+      "disposition": "finite reviewed live-server handoff operation",
+      "kind": "source_site",
+      "target": "exception.server_handoff.process_spawn"
+    },
+    "source:src/server/handoff.rs:spawn_handoff_import_from_verified_path:process_spawn:f4d75e18e800:1": {
+      "classification": "SERVER_HANDOFF_EXCEPTION",
+      "disposition": "finite reviewed live-server handoff operation",
+      "kind": "source_site",
+      "target": "exception.server_handoff.process_spawn"
+    },
+    "source:src/server/headless.rs:spawn_windows_client_accept_thread:listener_accept:43889f0984ca:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "canonical Axis Link listener acceptance",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:append:framing_write:583f62adaf6e:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:append:framing_write:d3ff90eb8562:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:append:framing_write:e47ac492d592:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:2": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:copy_bounded_hash:framing_write:0484b0eb24a5:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:create_private_file:filesystem_openat:6a11196b1436:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:create_private_file:inherited_fd:13dd9b917e21:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:directory_names:filesystem_dirfd:388be43bbc9d:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:directory_names:filesystem_dirfd:7a26aa7c0d36:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:directory_names:filesystem_dirfd:c4778682cfd7:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:directory_names:filesystem_openat:65223e581624:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:impl_Read:framing_read:09cedc257c82:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:impl_Read:framing_write:d7cb09e1ed2a:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:link_named_noreplace:filesystem_linkat:483f0e9d8c8a:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:open_artifact_unverified:filesystem_openat:65f883efedf3:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:open_artifact_unverified:inherited_fd:13dd9b917e21:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:open_private_file:filesystem_openat:230cbf93bc51:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:open_private_file:inherited_fd:13dd9b917e21:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:open_private_file_unverified:filesystem_openat:bc35772a3813:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:open_private_file_unverified:inherited_fd:13dd9b917e21:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:open_source_artifact:inherited_fd:13dd9b917e21:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:open_update_root_with_creation:filesystem_mkdirat:8008e122d5de:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:open_update_root_with_creation:inherited_fd:13dd9b917e21:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:openat_directory:filesystem_openat:41b3528a17ae:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:openat_directory:inherited_fd:13dd9b917e21:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:persist_staged_index:framing_write:d3ff90eb8562:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:recover_journal:framing_read:0f263d3f436e:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:recover_journal:framing_read:112c306e5767:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:recover_journal:framing_read:74f9db44eb86:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:remove_named:filesystem_unlinkat:2ae797097bea:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/server/update.rs:rename_named:filesystem_renameat:31bdb5b26d5f:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "physical carrier for Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
+    "source:src/session.rs:active_api_socket_path:endpoint_env:14d952511f85:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local daemon/session orchestration; not a client-server protocol",
+      "kind": "source_site",
+      "target": "in_process.endpoint_env"
+    },
+    "source:src/session.rs:active_restart_after_update_guidance:endpoint_env:23327ca308bd:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local daemon/session orchestration; not a client-server protocol",
+      "kind": "source_site",
+      "target": "in_process.endpoint_env"
+    },
+    "source:src/session.rs:active_restart_after_update_guidance:endpoint_env:5bf1022b2e68:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local daemon/session orchestration; not a client-server protocol",
+      "kind": "source_site",
+      "target": "in_process.endpoint_env"
+    },
+    "source:src/session.rs:configure_from_args:endpoint_env:0d186d459f85:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local daemon/session orchestration; not a client-server protocol",
+      "kind": "source_site",
+      "target": "in_process.endpoint_env"
+    },
+    "source:src/session.rs:impl_FnOnce:endpoint_env:65c4028d2c34:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local daemon/session orchestration; not a client-server protocol",
+      "kind": "source_site",
+      "target": "in_process.endpoint_env"
+    },
+    "source:src/session.rs:impl_FnOnce:process_spawn:e078c0ea21bd:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local daemon/session orchestration; not a client-server protocol",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/sound.rs:output:process_spawn:fffab0dc8bff:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/sound.rs:play_bytes:framing_write:528f9e7ec13c:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/sound.rs:run_player:process_spawn:cfb16d6364f8:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/sound.rs:run_windows_player:process_spawn:4dd2b204a0d7:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/terminal_modes.rs:clear_host_mouse_reporting:framing_write:c35e2cdede9e:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/terminal_notify.rs:show_notification:framing_write:9278c652102c:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.framing_write"
+    },
+    "source:src/update.rs:check_homebrew_latest:process_spawn:93608dbba91b:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/update.rs:download_signed_artifact:process_spawn:93608dbba91b:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/update.rs:fetch_json_manifest:process_spawn:93608dbba91b:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/update.rs:running_update_targets:endpoint_env:9781959c9362:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.endpoint_env"
+    },
+    "source:src/update.rs:write_framed:framing_write:45fa685b5cc6:1": {
+      "classification": "BOOTSTRAP_EXCEPTION",
+      "disposition": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "kind": "source_site",
+      "target": "exception.bootstrap.framing_write"
+    },
+    "source:src/update.rs:write_framed:framing_write:8114cb18c03c:1": {
+      "classification": "BOOTSTRAP_EXCEPTION",
+      "disposition": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "kind": "source_site",
+      "target": "exception.bootstrap.framing_write"
+    },
+    "source:src/update.rs:write_framed:framing_write:b51fb0f78e2d:1": {
+      "classification": "BOOTSTRAP_EXCEPTION",
+      "disposition": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "kind": "source_site",
+      "target": "exception.bootstrap.framing_write"
+    },
+    "source:src/workspace/git/discovery.rs:git_trimmed_stdout:process_spawn:16ac8e4591bf:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/workspace/git/status.rs:git_ahead_behind_between:process_spawn:16ac8e4591bf:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/workspace/git/test_support.rs:run_git:process_spawn:16ac8e4591bf:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "explicit test-only helper allowlist",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/worktree.rs:checkout_has_dirty_files:process_spawn:16ac8e4591bf:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/worktree.rs:git_common_worktrees_dir:process_spawn:16ac8e4591bf:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/worktree.rs:list_existing_worktrees:process_spawn:16ac8e4591bf:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/worktree.rs:local_branch_exists:process_spawn:16ac8e4591bf:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "source:src/worktree.rs:run_worktree_command:process_spawn:f6ce5449a4fa:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local helper, not a client-server boundary",
+      "kind": "source_site",
+      "target": "in_process.process_spawn"
+    },
+    "surface:bootstrap_installer": {
+      "classification": "BOOTSTRAP_EXCEPTION",
+      "disposition": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "kind": "logical_surface",
+      "target": "exception.bootstrap.AXIS_BOOTSTRAP/1"
+    },
+    "surface:control_plane": {
+      "classification": "LINK_REQUEST",
+      "disposition": "client-owned Sessions operations",
+      "kind": "logical_surface",
+      "target": "OperationCode.OPERATION_CONNECTION_ADD|OperationCode.OPERATION_SESSION_CREATE|OperationCode.OPERATION_SESSION_DEFAULT|OperationCode.OPERATION_SESSION_DELETE|OperationCode.OPERATION_SESSION_REFRESH|OperationCode.OPERATION_SESSION_RESET|OperationCode.OPERATION_SESSION_START|OperationCode.OPERATION_SESSION_STOP"
+    },
+    "surface:effects": {
+      "classification": "LINK_STATE",
+      "disposition": "mouse, input source, config, sound, title, notification, clipboard, browser effects",
+      "kind": "logical_surface",
+      "target": "ClientEffect.browser_open|ClientEffect.clipboard|ClientEffect.window_title|ClientEffect.notification|ClientEffect.mouse_capture|ClientEffect.input_source|ClientEffect.sound_config"
+    },
+    "surface:full_tui": {
+      "classification": "LINK_PRESENTATION",
+      "disposition": "full TUI attachment and presentation",
+      "kind": "logical_surface",
+      "target": "Envelope.presentation_baseline|Envelope.presentation_frame|Envelope.presentation_control|Envelope.input_batch"
+    },
+    "surface:pane_listener_projection": {
+      "classification": "LINK_STREAM",
+      "disposition": "Axis Link Port relay stream",
+      "kind": "logical_surface",
+      "target": "Domain.DOMAIN_PORT_CATALOG|Snapshot.port_catalog|Delta.port_catalog"
+    },
+    "surface:platform_effect_helpers": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "local clipboard/browser/notification helpers",
+      "kind": "logical_surface",
+      "target": "in_process.client_effect_runtime"
+    },
+    "surface:plugin_integration": {
+      "classification": "LINK_REQUEST",
+      "disposition": "plugin/integration endpoint and capability injection",
+      "kind": "logical_surface",
+      "target": "OperationCode.OPERATION_PLUGIN_ACTION_INVOKE|OperationCode.OPERATION_PLUGIN_ACTION_LIST|OperationCode.OPERATION_PLUGIN_DISABLE|OperationCode.OPERATION_PLUGIN_ENABLE|OperationCode.OPERATION_PLUGIN_LINK|OperationCode.OPERATION_PLUGIN_LIST|OperationCode.OPERATION_PLUGIN_LOG_LIST|OperationCode.OPERATION_PLUGIN_PANE_CLOSE|OperationCode.OPERATION_PLUGIN_PANE_FOCUS|OperationCode.OPERATION_PLUGIN_PANE_OPEN|OperationCode.OPERATION_PLUGIN_UNLINK|Domain.DOMAIN_PLUGINS"
+    },
+    "surface:reconnect": {
+      "classification": "LINK_CONTROL",
+      "disposition": "attachment reconnect lifecycle",
+      "kind": "logical_surface",
+      "target": "Envelope.reconnect_nonce_issue|Envelope.reconnect_accept|Envelope.reconnect_result"
+    },
+    "surface:remote_carriers": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "OpenSSH, NetBird, bridge, and remote shell/stdin carry transparent Link bytes",
+      "kind": "logical_surface",
+      "target": "transport.raw_axis_link_frames"
+    },
+    "surface:runtime_api_client": {
+      "classification": "LINK_REQUEST",
+      "disposition": "in-process facade to typed operations",
+      "kind": "logical_surface",
+      "target": "OperationCode.OPERATION_AGENT_EXPLAIN|OperationCode.OPERATION_AGENT_FOCUS|OperationCode.OPERATION_AGENT_GET|OperationCode.OPERATION_AGENT_LIST|OperationCode.OPERATION_AGENT_READ|OperationCode.OPERATION_AGENT_RENAME|OperationCode.OPERATION_AGENT_SEND|OperationCode.OPERATION_AGENT_START|OperationCode.OPERATION_ATTENTION_CLEAR|OperationCode.OPERATION_ATTENTION_LIST|OperationCode.OPERATION_ATTENTION_RAISE|OperationCode.OPERATION_BROWSER_OPEN|OperationCode.OPERATION_CLIENT_WINDOW_TITLE_CLEAR|OperationCode.OPERATION_CLIENT_WINDOW_TITLE_SET|OperationCode.OPERATION_EVENTS_SUBSCRIBE|OperationCode.OPERATION_EVENTS_WAIT|OperationCode.OPERATION_INTEGRATION_INSTALL|OperationCode.OPERATION_INTEGRATION_UNINSTALL|OperationCode.OPERATION_LAYOUT_APPLY|OperationCode.OPERATION_LAYOUT_EXPORT|OperationCode.OPERATION_LAYOUT_SET_SPLIT_RATIO|OperationCode.OPERATION_NOTIFICATION_SHOW|OperationCode.OPERATION_PANE_CLEAR_AGENT_AUTHORITY|OperationCode.OPERATION_PANE_CLOSE|OperationCode.OPERATION_PANE_CURRENT|OperationCode.OPERATION_PANE_EDGES|OperationCode.OPERATION_PANE_FOCUS|OperationCode.OPERATION_PANE_FOCUS_DIRECTION|OperationCode.OPERATION_PANE_GET|OperationCode.OPERATION_PANE_LAYOUT|OperationCode.OPERATION_PANE_LIST|OperationCode.OPERATION_PANE_MOVE|OperationCode.OPERATION_PANE_NEIGHBOR|OperationCode.OPERATION_PANE_PROCESS_INFO|OperationCode.OPERATION_PANE_READ|OperationCode.OPERATION_PANE_RELEASE_AGENT|OperationCode.OPERATION_PANE_RENAME|OperationCode.OPERATION_PANE_REPORT_AGENT|OperationCode.OPERATION_PANE_REPORT_AGENT_SESSION|OperationCode.OPERATION_PANE_REPORT_METADATA|OperationCode.OPERATION_PANE_RESIZE|OperationCode.OPERATION_PANE_SEND_INPUT|OperationCode.OPERATION_PANE_SEND_KEYS|OperationCode.OPERATION_PANE_SEND_TEXT|OperationCode.OPERATION_PANE_SPLIT|OperationCode.OPERATION_PANE_SWAP|OperationCode.OPERATION_PANE_TCP_LISTENER_RESOLVE|OperationCode.OPERATION_PANE_TCP_LISTENERS|OperationCode.OPERATION_PANE_WAIT_FOR_OUTPUT|OperationCode.OPERATION_PANE_ZOOM|OperationCode.OPERATION_PING|OperationCode.OPERATION_PLUGIN_ACTION_INVOKE|OperationCode.OPERATION_PLUGIN_ACTION_LIST|OperationCode.OPERATION_PLUGIN_DISABLE|OperationCode.OPERATION_PLUGIN_ENABLE|OperationCode.OPERATION_PLUGIN_LINK|OperationCode.OPERATION_PLUGIN_LIST|OperationCode.OPERATION_PLUGIN_LOG_LIST|OperationCode.OPERATION_PLUGIN_PANE_CLOSE|OperationCode.OPERATION_PLUGIN_PANE_FOCUS|OperationCode.OPERATION_PLUGIN_PANE_OPEN|OperationCode.OPERATION_PLUGIN_UNLINK|OperationCode.OPERATION_SERVER_AGENT_MANIFESTS|OperationCode.OPERATION_SERVER_LIVE_HANDOFF|OperationCode.OPERATION_SERVER_RELOAD_AGENT_MANIFESTS|OperationCode.OPERATION_SERVER_RELOAD_CONFIG|OperationCode.OPERATION_SERVER_STOP|OperationCode.OPERATION_SESSION_SNAPSHOT|OperationCode.OPERATION_TAB_CLOSE|OperationCode.OPERATION_TAB_CREATE|OperationCode.OPERATION_TAB_FOCUS|OperationCode.OPERATION_TAB_GET|OperationCode.OPERATION_TAB_LIST|OperationCode.OPERATION_TAB_MOVE|OperationCode.OPERATION_TAB_RENAME|OperationCode.OPERATION_WORKSPACE_CANDIDATES|OperationCode.OPERATION_WORKSPACE_CLOSE|OperationCode.OPERATION_WORKSPACE_COLLECT|OperationCode.OPERATION_WORKSPACE_CREATE|OperationCode.OPERATION_WORKSPACE_EXTEND|OperationCode.OPERATION_WORKSPACE_FOCUS|OperationCode.OPERATION_WORKSPACE_GET|OperationCode.OPERATION_WORKSPACE_LIST|OperationCode.OPERATION_WORKSPACE_MOVE|OperationCode.OPERATION_WORKSPACE_PIN|OperationCode.OPERATION_WORKSPACE_RENAME|OperationCode.OPERATION_WORKSPACE_RESOURCES|OperationCode.OPERATION_WORKSPACE_STOP|OperationCode.OPERATION_WORKSPACE_UNPIN|OperationCode.OPERATION_WORKTREE_CREATE|OperationCode.OPERATION_WORKTREE_LIST|OperationCode.OPERATION_WORKTREE_OPEN|OperationCode.OPERATION_WORKTREE_REMOVE"
+    },
+    "surface:semantic_ansi_kitty": {
+      "classification": "LINK_PRESENTATION",
+      "disposition": "semantic, ANSI, and Kitty presentation",
+      "kind": "logical_surface",
+      "target": "PresentationEncoding.PRESENTATION_ENCODING_SEMANTIC_CELLS|PresentationEncoding.PRESENTATION_ENCODING_ANSI_BYTES|StreamOpen.graphics_blob"
+    },
+    "surface:terminal_attach": {
+      "classification": "LINK_CONTROL",
+      "disposition": "attach/observe/control/takeover lifecycle",
+      "kind": "logical_surface",
+      "target": "PresentationControl.terminal_attach|PresentationControl.terminal_observe|PresentationControl.terminal_takeover"
+    },
+    "surface:terminal_input_scroll_resize": {
+      "classification": "LINK_STREAM",
+      "disposition": "input, scroll, and resize streams",
+      "kind": "logical_surface",
+      "target": "Envelope.input_batch|StreamOpen.terminal_input"
+    }
+  },
+  "source_inventory_version": 2,
+  "unmapped_count": 0,
+  "version": 1
+}

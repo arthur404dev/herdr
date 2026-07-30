@@ -77,13 +77,7 @@ axis --remote workbox --handoff
 
 如果你先 SSH 到服务器再在那里运行 `axis`,Axis 就完全运行在服务器上。这种模式简单实用,但除了普通的终端文本粘贴之外,它无法访问你本地桌面的剪贴板。
 
-当本地和远程平台一致时,对于直接安装,Axis 可以直接复制当前本地二进制文件。对于 Homebrew、mise 和 Nix 安装,或平台不一致时,它会从 `https://axis.dev/latest.json` 下载与当前客户端版本匹配的发布产物。
-
-对于本地构建或自定义二进制文件,在远程连接前设置 `AXIS_REMOTE_BINARY` 指向本地文件路径。
-
-```bash
-AXIS_REMOTE_BINARY=target/release/axis axis --remote workbox
-```
+远程连接使用固定的有限引导命令探测预安装的 Axis 启动器。服务器缺失或不兼容时，只接受已签名且目标匹配的发布产物；不支持任意本地二进制文件或目标路径。
 
 ## 远程命名会话
 

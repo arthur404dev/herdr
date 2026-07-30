@@ -1,831 +1,124 @@
 ---
-title: Socket API
-description: Control a running Axis server from scripts, tools, and coding agents.
+title: Axis Link API
+description: Control a running Axis session through fixed CLI operations or the typed Axis Link protocol.
 ---
 
-Axis exposes a local socket API for scripts and agents that need to inspect or control a running session. The server API is authoritative; the TUI and CLI are clients with parity rather than separate runtime authorities.
+Axis Link is the only client-server protocol for a running Axis session. The TUI, CLI,
+automation, and plugin helpers attach to the same owner-only local endpoint and use fixed,
+typed operations. Axis does not expose the retired newline-delimited JSON listener, a
+generic method tunnel, or a Link-to-legacy adapter.
 
-Most automation should start with the CLI wrappers. Use the raw socket API only when you need direct request/response control or long-lived event subscriptions.
+Most automation should use the CLI. Implement a typed Axis Link client only when a custom
+tool needs direct request/response control or revisioned subscriptions.
 
 ## Choose an integration layer
 
 | Layer | Use it for |
 | --- | --- |
-| Agent skill | Teaching a coding agent how to use Axis from inside a pane. |
-| CLI wrappers | Shell scripts, simple orchestration, and human debugging. |
-| Raw socket API | Custom tools, protocol clients, and event subscribers. |
+| Agent skill | Teach a coding agent to use Axis from inside a pane. |
+| Fixed CLI operations | Shell scripts, plugins, orchestration, and debugging. |
+| Typed Axis Link client | Custom tools that consume the committed descriptor and ProtoJSON schema. |
 
-The layers share the same control surface.
+All three layers use the same operation registry and capability checks.
 
-## Schema
+## Fixed CLI operations
 
-The installed CLI can print the socket protocol schema bundled with that Axis
-binary:
-
-```bash
-axis api schema
-axis api schema --json
-axis api schema --output axis-api.schema.json
-```
-
-Plain `axis api schema` prints a short summary. `--json` prints the full JSON
-Schema document for tools, and `--output PATH` writes that document to a file.
-The schema covers raw requests, success responses, error responses, emitted
-events, and subscription events.
-
-## What you can control
-
-The socket API can:
-
-- discover, create, list, focus, rename, close, govern, and safely collect workspaces
-- create, list, focus, rename, and close tabs
-- list, inspect, split, swap, focus, resize, rename, read, close, and send input to panes
-- list, inspect, read, send to, rename, focus, start, and attach agents through CLI helpers
-- report custom agent state from hooks and plugins
-- raise, update, list, and clear explicit Attention items
-- subscribe to events and wait for output or state changes
-- install and uninstall built-in integrations
-- stop the server and reload config
-
-## CLI examples
-
-Create a workspace:
+CLI commands print deterministic JSON where documented. They do not accept arbitrary API
+method names or payloads.
 
 ```bash
-axis workspace create --cwd ~/project --label api
-```
-
-Create a tab:
-
-```bash
+axis api snapshot
+axis workspace list
+axis workspace create --cwd ~/project --label api --no-focus
 axis tab create --label logs
-```
-
-Split a pane and run a command:
-
-```bash
 axis pane split w1:p1 --direction right
-axis pane run w1:p2 "npm test"
-```
-
-Inspect and rearrange panes:
-
-```bash
-axis pane layout --current
-axis pane neighbor --direction right --current
-axis pane resize --direction right --amount 0.1 --current
-axis pane swap --direction right --current
-axis pane zoom --on --current
-axis pane split w1:p1 --direction right --ratio 0.333
-```
-
-Wait for an agent:
-
-```bash
-axis wait agent-status w1:p1 --status done
-```
-
-Read pane output:
-
-```bash
 axis pane read w1:p2 --source recent --lines 50
+axis pane send-text w1:p2 "npm test"
+axis agent explain w1:p2 --json
+axis wait agent-status w1:p2 --status done
+axis plugin list
+axis server reload-config
+axis link peers
+axis link inspect
+axis link capabilities
+axis link domains
+axis link streams
+axis link events
+axis link doctor
+axis port list --json
 ```
 
-Open an authorization URL on the local machine attached to the current remote pane:
+Each `axis link` observability command is separate and emits ProtoJSON directly; none
+accepts `--json`. `axis api` is intentionally limited to `snapshot` and schema inspection.
+It is not a generic request command.
+
+## Typed Axis Link clients
+
+The committed descriptor is `proto/generated/axis_link_v1_descriptor.bin`. The matching
+ProtoJSON schema is `docs/next/schema/axis-link-v1.schema.json`; canonical examples live
+under `docs/next/schema/fixtures/`. Generated messages use the standard ProtoJSON mapping:
+64-bit integers are decimal strings, bytes are base64, enums are symbolic, lowerCamelCase
+field names are used, and unknown fields are rejected.
+
+A client:
+
+1. connects to the session endpoint selected by `AXIS_SOCKET_PATH` or the normal named-session path;
+2. sends `ClientHello` requesting `ROLE_AUTOMATION`;
+3. waits for `ServerHello` and the negotiated capability set;
+4. sends a closed `Request` containing one `OperationCode` and its matching typed arguments;
+5. validates correlation IDs and the operation's typed result or closed `ErrorCode`;
+6. sends `Goodbye` when finished.
+
+Unknown operations, mismatched argument variants, mismatched results, unsupported roles,
+and missing capabilities are rejected. There is no `Any`, `Struct`, arbitrary JSON body,
+or dynamic operation name.
+
+Run the dependency-free external conformance consumer against a checkout:
 
 ```bash
-axis browser open https://example.com/authorize
-axis browser open http://127.0.0.1:43123/callback --callback-port 43123
+python3 scripts/axis_link_external_consumer.py --root .
 ```
 
-This command is available inside Axis panes through a private single-executable `BROWSER` helper. Axis preserves inherited and pane-specific `BROWSER` values. On Linux the helper directory also intercepts direct `xdg-open` calls (including ACLI 1.3.22) and delegates to the downstream system opener when no capable remote client is attached. Helper installation is not a capability grant: server-side client selection still requires `auto_forward_ports = true`, selects only the most recently active full-app client viewing the caller's workspace, and verifies an optional callback port is forwarded from that exact pane before opening the URL. The request supplies a pane, URL, and optional callback port but cannot select a client; access follows the existing user-authorized Axis API socket model.
+It validates framed Protobuf, the committed descriptor, canonical ProtoJSON, and closed
+JSON Schema behavior without importing Axis internals.
 
-## Raw methods
+## Snapshots, waits, and gaps
 
-Raw socket method names use dot notation:
+`axis api snapshot` returns an authoritative session bootstrap snapshot. Direct clients
+subscribe by typed domain with `after_revision`. Apply only contiguous deltas. A revision
+gap is not success: request a resynchronization snapshot and rebuild local state before
+continuing. Reconnects follow the same snapshot-then-delta rule.
 
-| Area | Methods |
-| --- | --- |
-| Server | `ping`, `server.stop`, `server.reload_config`, `server.agent_manifests`, `server.reload_agent_manifests` |
-| Notification | `notification.show` |
-| Attention | `attention.raise`, `attention.clear`, `attention.list` |
-| Client | `client.window_title.set`, `client.window_title.clear` |
-| Browser | `browser.open` |
-| Session | `session.snapshot` |
-| Workspace | `workspace.create`, `workspace.list`, `workspace.candidates`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.close`, `workspace.resources`, `workspace.stop`, `workspace.pin`, `workspace.unpin`, `workspace.extend`, `workspace.collect` |
-| Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
-| Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
-| Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
-| Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send`, `agent.rename`, `agent.focus`, `agent.start` |
-| Events | `events.subscribe`, `events.wait` |
-| Integrations | `integration.install`, `integration.uninstall` |
-| Plugins | `plugin.link`, `plugin.list`, `plugin.unlink`, `plugin.enable`, `plugin.disable`, `plugin.action.list`, `plugin.action.invoke`, `plugin.log.list`, `plugin.pane.open`, `plugin.pane.focus`, `plugin.pane.close` |
+CLI waits implement this policy for pane output and agent state, so scripts should prefer
+`axis wait` or `axis agent wait` unless they need their own state cache.
 
-Some CLI commands are conveniences around these methods. For example, `axis agent wait` resolves an agent target and then subscribes to pane agent state events.
+## Endpoint and security
 
-Workspace discovery and governance examples:
+`AXIS_SOCKET_PATH` is the sole endpoint override. The old client/API socket variables and
+derived second socket paths are not supported. On Unix the endpoint is an owner-only Unix
+domain socket; on Windows it is an owner-restricted named pipe. The transparent remote
+carrier transports Axis Link frames and does not reinterpret operations or errors.
 
-```json
-{"id":"req_candidates","method":"workspace.candidates","params":{"roots":["/home/dev/Projects"],"max_depth":3,"limit":50}}
-{"id":"req_resources","method":"workspace.resources","params":{"workspace_id":"w1"}}
-{"id":"req_pin","method":"workspace.pin","params":{"workspace_id":"w1"}}
-{"id":"req_extend","method":"workspace.extend","params":{"workspace_id":"w1","seconds":3600}}
-{"id":"req_collect","method":"workspace.collect","params":{"workspace_id":"w1"}}
-```
+Possession of the endpoint is not enough for every action. The server also checks the
+attached role, negotiated capability, operation/domain matrix, request limits, and current
+session authority.
 
-Use **workspace**, not “space”, in client UI and records. `workspace.resources` truthfully reports measurement, enforcement, stop, placement errors, and lifecycle state. Lifecycle events are `workspace.resources_changed`, `workspace.pin_changed`, and `workspace.lifecycle_changed`; subscribe with resource names `workspace.resources_changed`, `workspace.pin_changed`, and `workspace.lifecycle_changed`. Unsupported hosts report capabilities instead of pretending enforcement. Rooted directory discovery remains available on every supported platform. Stop and collection target only the Axis-owned process group; privileged `sudo` descendants, Docker containers, and system services that escape it are out of scope. Collection never deletes files or worktrees. See [Remote control plane](/docs/remote-control-plane/) for guarantees and escape hatches.
+## Sessions and remote scope
 
-`session.snapshot` returns a one-time bootstrap snapshot for clients that keep
-their own local runtime cache. The response includes version/protocol metadata,
-focused workspace/tab/pane ids, workspace records, tab records, pane records,
-tab layout snapshots, and agent records. It is not a subscription; after reading
-it, subscribe to resource events and update the local cache from those events.
-Call `session.snapshot` again after reconnecting or when the local cache may be
-stale. Attached worktree provenance is included on workspace records. Full repo
-worktree discovery remains `worktree.list`.
+Local session list/create/start and stopped-session reset/delete/default/refresh are local
+filesystem and process orchestration, because no running endpoint exists yet. Runtime
+status, inspect, stop, reset, and handoff target the explicitly selected running session's
+Axis Link endpoint.
 
-From the CLI, `axis api snapshot` prints the live `session.snapshot` response
-as JSON for clients and agents that want a simple bootstrap command.
+Remote control supports an explicitly selected reachable session through the transparent
+Link carrier. Cold host-wide remote list, stopped-session inspect, create-root, and start
+without a running session endpoint were intentionally removed: a one-socket-per-session
+architecture has no host-wide runtime authority, and Axis does not fall back to JSON,
+stdin RPC, or a semantic remote shell.
 
-Pane control methods use public pane ids such as `w1:p1`. Methods whose
-schema makes `pane_id` optional use the server's active focused pane when it is
-omitted. `pane.move` always requires the source `pane_id`.
+## Migration reference
 
-`pane.send_keys` and `pane.send_input.keys` accept Axis key-combo strings:
-plain printable keys, special keys like `enter` and `esc`, modifier chords
-like `ctrl+h`, `control+j`, `alt+x`, and `shift+tab`, function keys like
-`f1`, and named punctuation like `minus` and `plus`. They do not accept
-`prefix+` binding strings.
-
-```json
-{"id":"req_current","method":"pane.current","params":{"caller_pane_id":"w1:p1"}}
-{"id":"req_layout","method":"pane.layout","params":{"pane_id":"w1:p1"}}
-{"id":"req_neighbor","method":"pane.neighbor","params":{"pane_id":"w1:p1","direction":"right"}}
-{"id":"req_edges","method":"pane.edges","params":{"pane_id":"w1:p1"}}
-{"id":"req_focus","method":"pane.focus_direction","params":{"direction":"right"}}
-{"id":"req_resize","method":"pane.resize","params":{"pane_id":"w1:p1","direction":"right","amount":0.1}}
-{"id":"req_zoom","method":"pane.zoom","params":{"pane_id":"w1:p1","mode":"toggle"}}
-{"id":"req_split","method":"pane.split","params":{"direction":"right","ratio":0.333,"env":{"AXIS_ROLE":"tests"}}}
-{"id":"req_process","method":"pane.process_info","params":{"pane_id":"w1:p1"}}
-```
-
-`pane.current` returns a single `PaneInfo`. When `caller_pane_id` is present,
-Axis returns that pane. When it is omitted, Axis returns the active focused
-pane.
-
-`PaneInfo` includes `scroll` when terminal scroll metrics are available:
-
-```json
-{
-  "offset_from_bottom": 12,
-  "max_offset_from_bottom": 240,
-  "viewport_rows": 30
-}
-```
-
-Clients can treat `offset_from_bottom == 0` as at-bottom state.
-
-`pane.layout` returns the tab layout snapshot with `workspace_id`, `tab_id`,
-`zoomed`, outer `area`, `focused_pane_id`, pane rects, and split rects/ratios.
-`pane.neighbor` and `pane.edges` include that same layout snapshot so clients
-can make the next decision without private layout state.
-
-`pane.process_info` returns the pane's shell pid, foreground process group id
-when available, and foreground processes with pid, name, argv/cmdline, and cwd
-when the platform exposes them. It also returns a bounded `processes` snapshot
-with `pid`, optional `parent_pid`, sanitized executable basename, and optional
-tree `depth`. `process_snapshot_supported`, `process_snapshot_complete`, and
-`process_snapshot_authoritative` distinguish unavailable, partial observed, and
-Linux cgroup-owned results. The process tree never includes argv or environment
-values and is not used as stop authority.
-
-`layout.export` returns a portable tab layout tree. Omit `tab_id` and `pane_id`
-to export the active tab, pass `tab_id` to export that tab, or pass `pane_id` to
-export the tab containing that pane.
-
-```json
-{"id":"req_export","method":"layout.export","params":{"tab_id":"w1:t1"}}
-```
-
-The response includes `workspace_id`, `tab_id`, `zoomed`, `focused_pane_id`, and
-`root`. `root` is a BSP tree of `pane` and `split` nodes. Pane nodes can include
-`pane_id`, `label`, `cwd`, and argv `command`. Split nodes use
-`direction` (`right` or `down`), `ratio`, `first`, and `second`.
-
-`layout.apply` creates a fresh tab from a declarative tree. If `tab_id` is
-provided, Axis creates the replacement tab first and then closes the old tab.
-This restores structure, labels, cwd, env, and optional argv commands; it does
-not preserve live PTYs, scrollback, or running processes.
-
-```json
-{
-  "id": "req_apply",
-  "method": "layout.apply",
-  "params": {
-    "workspace_id": "wabc",
-    "tab_label": "dev",
-    "focus": true,
-    "root": {
-      "type": "split",
-      "direction": "right",
-      "ratio": 0.65,
-      "first": {
-        "type": "pane",
-        "label": "editor",
-        "cwd": "/repo"
-      },
-      "second": {
-        "type": "pane",
-        "label": "tests",
-        "cwd": "/repo",
-        "command": ["sh", "-c", "just test"],
-        "env": { "AXIS_ROLE": "tests" }
-      }
-    }
-  }
-}
-```
-
-`layout.set_split_ratio` updates an existing split in a tab layout. The response
-is `type: "layout_split_ratio_set"` with the updated portable `layout`.
-
-```json
-{"id":"req_ratio","method":"layout.set_split_ratio","params":{"tab_id":"w1:t1","path":[],"ratio":0.6}}
-```
-
-Process-launching methods accept an `env` object. Axis applies those key/value
-pairs to the newly launched process only. Axis also injects `AXIS_SOCKET_PATH`,
-`AXIS_ENV=1`, `AXIS_WORKSPACE_ID`, `AXIS_TAB_ID`, and `AXIS_PANE_ID` into
-managed pane processes. Axis-managed variables are authoritative when they
-conflict with caller-provided env.
-
-`pane.swap` supports directional and explicit forms:
-
-```json
-{"id":"req_swap_dir","method":"pane.swap","params":{"pane_id":"w1:p1","direction":"right"}}
-{"id":"req_swap_explicit","method":"pane.swap","params":{"source_pane_id":"w1:p1","target_pane_id":"w1:p2"}}
-```
-
-Swap is same-tab only. It preserves split shape, split ratios, pane ids, and
-running processes. The response is `type: "pane_swap"` with `changed`, optional
-`reason`, `source_pane_id`, optional `target_pane_id`, `focused_pane_id`, and
-`layout`. Reason values are `no_neighbor`, `same_pane`, `not_found`, and
-`cross_tab`. When a tab is zoomed, swap keeps zoom active and mutates the hidden
-full-tab layout.
-
-`pane.move` moves a running pane to a different tab, a new tab, or a new
-workspace:
-
-```json
-{"id":"req_move_tab","method":"pane.move","params":{"pane_id":"w1:p2","destination":{"type":"tab","tab_id":"w1:t2","target_pane_id":"w1:p3","split":"right","ratio":0.5},"focus":true}}
-{"id":"req_move_new_tab","method":"pane.move","params":{"pane_id":"w1:p2","destination":{"type":"new_tab","workspace_id":"w1","label":"logs"},"focus":true}}
-{"id":"req_move_new_workspace","method":"pane.move","params":{"pane_id":"w1:p2","destination":{"type":"new_workspace","label":"logs","tab_label":"main"},"focus":true}}
-```
-
-Existing-tab moves require `split: "right" | "down"`. `target_pane_id` is
-optional and defaults to the target tab's focused pane. Same-tab layout changes
-remain `pane.swap`; moving to the source tab returns `changed: false` with
-`reason: "same_tab"`. Moves involving a zoomed source or target tab return
-`changed: false` with `reason: "zoomed_tab"`.
-
-The response is `type: "pane_move"` with `changed`, optional `reason`,
-`previous_pane_id`, `previous_workspace_id`, `previous_tab_id`, the moved
-`pane`, optional `source_layout`, `target_layout`, optional created workspace or
-tab records, optional closed workspace or tab ids, and `focused_pane_id`.
-Cross-workspace moves keep the internal pane and terminal alive but assign a new
-public pane id in the destination workspace. Subscribers can listen for
-`pane.moved`; Axis does not emit fake pane close/create events for the moved
-terminal process.
-
-`pane.zoom` toggles, enables, or disables zoom for the target pane's tab:
-
-```json
-{"id":"req_zoom_toggle","method":"pane.zoom","params":{"pane_id":"w1:p1"}}
-{"id":"req_zoom_on","method":"pane.zoom","params":{"pane_id":"w1:p1","mode":"on"}}
-{"id":"req_zoom_off","method":"pane.zoom","params":{"pane_id":"w1:p1","mode":"off"}}
-```
-
-Omitting `pane_id` targets the server's active focused pane. The response is
-`type: "pane_zoom"` with `changed`, `zoom_changed`, `focus_changed`, optional
-`reason`, `pane_id`, `focused_pane_id`, `zoomed`, and `layout`. `changed` is
-true when either zoom state or focus changed. Reason values are `single_pane`,
-`already_zoomed`, and `already_unzoomed`.
-
-The CLI wrapper for `notification.show` is:
-
-```bash
-axis notification show "build failed" --body "api workspace" --position top-left --sound request
-```
-
-Show a user notification through the configured toast delivery:
-
-```json
-{"id":"req_notify","method":"notification.show","params":{"title":"build failed","body":"api workspace","position":"top-left","sound":"request"}}
-```
-
-`title` is required and must contain visible text after control characters and repeated whitespace are removed. `body` is optional. Axis collapses newlines, tabs, carriage returns, and repeated whitespace into spaces, then trims notification text to 80 characters for `title` and 240 characters for `body`. An empty sanitized `title` returns `invalid_params`. `position` is optional and applies only when `ui.toast.delivery = "axis"`; desktop positions are relative to the full Axis frame, and omitted positions use `ui.toast.axis.position`. Terminal, system, and off delivery ignore `position`. `sound` is optional and can be `none`, `done`, or `request`; it defaults to `none` and plays only when the notification is shown.
-
-The response reports whether anything was shown:
-
-```json
-{"id":"req_notify","result":{"type":"notification_show","shown":true,"reason":"shown"}}
-```
-
-Possible reasons are `shown`, `disabled`, `rate_limited`, `no_foreground_client`, and `busy`. `disabled` means `ui.toast.delivery = "off"`. `busy` means an existing in-app toast was not replaced. Terminal and system delivery are best-effort through the current foreground attached Axis client.
-
-## Explicit Attention
-
-Raise or update an explicit Attention item:
-
-```json
-{"id":"req_attention_raise","method":"attention.raise","params":{"source":"ci","key":"build","title":"Build failed","body":"Inspect the test log","severity":"critical","pane_id":"w1:p1"}}
-```
-
-Items are upserted by `(source, key)`. `severity` is `info`, `warning`, or `critical` and defaults to `warning`. `body` and all targets are optional. A valid pane target resolves its canonical tab and workspace ids; a tab target resolves its workspace id. If multiple target ids are supplied by a raw client, they must refer to the same hierarchy. Targeted rows can focus that workspace, tab, or pane in the Axis UI; untargeted rows have no focus action.
-
-`source` and `key` must each contain 1–64 printable characters. After normalization, `title` must be a single non-empty line of at most 160 characters, and `body` may contain at most 1000 characters. NUL, terminal escape, and other unsupported control characters are rejected. Field failures use `invalid_attention_source`, `invalid_attention_key`, `invalid_attention_title`, or `invalid_attention_body`; contradictory targets use `invalid_attention_target`, missing targets use the existing workspace/tab/pane not-found codes, and a new identity at the 256-item limit uses `attention_capacity_reached`.
-
-The response is `type: "attention_raised"`. `created` distinguishes a new identity from an update, and `item` contains the normalized text, severity, canonical target ids, and creation/update timestamps:
-
-```json
-{"id":"req_attention_raise","result":{"type":"attention_raised","item":{"source":"ci","key":"build","title":"Build failed","body":"Inspect the test log","severity":"critical","workspace_id":"w1","tab_id":"w1:t1","pane_id":"w1:p1","created_at_unix_ms":1780000000000,"updated_at_unix_ms":1780000000000},"created":true}}
-```
-
-List or idempotently clear explicit items:
-
-```json
-{"id":"req_attention_list","method":"attention.list","params":{}}
-{"id":"req_attention_clear","method":"attention.clear","params":{"source":"ci","key":"build"}}
-```
-
-`attention.list` returns `type: "attention_list"` with current `items`, ordered deterministically by severity, most recent update, source, then key. `attention.clear` returns `type: "attention_cleared"`, `cleared`, and the removed `item` when one existed.
-
-The registry is server-owned, in-memory, and bounded to 256 distinct identities. Updating an existing identity still works at capacity. Items remain until explicitly cleared or the server process stops. They are not persisted and have no TTL, automatic expiry, or history.
-
-Subscribe with selector types `attention.raised`, `attention.updated`, and `attention.cleared`:
-
-```json
-{"id":"sub_attention","method":"events.subscribe","params":{"subscriptions":[{"type":"attention.raised"},{"type":"attention.updated"},{"type":"attention.cleared"}]}}
-```
-
-Raised, updated, and cleared events include the affected item. Event envelopes use the corresponding `event`/`data.type` values `attention_raised`, `attention_updated`, and `attention_cleared`. Plugin hooks use the dot-form lifecycle names.
-
-Set or clear the foreground client's outer terminal window title:
-
-```json
-{"id":"req_title","method":"client.window_title.set","params":{"title":"axis api"}}
-{"id":"req_title_clear","method":"client.window_title.clear","params":{}}
-```
-
-`client.window_title.clear` restores Axis's default title. The response is
-`type: "client_window_title"` with `changed` and reason `set`, `cleared`, or
-`no_foreground_client`.
-
-Worktree methods manage Git checkouts as Axis workspaces. `worktree.create` creates a checkout and returns the new `workspace`, `tab`, `root_pane`, and `worktree` records. If the requested branch already exists locally, it checks out that branch; otherwise it creates the branch from the requested base or `HEAD`. `worktree.open` opens an existing checkout or returns the already-open workspace. `worktree.remove` runs `git worktree remove` against a linked child workspace and never deletes the branch.
-
-Create a worktree from a source workspace:
-
-```json
-{"id":"req_1","method":"worktree.create","params":{"workspace_id":"w1","branch":"worktree/api","focus":false}}
-```
-
-Open an existing checkout:
-
-```json
-{"id":"req_2","method":"worktree.open","params":{"workspace_id":"w1","branch":"worktree/api","focus":true}}
-```
-
-Remove a linked checkout:
-
-```json
-{"id":"req_3","method":"worktree.remove","params":{"workspace_id":"2","force":false}}
-```
-
-Use at most one of `workspace_id` or `cwd` for `worktree.list`, `worktree.create`, and `worktree.open`; omit both to use the active workspace. Use exactly one of `path` or `branch` for `worktree.open`. Raw socket `cwd` and `path` values must be absolute; the CLI expands relative `--cwd` and `--path` values before sending requests. Workspace responses include optional `worktree` provenance when a workspace belongs to a Axis worktree group. Worktree commands can emit `workspace.updated` when an existing workspace gains or changes worktree provenance.
-
-Worktree commands also emit lifecycle events. `worktree.create` emits `workspace.created`, `tab.created`, `pane.created`, and `worktree.created`. `worktree.open` emits `worktree.opened`, and it also emits workspace/tab/pane creation events when it opens a new Axis workspace. `worktree.remove` emits `worktree.removed`; if the linked workspace is still open, it also emits `workspace.closed`.
-
-## Plugin APIs
-
-The plugin API is an early host surface for executable workflow tools. A plugin
-is a package with a `axis-plugin.toml` manifest. The manifest declares
-shareable actions, event hooks, terminal pane entrypoints, and link handlers.
-Actions and panes are manifest-only; runtime action registration and runtime
-argv pane creation are not part of v1.
-
-Installed and linked plugins persist across restarts. Axis writes a
-`plugins.json` registry file alongside `session.json` on `plugin.link`,
-`plugin.unlink`, `plugin.enable`, and `plugin.disable`. The
-`axis plugin install` CLI also writes the same registry when Axis is not
-running, then startup loads it automatically. On startup, Axis re-reads each
-manifest from its original path; if the file is missing or unparseable the entry
-is kept with a `warnings` field so `plugin.list` surfaces it.
-
-Event hook `on` values are validated against the known Axis event names at link time. An unrecognised name is not an error — the link still succeeds — but the returned plugin info includes a warning (e.g. `"unknown event 'worktree.craeted'"`). Check the `warnings` field in the `plugin.link` and `plugin.list` responses.
-
-Link a local plugin manifest:
-
-```json
-{"id":"req_plugin_link","method":"plugin.link","params":{"path":"/path/to/plugin","enabled":true}}
-```
-
-`plugin.link` also accepts optional `source` metadata. The CLI uses this when it installs from GitHub so `plugin.list` can show origin, requested ref, resolved commit, and managed checkout path:
-
-```json
-{"id":"req_plugin_link","method":"plugin.link","params":{"path":"/managed/plugin/axis-plugin.toml","enabled":true,"source":{"kind":"github","owner":"ogulcancelik","repo":"axis-plugin-examples","subdir":"worktree-bootstrap","requested_ref":"main","resolved_commit":"abc123","managed_path":"/data/plugins/github/<managed-checkout>","installed_unix_ms":1780000000000}}}
-```
-
-The path can be a plugin directory containing `axis-plugin.toml` or a direct
-manifest path. The manifest shape is:
-
-```toml
-id = "example.worktree-bootstrap"
-name = "Worktree Bootstrap"
-version = "0.1.0"
-min_axis_version = "0.7.0"
-description = "Prepare new worktrees"
-platforms = ["linux", "macos", "windows"]
-
-[[build]]
-command = ["bun", "install"]
-
-[[actions]]
-id = "bootstrap"
-title = "Bootstrap worktree"
-contexts = ["workspace"]
-command = ["bun", "run", "bootstrap.ts"]
-
-[[events]]
-on = "worktree.created"
-command = ["bun", "run", "bootstrap.ts"]
-
-[[panes]]
-id = "board"
-title = "Worktree board"
-placement = "overlay"
-command = ["bun", "run", "board.ts"]
-
-[[link_handlers]]
-id = "github-issue"
-title = "Open GitHub issue"
-pattern = "^https://github\\.com/[^/]+/[^/]+/(issues|pull)/[0-9]+$"
-action = "bootstrap"
-```
-
-`min_axis_version` is required. The server refuses to link a plugin when the
-field is missing, invalid, or newer than the running Axis binary.
-
-Declare `platforms` at the top level with the OS identifiers (`linux`, `macos`,
-`windows`) your plugin supports. Omitting `platforms` is allowed for local
-development — `plugin.link` succeeds but the response includes a warning.
-Individual build commands, actions, event hooks, panes, and link handlers can
-declare their own `platforms` to override the plugin-level list; if omitted they
-inherit from the plugin. Invoking an action or opening a pane whose effective
-platforms do not include the current OS returns a `platform_unsupported` error.
-
-List, enable, disable, or unlink linked plugins:
-
-```json
-{"id":"req_plugin_list","method":"plugin.list","params":{}}
-{"id":"req_plugin_disable","method":"plugin.disable","params":{"plugin_id":"example.worktree-bootstrap"}}
-{"id":"req_plugin_enable","method":"plugin.enable","params":{"plugin_id":"example.worktree-bootstrap"}}
-{"id":"req_plugin_unlink","method":"plugin.unlink","params":{"plugin_id":"example.worktree-bootstrap"}}
-```
-
-Actions are resolved from the linked manifest. `plugin.action.list` returns all actions across installed plugins; pass `plugin_id` to filter.
-
-```json
-{"id":"req_plugin_actions","method":"plugin.action.list","params":{}}
-{"id":"req_plugin_actions_filtered","method":"plugin.action.list","params":{"plugin_id":"example.worktree-bootstrap"}}
-```
-
-`plugin.action.list` returns each action's effective `platforms` after applying
-plugin-level inheritance.
-
-Invoke an action by its qualified id or bare action id:
-
-```json
-{"id":"req_plugin_invoke","method":"plugin.action.invoke","params":{"action_id":"example.worktree-bootstrap.bootstrap","context":{"invocation_source":"keybinding"}}}
-```
-
-`plugin.action.invoke` resolves the manifest action, starts the manifest
-command, and returns the Axis-built invocation context plus the started command
-log record. Missing context fields are filled from the active workspace, tab,
-focused pane, worktree provenance, and request id. Invoking an action from a
-disabled plugin returns a `plugin_disabled` error.
-
-Axis injects `AXIS_SOCKET_PATH`, `AXIS_BIN_PATH`, `AXIS_ENV=1`,
-`AXIS_PLUGIN_ID`, `AXIS_PLUGIN_ROOT`, `AXIS_PLUGIN_CONFIG_DIR`,
-`AXIS_PLUGIN_STATE_DIR`, `AXIS_PLUGIN_CONTEXT_JSON`, and available
-`AXIS_WORKSPACE_ID`, `AXIS_TAB_ID`, and `AXIS_PANE_ID` values. Action
-commands also receive `AXIS_PLUGIN_ACTION_ID`; event hooks receive
-`AXIS_PLUGIN_EVENT` and `AXIS_PLUGIN_EVENT_JSON`; pane commands receive
-`AXIS_PLUGIN_ENTRYPOINT_ID`.
-
-List recent action and event command logs:
-
-```json
-{"id":"req_plugin_logs","method":"plugin.log.list","params":{"plugin_id":"example.worktree-bootstrap","limit":20}}
-```
-
-Event hooks run for enabled installed plugins when Axis emits a matching event
-name such as `worktree.created`.
-
-There is no Axis-managed plugin storage API in v1. `AXIS_PLUGIN_CONFIG_DIR`
-and `AXIS_PLUGIN_STATE_DIR` are path discovery only; plugins own their files,
-schemas, migrations, and cleanup.
-
-Open a managed terminal UI:
-
-```json
-{"id":"req_plugin_pane","method":"plugin.pane.open","params":{"plugin_id":"example.board","entrypoint":"board","placement":"zoomed","target_pane_id":"w1:p1","env":{"AXIS_ROLE":"board"},"focus":true}}
-```
-
-`plugin.pane.open` requires an installed, enabled, platform-compatible plugin,
-then launches the requested manifest `[[panes]]` entrypoint as an argv-backed
-terminal pane. Manifest pane `placement` defaults to `overlay`; request
-`placement` overrides the manifest with `overlay`, `split`, `tab`, or `zoomed`.
-Overlay panes target the active pane. Split and zoomed panes target an existing
-pane; tab panes can target a workspace. The pane
-behaves like a normal Axis pane, but `plugin.pane.focus` and
-`plugin.pane.close` only operate on panes opened through the plugin API. Focus
-returns `plugin_pane_focused`; close returns `plugin_pane_closed`.
-
-## Socket transport
-
-Axis uses newline-delimited JSON over a local socket. On Unix, that socket is a
-Unix domain socket with user-only permissions. On Windows, it is a named pipe.
-The API has no separate per-method token: access is bounded by the local session
-socket, so any process that can connect can exercise the same control surface.
-
-Send one request per line:
-
-```json
-{"id":"req_1","method":"ping","params":{}}
-```
-
-A successful response includes the same `id`:
-
-```json
-{"id":"req_1","result":{"type":"pong"}}
-```
-
-Event subscriptions keep the connection open after the initial response.
-
-## Socket paths
-
-The default socket lives under your Axis config directory.
-
-Named sessions have separate sockets:
-
-```text
-~/.config/axis/axis.sock
-~/.config/axis/sessions/<name>/axis.sock
-```
-
-Resolution order:
-
-1. explicit CLI `--session <name>`
-2. `AXIS_SOCKET_PATH`
-3. `AXIS_SESSION=<name>`
-4. default session socket
-
-Use `AXIS_SOCKET_PATH` only for low-level overrides.
-
-For plugins, prefer invoking `AXIS_BIN_PATH` and the CLI wrappers when you need
-portable Windows behavior. Raw socket clients are responsible for using the
-platform-native local socket form.
-
-## Agent state reporting
-
-Integrations report agent state with `pane.report_agent`.
-
-```json
-{
-  "id": "req_1",
-  "method": "pane.report_agent",
-  "params": {
-    "pane_id": "w1:p1",
-    "source": "custom:docs",
-    "agent": "docs-bot",
-    "state": "working",
-    "message": "building docs",
-    "custom_status": "indexing"
-  }
-}
-```
-
-`state` is semantic. It affects waits, notifications, and rollups.
-
-`custom_status` is visual. It can show a short activity label like `indexing` without changing semantic behavior.
-
-Session-only official integrations report native session references with `pane.report_agent_session`. State-reporting integrations can still include native session references in `pane.report_agent`. State-independent session reports do not affect waits, notifications, or rollups.
-
-```json
-{
-  "id": "req_2",
-  "method": "pane.report_agent_session",
-  "params": {
-    "pane_id": "w1:p1",
-    "source": "axis:codex",
-    "agent": "codex",
-    "agent_session_id": "..."
-  }
-}
-```
-
-`pane.get`, `pane.list`, `agent.get`, and `agent.list` expose a read-only `agent_session` object when Axis has a stored native session reference:
-
-```json
-{
-  "agent_session": {
-    "source": "axis:codex",
-    "agent": "codex",
-    "kind": "id",
-    "value": "..."
-  }
-}
-```
-
-If no native session reference is stored, the field is omitted.
-
-`pane.get`, `pane.list`, `agent.get`, and `agent.list` also expose `foreground_cwd` when Axis can resolve the cwd of the process currently controlling the pane PTY. The existing `cwd` field remains the pane/workspace cwd used for labels, follow-cwd behavior, and restored session state.
-
-Use `pane.report_metadata` when a user hook wants to customize presentation without taking over lifecycle state from a Axis integration.
-
-```json
-{
-  "id": "req_2",
-  "method": "pane.report_metadata",
-  "params": {
-    "pane_id": "w1:p1",
-    "source": "user:claude-title",
-    "agent": "claude",
-    "title": "Refactor auth middleware",
-    "display_agent": "Claude: auth",
-    "custom_status": "refactor auth",
-    "state_labels": {
-      "working": "refactoring auth",
-      "idle": "ready",
-      "done": "review ready"
-    },
-    "ttl_ms": 3600000
-  }
-}
-```
-
-Metadata reports are display-only. Valid metadata can override the pane title, displayed agent name, compact activity label, and visible state labels. `working`, `blocked`, `idle`, waits, notifications, and rollups still come from semantic state. Native session restore comes from stored official session references. `agent` is an optional guard for the authoritative agent label; `applies_to_source` is an optional guard for the active lifecycle authority source. Use `display_agent` to change the visible name. `state_labels` keys must be `idle`, `working`, `blocked`, `done`, or `unknown`. Use clear fields such as `clear_custom_status: true` with the same `source` to remove one presentation override.
-
-Presentation text is normalized before storage. Axis trims surrounding whitespace, removes control characters, caps `custom_status` at 32 characters, and caps `title`, `display_agent`, and each state label at 80 characters. Empty normalized values are ignored.
-
-`source` and `applies_to_source` are source identifiers. They must be 80 characters or fewer and may contain only ASCII letters, digits, colon, dot, underscore, and hyphen.
-
-Use `ttl_ms` for short-lived metadata. It must be between `1` and `86400000` milliseconds. Omit `ttl_ms` for metadata that should stay until replaced, cleared, or the pane closes. When the TTL expires, Axis removes that source's metadata and emits a presentation change if the visible pane presentation changed.
-
-Use `seq` when a hook may send updates out of order. For the same `source`, reports with a sequence number less than or equal to the last accepted sequence are accepted by the API but ignored by the pane state.
-
-## Event subscriptions
-
-Subscribe to events when you need a long-lived stream:
-
-```json
-{
-  "id": "sub_1",
-  "method": "events.subscribe",
-  "params": {
-    "subscriptions": [
-      { "type": "pane.agent_status_changed", "pane_id": "w1:p1", "agent_status": "blocked" }
-    ]
-  }
-}
-```
-
-The first response acknowledges the subscription. Later lines are pushed events.
-
-Workspace event subscriptions include `workspace.created`, `workspace.updated`, `workspace.renamed`, `workspace.moved`, `workspace.closed`, and `workspace.focused`. Workspace events describe Axis UI/runtime lifecycle. `workspace.created` includes optional `workspace.worktree` provenance when the workspace belongs to a worktree group. `workspace.moved` includes the moved `workspace_id`, requested `insert_index`, and updated ordered `workspaces` list. `workspace.closed` includes a final `workspace` snapshot when Axis can still identify it before removal.
-Tab event subscriptions include `tab.created`, `tab.closed`, `tab.focused`,
-`tab.renamed`, and `tab.moved`. `tab.moved` includes the moved `tab_id`,
-`workspace_id`, requested `insert_index`, and updated ordered `tabs` list for
-that workspace.
-Pane event subscriptions include `pane.created`, `pane.closed`, `pane.focused`,
-`pane.moved`, `pane.exited`, `pane.agent_detected`,
-`pane.output_matched`, `pane.agent_status_changed`, and `pane.scroll_changed`.
-`pane.scroll_changed` is scoped to one `pane_id` and emits `pane_id`,
-`workspace_id`, and the current `scroll` metrics whenever Axis observes a
-changed scroll snapshot.
-Layout event subscriptions include `layout.updated`. The event carries the
-updated `PaneLayoutSnapshot` for one tab. Clients that bootstrap with
-`session.snapshot` should replace the cached layout with the same
-`workspace_id` and `tab_id`.
-Attention event subscriptions include `attention.raised`, `attention.updated`,
-and `attention.cleared`; each carries the affected explicit item.
-
-Worktree event subscriptions include `worktree.created`, `worktree.opened`, and `worktree.removed`. Worktree events describe Git checkout lifecycle. `worktree.created` includes the opened `workspace` and created `worktree`. `worktree.opened` includes the target `workspace`, opened `worktree`, and `already_open`. `worktree.removed` includes the `workspace_id`, removed `worktree`, and `forced`.
-
-Use `events.subscribe` for lifecycle events. Dedicated wait helpers are documented separately when a one-shot wait is supported.
-
-## Reading panes
-
-Use `pane.read` through the CLI unless you are writing a protocol client.
-
-```bash
-axis pane read w1:p1 --source visible --lines 80
-axis pane read w1:p1 --source recent --lines 120
-axis pane read w1:p1 --source recent-unwrapped --lines 120
-axis pane read w1:p1 --source detection
-```
-
-`recent-unwrapped` is useful for logs because it ignores soft wrapping.
-`detection` returns the bottom-buffer snapshot used by agent screen detection.
-
-## Waiting for state
-
-Use waits to coordinate agents and scripts.
-
-```bash
-axis wait agent-status w1:p1 --status done
-axis wait agent-status w1:p1 --status blocked
-```
-
-Agent waits observe semantic state, not arbitrary command completion.
-
-## Response shapes
-
-Successful responses look like this:
-
-```json
-{
-  "id": "req_1",
-  "result": {
-    "type": "pane_info",
-    "pane": {
-      "pane_id": "w1:p1",
-      "terminal_id": "term_abc123",
-      "workspace_id": "w1",
-      "tab_id": "w1:t1",
-      "focused": true,
-      "agent_status": "working",
-      "revision": 42
-    }
-  }
-}
-```
-
-`server.agent_manifests` returns the active agent detection manifest sources and remote update diagnostics without reloading rules:
-
-```json
-{
-  "id": "req_1",
-  "result": {
-    "type": "agent_manifest_status",
-    "last_check_unix": 1781043522,
-    "last_result": "checked",
-    "manifests": [
-      {
-        "agent": "cursor",
-        "source": "/home/me/.config/axis/agent-detection/cursor.toml",
-        "source_kind": "local override",
-        "active_version": "2026.06.10.1",
-        "cached_remote_version": "2026.06.10.1",
-        "local_override_shadowing_remote": true,
-        "remote_update_result": "current"
-      }
-    ]
-  }
-}
-```
-
-Fields such as `last_check_unix`, `last_result`, `active_version`, `cached_remote_version`, `remote_update_result`, `remote_update_error`, `remote_last_checked_unix`, and `warning` are omitted when not available. `server.reload_agent_manifests` returns `agent_manifest_reload` with the same `manifests` item shape after reloading the in-memory rule cache.
-
-`agent.explain` evaluates the target pane's detection snapshot in the running server using the server's active manifest cache:
-
-```json
-{
-  "id": "req_2",
-  "method": "agent.explain",
-  "params": { "target": "w1:p1" }
-}
-```
-
-The response contains the same explain object printed by `axis agent explain --json`, including the final state, manifest source and version, matched rule, evaluated rule evidence, skip-state reason, idle fallback reason, and `screen_detection_skip_reason` when a full lifecycle hook authority makes screen rules non-authoritative.
-
-Clients need a running server that supports `agent.explain`; after upgrading Axis, restart or live-handoff the server before relying on this method.
-
-Errors look like this:
-
-```json
-{
-  "id": "req_1",
-  "error": {
-    "code": "not_found",
-    "message": "pane not found"
-  }
-}
-```
-
-## Protocol stability
-
-Axis has a protocol version for client/server compatibility. Protocol changes are reviewed with release compatibility in mind.
-
-Check the server protocol with `ping` or `axis status` before depending on new behavior. Handle unknown fields gracefully.
+The checked `docs/next/AXIS_LINK_TASK7_MIGRATION.md` artifact records all 93 retired JSON
+methods, their fixed Link operations, success status/results, allowed errors, and
+compatibility decisions. The complete protocol and capability matrix is in
+`docs/next/AXIS_LINK_V1_PROTOCOL.md`.

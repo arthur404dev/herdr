@@ -1,5 +1,5 @@
 use super::host::*;
-use super::transport::{Bridge, GatewayForward};
+use super::transport::Bridge;
 use super::unix::*;
 use std::fs;
 use std::io::{self, Write as _};
@@ -51,7 +51,6 @@ impl StdioBridge {
         remote_axis: String,
         local_socket: PathBuf,
         session_name: String,
-        gateway: Option<GatewayForward>,
         require_running: bool,
     ) -> io::Result<Self> {
         let _ = std::fs::remove_file(&local_socket);
@@ -83,7 +82,6 @@ impl StdioBridge {
                             &transport,
                             &remote_axis,
                             &session_name,
-                            gateway,
                             require_running,
                             &thread_state,
                         ) {
@@ -260,7 +258,6 @@ pub(super) fn bridge_command_process(
     transport: &BridgeTransport,
     remote_axis: &str,
     session_name: &str,
-    gateway: Option<GatewayForward>,
     require_running: bool,
 ) -> Command {
     let mut command = match transport {
@@ -275,13 +272,6 @@ pub(super) fn bridge_command_process(
             #[cfg(test)]
             let mut command = Command::new(program);
             apply_managed_ssh_options(&mut command, options.as_ref());
-            if let Some(gateway) = gateway {
-                command
-                    .arg("-o")
-                    .arg("ExitOnForwardFailure=no")
-                    .arg("-L")
-                    .arg(gateway.descriptor());
-            }
             command.arg("-T").arg(target);
             command
         }
@@ -294,11 +284,7 @@ pub(super) fn bridge_command_process(
             let mut command = Command::new("netbird");
             #[cfg(test)]
             let mut command = Command::new(program);
-            command.arg("ssh");
-            if let Some(gateway) = gateway {
-                command.arg("-L").arg(gateway.descriptor());
-            }
-            command.arg(target);
+            command.arg("ssh").arg(target);
             command
         }
     };
@@ -311,75 +297,64 @@ fn bridge_connection(
     transport: &BridgeTransport,
     remote_axis: &str,
     session_name: &str,
-    gateway: Option<GatewayForward>,
     require_running: bool,
     bridge_state: &Mutex<BridgeState>,
 ) -> io::Result<()> {
-    let mut child_gateway = gateway;
-    loop {
-        let Some(mut child) = spawn_bridge_child(
-            transport,
-            remote_axis,
-            session_name,
-            child_gateway,
-            require_running,
-            bridge_state,
-        )?
-        else {
-            return Ok(());
-        };
-        let pipes = (child.stdin.take(), child.stdout.take());
-        let (Some(mut child_stdin), Some(mut child_stdout)) = pipes else {
-            clear_bridge_child(bridge_state, child.id() as libc::pid_t);
-            terminate_child(child);
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "ssh bridge pipe missing",
-            ));
-        };
-        let (mut stream_to_child, mut child_to_stream) = (stream.try_clone()?, stream.try_clone()?);
-        stream_to_child.set_read_timeout(Some(BRIDGE_ACCEPT_POLL))?;
-        let exchanged = Arc::new(AtomicU64::new(0));
-        let upload_exchanged = Arc::clone(&exchanged);
-        let download_exchanged = Arc::clone(&exchanged);
-        let child_exited = Arc::new(AtomicBool::new(false));
-        let upload_exited = Arc::clone(&child_exited);
-        let upload = thread::spawn(move || {
-            let _ = copy_flush_until_exit(
-                &mut stream_to_child,
-                &mut child_stdin,
-                &upload_exited,
-                &upload_exchanged,
-            );
-        });
-        let download = thread::spawn(move || {
-            let _ =
-                copy_flush_counted(&mut child_stdout, &mut child_to_stream, &download_exchanged);
-        });
+    let Some(mut child) = spawn_bridge_child(
+        transport,
+        remote_axis,
+        session_name,
+        require_running,
+        bridge_state,
+    )?
+    else {
+        return Ok(());
+    };
+    let pipes = (child.stdin.take(), child.stdout.take());
+    let (Some(mut child_stdin), Some(mut child_stdout)) = pipes else {
+        clear_bridge_child(bridge_state, child.id() as libc::pid_t);
+        terminate_child(child);
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "ssh bridge pipe missing",
+        ));
+    };
+    let (mut stream_to_child, mut child_to_stream) = (stream.try_clone()?, stream.try_clone()?);
+    stream_to_child.set_read_timeout(Some(BRIDGE_ACCEPT_POLL))?;
+    let exchanged = Arc::new(AtomicU64::new(0));
+    let upload_exchanged = Arc::clone(&exchanged);
+    let download_exchanged = Arc::clone(&exchanged);
+    let child_exited = Arc::new(AtomicBool::new(false));
+    let upload_exited = Arc::clone(&child_exited);
+    let upload = thread::spawn(move || {
+        let _ = copy_flush_until_exit(
+            &mut stream_to_child,
+            &mut child_stdin,
+            &upload_exited,
+            &upload_exchanged,
+        );
+    });
+    let download = thread::spawn(move || {
+        let _ = copy_flush_counted(&mut child_stdout, &mut child_to_stream, &download_exchanged);
+    });
 
-        let status = child.wait();
-        child_exited.store(true, Ordering::Release);
-        let pgid = child.id() as libc::pid_t;
-        signal_bridge_group(pgid, libc::SIGKILL);
-        let _ = upload.join();
-        let _ = download.join();
-        clear_bridge_child(bridge_state, pgid);
-        let status = status?;
+    let status = child.wait();
+    child_exited.store(true, Ordering::Release);
+    let pgid = child.id() as libc::pid_t;
+    signal_bridge_group(pgid, libc::SIGKILL);
+    let _ = upload.join();
+    let _ = download.join();
+    clear_bridge_child(bridge_state, pgid);
+    let status = status?;
 
-        if child_gateway.is_some() && !status.success() && exchanged.load(Ordering::Acquire) == 0 {
-            child_gateway = None;
-            continue;
-        }
-
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-        return if status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                format!("ssh bridge exited with {status}"),
-            ))
-        };
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            format!("ssh bridge exited with {status}"),
+        ))
     }
 }
 
@@ -442,17 +417,10 @@ fn spawn_bridge_child(
     transport: &BridgeTransport,
     remote_axis: &str,
     session_name: &str,
-    gateway: Option<GatewayForward>,
     require_running: bool,
     bridge_state: &Mutex<BridgeState>,
 ) -> io::Result<Option<std::process::Child>> {
-    let mut command = bridge_command_process(
-        transport,
-        remote_axis,
-        session_name,
-        gateway,
-        require_running,
-    );
+    let mut command = bridge_command_process(transport, remote_axis, session_name, require_running);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -488,33 +456,11 @@ fn clear_bridge_child(bridge_state: &Mutex<BridgeState>, pgid: libc::pid_t) {
     }
 }
 
-pub(super) fn copy_flush<R: io::Read, W: io::Write>(
-    reader: &mut R,
-    writer: &mut W,
-) -> io::Result<u64> {
-    let mut buffer = [0_u8; 16 * 1024];
-    let mut total = 0;
-
-    loop {
-        let bytes_read = match reader.read(&mut buffer) {
-            Ok(0) => return Ok(total),
-            Ok(bytes_read) => bytes_read,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
-
-        writer.write_all(&buffer[..bytes_read])?;
-        writer.flush()?;
-        total += bytes_read as u64;
-    }
-}
-
 pub(crate) fn run_client_at(
     local_socket: &Path,
     keybindings: RemoteKeybindings,
     connection: &str,
     session: &str,
-    gateway: Option<std::net::SocketAddr>,
     release_attachment: impl FnOnce(),
 ) -> io::Result<()> {
     let marker = local_socket.with_extension("handoff-ready");
@@ -524,7 +470,6 @@ pub(crate) fn run_client_at(
         "",
         keybindings,
         Some((connection, session)),
-        gateway,
         Some((&marker, release_attachment)),
     );
     let _ = std::fs::remove_file(marker);
@@ -536,14 +481,12 @@ pub(super) fn run_client_process(
     reattach_command: &str,
     keybindings: RemoteKeybindings,
     context: Option<(&str, &str)>,
-    gateway: Option<std::net::SocketAddr>,
 ) -> io::Result<()> {
     run_client_process_with_handoff_marker(
         local_socket,
         reattach_command,
         keybindings,
         context,
-        gateway,
         None::<(&Path, fn())>,
     )
 }
@@ -553,21 +496,16 @@ fn run_client_process_with_handoff_marker(
     reattach_command: &str,
     keybindings: RemoteKeybindings,
     context: Option<(&str, &str)>,
-    gateway: Option<std::net::SocketAddr>,
     handoff: Option<(&Path, impl FnOnce())>,
 ) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
     command
         .arg("client")
-        .env(
-            crate::server::socket_paths::CLIENT_SOCKET_PATH_ENV_VAR,
-            local_socket,
-        )
+        .env(crate::api::SOCKET_PATH_ENV_VAR, local_socket)
         .env("AXIS_RENDER_ENCODING", "terminal-ansi")
         .env(REATTACH_COMMAND_ENV_VAR, reattach_command)
         .env(REMOTE_KEYBINDINGS_ENV_VAR, keybindings.as_str())
-        .env_remove(crate::api::SOCKET_PATH_ENV_VAR)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -575,11 +513,6 @@ fn run_client_process_with_handoff_marker(
         command
             .env(crate::remote::CONNECTION_CONTEXT_ENV_VAR, connection)
             .env(crate::remote::SESSION_CONTEXT_ENV_VAR, session);
-    }
-    if let Some(gateway) = gateway {
-        command.env(crate::remote::PORT_GATEWAY_ENV_VAR, gateway.to_string());
-    } else {
-        command.env_remove(crate::remote::PORT_GATEWAY_ENV_VAR);
     }
     let marker = handoff.as_ref().map(|(marker, _)| (*marker).to_path_buf());
     if let Some(marker) = &marker {
@@ -736,175 +669,644 @@ mod tests {
     }
 
     #[test]
-    fn netbird_forward_rejection_retries_the_same_bridge_without_forwarding() {
+    fn launcher_bridges_preserve_link_bytes_and_reap_on_disconnect() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
-            "axis-netbird-forward-fallback-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let program = dir.join("netbird");
-        let log = dir.join("calls");
-        fs::write(
-            &program,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \" $* \" in *' -L '*) sleep 0.2; exit 7;; esac\ncat\n",
-                log.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        let transport = BridgeTransport::NetBird {
-            target: "peer".into(),
-            program,
-        };
-        let state = Arc::new(Mutex::new(BridgeState::default()));
-        let (stream, mut peer) = UnixStream::pair().unwrap();
-        let worker_state = Arc::clone(&state);
-        let worker = thread::spawn(move || {
-            bridge_connection(
-                stream,
-                &transport,
-                "axis",
-                "work",
-                Some(GatewayForward {
-                    local_port: 41_001,
-                    remote_port: 42_002,
-                }),
-                false,
-                &worker_state,
+        for name in ["ssh", "netbird"] {
+            let dir = std::env::temp_dir()
+                .join(format!("axis-{name}-link-carrier-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let program = dir.join(name);
+            let pid_file = dir.join("child.pid");
+            let argv_file = dir.join("argv");
+            fs::write(
+                &program,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho $$ > '{}'\nexec cat\n",
+                    argv_file.display(),
+                    pid_file.display()
+                ),
             )
-        });
-        thread::sleep(Duration::from_millis(300));
-        peer.write_all(b"ping").unwrap();
-        let mut bytes = [0; 4];
-        peer.read_exact(&mut bytes).unwrap();
-        assert_eq!(&bytes, b"ping");
-        peer.shutdown(std::net::Shutdown::Both).unwrap();
-        worker.join().unwrap().unwrap();
+            .unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            let socket = dir.join("axis-link.sock");
+            let transport = if name == "ssh" {
+                BridgeTransport::OpenSsh {
+                    target: "peer".into(),
+                    options: None,
+                    program,
+                }
+            } else {
+                BridgeTransport::NetBird {
+                    target: "peer".into(),
+                    program,
+                }
+            };
+            let bridge = StdioBridge::start(
+                transport,
+                "axis".into(),
+                socket.clone(),
+                "work".into(),
+                false,
+            )
+            .unwrap();
+            let mut client = UnixStream::connect(&socket).unwrap();
+            let link_bytes = b"\x00\x00\x00\x03one\x00\x00\x00\x03two\x00\x00\x00\x05three";
+            for fragment in [&link_bytes[..2], &link_bytes[2..11], &link_bytes[11..]] {
+                client.write_all(fragment).unwrap();
+            }
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).unwrap();
+            assert_eq!(received, link_bytes);
+            let argv = fs::read_to_string(&argv_file).unwrap();
+            let bridge_command = "exec axis --session work remote-client-bridge";
+            if name == "ssh" {
+                assert_eq!(
+                    argv.lines().collect::<Vec<_>>(),
+                    ["-T", "peer", bridge_command]
+                );
+            } else {
+                assert_eq!(
+                    argv.lines().collect::<Vec<_>>(),
+                    ["ssh", "peer", bridge_command]
+                );
+            }
 
-        let calls = fs::read_to_string(&log).unwrap();
-        let calls = calls.lines().collect::<Vec<_>>();
-        assert_eq!(calls.len(), 2);
-        assert!(calls[0].contains(" -L "));
-        assert!(!calls[1].contains(" -L "));
-        let _ = fs::remove_dir_all(dir);
+            let pid: libc::pid_t = fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            for _ in 0..50 {
+                if unsafe { libc::kill(pid, 0) } == -1 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+            drop(bridge);
+            assert!(!socket.exists());
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn openssh_forward_rejection_retries_without_forwarding_before_protocol_bytes() {
+    #[ignore = "requires Linux user/network namespaces and a built Axis binary"]
+    fn live_production_port_relay() {
+        use sha2::Digest as _;
         use std::os::unix::fs::PermissionsExt;
+        use std::process::Child;
+        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let dir = std::env::temp_dir().join(format!(
-            "axis-openssh-forward-fallback-{}",
-            std::process::id()
+        let axis = PathBuf::from(std::env::var("AXIS_LIVE_BIN").expect("AXIS_LIVE_BIN"));
+        let evidence =
+            PathBuf::from(std::env::var("AXIS_LIVE_EVIDENCE").expect("AXIS_LIVE_EVIDENCE"));
+        let base = std::env::temp_dir().join(format!(
+            "axis-live-port-relay-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let program = dir.join("ssh");
-        let log = dir.join("calls");
+        struct Cleanup {
+            server: Option<Child>,
+            base: PathBuf,
+        }
+        impl Cleanup {
+            fn stop_server(&mut self) {
+                if let Some(mut child) = self.server.take() {
+                    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+                    let _ = child.wait();
+                }
+            }
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.stop_server();
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+        let mut cleanup = Cleanup {
+            server: None,
+            base: base.clone(),
+        };
+        fs::create_dir_all(base.join("config/axis-dev")).unwrap();
+        fs::create_dir_all(base.join("runtime")).unwrap();
         fs::write(
-            &program,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \" $* \" in *' -L '*) sleep 0.2; exit 7;; esac\ncat\n",
-                log.display()
-            ),
+            base.join("config/axis-dev/config.toml"),
+            "onboarding = false\n",
         )
         .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        let transport = BridgeTransport::OpenSsh {
-            target: "peer".into(),
-            options: None,
-            program,
-        };
-        let unbound = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let local_port = unbound.local_addr().unwrap().port();
-        drop(unbound);
-        let state = Arc::new(Mutex::new(BridgeState::default()));
-        let (stream, mut peer) = UnixStream::pair().unwrap();
-        let worker_state = Arc::clone(&state);
-        let worker = thread::spawn(move || {
-            bridge_connection(
-                stream,
-                &transport,
-                "axis",
-                "work",
-                Some(GatewayForward {
-                    local_port,
-                    remote_port: 42_002,
-                }),
-                false,
-                &worker_state,
-            )
-        });
-        thread::sleep(Duration::from_millis(300));
-        assert!(std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, local_port)).is_err());
-        peer.write_all(b"ping").unwrap();
-        let mut bytes = [0; 4];
-        peer.read_exact(&mut bytes).unwrap();
-        assert_eq!(&bytes, b"ping");
-        peer.shutdown(std::net::Shutdown::Both).unwrap();
-        worker.join().unwrap().unwrap();
+        let socket = base.join("runtime/server.sock");
+        let forward = base.join("runtime/forward.sock");
+        let body = "axis-link-canonical-port-relay-evidence-v1";
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
 
-        let calls = fs::read_to_string(&log).unwrap();
-        let calls = calls.lines().collect::<Vec<_>>();
-        assert_eq!(calls.len(), 2);
-        assert!(calls[0].contains(" -L "));
-        assert!(!calls[1].contains(" -L "));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn netbird_forward_rejection_does_not_retry_after_protocol_data() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir().join(format!(
-            "axis-netbird-forward-no-retry-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let program = dir.join("netbird");
-        let log = dir.join("calls");
-        fs::write(
-            &program,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nread line\nexit 7\n",
-                log.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        let transport = BridgeTransport::NetBird {
-            target: "peer".into(),
-            program,
-        };
-        let state = Arc::new(Mutex::new(BridgeState::default()));
-        let (stream, mut peer) = UnixStream::pair().unwrap();
-        let worker_state = Arc::clone(&state);
-        let worker = thread::spawn(move || {
-            bridge_connection(
-                stream,
-                &transport,
-                "axis",
-                "work",
-                Some(GatewayForward {
-                    local_port: 41_001,
-                    remote_port: 42_002,
-                }),
-                false,
-                &worker_state,
-            )
-        });
-        peer.write_all(b"hello\n").unwrap();
-        assert_eq!(
-            worker.join().unwrap().unwrap_err().kind(),
-            io::ErrorKind::ConnectionAborted
+        fn axis_command(axis: &Path, base: &Path, socket: &Path) -> Command {
+            let mut command = Command::new(axis);
+            command
+                .env("XDG_CONFIG_HOME", base.join("config"))
+                .env("XDG_RUNTIME_DIR", base.join("runtime"))
+                .env("AXIS_SOCKET_PATH", socket)
+                .env_remove("AXIS_ENV")
+                .env_remove("AXIS_CONNECTION_CONTEXT")
+                .env_remove("AXIS_SESSION_CONTEXT")
+                .env("AXIS_LOG", "axis=debug")
+                .env("SHELL", "/bin/sh");
+            command
+        }
+        fn wait_for(path: &Path) {
+            for _ in 0..300 {
+                if path.exists() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            panic!("timed out waiting for {}", path.display());
+        }
+        let server_log = fs::File::create(base.join("server.log")).unwrap();
+        cleanup.server = Some(
+            axis_command(&axis, &base, &socket)
+                .arg("server")
+                .stdout(server_log.try_clone().unwrap())
+                .stderr(server_log)
+                .spawn()
+                .unwrap(),
         );
-        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
-        let _ = fs::remove_dir_all(dir);
+        wait_for(&socket);
+
+        let panes = axis_command(&axis, &base, &socket)
+            .args(["pane", "list"])
+            .output()
+            .unwrap();
+        assert!(panes.status.success(), "pane list failed");
+        fn pane_id(value: &serde_json::Value) -> Option<&str> {
+            match value {
+                serde_json::Value::Object(map) => map
+                    .get("paneId")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| map.values().find_map(pane_id)),
+                serde_json::Value::Array(values) => values.iter().find_map(pane_id),
+                _ => None,
+            }
+        }
+        let panes: serde_json::Value = serde_json::from_slice(&panes.stdout).unwrap();
+        let pane = pane_id(&panes).expect("server has no pane");
+        let origin = base.join("origin.py");
+        fs::write(
+            &origin,
+            "import http.server,sys\np,l,b=int(sys.argv[1]),sys.argv[2],sys.argv[3].encode()\nclass H(http.server.BaseHTTPRequestHandler):\n def do_GET(s):\n  open(l,'a').write('GET '+s.path+'\\n');s.send_response(200);s.send_header('Content-Length',str(len(b)));s.send_header('Connection','close');s.end_headers();s.wfile.write(b)\n def log_message(s,*a):pass\nhttp.server.ThreadingHTTPServer(('127.0.0.1',p),H).serve_forever()\n",
+        )
+        .unwrap();
+        let origin_log = base.join("origin.log");
+        let origin_command = format!(
+            "exec python3 '{}' {} '{}' '{}'",
+            origin.display(),
+            port,
+            origin_log.display(),
+            body
+        );
+        let status = axis_command(&axis, &base, &socket)
+            .args(["pane", "run", pane, &origin_command])
+            .status()
+            .unwrap();
+        assert!(status.success(), "origin pane launch failed");
+        let status = axis_command(&axis, &base, &socket)
+            .args(["port", "publish", &port.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "port publish failed");
+        let catalog = axis_command(&axis, &base, &socket)
+            .args(["port", "list"])
+            .output()
+            .unwrap();
+        assert!(catalog.status.success(), "port list failed");
+
+        let fake_ssh = base.join("ssh");
+        fs::write(
+            &fake_ssh,
+            "#!/bin/sh\nexec \"$AXIS_LIVE_BIN\" remote-client-bridge\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("AXIS_SOCKET_PATH", &socket);
+        let bridge = StdioBridge::start(
+            BridgeTransport::OpenSsh {
+                target: "test-peer".into(),
+                options: None,
+                program: fake_ssh,
+            },
+            axis.display().to_string(),
+            forward.clone(),
+            "default".into(),
+            true,
+        )
+        .unwrap();
+        wait_for(&forward);
+
+        let nested = format!(
+            "set -e; ip link set lo up; mkdir -p '{0}/client-config/axis-dev' '{0}/client-runtime'; printf 'onboarding = false\\n' >'{0}/client-config/axis-dev/config.toml'; fifo='{0}/stdin'; mkfifo \"$fifo\"; exec 9<>\"$fifo\"; env -u AXIS_ENV XDG_CONFIG_HOME='{0}/client-config' XDG_RUNTIME_DIR='{0}/client-runtime' AXIS_SOCKET_PATH='{1}' AXIS_CONNECTION_CONTEXT=remote AXIS_SESSION_CONTEXT=default AXIS_RENDER_ENCODING=terminal-ansi AXIS_REMOTE_KEYBINDINGS=server AXIS_REATTACH_COMMAND='' AXIS_LOG=axis=debug TERM=xterm-256color SHELL=/bin/sh script -qefc '\"{2}\" client' /dev/null <\"$fifo\" >'{0}/client.log' 2>&1 & c=$!; trap 'kill $c 2>/dev/null || true; wait $c 2>/dev/null || true' EXIT; curl -fsS --max-time 15 --retry 100 --retry-connrefused --retry-delay 0 --retry-max-time 15 http://127.0.0.1:{3}/evidence >'{0}/body'; sleep 2; kill $c; wait $c 2>/dev/null || true; trap - EXIT; i=0; until python3 -c 'import socket,sys; s=socket.socket(); s.bind((\"127.0.0.1\",int(sys.argv[1])))' {3}; do i=$((i+1)); [ $i -lt 100 ] || exit 1; sleep 0.05; done; printf clean >'{0}/mapping-clean'",
+            base.display(), forward.display(), axis.display(), port
+        );
+        let status = Command::new("unshare")
+            .args(["-n", "sh", "-c", &nested])
+            .status()
+            .unwrap();
+        if !status.success() {
+            for (name, path) in [
+                ("body", base.join("body")),
+                ("mapping-clean", base.join("mapping-clean")),
+                ("client.log", base.join("client.log")),
+                ("server.log", base.join("server.log")),
+                ("origin.log", base.join("origin.log")),
+                (
+                    "axis-server.log",
+                    base.join("config/axis-dev/sessions/personal/axis-server.log"),
+                ),
+                (
+                    "default-axis-server.log",
+                    base.join("config/axis-dev/sessions/default/axis-server.log"),
+                ),
+                (
+                    "client-axis-client.log",
+                    base.join("client-config/axis-dev/sessions/default/axis-client.log"),
+                ),
+                (
+                    "personal-client-axis-client.log",
+                    base.join("client-config/axis-dev/sessions/personal/axis-client.log"),
+                ),
+            ] {
+                if let Ok(contents) = fs::read_to_string(&path) {
+                    eprintln!("--- {name} ---\n{contents}");
+                }
+            }
+            panic!("isolated FullApp relay failed");
+        }
+        let received = fs::read(base.join("body")).unwrap();
+        assert_eq!(received, body.as_bytes(), "relayed body mismatch");
+        assert!(fs::read_to_string(&origin_log)
+            .unwrap()
+            .contains("GET /evidence"));
+        assert_eq!(
+            fs::read_to_string(base.join("mapping-clean")).unwrap(),
+            "clean",
+            "loopback mapping did not release before the client namespace exited"
+        );
+        let server_trace =
+            fs::read_to_string(base.join("config/axis-dev/sessions/personal/axis-server.log"))
+                .unwrap();
+        let client_trace = fs::read_to_string(
+            base.join("client-config/axis-dev/sessions/personal/axis-client.log"),
+        )
+        .unwrap();
+        for marker in [
+            "port relay received stream open",
+            "port relay applied remote half-close",
+            "port relay sent local half-close",
+        ] {
+            assert!(
+                server_trace.contains(marker),
+                "missing server trace: {marker}"
+            );
+        }
+        for marker in [
+            "client loopback accepted local connection",
+            "client loopback sent sender half-close",
+            "client loopback applied receiver half-close",
+        ] {
+            assert!(
+                client_trace.contains(marker),
+                "missing client trace: {marker}"
+            );
+        }
+
+        drop(bridge);
+        assert!(!forward.exists(), "bridge mapping socket survived stop");
+        cleanup.stop_server();
+        let sha = sha2::Sha256::digest(&received);
+        let line = format!(
+            "PASS body={} sha256={:x} origin=GET_/evidence PortLoopback=bound PORT_CONNECT=observed StreamData=request+response dual-half-close=clean mapping-cleanup=clean\n",
+            body, sha
+        );
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(evidence)
+            .unwrap();
+        file.write_all(line.as_bytes()).unwrap();
+        print!("{line}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux clipboard tools, script PTY, and a built Axis binary"]
+    fn live_production_clipboard_effects() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Child;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let axis = PathBuf::from(std::env::var("AXIS_LIVE_BIN").expect("AXIS_LIVE_BIN"));
+        let evidence =
+            PathBuf::from(std::env::var("AXIS_LIVE_EVIDENCE").expect("AXIS_LIVE_EVIDENCE"));
+        let base = std::env::temp_dir().join(format!(
+            "axis-live-clipboard-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Cleanup {
+            children: Vec<Child>,
+            base: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for child in &mut self.children {
+                    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+                    let _ = child.wait();
+                }
+                if std::thread::panicking() {
+                    for path in [
+                        self.base.join("server.log"),
+                        self.base.join("client.log"),
+                        self.base
+                            .join("config/axis-dev/sessions/personal/axis-server.log"),
+                        self.base
+                            .join("client-config/axis-dev/sessions/personal/axis-client.log"),
+                    ] {
+                        if let Ok(log) = fs::read_to_string(path) {
+                            eprintln!(
+                                "--- task9 bounded log ---\n{}",
+                                log.lines()
+                                    .rev()
+                                    .take(80)
+                                    .collect::<Vec<_>>()
+                                    .into_iter()
+                                    .rev()
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            );
+                        }
+                    }
+                }
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+        let mut cleanup = Cleanup {
+            children: Vec::new(),
+            base: base.clone(),
+        };
+        for path in [
+            base.join("config/axis-dev"),
+            base.join("runtime"),
+            base.join("client-config/axis-dev"),
+            base.join("client-runtime"),
+            base.join("bin"),
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+        fs::set_permissions(base.join("bin"), fs::Permissions::from_mode(0o700)).unwrap();
+        for config in [
+            base.join("config/axis-dev/config.toml"),
+            base.join("client-config/axis-dev/config.toml"),
+        ] {
+            fs::write(config, "onboarding = false\n").unwrap();
+        }
+        let socket = base.join("runtime/server.sock");
+        let forward = base.join("runtime/forward.sock");
+        let clipboard_capture = base.join("clipboard-text");
+        let browser_capture = base.join("browser-url");
+        let marker = base.join("pasted-path");
+        let text = "axis-link-task9-clipboard-utf8-✓";
+        let png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+            .unwrap();
+        fs::write(base.join("fixture.png"), &png).unwrap();
+        fs::write(
+            base.join("bin/wl-copy"),
+            format!("#!/bin/sh\nexec cat >'{}'\n", clipboard_capture.display()),
+        )
+        .unwrap();
+        fs::write(
+            base.join("bin/wl-paste"),
+            format!(
+                "#!/bin/sh\n[ \"$#\" = 2 ] && [ \"$1\" = --type ] && [ \"$2\" = image/png ] || exit 1\nexec cat '{}'\n",
+                base.join("fixture.png").display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            base.join("bin/xdg-open"),
+            format!(
+                "#!/bin/sh\n[ \"$#\" = 1 ] || exit 1\nprintf '%s' \"$1\" >'{}'\n",
+                browser_capture.display()
+            ),
+        )
+        .unwrap();
+        for tool in ["wl-copy", "wl-paste", "xdg-open"] {
+            fs::set_permissions(
+                base.join("bin").join(tool),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+
+        fn axis_command(axis: &Path, base: &Path, socket: &Path) -> Command {
+            let mut command = Command::new(axis);
+            command
+                .env("XDG_CONFIG_HOME", base.join("config"))
+                .env("XDG_RUNTIME_DIR", base.join("runtime"))
+                .env("AXIS_SOCKET_PATH", socket)
+                .env_remove("AXIS_ENV")
+                .env_remove("AXIS_CONNECTION_CONTEXT")
+                .env_remove("AXIS_SESSION_CONTEXT")
+                .env("AXIS_LOG", "axis=debug")
+                .env("SHELL", "/bin/sh");
+            command
+        }
+        fn wait_until(mut ready: impl FnMut() -> bool, what: &str) {
+            for _ in 0..300 {
+                if ready() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            panic!("timed out waiting for {what}");
+        }
+        fn pane_id(value: &serde_json::Value) -> Option<&str> {
+            match value {
+                serde_json::Value::Object(map) => map
+                    .get("paneId")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| map.values().find_map(pane_id)),
+                serde_json::Value::Array(values) => values.iter().find_map(pane_id),
+                _ => None,
+            }
+        }
+        let server_log = fs::File::create(base.join("server.log")).unwrap();
+        cleanup.children.push(
+            axis_command(&axis, &base, &socket)
+                .arg("server")
+                .stdout(server_log.try_clone().unwrap())
+                .stderr(server_log)
+                .spawn()
+                .unwrap(),
+        );
+        wait_until(|| socket.exists(), "server socket");
+        let panes = axis_command(&axis, &base, &socket)
+            .args(["pane", "list"])
+            .output()
+            .unwrap();
+        assert!(panes.status.success(), "pane list failed");
+        let panes: serde_json::Value = serde_json::from_slice(&panes.stdout).unwrap();
+        let pane = pane_id(&panes).expect("server has no pane").to_owned();
+        thread::sleep(Duration::from_millis(500));
+
+        let fake_ssh = base.join("fake-ssh");
+        fs::write(
+            &fake_ssh,
+            "#!/bin/sh\nexec \"$AXIS_LIVE_BIN\" remote-client-bridge\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("AXIS_SOCKET_PATH", &socket);
+        let bridge = StdioBridge::start(
+            BridgeTransport::OpenSsh {
+                target: "test-peer".into(),
+                options: None,
+                program: fake_ssh,
+            },
+            axis.display().to_string(),
+            forward.clone(),
+            "personal".into(),
+            true,
+        )
+        .unwrap();
+        wait_until(|| forward.exists(), "forward socket");
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let pane_reader = base.join("pane-reader.py");
+        let pane_started = base.join("pane-started");
+        let emit_clipboard = base.join("emit-clipboard");
+        fs::write(
+            &pane_reader,
+            "import os,select,sys,termios,time,tty\nfd=0; old=termios.tcgetattr(fd); tty.setcbreak(fd); data=b''\ntry:\n while b'axis-link-blobs' not in data or select.select([fd],[],[],.25)[0]: data += os.read(fd,4096)\n open(sys.argv[1],'wb').write(data)\n time.sleep(30)\nfinally: termios.tcsetattr(fd,termios.TCSANOW,old)\n",
+        )
+        .unwrap();
+        let pane_command = format!(
+            "printf started >'{0}'; while [ ! -f '{1}' ]; do sleep 0.05; done; printf '\\033]52;c;{2}\\007'; exec python3 '{3}' '{4}'",
+            pane_started.display(),
+            emit_clipboard.display(),
+            encoded,
+            pane_reader.display(),
+            marker.display()
+        );
+        let status = axis_command(&axis, &base, &socket)
+            .args(["pane", "run", &pane, &pane_command])
+            .status()
+            .unwrap();
+        assert!(status.success(), "clipboard pane command failed");
+        wait_until(|| pane_started.exists(), "pane command start");
+
+        let fifo = base.join("stdin");
+        let client_log = base.join("client.log");
+        let launch = format!(
+            "fifo='{0}'; mkfifo \"$fifo\"; exec 9<>\"$fifo\"; exec env -u AXIS_ENV XDG_CONFIG_HOME='{1}' XDG_RUNTIME_DIR='{2}' AXIS_SOCKET_PATH='{3}' AXIS_CONNECTION_CONTEXT=remote AXIS_SESSION_CONTEXT=personal AXIS_RENDER_ENCODING=terminal-ansi AXIS_REMOTE_KEYBINDINGS=server AXIS_REATTACH_COMMAND='' AXIS_LOG=axis=debug TERM=xterm-256color SHELL=/bin/sh WAYLAND_DISPLAY=axis-test PATH='{4}:/usr/bin:/bin' script -qefc '\"{5}\" client' /dev/null <\"$fifo\" >'{6}' 2>&1",
+            fifo.display(),
+            base.join("client-config").display(),
+            base.join("client-runtime").display(),
+            forward.display(),
+            base.join("bin").display(),
+            axis.display(),
+            client_log.display()
+        );
+        cleanup
+            .children
+            .push(Command::new("sh").arg("-c").arg(launch).spawn().unwrap());
+        let server_trace = base.join("config/axis-dev/sessions/personal/axis-server.log");
+        wait_until(
+            || {
+                fs::read_to_string(&server_trace)
+                    .is_ok_and(|log| log.contains("Axis Link client connected"))
+            },
+            "exact FullApp owner",
+        );
+        thread::sleep(Duration::from_millis(500));
+        fs::write(&emit_clipboard, b"emit").unwrap();
+
+        wait_until(|| clipboard_capture.exists(), "ClipboardWriteText effect");
+        assert_eq!(fs::read(&clipboard_capture).unwrap(), text.as_bytes());
+
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo)
+            .unwrap()
+            .write_all(b"\x1b[200~\x1b[201~")
+            .unwrap();
+        wait_until(|| marker.exists(), "receiver-local clipboard paste");
+        let staged = PathBuf::from(fs::read_to_string(&marker).unwrap());
+        let staging_root = base.join("config/axis-dev/sessions/personal/axis-link-blobs");
+        assert!(
+            staged.starts_with(&staging_root),
+            "paste escaped private staging root"
+        );
+        assert_eq!(staged.parent(), Some(staging_root.as_path()));
+        assert!(!staged
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("fixture"));
+        let metadata = fs::metadata(&staged).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&staged).unwrap(), png);
+
+        let url = "https://example.com/axis-link-task9";
+        let browser = Command::new(&axis)
+            .env("XDG_CONFIG_HOME", base.join("config"))
+            .env("XDG_RUNTIME_DIR", base.join("runtime"))
+            .env("AXIS_SOCKET_PATH", &socket)
+            .env("AXIS_PANE_ID", &pane)
+            .env_remove("AXIS_ENV")
+            .args(["browser", "open", url])
+            .output()
+            .unwrap();
+        assert!(
+            browser.status.success(),
+            "browser open failed: {}",
+            String::from_utf8_lossy(&browser.stderr)
+        );
+        wait_until(|| browser_capture.exists(), "browser client effect");
+        assert_eq!(fs::read_to_string(&browser_capture).unwrap(), url);
+
+        let mut client = cleanup.children.pop().unwrap();
+        unsafe { libc::kill(client.id() as libc::pid_t, libc::SIGTERM) };
+        let _ = client.wait();
+        wait_until(|| !staged.exists(), "disconnect staging cleanup");
+        drop(bridge);
+        let text_sha = sha2::Sha256::digest(text.as_bytes());
+        let png_sha = sha2::Sha256::digest(&png);
+        let url_sha = sha2::Sha256::digest(url.as_bytes());
+        let line = format!(
+            "PASS text-sha256={text_sha:x} png-sha256={png_sha:x} browser-url-sha256={url_sha:x} ClipboardWriteText=correlated CLIPBOARD_BLOB=verified receiver-path=opaque mode=0600 owner=exact disconnect-cleanup=clean\n"
+        );
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(evidence)
+            .unwrap();
+        file.write_all(line.as_bytes()).unwrap();
+        print!("{line}");
     }
 
     #[test]

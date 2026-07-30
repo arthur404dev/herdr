@@ -17,6 +17,7 @@ pub const DEFAULT_IDLE_SECONDS: u64 = 24 * 60 * 60;
 pub const DEFAULT_WARNING_SECONDS: u64 = 60 * 60;
 pub const RETRY_SECONDS: u64 = 5 * 60;
 const GIT_INSPECTION_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(any(target_os = "linux", test))]
 pub const POPULATED_ORPHAN_PRESERVATION_REASON: &str =
     "populated orphan process group preserved; explicit validated stop required";
 
@@ -173,6 +174,7 @@ impl WorkspaceLifecycle {
         let shift = self.retry_count.min(6);
         self.deadline_unix = Some(now.saturating_add(RETRY_SECONDS.saturating_mul(1u64 << shift)));
     }
+    #[cfg(any(target_os = "linux", test))]
     pub fn preserve_populated_orphan(&mut self) {
         self.phase = LifecyclePhase::PreservedOrphan;
         self.deadline_unix = None;

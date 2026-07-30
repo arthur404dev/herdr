@@ -9,6 +9,7 @@ use crate::control_plane::{
     SessionActivityProjection, SessionCandidate, SessionRecord, SessionRef,
     SessionRuntimeProjection, SessionWorkspaceProjection, WorkspaceRef,
 };
+use std::sync::Arc;
 
 pub const MAX_CATALOG_ITEMS: usize = 4096;
 
@@ -418,9 +419,28 @@ impl ControlPlaneCatalog {
     }
 }
 
+/// Phase-2 boundary for facts and mutations that require a running runtime.
+/// The base local catalog and stopped-session lifecycle deliberately bypass this hook.
+pub(crate) trait RunningSessionHook: Send + Sync {
+    fn enrich(&self, session: &SessionRef) -> Result<Option<SessionRuntimeProjection>, String>;
+    fn mutate(&self, session: &SessionRef, action: HostRequest) -> Result<HostResult, String>;
+}
+
+struct UnwiredRunningSessionHook;
+impl RunningSessionHook for UnwiredRunningSessionHook {
+    fn enrich(&self, _session: &SessionRef) -> Result<Option<SessionRuntimeProjection>, String> {
+        Ok(None)
+    }
+
+    fn mutate(&self, _session: &SessionRef, _action: HostRequest) -> Result<HostResult, String> {
+        Err("running-session Automation Link support is not wired yet".into())
+    }
+}
+
 pub struct ControlPlaneClient {
     service: ConnectionService,
     catalog: ControlPlaneCatalog,
+    running: Arc<dyn RunningSessionHook>,
 }
 
 fn select_session<I>(connection: &str, sessions: I) -> Option<SessionRef>
@@ -500,35 +520,235 @@ fn activate_connection_for_service(
     service: &ConnectionService,
     connection: &str,
 ) -> Result<SessionRef, String> {
-    let host = service
-        .host_control(connection)
-        .map_err(|error| error.message)?;
-    let sessions = match host
-        .execute(HostRequest::SessionList {})
-        .map_err(|error| error.message)?
-    {
-        HostResult::SessionList { sessions, .. } => sessions,
-        _ => return Err("session list returned an unexpected result".into()),
-    };
+    if connection != "local" {
+        return Err(remote_cold_unsupported(
+            "start a session without a running server",
+        ));
+    }
+    let (sessions, _) = local_session_catalog()?;
     if let Some(target) = select_connection_session(connection, &sessions) {
         return Ok(target);
     }
-
     let session = service
         .default_session(connection)
         .map_err(|error| error.message)?;
-    validate_session_created(
-        host.execute(HostRequest::SessionCreate {
+    local_session_action(
+        &SessionRef {
+            connection: connection.into(),
+            session: session.clone(),
+        },
+        HostRequest::SessionCreate {
             session: session.clone(),
             root: None,
-        })
-        .map_err(|error| error.message)?,
-        &session,
+        },
     )?;
     Ok(SessionRef {
         connection: connection.into(),
         session,
     })
+}
+
+fn remote_cold_unsupported(operation: &str) -> String {
+    format!("remote {operation} is unsupported until Automation Link provides host-wide cold-session authority")
+}
+
+fn local_reference(session: &str) -> SessionRef {
+    SessionRef {
+        connection: "local".into(),
+        session: session.into(),
+    }
+}
+
+fn local_record(info: crate::session::SessionInfo) -> SessionRecord {
+    let target = crate::session::parse_target_name(&info.name).ok().flatten();
+    SessionRecord {
+        reference: local_reference(&info.name),
+        running: info.running,
+        root: crate::session::stored_root(target.as_deref())
+            .map(|root| root.to_string_lossy().into_owned()),
+        configured: false,
+        root_conflict: false,
+    }
+}
+
+pub(crate) fn local_session_catalog() -> Result<(Vec<SessionRecord>, Vec<SessionCandidate>), String>
+{
+    let mut records = crate::session::list_sessions()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(local_record)
+        .map(|record| (record.reference.session.clone(), record))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let loaded = crate::config::Config::load();
+    if loaded
+        .invalid_sections
+        .iter()
+        .any(|section| matches!(section.as_str(), "sessions" | "discovery"))
+    {
+        return Err(loaded.diagnostics.join("; "));
+    }
+    let config = loaded.config;
+    let mut configured_roots = std::collections::HashSet::new();
+    for (name, configured) in config.sessions {
+        if crate::session::validate_name(&name).is_err() {
+            continue;
+        }
+        let root = crate::session::resolve_root(&configured.root)
+            .unwrap_or_else(|_| crate::worktree::expand_tilde_absolute_path(&configured.root));
+        configured_roots.insert(root.clone());
+        let root = root.to_string_lossy().into_owned();
+        records
+            .entry(name.clone())
+            .and_modify(|record| {
+                record.configured = true;
+                if let Some(stored) = &record.root {
+                    record.root_conflict =
+                        crate::worktree::canonical_or_original(std::path::Path::new(stored))
+                            != crate::worktree::canonical_or_original(std::path::Path::new(&root));
+                } else {
+                    record.root = Some(root.clone());
+                }
+            })
+            .or_insert_with(|| SessionRecord {
+                reference: local_reference(&name),
+                running: false,
+                root: Some(root),
+                configured: true,
+                root_conflict: false,
+            });
+    }
+    let mut sessions = records.into_values().collect::<Vec<_>>();
+    sessions.truncate(crate::control_plane::MAX_CATALOG_SESSIONS);
+    let mut known_roots = sessions
+        .iter()
+        .filter_map(|session| session.root.as_deref())
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect::<std::collections::HashSet<_>>();
+    known_roots.extend(configured_roots);
+    let discovery = config.discovery.sessions;
+    let roots = discovery
+        .roots
+        .iter()
+        .map(|root| crate::worktree::expand_tilde_absolute_path(root))
+        .filter(|root| root.is_dir())
+        .collect::<Vec<_>>();
+    let root_set = roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect::<std::collections::HashSet<_>>();
+    let mut candidates = if roots.is_empty() {
+        Vec::new()
+    } else {
+        crate::workspace_discovery::discover(crate::api::schema::WorkspaceCandidatesParams {
+            roots: roots
+                .iter()
+                .map(|root| root.to_string_lossy().into_owned())
+                .collect(),
+            max_depth: Some(discovery.max_depth),
+            limit: Some(crate::workspace_discovery::MAX_CANDIDATES),
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|candidate| {
+            let path = std::path::PathBuf::from(&candidate.path);
+            !root_set.contains(&path) && !known_roots.contains(&path)
+        })
+        .map(|candidate| SessionCandidate {
+            suggested_name: candidate.suggested_name,
+            root: candidate.path,
+        })
+        .collect()
+    };
+    candidates.truncate(crate::control_plane::MAX_CATALOG_SESSIONS);
+    Ok((sessions, candidates))
+}
+
+pub(crate) fn local_session_action(
+    session: &SessionRef,
+    action: HostRequest,
+) -> Result<HostResult, String> {
+    if session.connection != "local" {
+        return Err(remote_cold_unsupported("session mutation"));
+    }
+    let target = crate::session::parse_target_name(&session.session)?;
+    match action {
+        HostRequest::SessionCreate {
+            session: name,
+            root,
+        } if name == session.session => {
+            let configured = crate::config::Config::load()
+                .config
+                .sessions
+                .get(&name)
+                .map(|value| value.root.clone());
+            let root = root
+                .as_deref()
+                .or(configured.as_deref())
+                .map(crate::session::resolve_root)
+                .transpose()?;
+            crate::session::create_session(target.as_deref(), root.as_deref())
+                .map(local_record)
+                .map(|session| HostResult::SessionCreated { session })
+                .map_err(|error| error.to_string())
+        }
+        HostRequest::SessionStart { session: name } if name == session.session => {
+            crate::session::start_existing_session(target.as_deref())
+                .map(local_record)
+                .map(|session| HostResult::SessionStarted { session })
+                .map_err(|error| error.to_string())
+        }
+        HostRequest::SessionInspect { session: name } if name == session.session => {
+            if !crate::session::session_exists(target.as_deref()) {
+                return Err(format!("session {name} was not found"));
+            }
+            Ok(HostResult::SessionInspected {
+                session: local_record(crate::session::session_info(target.as_deref())),
+            })
+        }
+        HostRequest::SessionStop { session: name } if name == session.session => {
+            if !crate::session::session_exists(target.as_deref()) {
+                return Err(format!("session {name} was not found"));
+            }
+            let already_stopped = !crate::session::session_info(target.as_deref()).running;
+            if !already_stopped {
+                crate::session::stop_session(target.as_deref())
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(HostResult::SessionStopped {
+                session: local_reference(&name),
+                already_stopped,
+            })
+        }
+        HostRequest::SessionReset { session: name } if name == session.session => {
+            if !crate::session::session_exists(target.as_deref()) {
+                return Err(format!("session {name} was not found"));
+            }
+            let already_stopped = !crate::session::session_info(target.as_deref()).running;
+            if !already_stopped {
+                crate::session::stop_session(target.as_deref())
+                    .map_err(|error| error.to_string())?;
+            }
+            crate::persist::clear_for(target.as_deref()).map_err(|error| error.to_string())?;
+            Ok(HostResult::SessionReset {
+                session: local_reference(&name),
+                already_stopped,
+            })
+        }
+        HostRequest::SessionDelete { session: name } if name == session.session => {
+            let Some(_) = target else {
+                return Err("default session metadata cannot be deleted".into());
+            };
+            let absent = !crate::session::session_exists(target.as_deref());
+            if !absent {
+                crate::session::delete_session(&name)?;
+            }
+            Ok(HostResult::SessionDeleted {
+                session: local_reference(&name),
+                already_absent: absent,
+            })
+        }
+        _ => Err("session action target does not match selection".into()),
+    }
 }
 
 impl ControlPlaneClient {
@@ -537,9 +757,17 @@ impl ControlPlaneClient {
     }
 
     pub fn new(service: ConnectionService) -> Self {
+        Self::with_running_hook(service, Arc::new(UnwiredRunningSessionHook))
+    }
+
+    pub(crate) fn with_running_hook(
+        service: ConnectionService,
+        running: Arc<dyn RunningSessionHook>,
+    ) -> Self {
         Self {
             service,
             catalog: ControlPlaneCatalog::default(),
+            running,
         }
     }
 
@@ -550,50 +778,32 @@ impl ControlPlaneClient {
     pub fn refresh_sessions_only(&mut self) {
         let previous = std::mem::take(&mut self.catalog);
         for connection in self.service.list() {
-            let host = match self.service.host_control(&connection.name) {
-                Ok(host) => host,
-                Err(_) => {
-                    self.catalog.disconnect(&connection.name);
-                    continue;
-                }
+            if connection.name != "local" {
+                // Cold remote host-wide discovery had only shell authority. Keep it
+                // visibly disconnected until phase 2 supplies Automation Link authority.
+                self.catalog.disconnect(&connection.name);
+                continue;
+            }
+            let Ok((sessions, candidates)) = local_session_catalog() else {
+                self.catalog.disconnect("local");
+                continue;
             };
-            let host_capabilities = match host.execute(HostRequest::HostStatus {}) {
-                Ok(HostResult::HostStatus { capabilities, .. }) => capabilities,
-                _ => {
-                    self.catalog.disconnect(&connection.name);
-                    continue;
-                }
-            };
-            let (sessions, candidates) = match host.execute(HostRequest::SessionList {}) {
-                Ok(HostResult::SessionList {
-                    sessions,
-                    candidates,
-                }) => (sessions, candidates),
-                _ => {
-                    self.catalog.disconnect(&connection.name);
-                    continue;
-                }
-            };
-            let capabilities = host_actions(&host_capabilities);
+            let capabilities = host_actions(&HostCapabilities {
+                host: vec!["inspect".into()],
+                session: vec![
+                    "inspect".into(),
+                    "focus".into(),
+                    "start".into(),
+                    "stop".into(),
+                    "reset".into(),
+                ],
+            });
             self.catalog
-                .replace_connection(&connection.name, sessions, candidates, capabilities);
-            if has_action(&host_capabilities.session, "catalog") {
-                if let Ok(HostResult::SessionCatalog { sessions }) =
-                    host.execute(HostRequest::SessionCatalog {})
-                {
-                    if validate_session_catalog(&sessions).is_ok()
-                        && sessions.iter().all(|snapshot| {
-                            snapshot.session.connection == connection.name
-                                && self
-                                    .catalog
-                                    .sessions
-                                    .iter()
-                                    .any(|session| session.id == snapshot.session)
-                        })
-                    {
-                        for snapshot in sessions {
-                            self.catalog.replace_projection(snapshot, capabilities);
-                        }
+                .replace_connection("local", sessions.clone(), candidates, capabilities);
+            for session in sessions.into_iter().filter(|session| session.running) {
+                if let Ok(Some(snapshot)) = self.running.enrich(&session.reference) {
+                    if validate_session_catalog(std::slice::from_ref(&snapshot)).is_ok() {
+                        self.catalog.replace_projection(snapshot, capabilities);
                     }
                 }
             }
@@ -618,11 +828,11 @@ impl ControlPlaneClient {
         if !valid_target {
             return Err("session action target does not match selection".into());
         }
-        self.service
-            .host_control(&session.connection)
-            .map_err(|error| error.message)?
-            .execute(action)
-            .map_err(|error| error.message)
+        if session.connection == "local" {
+            local_session_action(session, action)
+        } else {
+            self.running.mutate(session, action)
+        }
     }
 }
 
@@ -778,6 +988,74 @@ mod tests {
             agent_status: AgentStatus::Idle,
             worktree: None,
         }
+    }
+
+    #[test]
+    fn local_stopped_session_inspect_and_delete_bypass_runtime_hook() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let previous = std::env::var_os("XDG_CONFIG_HOME");
+        let base = std::env::temp_dir().join(format!(
+            "axis-local-boundary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &base) };
+        std::fs::create_dir_all(crate::session::data_dir_for(Some("saved"))).unwrap();
+        let reference = SessionRef {
+            connection: "local".into(),
+            session: "saved".into(),
+        };
+
+        assert!(matches!(
+            local_session_action(&reference, HostRequest::SessionInspect { session: "saved".into() }),
+            Ok(HostResult::SessionInspected { session }) if !session.running
+        ));
+        assert!(matches!(
+            local_session_action(
+                &reference,
+                HostRequest::SessionDelete {
+                    session: "saved".into()
+                }
+            ),
+            Ok(HostResult::SessionDeleted {
+                already_absent: false,
+                ..
+            })
+        ));
+
+        match previous {
+            Some(value) => unsafe { std::env::set_var("XDG_CONFIG_HOME", value) },
+            None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn remote_cold_operations_are_explicitly_unsupported() {
+        let error = activate_connection_for_service(
+            &ConnectionService::from_config(&crate::config::Config::default()).unwrap(),
+            "remote",
+        )
+        .unwrap_err();
+        assert!(error.contains("unsupported"));
+        assert!(error.contains("Automation Link"));
+
+        let reference = SessionRef {
+            connection: "remote".into(),
+            session: "saved".into(),
+        };
+        let error = local_session_action(
+            &reference,
+            HostRequest::SessionInspect {
+                session: "saved".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("unsupported"));
+        assert!(error.contains("Automation Link"));
     }
 
     #[test]

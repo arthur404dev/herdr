@@ -20,7 +20,6 @@ transport = "openssh"
 target = "dev-host"
 default_session = "main"
 propagate_keybindings = true
-auto_forward_ports = true
 
 [connections.mesh]
 type = "remote"
@@ -29,7 +28,7 @@ target = "mesh-host"
 default_session = "main"
 ```
 
-`openssh` resolves `target` through your OpenSSH configuration. `netbird` expects a reachable NetBird peer name and uses NetBird's native SSH transport. Named remote connections propagate the source client's keybindings by default, preserving muscle memory when switching sessions. Set `propagate_keybindings = false` (or use `axis connection add ... --keybindings server`) to use the destination server's bindings instead. `auto_forward_ports = true` opt-in mirrors authoritative pane listeners onto the same local loopback port for the lifetime of the remote attachment and authorizes remote browser targeting. Axis panes generally install a private `axis-browser` helper as the default `BROWSER`; on Linux its private directory also precedes `PATH` so tools such as ACLI 1.3.22 that directly execute `xdg-open` use the bridge. Inherited and pane-specific `BROWSER` values are preserved, and helper installation itself grants no capability. The `xdg-open` helper delegates to the downstream system opener when no capable remote client is attached; explicit `axis-browser` failures are returned. Browser requests return only to the most recently active full-app client viewing the caller's workspace; callback ports must be forwarded from that exact pane. Authoritative pane listener discovery currently requires a Linux remote Axis host; on unsupported remote platforms, automatic forwarding is safely unavailable and nonfatal. Local bind conflicts are also nonfatal. The equivalent CLI flag is `axis connection add ... --auto-forward-ports`. Both transports probe the remote platform, install or update the current signed Axis release when needed, validate host-control protocol compatibility, and open the client bridge. NetBird commands are fixed Axis operations rather than configurable command templates. Compatible running servers are handed off during an update; if a transport cannot safely hand off, Axis reports the capability as unsupported instead of stopping processes implicitly. Check records before attaching:
+`openssh` resolves `target` through your OpenSSH configuration. `netbird` expects a reachable NetBird peer name and uses NetBird's native SSH transport. Named remote connections propagate the source client's keybindings by default, preserving muscle memory when switching sessions. Set `propagate_keybindings = false` (or use `axis connection add ... --keybindings server`) to use the destination server's bindings instead. A remote full-app client maps pane loopback listeners by default; start it with `--no-port-map-loopback` to opt out. Browser requests route only to the exact foreground FullApp attachment that owns the caller's pane and workspace and fail closed when that owner is unavailable or changes. Unsupported remote platforms and local bind conflicts are nonfatal. Both transports invoke only the fixed `axis __bootstrap probe --format axis-bootstrap-v1` launcher operation. When that reports an absent or incompatible Link server, Axis fetches and verifies signed release metadata locally, then invokes the fixed `axis __bootstrap install` operation with closed target/channel enums and streams only the bounded signed envelope and artifact frames on stdin. Compatible peers skip bootstrap and continue through Link upload/stage/activate. There is no remote shell installer, destination path, executable override, or checksum-only authority. First install currently requires a preinstalled audited `axis` launcher; current packages do not provide a separate stable launcher, so a host without `axis` returns an unsupported error rather than downloading through a shell. NetBird commands are fixed Axis operations rather than configurable command templates. Compatible running servers are handed off during an update; if a transport cannot safely hand off, Axis reports the capability as unsupported instead of stopping processes implicitly. Check records before attaching:
 
 ```bash
 axis connection list
@@ -55,7 +54,7 @@ axis session stop dev/review
 axis session delete dev/review --force
 ```
 
-Create reports a conflict if the session exists. Stop and delete are idempotent. Interactive delete asks for confirmation; unattended automation must opt in with `--force`. Plain local forms such as `axis session list` and `axis session stop default` use the same typed host-control path while preserving their established human and JSON output shapes for compatibility.
+Create reports a conflict if the session exists. Stop and delete are idempotent. Interactive delete asks for confirmation; unattended automation must opt in with `--force`. Plain local forms such as `axis session list` use in-process session orchestration. Operations against a selected running session use typed Axis Link requests while preserving their established human and JSON output shapes.
 
 Remote status, stop, handoff, and attach operations target the selected named session rather than an implicit default server. Before attaching to an existing remote server, Axis verifies that the server reports observed durable ownership. It refuses a non-durable target instead of silently attaching to a server that can disappear with the initiating login scope; run interactively to approve a safe handoff or restart.
 
@@ -123,7 +122,7 @@ axis workspace create --cwd ~/Projects/example --label example
 
 Directory roots are required by the API. The CLI defaults to its current directory when no `--root` is supplied. Discovery is bounded by root count, depth, traversal work, elapsed time, and candidate count. Clients should check `capabilities.methods` before using workspace discovery.
 
-`axis catalog --json` returns the combined connection/session catalog used by machine clients. Workspace, tab, pane, agent, resource, and lifecycle operations retain CLI/API parity through the existing socket API.
+`axis catalog --json` returns the combined connection/session catalog used by machine clients. Workspace, tab, pane, agent, resource, and lifecycle operations retain CLI/Axis Link parity through fixed typed operations.
 
 ## Workspace process ownership
 

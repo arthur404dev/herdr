@@ -39,7 +39,12 @@ class PreviewNotesTests(unittest.TestCase):
                 base_version="0.6.6",
                 protocol=12,
                 notes=notes,
-                shas={"linux-x86_64": "deadbeef"},
+                assets={target: {
+                    "url": preview.default_asset_urls("ogulcancelik/axis", "preview-2026-06-02-abcdef123456")[target],
+                    "size": 1,
+                    "sha256": "00" * 32,
+                    "signed_manifest": "CgA=",
+                } for target in preview.ASSET_TARGETS},
                 retain=30,
             )
             data = json.loads(content)
@@ -47,13 +52,24 @@ class PreviewNotesTests(unittest.TestCase):
             self.assertEqual(data["build_id"], "2026-06-02-abcdef123456")
             self.assertEqual(
                 data["assets"]["linux-x86_64"]["sha256"],
-                "deadbeef",
+                "00" * 32,
             )
             self.assertEqual(
                 data["assets"]["windows-x86_64"]["url"],
                 "https://github.com/ogulcancelik/axis/releases/download/preview-2026-06-02-abcdef123456/axis-windows-x86_64.exe",
             )
             self.assertIn("2026-06-02-abcdef123456", data["builds"])
+
+    def test_asset_objects_reject_incomplete_manifest(self):
+        with self.assertRaisesRegex(SystemExit, "missing signed asset object"):
+            preview.asset_objects({})
+        incomplete = {target: {
+            "url": "https://example.test/axis",
+            "size": 1,
+            "sha256": "00" * 32,
+        } for target in preview.ASSET_TARGETS}
+        with self.assertRaisesRegex(SystemExit, "must contain"):
+            preview.asset_objects(incomplete)
 
     def test_hidden_subjects_include_preview_manifest_commits(self):
         self.assertTrue(preview.hidden_subject("docs: update preview manifest"))

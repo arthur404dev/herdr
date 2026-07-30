@@ -1,11 +1,6 @@
 pub(crate) const CONNECTION_CONTEXT_ENV_VAR: &str = "AXIS_CONNECTION_CONTEXT";
-pub(crate) const SESSION_CONTEXT_ENV_VAR: &str = "AXIS_SESSION_CONTEXT";
-#[cfg(not(windows))]
-pub(crate) const MAX_FLEET_HEADER_BYTES: usize = 4 * 1024;
-#[cfg(not(windows))]
-pub(crate) const MAX_FLEET_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 #[cfg(unix)]
-pub(crate) const PORT_GATEWAY_ENV_VAR: &str = "AXIS_PORT_GATEWAY";
+pub(crate) const SESSION_CONTEXT_ENV_VAR: &str = "AXIS_SESSION_CONTEXT";
 #[cfg(unix)]
 pub(crate) const HANDOFF_READY_MARKER_ENV_VAR: &str = "AXIS_HANDOFF_READY_MARKER";
 
@@ -13,12 +8,6 @@ pub(crate) const HANDOFF_READY_MARKER_ENV_VAR: &str = "AXIS_HANDOFF_READY_MARKER
 mod bridge;
 #[cfg(unix)]
 mod host;
-#[cfg(unix)]
-pub(crate) mod port_forward;
-#[cfg(not(unix))]
-pub(crate) mod port_forward {
-    pub(crate) struct PortForwardRuntime;
-}
 #[cfg(unix)]
 mod transport;
 #[cfg(unix)]
@@ -32,14 +21,11 @@ pub(crate) use host::select_transport;
 // This crate-facing seam is consumed by the follow-up host-control service.
 #[allow(unused_imports)]
 pub(crate) use transport::{
-    BridgeRequest, HelperCommand, HelperControl, RemoteTransport, TransportCapabilities,
-    TransportError, TransportErrorKind,
+    BridgeRequest, RemoteTransport, TransportCapabilities, TransportError, TransportErrorKind,
 };
 #[cfg(unix)]
 pub(crate) use unix::*;
 
-#[cfg(windows)]
-pub(crate) const REATTACH_COMMAND_ENV_VAR: &str = "AXIS_REATTACH_COMMAND";
 #[cfg(windows)]
 pub(crate) const REMOTE_KEYBINDINGS_ENV_VAR: &str = "AXIS_REMOTE_KEYBINDINGS";
 
@@ -67,6 +53,7 @@ pub(crate) struct RemoteLaunch {
     pub(crate) target: String,
     pub(crate) keybindings: RemoteKeybindings,
     pub(crate) live_handoff: bool,
+    pub(crate) no_port_map_loopback: bool,
 }
 
 #[cfg(windows)]
@@ -82,12 +69,18 @@ pub(crate) fn extract_remote_args(
     let mut keybindings = RemoteKeybindings::Local;
     let mut keybindings_seen = false;
     let mut live_handoff = false;
+    let mut no_port_map_loopback = false;
     let mut index = 1;
     while index < args.len() {
         let arg = &args[index];
         if arg == "--" {
             cleaned.extend_from_slice(&args[index..]);
             break;
+        }
+        if arg == "--no-port-map-loopback" {
+            no_port_map_loopback = true;
+            index += 1;
+            continue;
         }
         if arg == "--handoff" {
             live_handoff = true;
@@ -143,9 +136,13 @@ pub(crate) fn extract_remote_args(
         target,
         keybindings,
         live_handoff,
+        no_port_map_loopback,
     });
     if remote.is_none() && keybindings_seen {
         return Err("--remote-keybindings requires --remote".to_string());
+    }
+    if remote.is_none() && no_port_map_loopback {
+        return Err("--no-port-map-loopback requires --remote".to_string());
     }
     if remote.is_none() && live_handoff {
         cleaned.push("--handoff".to_string());

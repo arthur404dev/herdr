@@ -89,7 +89,7 @@ shell_mode = "auto"
 new_cwd = "follow"
 ```
 
-`new_cwd = "follow"` はデフォルトの挙動を保ち、元のペインまたはワークスペースを継承します。元のワークスペースがない場合、Axis は `$HOME` で始めます。常に `$HOME` で始めるには `"home"` を、Axis のプロセスディレクトリを使うには `"current"` を、または `"~/Projects"` のような固定パスを使ってください。CLI やソケット API からの明示的な `--cwd` 値は引き続き優先されます。
+`new_cwd = "follow"` はデフォルトの挙動を保ち、元のペインまたはワークスペースを継承します。元のワークスペースがない場合、Axis は `$HOME` で始めます。常に `$HOME` で始めるには `"home"` を、Axis のプロセスディレクトリを使うには `"current"` を、または `"~/Projects"` のような固定パスを使ってください。固定 CLI または Axis Link 操作からの明示的な `--cwd` 値は引き続き優先されます。
 
 ## Worktree
 
@@ -108,6 +108,12 @@ worktree アクションは Git ワークスペースの行から使えます。
 
 worktree チェックアウトの削除は明示的です。グループ化された子ワークスペースで `Delete worktree checkout...` を使うと `git worktree remove` が実行されます。Axis はまず Git に安全な削除を依頼します。チェックアウトに変更済みまたは未追跡のファイルがあって Git が拒否した場合、Axis は強制削除を実行する前にもう一度確認します。ブランチは削除されません。
 
+## 接続とワークスペースリソース
+
+名前付きの local、OpenSSH、NetBird ホスト、セッション操作、ワークスペース検出、プロセスガバナンスについては[リモートコントロールプレーン](/ja/docs/remote-control-plane/)を参照してください。接続レコードに含まれるのは名前とターゲットだけです。認証情報は OpenSSH、NetBird、または通常の認証情報ストアに保管してください。
+
+デフォルト設定には名前付き接続がなく、リソース制限も無効です。`axis --default-config` には `[connections.*]` と `[resources]` の対応するコメント付き例が含まれます。
+
 ## リモートアタッチ
 
 リモートアタッチは、デフォルトで一時的なキープアライブフォールバック付きの SSH ブリッジを管理します。
@@ -117,7 +123,7 @@ worktree チェックアウトの削除は明示的です。グループ化さ�
 manage_ssh_config = true
 ```
 
-有効な場合、`axis --remote` はあなたの `~/.ssh/config` と `/etc/ssh/ssh_config` を最初に include し、その後にフォールバックの `ServerAliveInterval` と `ServerAliveCountMax` の値を加えたプライベートな一時 SSH 設定を書き込みます。あなた自身の SSH キープアライブ設定が優先されます。Axis が生成する設定を使わず素の `ssh` でブリッジを実行するには `manage_ssh_config = false` を設定してください。
+有効な場合、`axis --remote` はあなたの `~/.ssh/config` と `/etc/ssh/ssh_config` を最初に include し、その後にフォールバックの `ServerAliveInterval` と `ServerAliveCountMax` の値を加えたプライベートな一時 SSH 設定を書き込みます。あなた自身の SSH キープアライブ設定が優先されます。Axis は最初の認証済み接続を再利用するため、アタッチごとにプライベートな OpenSSH control socket も使います。Axis が生成する設定や control socket を使わず素の `ssh` でリモートアタッチするには `manage_ssh_config = false` を設定してください。
 
 ## キーバインド
 
@@ -131,6 +137,7 @@ Axis には tmux に似たプレフィックスモードがあります。デフ
 [keys]
 prefix = "ctrl+b"
 goto = "prefix+g"
+settings = "prefix+shift+s"
 new_tab = "prefix+c"
 next_tab = "prefix+n"
 previous_tab = "prefix+shift+left"
@@ -140,6 +147,8 @@ navigate_pane_down = "ctrl+j"
 split_horizontal = "prefix+minus"
 ```
 
+`[keys.command_palette]` は正確な初期クエリを 1 個のバインド文字列またはリストへ対応付けます。空クエリは **All**、`":"` はデフォルトの Sessions スコープです。`""` で無効化し、Axis 内エディターで上書きを削除すると組み込みデフォルトへ戻ります。以前の `finder`、`palette`、`sessions`、`control_plane` アクションフィールドは互換エイリアスです。
+
 デフォルトのキーマップはプレフィックス優先で、シェル、エディタ、tmux、ターミナルアプリから入力を奪いうる直接ショートカットを避けています。主なデフォルトは次のとおりです:
 
 ```toml
@@ -147,6 +156,7 @@ split_horizontal = "prefix+minus"
 detach = "prefix+q"
 workspace_picker = "prefix+w"
 goto = "prefix+g"
+settings = "prefix+shift+s"
 new_workspace = "prefix+shift+n"
 new_worktree = "prefix+shift+g"
 rename_workspace = "prefix+shift+w"
@@ -409,6 +419,17 @@ scrollback_limit_bytes = 10485760
 
 ペインは、アプリがプライマリスクリーンに書き込んでいるときにのみスクロールバーを表示します。オルタネートスクリーンに切り替えるフルスクリーンアプリ (vim、htop、`CLAUDE_CODE_NO_FLICKER=1` の Claude Code) はスクロールバックを生成しないため、スクロールバーは表示されず、ホイールイベントはアプリに直接ルーティングされます。アプリ自身のキーや UI でスクロールしてください。
 
+## 起動時のセッション復元
+
+デフォルトでは、停止した Axis セッションの起動時に、保存済みのワークスペース、タブ、ペイン、cwd、レイアウト、フォーカスを復元します。サーバー停止後に常に新しいセッションを開始するには無効にします:
+
+```toml
+[session]
+restore_on_start = false
+```
+
+Settings > Session > restore previous session after restart からも切り替えられます。すでに実行中のセッションへ別クライアントがアタッチしても、この設定でリセットされることはありません。
+
 ## ペイン画面履歴
 
 デフォルトでは、セッションの完全な再起動はワークスペース、タブ、ペイン、cwd、レイアウト、フォーカスを、ペインの内容を保存せずに復元します。
@@ -447,6 +468,35 @@ kitty_graphics = false
 ```
 
 ターミナルの画像挙動をテストしているのでなければ無効のままにしてください。
+
+## セッションとワークスペースの検出
+
+永続的なホストローカルのセッション定義は停止中も `prefix+s` に表示されます。セッション検出ルートは、全プロジェクトを個別設定せずに境界付きディレクトリ候補を追加します:
+
+```toml
+[sessions.tao]
+root = "~/Workspace/work/tao"
+
+[discovery.sessions]
+roots = ["~/Workspace/work"]
+max_depth = 1
+```
+
+ディレクトリ候補を選ぶと、その場所をルートにした通常の永続セッションが作成されます。設定済みセッションは Axis 起動時ではなく選択時に起動します。セッションルートは接続先ホストで正規化され、ワークスペーススナップショットとは独立して永続化されます。
+
+`prefix+f` は **All** で開き、開いているワークスペース、アクティブセッションのルートから得たディレクトリ、ライブアクティビティをまとめます。相対ルートはセッションルートを基準に解決され、その外へ出られません。
+
+```toml
+[discovery.workspaces]
+roots = ["."]
+max_depth = 4
+
+[sessions.tao.workspaces]
+roots = [".", "./tools"]
+max_depth = 3
+```
+
+セッション単位の workspace セクションはグローバル設定を置き換えます。設定したルート順が権威を持ち、各ルートでは Git リポジトリと worktree、浅いディレクトリ、名前とパスの安定順で並びます。
 
 ## エージェントセッション復元
 
@@ -497,7 +547,7 @@ macOS では、非 ASCII の入力ソースがアクティブな間、プレフ�
 switch_ascii_input_source_in_prefix = false
 ```
 
-有効にすると、Axis はプレフィックスモードに入った後にのみ入力ソースを切り替え、プレフィックスモードの終了時に以前の入力ソースを復元します。この設定は macOS 専用で、他のプラットフォームやシステムの入力ソース切り替えが失敗した場合は何もしません。
+有効にすると、Axis はプレフィックスモードへ入った後に入力ソースを切り替え、navigation、menu、resize、copy mode などプレフィックスから起動したモードの間は ASCII ソースを維持し、ターミナルへ戻るか名前変更ダイアログなどのテキストフィールドへ入ると以前の入力ソースを復元します。この設定は macOS 専用で、他のプラットフォームやシステムの入力ソース切り替えが失敗した場合は何もしません。
 
 Settings > Experiments > switch to ascii input source in prefix (macOS) からも切り替えられます。
 

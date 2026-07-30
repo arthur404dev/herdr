@@ -21,52 +21,65 @@ impl App {
         id: String,
         params: LayoutExportParams,
     ) -> String {
-        let Some((ws_idx, tab_idx)) = self.resolve_layout_export_target(&params) else {
-            return encode_error(id, "layout_not_found", "layout target not found");
-        };
-        let Some(layout) = self.layout_description(ws_idx, tab_idx) else {
-            return encode_error(id, "layout_not_found", "layout unavailable");
-        };
+        match self.link_layout_export(params) {
+            Ok(layout) => encode_success(id, ResponseResult::LayoutExport { layout }),
+            Err((code, message)) => encode_error(id, &code, message),
+        }
+    }
 
-        encode_success(id, ResponseResult::LayoutExport { layout })
+    pub(crate) fn link_layout_export(
+        &self,
+        params: LayoutExportParams,
+    ) -> Result<LayoutDescription, (String, String)> {
+        let Some((ws_idx, tab_idx)) = self.resolve_layout_export_target(&params) else {
+            return Err(("layout_not_found".into(), "layout target not found".into()));
+        };
+        self.layout_description(ws_idx, tab_idx)
+            .ok_or_else(|| ("layout_not_found".into(), "layout unavailable".into()))
     }
 
     pub(super) fn handle_layout_apply(&mut self, id: String, params: LayoutApplyParams) -> String {
+        match self.link_layout_apply(params) {
+            Ok(layout) => encode_success(id, ResponseResult::LayoutApply { layout }),
+            Err((code, message)) => encode_error(id, &code, message),
+        }
+    }
+
+    pub(crate) fn link_layout_apply(
+        &mut self,
+        params: LayoutApplyParams,
+    ) -> Result<LayoutDescription, (String, String)> {
         let replace_target = match params.tab_id.as_deref() {
             Some(tab_id) => match self.parse_tab_id(tab_id) {
                 Some(target) => Some(target),
-                None => {
-                    return encode_error(id, "tab_not_found", format!("tab {tab_id} not found"))
-                }
+                None => return Err(("tab_not_found".into(), format!("tab {tab_id} not found"))),
             },
             None => None,
         };
         if replace_target.is_some() && params.workspace_id.is_some() {
-            return encode_error(
-                id,
-                "invalid_target",
-                "use either tab_id or workspace_id, not both",
-            );
+            return Err((
+                "invalid_target".into(),
+                "use either tab_id or workspace_id, not both".into(),
+            ));
         }
 
         let ws_idx = if let Some((ws_idx, _)) = replace_target {
             ws_idx
         } else if let Some(workspace_id) = params.workspace_id.as_deref() {
             let Some(ws_idx) = self.parse_workspace_id(workspace_id) else {
-                return encode_error(
-                    id,
-                    "workspace_not_found",
+                return Err((
+                    "workspace_not_found".into(),
                     format!("workspace {workspace_id} not found"),
-                );
+                ));
             };
             ws_idx
         } else if let Some(active) = self.state.active {
             active
         } else {
-            return encode_error(id, "workspace_not_found", "no active workspace");
+            return Err(("workspace_not_found".into(), "no active workspace".into()));
         };
         if let Err(message) = validate_layout_tree(&params.root) {
-            return encode_error(id, "invalid_layout", message);
+            return Err(("invalid_layout".into(), message));
         }
 
         let replacement_label = params.tab_label.clone().or_else(|| {
@@ -95,16 +108,16 @@ impl App {
         let host_terminal_theme = self.state.host_terminal_theme;
         let extra_env = match super::env::normalize_launch_env(root_leaf.env.clone()) {
             Ok(env) => env,
-            Err((code, message)) => return encode_error(id, &code, message),
+            Err((code, message)) => return Err((code, message)),
         };
         let command = match layout_command(root_leaf) {
             Ok(command) => command,
-            Err(message) => return encode_error(id, "invalid_layout", message),
+            Err(message) => return Err(("invalid_layout".into(), message)),
         };
 
         let created = {
             let Some(ws) = self.state.workspaces.get_mut(ws_idx) else {
-                return encode_error(id, "workspace_not_found", "workspace not found");
+                return Err(("workspace_not_found".into(), "workspace not found".into()));
             };
             if let Some(argv) = command.as_deref() {
                 ws.create_tab_argv_command(
@@ -131,7 +144,7 @@ impl App {
 
         let (new_tab_idx, terminal, runtime) = match created {
             Ok(result) => result,
-            Err(err) => return encode_error(id, "layout_apply_failed", err.to_string()),
+            Err(err) => return Err(("layout_apply_failed".into(), err.to_string())),
         };
         let new_root_pane = self.state.workspaces[ws_idx].tabs[new_tab_idx].root_pane;
         self.terminal_runtimes.insert(terminal.id.clone(), runtime);
@@ -144,7 +157,7 @@ impl App {
 
         if let Err(message) = self.apply_layout_node_to_pane(ws_idx, new_root_pane, &params.root) {
             self.rollback_layout_tab(ws_idx, new_root_pane);
-            return encode_error(id, "layout_apply_failed", message);
+            return Err(("layout_apply_failed".into(), message));
         }
 
         if let Some((target_ws_idx, target_tab_idx)) = replace_target {
@@ -161,7 +174,7 @@ impl App {
                 .terminal_ids_for_tab(target_ws_idx, target_tab_idx);
             let plugin_pane_ids = self.state.pane_ids_for_tab(target_ws_idx, target_tab_idx);
             let Some(ws) = self.state.workspaces.get_mut(target_ws_idx) else {
-                return encode_error(id, "tab_not_found", "tab not found");
+                return Err(("tab_not_found".into(), "tab not found".into()));
             };
             if ws.close_tab(target_tab_idx) {
                 self.state.remove_plugin_pane_records(plugin_pane_ids);
@@ -182,7 +195,10 @@ impl App {
             .iter()
             .position(|tab| tab.root_pane == new_root_pane)
         else {
-            return encode_error(id, "layout_apply_failed", "new layout tab disappeared");
+            return Err((
+                "layout_apply_failed".into(),
+                "new layout tab disappeared".into(),
+            ));
         };
 
         if params.focus || replace_was_active {
@@ -210,9 +226,12 @@ impl App {
         self.emit_layout_updated_event(ws_idx, new_tab_idx);
 
         let Some(layout) = self.layout_description(ws_idx, new_tab_idx) else {
-            return encode_error(id, "layout_apply_failed", "new layout unavailable");
+            return Err((
+                "layout_apply_failed".into(),
+                "new layout unavailable".into(),
+            ));
         };
-        encode_success(id, ResponseResult::LayoutApply { layout })
+        Ok(layout)
     }
 
     pub(super) fn handle_layout_set_split_ratio(
@@ -220,14 +239,24 @@ impl App {
         id: String,
         params: LayoutSetSplitRatioParams,
     ) -> String {
+        match self.link_layout_set_split_ratio(params) {
+            Ok(layout) => encode_success(id, ResponseResult::LayoutSplitRatioSet { layout }),
+            Err((code, message)) => encode_error(id, &code, message),
+        }
+    }
+
+    pub(crate) fn link_layout_set_split_ratio(
+        &mut self,
+        params: LayoutSetSplitRatioParams,
+    ) -> Result<LayoutDescription, (String, String)> {
         if !params.ratio.is_finite() {
-            return encode_error(id, "invalid_ratio", "ratio must be finite");
+            return Err(("invalid_ratio".into(), "ratio must be finite".into()));
         }
         let Some((ws_idx, tab_idx)) = self.resolve_layout_export_target(&LayoutExportParams {
             tab_id: params.tab_id,
             pane_id: params.pane_id,
         }) else {
-            return encode_error(id, "layout_not_found", "layout target not found");
+            return Err(("layout_not_found".into(), "layout target not found".into()));
         };
 
         let changed = self
@@ -237,15 +266,15 @@ impl App {
             .and_then(|ws| ws.tabs.get_mut(tab_idx))
             .is_some_and(|tab| tab.layout.set_ratio_at(&params.path, params.ratio));
         if !changed {
-            return encode_error(id, "split_not_found", "split path not found");
+            return Err(("split_not_found".into(), "split path not found".into()));
         }
 
         self.schedule_session_save();
         let Some(layout) = self.layout_description(ws_idx, tab_idx) else {
-            return encode_error(id, "layout_not_found", "layout unavailable");
+            return Err(("layout_not_found".into(), "layout unavailable".into()));
         };
         self.emit_layout_updated_event(ws_idx, tab_idx);
-        encode_success(id, ResponseResult::LayoutSplitRatioSet { layout })
+        Ok(layout)
     }
 
     fn resolve_layout_export_target(&self, params: &LayoutExportParams) -> Option<(usize, usize)> {

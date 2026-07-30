@@ -6,7 +6,8 @@ use ratatui::layout::{Position, Rect, Size};
 use crate::app::state::AppState;
 use crate::app::Mode;
 use crate::protocol::render_ansi::{BlitEncoder, EncodedBlit};
-use crate::protocol::{CursorState, FrameData, RenderEncoding, ServerMessage, TerminalFrame};
+use crate::protocol::{CursorState, FrameData, RenderEncoding, TerminalFrame};
+use crate::server::presentation_output::ServerOutput;
 use crate::terminal::TerminalRuntimeRegistry;
 
 /// Per-client render baseline for the negotiated render encoding.
@@ -14,7 +15,11 @@ pub(crate) enum ClientRenderState {
     /// Semantic clients compare full frame data and skip identical frames.
     Semantic { last_frame: Option<FrameData> },
     /// Terminal-ANSI clients keep a terminal diff encoder and sequence number.
-    TerminalAnsi { blit_encoder: BlitEncoder, seq: u64 },
+    TerminalAnsi {
+        blit_encoder: BlitEncoder,
+        seq: u64,
+        axis_link_baseline_sequence: u64,
+    },
 }
 
 impl ClientRenderState {
@@ -24,6 +29,7 @@ impl ClientRenderState {
             RenderEncoding::TerminalAnsi => Self::TerminalAnsi {
                 blit_encoder: BlitEncoder::new(),
                 seq: 0,
+                axis_link_baseline_sequence: 0,
             },
         }
     }
@@ -41,6 +47,37 @@ impl ClientRenderState {
         }
     }
 
+    pub(crate) fn seed_axis_link_baseline(&mut self, sequence: u64) {
+        if let Self::TerminalAnsi {
+            seq,
+            axis_link_baseline_sequence,
+            ..
+        } = self
+        {
+            *seq = sequence;
+            *axis_link_baseline_sequence = sequence;
+        }
+    }
+
+    pub(crate) fn prepare_full_frame(&mut self, frame: FrameData) -> Option<PreparedRender> {
+        let previous = match self {
+            Self::Semantic { last_frame } => Some(std::mem::take(last_frame)),
+            Self::TerminalAnsi { blit_encoder, .. } => {
+                let previous = std::mem::take(blit_encoder);
+                let prepared = self.prepare_frame(frame);
+                if let Self::TerminalAnsi { blit_encoder, .. } = self {
+                    *blit_encoder = previous;
+                }
+                return prepared;
+            }
+        };
+        let prepared = self.prepare_frame(frame);
+        if let (Self::Semantic { last_frame }, Some(previous)) = (self, previous) {
+            *last_frame = previous;
+        }
+        prepared
+    }
+
     pub(crate) fn prepare_frame(&mut self, frame: FrameData) -> Option<PreparedRender> {
         match self {
             Self::Semantic { last_frame } => {
@@ -50,10 +87,12 @@ impl ClientRenderState {
                 }
                 crate::render_prof::event("prepare_frame.semantic.changed");
                 Some(PreparedRender::Semantic {
-                    message: ServerMessage::Frame(frame),
+                    message: ServerOutput::Frame(frame),
                 })
             }
-            Self::TerminalAnsi { blit_encoder, seq } => {
+            Self::TerminalAnsi {
+                blit_encoder, seq, ..
+            } => {
                 if blit_encoder.is_current(&frame) {
                     crate::render_prof::event("prepare_frame.ansi.skip_current");
                     return None;
@@ -72,7 +111,7 @@ impl ClientRenderState {
                     frame.graphics.len() as u64,
                 );
                 Some(PreparedRender::TerminalAnsi {
-                    message: ServerMessage::Terminal(TerminalFrame {
+                    message: ServerOutput::Terminal(TerminalFrame {
                         seq: *seq + 1,
                         width: frame.width,
                         height: frame.height,
@@ -83,6 +122,78 @@ impl ClientRenderState {
                     encoded: Some(encoded),
                 })
             }
+        }
+    }
+
+    pub(crate) fn axis_link_outbound(
+        &self,
+        prepared: &PreparedRender,
+    ) -> Option<crate::server::client_transport::LinkOutbound> {
+        self.axis_link_presentation(prepared, Vec::new())
+            .map(|presentation| match presentation {
+                crate::protocol::axis_link_v1::runtime::GraphicsPresentation::Baseline(value) => {
+                    crate::server::client_transport::LinkOutbound::baseline(value)
+                }
+                crate::protocol::axis_link_v1::runtime::GraphicsPresentation::Frame(value) => {
+                    crate::server::client_transport::LinkOutbound::frame(value)
+                }
+            })
+    }
+
+    pub(crate) fn axis_link_presentation(
+        &self,
+        prepared: &PreparedRender,
+        graphics: Vec<crate::protocol::axis_link_v1::generated::GraphicPlacement>,
+    ) -> Option<crate::protocol::axis_link_v1::runtime::GraphicsPresentation> {
+        use crate::protocol::axis_link_v1::generated::{
+            presentation_baseline, presentation_frame, Dimensions, PresentationBaseline,
+            PresentationEncoding, PresentationFrame,
+        };
+        let Self::TerminalAnsi {
+            axis_link_baseline_sequence,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let PreparedRender::TerminalAnsi {
+            message: ServerOutput::Terminal(frame),
+            ..
+        } = prepared
+        else {
+            return None;
+        };
+        let dimensions = Some(Dimensions {
+            columns: u32::from(frame.width.max(1)),
+            rows: u32::from(frame.height.max(1)),
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        if frame.full || *axis_link_baseline_sequence == 0 {
+            Some(
+                crate::protocol::axis_link_v1::runtime::GraphicsPresentation::Baseline(
+                    PresentationBaseline {
+                        sequence: frame.seq,
+                        dimensions,
+                        encoding: PresentationEncoding::AnsiBytes as i32,
+                        graphics,
+                        content: Some(presentation_baseline::Content::Ansi(frame.bytes.clone())),
+                    },
+                ),
+            )
+        } else {
+            Some(
+                crate::protocol::axis_link_v1::runtime::GraphicsPresentation::Frame(
+                    PresentationFrame {
+                        sequence: frame.seq,
+                        baseline_sequence: *axis_link_baseline_sequence,
+                        dimensions,
+                        encoding: PresentationEncoding::AnsiBytes as i32,
+                        graphics,
+                        content: Some(presentation_frame::Content::Ansi(frame.bytes.clone())),
+                    },
+                ),
+            )
         }
     }
 
@@ -98,17 +209,24 @@ impl ClientRenderState {
             (
                 Self::Semantic { last_frame },
                 PreparedRender::Semantic {
-                    message: ServerMessage::Frame(frame),
+                    message: ServerOutput::Frame(frame),
                 },
             ) => *last_frame = Some(frame),
             (
-                Self::TerminalAnsi { blit_encoder, seq },
+                Self::TerminalAnsi {
+                    blit_encoder,
+                    seq,
+                    axis_link_baseline_sequence,
+                },
                 PreparedRender::TerminalAnsi {
+                    message: ServerOutput::Terminal(message),
                     frame,
                     encoded: Some(encoded),
-                    ..
                 },
             ) => {
+                if message.full {
+                    *axis_link_baseline_sequence = message.seq;
+                }
                 blit_encoder.commit(frame, encoded);
                 *seq += 1;
             }
@@ -152,29 +270,20 @@ fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// A prepared client render message plus any baseline state needed after send.
 pub(crate) enum PreparedRender {
     Semantic {
-        message: ServerMessage,
+        message: ServerOutput,
     },
     TerminalAnsi {
-        message: ServerMessage,
+        message: ServerOutput,
         frame: FrameData,
         encoded: Option<EncodedBlit>,
     },
 }
 
 impl PreparedRender {
-    pub(crate) fn message(&self) -> &ServerMessage {
+    #[cfg(test)]
+    pub(crate) fn message(&self) -> &ServerOutput {
         match self {
             Self::Semantic { message } | Self::TerminalAnsi { message, .. } => message,
-        }
-    }
-
-    pub(crate) fn into_frame(self) -> Option<FrameData> {
-        match self {
-            Self::Semantic {
-                message: ServerMessage::Frame(frame),
-            } => Some(frame),
-            Self::TerminalAnsi { frame, .. } => Some(frame),
-            _ => None,
         }
     }
 }
@@ -505,4 +614,56 @@ fn focused_terminal_suppresses_host_cursor(
     app_state
         .runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id)
         .is_some_and(crate::terminal::TerminalRuntime::synchronized_output_active)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axis_link_graphics_are_metadata_not_ansi() {
+        let state = ClientRenderState::new(RenderEncoding::TerminalAnsi);
+        let frame = FrameData {
+            cells: Vec::new(),
+            width: 1,
+            height: 1,
+            cursor: None,
+            hyperlinks: Vec::new(),
+            graphics: Vec::new(),
+        };
+        let prepared = PreparedRender::TerminalAnsi {
+            message: ServerOutput::Terminal(TerminalFrame {
+                seq: 1,
+                width: 1,
+                height: 1,
+                full: true,
+                bytes: b"text".to_vec(),
+            }),
+            frame,
+            encoded: None,
+        };
+        let placement = crate::protocol::axis_link_v1::generated::GraphicPlacement {
+            object_id: "graphic".into(),
+            width_cells: 1,
+            height_cells: 1,
+            ..Default::default()
+        };
+
+        let presentation = state
+            .axis_link_presentation(&prepared, vec![placement])
+            .expect("presentation");
+        let crate::protocol::axis_link_v1::runtime::GraphicsPresentation::Baseline(baseline) =
+            presentation
+        else {
+            panic!("expected baseline");
+        };
+        assert_eq!(baseline.graphics[0].object_id, "graphic");
+        let Some(crate::protocol::axis_link_v1::generated::presentation_baseline::Content::Ansi(
+            ansi,
+        )) = baseline.content
+        else {
+            panic!("expected ANSI");
+        };
+        assert!(!ansi.windows(3).any(|bytes| bytes == b"\x1b_G"));
+    }
 }

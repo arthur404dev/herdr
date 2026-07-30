@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crate::app::state::{
     ContextMenuState, CopyFeedback, CopyModeState, DragState, KeybindHelpState, NavigatorState,
@@ -12,6 +13,12 @@ use crate::app::Mode;
 use crate::protocol::RenderEncoding;
 use crate::server::client_transport::ClientWriter;
 use crate::server::render_stream::ClientRenderState;
+
+#[derive(Debug, Clone)]
+pub(crate) struct StagedClipboardFile {
+    pub(crate) path: PathBuf,
+    pub(crate) expires_at: Instant,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClientConnectionMode {
@@ -28,7 +35,8 @@ pub(crate) type RenderTarget = (
     ClientConnectionMode,
 );
 
-/// Client-local presentation state for a full app client.
+/// Client-local presentation state retained as test-only compatibility evidence during cutover.
+#[allow(dead_code)]
 pub(crate) struct ClientSurfaceState {
     pub(crate) active_workspace_id: Option<String>,
     pub(crate) selected_workspace_id: Option<String>,
@@ -209,6 +217,8 @@ impl ClientSurfaceState {
         self.active_workspace_id.as_deref()
     }
 
+    // Test-only characterization helper; production Link paths never call state swapping.
+    #[allow(dead_code)]
     pub(crate) fn swap_with_app_state(&mut self, state: &mut crate::app::state::AppState) {
         let app_active_workspace_id = state
             .active
@@ -384,13 +394,15 @@ pub(crate) struct ClientConnection {
     pub(crate) graphics_cache: crate::kitty_graphics::HostGraphicsCache,
     /// Whether the next graphics frame must clear and rebuild host-side Kitty state.
     pub(crate) graphics_surface_reset_pending: bool,
+    /// Latest Link graphics state awaiting atomic stream + presentation admission.
+    pub(crate) pending_graphics: Option<crate::kitty_graphics::LinkGraphicsCollection>,
     /// Whether a render was skipped because the render channel was full.
     pub(crate) render_pending: bool,
     /// Last host mouse capture mode sent to this client.
     pub(crate) host_mouse_capture_active: Option<bool>,
-    /// Temporary files staged from this client's local clipboard image pastes.
-    pub(crate) staged_clipboard_files: Vec<PathBuf>,
-    /// Channels for sending framed ServerMessage data to the client writer thread.
+    /// Receiver-owned files staged from canonical clipboard blob streams.
+    pub(crate) staged_clipboard_files: Vec<StagedClipboardFile>,
+    /// Channels for sending encoded Axis Link output to the client writer task.
     pub(crate) writer: Option<ClientWriter>,
 }
 
@@ -453,6 +465,7 @@ impl ClientConnection {
             render_state: ClientRenderState::new(render_encoding),
             graphics_cache: crate::kitty_graphics::HostGraphicsCache::default(),
             graphics_surface_reset_pending: false,
+            pending_graphics: None,
             render_pending: false,
             host_mouse_capture_active: None,
             staged_clipboard_files: Vec::new(),

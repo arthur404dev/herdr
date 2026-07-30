@@ -25,7 +25,6 @@ use std::collections::HashMap;
 
 const PROCESS_SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const LISTENER_SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-const LISTENER_SNAPSHOT_QUERY_DEMAND_TTL: Duration = Duration::from_secs(15);
 const MAX_TRACKED_PROCESS_PANES: usize = 4096;
 const MAX_PROCESS_SNAPSHOT_PANES: usize = 256;
 pub(super) const MAX_PROCESSES_PER_PANE: usize = 128;
@@ -669,20 +668,8 @@ impl App {
     }
 
     pub(crate) fn listener_snapshot_demanded_at(&self, now: Instant) -> bool {
-        self.event_hub.tcp_listener_demanded()
-            || self
-                .listener_snapshot_query_demand_until
-                .is_some_and(|deadline| deadline > now)
-    }
-
-    pub(crate) fn demand_listener_snapshot_for_query(
-        &mut self,
-        pane_id: crate::layout::PaneId,
-        now: Instant,
-    ) {
-        self.listener_snapshot_query_demand_until = Some(now + LISTENER_SNAPSHOT_QUERY_DEMAND_TTL);
-        self.listener_snapshot_query_target = Some(pane_id);
-        self.mark_listener_snapshot_refresh_due(now);
+        self.listener_snapshot_query_demand_until
+            .is_some_and(|deadline| deadline > now)
     }
 
     pub(crate) fn listener_snapshot_deadline(&self) -> Option<Instant> {

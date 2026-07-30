@@ -9,16 +9,8 @@ use serde::Serialize;
 use crate::control_plane::{
     ConnectionConfig, ConnectionConfigs, RemoteTransport as ConfigTransport, SessionRef,
 };
-use crate::control_plane::{
-    HostControlRequest, HostControlResponse, HostRequest, HostResult,
-    HOST_CONTROL_PROTOCOL_VERSION, MAX_CATALOG_ENTITIES, MAX_CATALOG_SESSIONS,
-};
 
 const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConnectionRecord {
@@ -32,8 +24,6 @@ pub struct ConnectionRecord {
     pub default_session: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub propagate_keybindings: Option<bool>,
-    #[serde(skip_serializing_if = "is_false")]
-    pub auto_forward_ports: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -135,14 +125,6 @@ impl ClientAttachment {
     }
 
     #[cfg(unix)]
-    pub(crate) fn gateway(&self) -> Option<std::net::SocketAddr> {
-        match self.resource.as_ref()? {
-            AttachmentResource::Remote(remote) => remote.gateway,
-            _ => None,
-        }
-    }
-
-    #[cfg(unix)]
     pub fn is_remote(&self) -> bool {
         matches!(self.resource.as_ref(), Some(AttachmentResource::Remote(_)))
     }
@@ -240,20 +222,14 @@ impl ClientAttachment {
         };
         #[cfg(unix)]
         {
-            let gateway = self.gateway();
             let keybindings = if self.propagate_keybindings {
                 crate::remote::RemoteKeybindings::Local
             } else {
                 crate::remote::RemoteKeybindings::Server
             };
-            crate::remote::run_client_at(
-                &socket,
-                keybindings,
-                &connection,
-                &session,
-                gateway,
-                move || drop(self),
-            )
+            crate::remote::run_client_at(&socket, keybindings, &connection, &session, move || {
+                drop(self)
+            })
             .map_err(|error| ConnectionError {
                 code: "attach_failed",
                 message: error.to_string(),
@@ -290,122 +266,50 @@ impl ClientAttachment {
     }
 }
 
-pub struct HostControlClient<'a> {
-    service: &'a ConnectionService,
-    connection: String,
-}
-
-/// A typed session API client. The bridge is retained for the lifetime of remote requests.
+/// Typed Automation Link client. A remote bridge is retained for the connection lifetime.
 pub struct RuntimeApiClient {
-    client: crate::api::client::ApiClient,
+    client: crate::protocol::axis_link_v1::automation_client::AutomationClient,
     #[cfg(unix)]
     _remote: Option<crate::remote::PreparedNamedConnection>,
 }
 
 impl RuntimeApiClient {
+    pub fn server_hello(&self) -> &crate::protocol::axis_link_v1::generated::ServerHello {
+        self.client.server_hello()
+    }
+
     pub fn request(
-        &self,
-        id: impl Into<String>,
-        method: crate::api::schema::Method,
-    ) -> Result<crate::api::schema::SuccessResponse, crate::api::client::ApiClientError> {
-        self.client.request(crate::api::schema::Request {
-            id: id.into(),
-            method,
-        })
+        &mut self,
+        operation: crate::protocol::axis_link_v1::generated::OperationCode,
+        arguments: crate::protocol::axis_link_v1::generated::OperationArguments,
+        timeout: Duration,
+    ) -> Result<
+        crate::protocol::axis_link_v1::generated::OperationResult,
+        crate::protocol::axis_link_v1::automation_client::AutomationClientError,
+    > {
+        self.client.request(operation, arguments, timeout)
     }
 
     pub fn subscribe(
-        &self,
-        id: impl Into<String>,
-        params: crate::api::schema::EventsSubscribeParams,
-        read_timeout: Option<Duration>,
-    ) -> Result<crate::api::client::EventStream, crate::api::client::ApiClientError> {
-        let (_, stream) = self.client.subscribe(id, params, read_timeout)?;
-        Ok(stream)
+        &mut self,
+        domain: crate::protocol::axis_link_v1::generated::Domain,
+        after_revision: u64,
+        timeout: Duration,
+    ) -> Result<
+        crate::protocol::axis_link_v1::generated::Snapshot,
+        crate::protocol::axis_link_v1::automation_client::AutomationClientError,
+    > {
+        self.client.subscribe(domain, after_revision, timeout)
     }
 
-    pub fn status(&self) -> Result<crate::api::RuntimeStatus, crate::api::client::ApiClientError> {
-        self.client.status()
-    }
-}
-
-impl<'a> HostControlClient<'a> {
-    pub fn execute(&self, request: HostRequest) -> Result<HostResult, ConnectionError> {
-        let request = HostControlRequest {
-            version: HOST_CONTROL_PROTOCOL_VERSION,
-            id: "session-cli".into(),
-            request,
-        };
-        let expected_id = request.id.clone();
-        let response = if self.connection == "local"
-            || matches!(
-                self.service.configs.get(&self.connection),
-                Some(ConnectionConfig::Local { .. })
-            ) {
-            crate::host_control::HostControl.execute(request)
-        } else {
-            self.execute_remote(request)?
-        };
-        if response_id(&response) != expected_id {
-            return Err(ConnectionError {
-                code: "protocol",
-                message: "host control response correlation ID did not match request".into(),
-            });
-        }
-        match response {
-            HostControlResponse::Success { result, .. } => {
-                validate_host_local_result(&result)?;
-                Ok(rewrite_result_connection(result, &self.connection))
-            }
-            HostControlResponse::Error { error, .. } => Err(ConnectionError {
-                code: control_error_code(error.code),
-                message: error.message,
-            }),
-        }
-    }
-
-    #[cfg(unix)]
-    fn execute_remote(
-        &self,
-        request: HostControlRequest,
-    ) -> Result<HostControlResponse, ConnectionError> {
-        use crate::remote::{HelperCommand, HelperControl, RemoteTransport};
-        let config = self.service.config(&self.connection)?;
-        let transport = crate::remote::select_transport(config, self.service.manage_ssh_config)
-            .map_err(|error| ConnectionError {
-                code: transport_error_code(error.kind),
-                message: error.to_string(),
-            })?;
-        let mut input = serde_json::to_vec(&request).map_err(|error| ConnectionError {
-            code: "internal_error",
-            message: error.to_string(),
-        })?;
-        input.push(b'\n');
-        let output = transport
-            .execute_helper(
-                HelperCommand::HostControl { axis: "axis" },
-                &input,
-                HelperControl::default(),
-            )
-            .map_err(|error| ConnectionError {
-                code: transport_error_code(error.kind),
-                message: error.to_string(),
-            })?;
-        serde_json::from_slice(&output.stdout).map_err(|_| ConnectionError {
-            code: "protocol",
-            message: "remote host returned an invalid control response".into(),
-        })
-    }
-
-    #[cfg(windows)]
-    fn execute_remote(
-        &self,
-        _request: HostControlRequest,
-    ) -> Result<HostControlResponse, ConnectionError> {
-        Err(ConnectionError {
-            code: "unsupported",
-            message: "remote connections are not supported on Windows".into(),
-        })
+    pub fn next_update(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<
+        crate::protocol::axis_link_v1::automation_client::SubscriptionUpdate,
+        crate::protocol::axis_link_v1::automation_client::AutomationClientError,
+    > {
+        self.client.next_update(timeout)
     }
 }
 
@@ -428,68 +332,6 @@ impl ConnectionService {
             configs,
             #[cfg(unix)]
             manage_ssh_config: config.remote.manage_ssh_config,
-        })
-    }
-
-    #[cfg(unix)]
-    fn fleet_connection_config(&self, connection: &str) -> ConnectionConfig {
-        self.configs
-            .get(connection)
-            .cloned()
-            .unwrap_or_else(|| ConnectionConfig::Remote {
-                transport: ConfigTransport::Openssh,
-                target: connection.to_string(),
-                propagate_keybindings: true,
-                auto_forward_ports: false,
-                default_session: None,
-                keybindings: Default::default(),
-            })
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn execute_fleet_helper(
-        &self,
-        connection: &str,
-        input: &[u8],
-    ) -> Result<std::process::Output, ConnectionError> {
-        use crate::remote::{HelperCommand, HelperControl, RemoteTransport};
-
-        let config = self.fleet_connection_config(connection);
-        if matches!(config, ConnectionConfig::Local { .. }) {
-            return Err(ConnectionError {
-                code: "invalid_target",
-                message: "local is not a remote fleet transport".into(),
-            });
-        }
-        let transport =
-            crate::remote::select_transport(&config, self.manage_ssh_config).map_err(|error| {
-                ConnectionError {
-                    code: transport_error_code(error.kind),
-                    message: error.to_string(),
-                }
-            })?;
-        transport
-            .execute_helper(
-                HelperCommand::FleetUpdate,
-                input,
-                HelperControl {
-                    timeout: Duration::from_secs(180),
-                    ..HelperControl::default()
-                },
-            )
-            .map_err(|error| ConnectionError {
-                code: transport_error_code(error.kind),
-                message: error.to_string(),
-            })
-    }
-
-    pub fn host_control(&self, connection: &str) -> Result<HostControlClient<'_>, ConnectionError> {
-        if connection != "local" {
-            self.config(connection)?;
-        }
-        Ok(HostControlClient {
-            service: self,
-            connection: connection.into(),
         })
     }
 
@@ -521,16 +363,17 @@ impl ConnectionService {
     ) -> Result<RuntimeApiClient, ConnectionError> {
         let config = self.config(connection)?;
         match config {
-            ConnectionConfig::Local { .. } => Ok(RuntimeApiClient {
-                client: crate::api::client::ApiClient::for_target(
-                    crate::api::client::ConnectionTarget::LocalSession(
-                        (session != crate::session::DEFAULT_SESSION_NAME)
-                            .then(|| session.to_owned()),
-                    ),
-                ),
-                #[cfg(unix)]
-                _remote: None,
-            }),
+            ConnectionConfig::Local { .. } => {
+                let client = crate::protocol::axis_link_v1::automation_client::AutomationClient::connect_endpoint(
+                    local_automation_endpoint(session),
+                )
+                .map_err(link_error)?;
+                Ok(RuntimeApiClient {
+                    client,
+                    #[cfg(unix)]
+                    _remote: None,
+                })
+            }
             ConnectionConfig::Remote { .. } => {
                 #[cfg(unix)]
                 {
@@ -543,9 +386,8 @@ impl ConnectionService {
                         code: "connection",
                         message: error.to_string(),
                     })?;
-                    let client = crate::api::client::ApiClient::for_target(
-                        crate::api::client::ConnectionTarget::SocketPath(remote.socket.clone()),
-                    );
+                    let client = crate::protocol::axis_link_v1::automation_client::AutomationClient::connect_at(&remote.socket)
+                        .map_err(link_error)?;
                     Ok(RuntimeApiClient {
                         client,
                         _remote: Some(remote),
@@ -595,15 +437,6 @@ impl ConnectionService {
                 propagate_keybindings,
                 ..
             } => *propagate_keybindings,
-        })
-    }
-
-    pub fn auto_forward_ports(&self, name: &str) -> Result<bool, ConnectionError> {
-        Ok(match self.config(name)? {
-            ConnectionConfig::Remote {
-                auto_forward_ports, ..
-            } => *auto_forward_ports,
-            ConnectionConfig::Local { .. } => false,
         })
     }
 
@@ -667,7 +500,6 @@ impl ConnectionService {
                 let session_name =
                     (session != crate::session::DEFAULT_SESSION_NAME).then_some(session);
                 let api_socket = crate::session::api_socket_path_for(session_name);
-                let client_socket = crate::session::client_socket_path_for(session_name);
                 let status =
                     crate::api::read_runtime_status_at(&api_socket, Duration::from_millis(500))
                         .map_err(|error| ConnectionError {
@@ -678,17 +510,15 @@ impl ConnectionService {
                             code: "attach_failed",
                             message: format!("target session {session} is not running"),
                         })?;
-                if status.protocol != Some(crate::protocol::PROTOCOL_VERSION) {
+                if status.product.protocol_major_min > 1 || status.product.protocol_major_max < 1 {
                     return Err(ConnectionError {
                         code: "attach_failed",
                         message: format!(
-                            "target session {session} uses an incompatible server protocol"
+                            "target session {session} uses an incompatible Axis Link protocol"
                         ),
                     });
                 }
-                Ok(AttachmentResource::Local {
-                    socket: client_socket,
-                })
+                Ok(AttachmentResource::Local { socket: api_socket })
             }
             ConnectionConfig::Remote { .. } => {
                 #[cfg(unix)]
@@ -739,7 +569,7 @@ impl ConnectionService {
                     }
                 })?;
                 Ok(AttachmentResource::Local {
-                    socket: crate::server::socket_paths::client_socket_path(),
+                    socket: crate::api::link_socket_path(),
                 })
             }
             ConnectionConfig::Remote { .. } => {
@@ -825,41 +655,42 @@ impl ConnectionService {
         &self,
         connection: ConnectionRecord,
         config: ConnectionConfig,
-        timeout: Duration,
+        _timeout: Duration,
         cancelled: Arc<AtomicBool>,
     ) -> ConnectionReadiness {
-        use crate::remote::{HelperCommand, HelperControl, RemoteTransport};
-        let transport = match crate::remote::select_transport(&config, self.manage_ssh_config) {
-            Ok(transport) => transport,
-            Err(error) => {
-                return failed(
-                    connection,
-                    transport_error_code(error.kind),
-                    error.to_string(),
-                )
-            }
+        if cancelled.load(Ordering::Relaxed) {
+            return failed(connection, "cancelled", "connection check was cancelled");
+        }
+        let session = match &config {
+            ConnectionConfig::Remote {
+                default_session, ..
+            } => default_session
+                .as_deref()
+                .unwrap_or(crate::session::DEFAULT_SESSION_NAME),
+            ConnectionConfig::Local { .. } => unreachable!(),
         };
-        let request = HostControlRequest {
-            version: HOST_CONTROL_PROTOCOL_VERSION,
-            id: "connection-check".into(),
-            request: HostRequest::HostStatus {},
-        };
-        let mut input = match serde_json::to_vec(&request) {
-            Ok(input) => input,
-            Err(error) => return failed(connection, "internal_error", error.to_string()),
-        };
-        input.push(b'\n');
-        match transport.execute_helper(
-            HelperCommand::HostControl { axis: "axis" },
-            &input,
-            HelperControl { timeout, cancelled },
+        let remote = match crate::remote::prepare_existing_named_connection(
+            &config,
+            session,
+            self.manage_ssh_config,
         ) {
-            Ok(output) => decode_check(connection, &output.stdout, &request.id),
-            Err(error) => failed(
+            Ok(remote) => remote,
+            Err(error) => return failed(connection, "unavailable", error.to_string()),
+        };
+        match crate::protocol::axis_link_v1::automation_client::AutomationClient::connect_at(
+            &remote.socket,
+        ) {
+            Ok(client) => ConnectionReadiness {
                 connection,
-                transport_error_code(error.kind),
-                error.to_string(),
-            ),
+                ready: true,
+                axis_version: client
+                    .server_hello()
+                    .product
+                    .as_ref()
+                    .map(|p| p.version.clone()),
+                error: None,
+            },
+            Err(error) => failed(connection, "protocol", error.to_string()),
         }
     }
 
@@ -879,6 +710,27 @@ impl ConnectionService {
     }
 }
 
+fn link_error(
+    error: crate::protocol::axis_link_v1::automation_client::AutomationClientError,
+) -> ConnectionError {
+    ConnectionError {
+        code: "connection",
+        message: error.to_string(),
+    }
+}
+
+fn local_automation_endpoint(
+    session: &str,
+) -> crate::protocol::axis_link_v1::automation_client::AutomationEndpoint {
+    use crate::protocol::axis_link_v1::automation_client::AutomationEndpoint;
+
+    if session == crate::session::DEFAULT_SESSION_NAME {
+        AutomationEndpoint::Canonical
+    } else {
+        AutomationEndpoint::NamedSession(session.to_owned())
+    }
+}
+
 fn record(name: &str, config: &ConnectionConfig) -> ConnectionRecord {
     match config {
         ConnectionConfig::Local {
@@ -890,13 +742,11 @@ fn record(name: &str, config: &ConnectionConfig) -> ConnectionRecord {
             target: None,
             default_session: default_session.clone(),
             propagate_keybindings: None,
-            auto_forward_ports: false,
         },
         ConnectionConfig::Remote {
             transport,
             target,
             propagate_keybindings,
-            auto_forward_ports,
             default_session,
             ..
         } => ConnectionRecord {
@@ -906,98 +756,7 @@ fn record(name: &str, config: &ConnectionConfig) -> ConnectionRecord {
             target: Some(target.clone()),
             default_session: default_session.clone(),
             propagate_keybindings: Some(*propagate_keybindings),
-            auto_forward_ports: *auto_forward_ports,
         },
-    }
-}
-
-fn validate_host_local_result(result: &HostResult) -> Result<(), ConnectionError> {
-    if let HostResult::SessionStarted { session } = result {
-        if session.reference.connection != "local"
-            || crate::session::validate_name(&session.reference.session).is_err()
-            || !session.running
-        {
-            return Err(protocol_error("host returned an invalid started session"));
-        }
-        return Ok(());
-    }
-    let HostResult::SessionCatalog { sessions } = result else {
-        return Ok(());
-    };
-    if sessions.len() > MAX_CATALOG_SESSIONS {
-        return Err(protocol_error("host returned an oversized runtime catalog"));
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut entities = 0usize;
-    for projection in sessions {
-        if projection.session.connection != "local"
-            || crate::session::validate_name(&projection.session.session).is_err()
-            || !seen.insert(projection.session.session.as_str())
-        {
-            return Err(protocol_error("host returned an invalid runtime catalog"));
-        }
-        entities = entities
-            .checked_add(
-                projection
-                    .validate()
-                    .map_err(|_| protocol_error("host returned an invalid runtime catalog"))?,
-            )
-            .filter(|count| *count <= MAX_CATALOG_ENTITIES)
-            .ok_or_else(|| protocol_error("host returned an oversized runtime catalog"))?;
-    }
-    Ok(())
-}
-
-fn protocol_error(message: impl Into<String>) -> ConnectionError {
-    ConnectionError {
-        code: "protocol",
-        message: message.into(),
-    }
-}
-
-fn rewrite_result_connection(mut result: HostResult, connection: &str) -> HostResult {
-    match &mut result {
-        HostResult::SessionList { sessions, .. } => {
-            for session in sessions {
-                session.reference.connection = connection.into();
-            }
-        }
-        HostResult::SessionCatalog { sessions } => {
-            for session in sessions {
-                session.session.connection = connection.into();
-            }
-        }
-        HostResult::SessionCreated { session }
-        | HostResult::SessionStarted { session }
-        | HostResult::SessionInspected { session } => {
-            session.reference.connection = connection.into();
-        }
-        HostResult::SessionStopped { session, .. }
-        | HostResult::SessionReset { session, .. }
-        | HostResult::SessionDeleted { session, .. } => {
-            session.connection = connection.into();
-        }
-        HostResult::HostStatus { .. } => {}
-    }
-    result
-}
-
-fn control_error_code(code: crate::control_plane::ControlErrorCode) -> &'static str {
-    use crate::control_plane::ControlErrorCode::*;
-    match code {
-        UnsupportedVersion => "unsupported_version",
-        MalformedRequest => "malformed_request",
-        UnknownMethod => "unknown_method",
-        InvalidRequest => "invalid_request",
-        Validation => "validation",
-        NotFound => "not_found",
-        Conflict => "conflict",
-        InUse => "in_use",
-        Unsupported => "unsupported",
-        AuthenticationFailed => "authentication",
-        Unavailable => "unavailable",
-        Timeout => "timeout",
-        InternalError => "internal_error",
     }
 }
 
@@ -1009,7 +768,6 @@ fn missing_record(name: &str) -> ConnectionRecord {
         target: None,
         default_session: None,
         propagate_keybindings: None,
-        auto_forward_ports: false,
     }
 }
 
@@ -1026,76 +784,6 @@ fn failed(
             code,
             message: message.into(),
         }),
-    }
-}
-
-#[cfg(unix)]
-fn transport_error_code(kind: crate::remote::TransportErrorKind) -> &'static str {
-    use crate::remote::TransportErrorKind::*;
-    match kind {
-        Unavailable => "unavailable",
-        Authentication => "authentication",
-        Connection => "connection",
-        Protocol => "protocol",
-        Bounds => "bounds",
-        HelperFailure => "helper_failure",
-        Unsupported => "unsupported",
-        Cancelled => "cancelled",
-        Timeout => "timeout",
-    }
-}
-
-fn response_id(response: &HostControlResponse) -> &str {
-    match response {
-        HostControlResponse::Success { id, .. } | HostControlResponse::Error { id, .. } => id,
-    }
-}
-
-#[cfg(unix)]
-fn decode_check(
-    connection: ConnectionRecord,
-    bytes: &[u8],
-    expected_id: &str,
-) -> ConnectionReadiness {
-    match serde_json::from_slice::<HostControlResponse>(bytes) {
-        Ok(HostControlResponse::Success {
-            version,
-            id,
-            result:
-                HostResult::HostStatus {
-                    axis_version,
-                    protocol_version,
-                    ..
-                },
-        }) if id == expected_id
-            && version == HOST_CONTROL_PROTOCOL_VERSION
-            && protocol_version == HOST_CONTROL_PROTOCOL_VERSION =>
-        {
-            ConnectionReadiness {
-                connection,
-                ready: true,
-                axis_version: Some(axis_version),
-                error: None,
-            }
-        }
-        Ok(response) if response_id(&response) != expected_id => failed(
-            connection,
-            "protocol",
-            "remote host control response correlation ID did not match request",
-        ),
-        Ok(HostControlResponse::Error { error, .. }) => {
-            failed(connection, "remote_error", error.message)
-        }
-        Ok(_) => failed(
-            connection,
-            "protocol",
-            "remote host returned an incompatible response",
-        ),
-        Err(error) => failed(
-            connection,
-            "protocol",
-            format!("could not decode remote response: {error}"),
-        ),
     }
 }
 
@@ -1120,7 +808,6 @@ mod tests {
                         transport: ConfigTransport::Netbird,
                         target: "dev.mesh".into(),
                         propagate_keybindings: true,
-                        auto_forward_ports: false,
                         default_session: None,
                         keybindings: BTreeMap::new(),
                     },
@@ -1144,7 +831,6 @@ mod tests {
                 transport: ConfigTransport::Openssh,
                 target: "server.example".into(),
                 propagate_keybindings: false,
-                auto_forward_ports: false,
                 default_session: None,
                 keybindings: BTreeMap::new(),
             },
@@ -1165,7 +851,6 @@ mod tests {
                 target: None,
                 default_session: None,
                 propagate_keybindings: None,
-                auto_forward_ports: false,
             }]
         );
         assert_eq!(
@@ -1176,15 +861,12 @@ mod tests {
 
     #[test]
     fn local_default_runtime_uses_the_root_session_socket() {
-        let service = ConnectionService::from_config(&crate::config::Config::default()).unwrap();
-        let default = service
-            .runtime_api("local", crate::session::DEFAULT_SESSION_NAME)
-            .unwrap();
-        assert_eq!(default.client.socket_path(), crate::api::socket_path());
-
-        let named = service.runtime_api("local", "work").unwrap();
         assert_eq!(
-            named.client.socket_path(),
+            local_automation_endpoint(crate::session::DEFAULT_SESSION_NAME).path(),
+            crate::api::link_socket_path()
+        );
+        assert_eq!(
+            local_automation_endpoint("work").path(),
             crate::session::api_socket_path_for(Some("work"))
         );
     }
@@ -1232,81 +914,6 @@ mod tests {
             service.check("here", None, cancelled).error.unwrap().code,
             "cancelled"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn fleet_targets_prefer_configured_transport_and_fall_back_to_openssh() {
-        let service = service();
-        assert!(matches!(
-            service.fleet_connection_config("mesh"),
-            ConnectionConfig::Remote {
-                transport: ConfigTransport::Netbird,
-                ..
-            }
-        ));
-        assert!(matches!(
-            service.fleet_connection_config("raw.example"),
-            ConnectionConfig::Remote {
-                transport: ConfigTransport::Openssh,
-                target,
-                ..
-            } if target == "raw.example"
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn check_uses_host_control_protocol_not_axis_semver_for_readiness() {
-        let response = |protocol_version| HostControlResponse::Success {
-            version: HOST_CONTROL_PROTOCOL_VERSION,
-            id: "connection-check".into(),
-            result: HostResult::HostStatus {
-                axis_version: "99.0.0".into(),
-                protocol_version,
-                executable: "axis".into(),
-                capabilities: Default::default(),
-            },
-        };
-
-        let compatible = response(HOST_CONTROL_PROTOCOL_VERSION);
-        let readiness = decode_check(
-            service().show("mesh").unwrap(),
-            &serde_json::to_vec(&compatible).unwrap(),
-            "connection-check",
-        );
-        assert!(readiness.ready);
-        assert_eq!(readiness.axis_version.as_deref(), Some("99.0.0"));
-
-        let incompatible = response(HOST_CONTROL_PROTOCOL_VERSION + 1);
-        let readiness = decode_check(
-            service().show("mesh").unwrap(),
-            &serde_json::to_vec(&incompatible).unwrap(),
-            "connection-check",
-        );
-        assert!(!readiness.ready);
-        assert_eq!(readiness.error.unwrap().code, "protocol");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn check_rejects_mismatched_response_correlation_id() {
-        let response = HostControlResponse::Success {
-            version: HOST_CONTROL_PROTOCOL_VERSION,
-            id: "wrong".into(),
-            result: HostResult::HostStatus {
-                axis_version: env!("CARGO_PKG_VERSION").into(),
-                protocol_version: HOST_CONTROL_PROTOCOL_VERSION,
-                executable: "axis".into(),
-                capabilities: Default::default(),
-            },
-        };
-        let readiness = decode_check(
-            service().show("mesh").unwrap(),
-            &serde_json::to_vec(&response).unwrap(),
-            "connection-check",
-        );
-        assert_eq!(readiness.error.unwrap().code, "protocol");
     }
 
     #[test]
@@ -1471,40 +1078,5 @@ mod tests {
 
         std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
         let _ = std::fs::remove_file(path);
-    }
-    #[test]
-    fn runtime_catalog_validates_local_identity_and_rewrites_connection() {
-        let projection = |connection: &str, workspace_id: &str| HostResult::SessionCatalog {
-            sessions: vec![crate::control_plane::SessionRuntimeProjection {
-                session: crate::control_plane::SessionRef {
-                    connection: connection.into(),
-                    session: "main".into(),
-                },
-                workspaces: vec![crate::control_plane::SessionWorkspaceProjection {
-                    workspace_id: workspace_id.into(),
-                    label: "workspace".into(),
-                    focused: false,
-                    agent_status: crate::api::schema::AgentStatus::Idle,
-                }],
-                activities: Vec::new(),
-            }],
-        };
-
-        assert_eq!(
-            validate_host_local_result(&projection("mesh", "workspace"))
-                .unwrap_err()
-                .code,
-            "protocol"
-        );
-        assert_eq!(
-            validate_host_local_result(&projection("local", "bad\nid"))
-                .unwrap_err()
-                .code,
-            "protocol"
-        );
-        let rewritten = rewrite_result_connection(projection("local", "workspace"), "mesh");
-        assert!(
-            matches!(rewritten, HostResult::SessionCatalog { sessions } if sessions[0].session.connection == "mesh")
-        );
     }
 }

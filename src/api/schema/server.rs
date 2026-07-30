@@ -6,8 +6,6 @@ pub struct PingParams {}
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ServerLiveHandoffParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub import_exe: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_protocol: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_version: Option<String>,

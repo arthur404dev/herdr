@@ -1,6 +1,8 @@
 const API_SCHEMA_JSON: &str = include_str!("../../docs/next/api/axis-api.schema.json");
 
-use crate::api::schema::{EmptyParams, Method, Request};
+use crate::protocol::axis_link_v1::generated::{
+    api_operation_arguments, ApiRequestEmptyParams, OperationCode,
+};
 
 pub(super) fn run_api_command(args: &[String]) -> std::io::Result<i32> {
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -59,10 +61,10 @@ fn api_snapshot(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:api:snapshot".into(),
-        method: Method::SessionSnapshot(EmptyParams::default()),
-    })?)
+    super::print_api_operation(
+        OperationCode::OperationSessionSnapshot,
+        api_operation_arguments::Value::SessionSnapshot(ApiRequestEmptyParams {}),
+    )
 }
 
 fn write_schema_file(path: &std::path::Path) -> std::io::Result<()> {

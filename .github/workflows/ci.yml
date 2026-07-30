@@ -119,6 +119,10 @@ jobs:
           Remove-Item -Recurse -Force vendor/libghostty-vt/.zig-cache -ErrorAction SilentlyContinue
           Remove-Item -Recurse -Force vendor/libghostty-vt/zig-out -ErrorAction SilentlyContinue
 
+      - name: Verify Axis Link schema clean diff
+        if: matrix.os == 'ubuntu-latest'
+        run: just link-schema-clean-diff
+
       - name: Run checks
         if: matrix.kind == 'unix'
         run: just ci '${{ matrix.nextest_filter }}'

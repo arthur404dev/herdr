@@ -1,18 +1,9 @@
 //! Headless server mode — runs the axis event loop without a real terminal.
 //!
-//! The server:
-//! - Does not enter raw mode or read stdin
-//! - Creates and listens on both `axis.sock` (existing JSON API) and
-//!   `axis-client.sock` (new binary protocol)
-//! - Initializes AppState and all PTYs from session restore or fresh state
-//! - Runs the main event loop (drain events, drain API requests, scheduled tasks)
-//! - Renders to a virtual ratatui Buffer in memory
-//! - Accepts client connections on the client socket
-//! - Streams frames to connected clients after each render
-//! - Routes client input events through the existing input pipeline
-//! - Continues running after client disconnect
-//! - Handles stale socket cleanup, explicit server stop, minimum terminal size,
-//!   and pane spawn failure during restore
+//! The server owns AppState and PTYs, listens on the single Axis Link session
+//! endpoint, dispatches typed operations on the owner thread, and renders client
+//! presentation into an in-memory ratatui buffer. It never reads stdin or enters
+//! terminal raw mode and continues running across client disconnects.
 
 use std::collections::HashMap;
 use std::io;
@@ -22,11 +13,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyModifiers, MouseEventKind};
-use interprocess::local_socket::traits::Listener as _;
-#[cfg(windows)]
-use interprocess::local_socket::traits::Stream as _;
-#[cfg(unix)]
-use interprocess::local_socket::ListenerNonblockingMode;
 use ratatui::layout::Rect;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -38,36 +24,32 @@ use crate::api;
 use crate::app;
 use crate::config;
 use crate::events::AppEvent;
-use crate::ipc::{
-    bind_local_listener, remove_socket_file_if_owned, socket_file_identity, LocalListener,
-    SocketFileIdentity,
-};
-use crate::protocol::{
-    self, AttachScrollDirection, AttachScrollSource, FrameData, ServerMessage, MAX_FRAME_SIZE,
-    MAX_GRAPHICS_FRAME_SIZE,
-};
+use crate::protocol::axis_link_v1::carrier::LocalEndpoint;
+use crate::protocol::{self, AttachScrollDirection, AttachScrollSource, FrameData};
 #[cfg(unix)]
 use crate::server::client_accept::{
     accept_pending_client_connections, reject_pending_client_connections,
 };
-use crate::server::client_transport::ServerEvent;
+use crate::server::client_transport::{
+    AutomationWriterWake, ClientWriter, LinkOutbound, ServerEvent, SharedLinkRuntime,
+};
+#[cfg(unix)]
+use crate::server::client_transport::{ReconnectDrainOutcome, TransferableReconnectPlan};
 use crate::server::clients::{
     events_include_interaction, latest_app_client, render_targets, terminal_stream_client_ids,
-    ClientConnection, ClientConnectionMode, ClientSurfaceState,
+    ClientConnection, ClientConnectionMode, ClientSurfaceState, StagedClipboardFile,
 };
 use crate::server::keybindings::{app_keybindings, apply_keybindings};
 use crate::server::notifications::{
     should_forward_toast_to_clients, toast_message_from_state_change, toast_notify_kind,
 };
-use crate::server::socket_paths::{
-    client_socket_path, prepare_socket_path, restrict_socket_permissions,
-};
+use crate::server::presentation_output::ServerOutput;
 use crate::server::terminal_attach::paste_payload_for_runtime;
 
+const MAX_STAGED_CLIPBOARD_FILES_PER_CLIENT: usize = 64;
+const STAGED_CLIPBOARD_FILE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 #[cfg(test)]
 use crate::protocol::RenderEncoding;
-#[cfg(test)]
-use crate::server::client_transport::ClientWriter;
 #[cfg(test)]
 use std::fs;
 
@@ -92,6 +74,79 @@ fn non_empty_body(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+fn fallback_attachment_id(client_id: u64) -> [u8; 16] {
+    let mut id = [0_u8; 16];
+    id[8..].copy_from_slice(&client_id.to_be_bytes());
+    id
+}
+
+fn link_server_message(_attachment_id: [u8; 16], message: &ServerOutput) -> Option<LinkOutbound> {
+    use crate::protocol::axis_link_v1::generated::{
+        envelope, presentation_baseline, presentation_control, Close, CloseReason, Drain,
+        InputSource, MouseCapture, PresentationBaseline, PresentationControl, PresentationEncoding,
+        SoundConfig,
+    };
+    match message {
+        ServerOutput::Terminal(frame) => Some(LinkOutbound::baseline(PresentationBaseline {
+            sequence: frame.seq.max(1),
+            dimensions: Some(crate::protocol::axis_link_v1::generated::Dimensions {
+                columns: u32::from(frame.width.max(1)),
+                rows: u32::from(frame.height.max(1)),
+                pixel_width: 0,
+                pixel_height: 0,
+            }),
+            encoding: PresentationEncoding::AnsiBytes as i32,
+            graphics: Vec::new(),
+            content: Some(presentation_baseline::Content::Ansi(frame.bytes.clone())),
+        })),
+        ServerOutput::ServerShutdown {
+            disposition: crate::protocol::ShutdownDisposition::LiveHandoff,
+            reason,
+        } => Some(LinkOutbound::body(envelope::Body::Drain(Drain {
+            reason: reason.clone().unwrap_or_else(|| "server handoff".into()),
+            deadline_ms: 5_000,
+            reconnect_required: true,
+            destination_server_lineage: Vec::new(),
+        }))),
+        ServerOutput::ServerShutdown { reason, .. } => {
+            Some(LinkOutbound::body(envelope::Body::Close(Close {
+                reason: CloseReason::ServerShutdown as i32,
+                detail: reason.clone().unwrap_or_else(|| "server shutdown".into()),
+            })))
+        }
+        ServerOutput::MouseCapture { enabled } => Some(LinkOutbound::body(
+            envelope::Body::PresentationControl(PresentationControl {
+                control: Some(presentation_control::Control::MouseCapture(MouseCapture {
+                    enabled: *enabled,
+                })),
+            }),
+        )),
+        ServerOutput::PrefixInputSource { active } => Some(LinkOutbound::body(
+            envelope::Body::PresentationControl(PresentationControl {
+                control: Some(presentation_control::Control::InputSource(InputSource {
+                    name: if *active { "ascii" } else { "restore" }.into(),
+                })),
+            }),
+        )),
+        ServerOutput::ReloadSoundConfig => Some(LinkOutbound::body(
+            envelope::Body::PresentationControl(PresentationControl {
+                control: Some(presentation_control::Control::SoundConfig(SoundConfig {
+                    revision: "reload".into(),
+                    enabled: true,
+                })),
+            }),
+        )),
+        // Host effects must be created by CanonicalRuntime with current authority.
+        ServerOutput::Frame(_)
+        | ServerOutput::WindowTitle { .. }
+        | ServerOutput::Notify { .. }
+        | ServerOutput::Clipboard { .. }
+        | ServerOutput::Reconnect { .. }
+        | ServerOutput::ReconnectAccepted { .. }
+        | ServerOutput::ControlPlaneRequest { .. } => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Loop event enum for the headless server event loop
 // ---------------------------------------------------------------------------
@@ -102,6 +157,7 @@ enum LoopEvent {
     Internal(AppEvent),
     Api(Box<api::ApiRequestMessage>),
     ServerEvent(ServerEvent),
+    Operation(Box<crate::server::link_operations::ScheduledOperation>),
     RenderRequested,
 }
 
@@ -198,11 +254,8 @@ enum InternalShutdownReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ShutdownCause {
-    Api {
-        request_id: String,
-    },
+    Api { request_id: String },
     Signal(crate::platform::ServerShutdownSignal),
-    #[cfg(unix)]
     Handoff,
     Internal(InternalShutdownReason),
 }
@@ -215,22 +268,16 @@ enum ShutdownCause {
 pub struct HeadlessServer {
     app: app::App,
     #[cfg(unix)]
-    api_tx: Option<api::ApiRequestSender>,
-    // Kept on every platform so dropping HeadlessServer owns API server shutdown.
-    #[cfg_attr(windows, allow(dead_code))]
-    api_server: Option<api::ServerHandle>,
-    #[cfg(unix)]
-    client_listener: LocalListener,
-    client_socket_path: PathBuf,
-    client_socket_identity: SocketFileIdentity,
+    client_listener: LocalEndpoint,
+    link_runtime: SharedLinkRuntime,
+    verified_link_snapshots: Vec<crate::protocol::axis_link_v1::generated::Snapshot>,
+    link_generations: crate::server::link_runtime_state::Generations,
+    link_attachments: HashMap<u64, [u8; 16]>,
+    automation_writers: HashMap<[u8; 16], (u64, AutomationWriterWake)>,
     reconnect_session: String,
-    clients: HashMap<u64, ClientConnection>,
     #[cfg(unix)]
-    tcp_gateway: Option<crate::server::tcp_gateway::TcpGateway>,
-    listener_projection_demand: Option<crate::api::TcpListenerDemand>,
-    port_forward_clients: std::collections::HashSet<u64>,
-    pending_browser_opens: HashMap<u64, PendingBrowserOpen>,
-    next_browser_open_request_id: u64,
+    reconnect_plans: Vec<TransferableReconnectPlan>,
+    clients: HashMap<u64, ClientConnection>,
     control_plane_discovery_jobs:
         HashMap<u64, crate::app::control_plane_runtime::ControlPlaneDiscoveryJob>,
     control_plane_discovery_pending: std::collections::HashSet<u64>,
@@ -259,6 +306,13 @@ pub struct HeadlessServer {
     shutdown_cause: Option<ShutdownCause>,
     /// Flag set while exporting live PTYs to a replacement server.
     handoff_in_progress: bool,
+    pending_handoff_response_ack: Option<PendingHandoffResponseAck>,
+    pending_link_handoff_shutdown: bool,
+    pending_link_stop_shutdown: bool,
+    pending_link_stop_response_ack: Option<PendingStopResponseAck>,
+    pending_update_activation: Option<PendingUpdateActivation>,
+    #[cfg(unix)]
+    update_handoff_context: Option<crate::server::handoff::UpdateHandoffContext>,
     /// Imported panes get one app-safe resize nudge after the first client attaches.
     #[cfg(unix)]
     pending_handoff_repaint_nudge: bool,
@@ -268,67 +322,58 @@ pub struct HeadlessServer {
     server_event_rx: mpsc::Receiver<ServerEvent>,
     /// Sender for server events (cloned for each client thread).
     server_event_tx: mpsc::Sender<ServerEvent>,
+    operation_rx: mpsc::Receiver<crate::server::link_operations::ScheduledOperation>,
+    deferred_link_operations: Vec<(
+        crate::protocol::axis_link_v1::runtime::OperationKey,
+        crate::server::link_operations::DeferredOperation,
+    )>,
+    update_coordinator: Option<crate::server::update::UpdateCoordinator>,
+    port_relay: crate::server::port_relay::PortRelay,
 }
 
-struct PendingBrowserOpen {
-    client_id: u64,
-    api_id: String,
-    respond_to: std::sync::mpsc::Sender<String>,
+struct PendingHandoffResponseAck {
+    receiver: std::sync::mpsc::Receiver<io::Result<()>>,
     deadline: Instant,
 }
 
-const BROWSER_OPEN_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_BROWSER_URL_LEN: usize = 4096;
+struct PendingStopResponseAck {
+    receiver: std::sync::mpsc::Receiver<io::Result<()>>,
+    cause: ShutdownCause,
+}
 
-fn validate_browser_url(url: &str) -> Result<(), &'static str> {
-    if url.is_empty() || url.len() > MAX_BROWSER_URL_LEN {
-        return Err("authorization URL must be between 1 and 4096 bytes");
+struct PendingUpdateActivation {
+    key: crate::protocol::axis_link_v1::runtime::OperationKey,
+    transaction_id: String,
+    owner_attachment_id: [u8; 16],
+    receiver: Option<std::sync::mpsc::Receiver<io::Result<()>>>,
+    deadline: Instant,
+}
+
+#[cfg(any(test, windows))]
+fn windows_update_activation_supported() -> bool {
+    false
+}
+
+fn update_error_code(
+    error: crate::server::update::UpdateError,
+) -> crate::protocol::axis_link_v1::generated::ErrorCode {
+    use crate::protocol::axis_link_v1::generated::ErrorCode;
+    use crate::server::update::UpdateError;
+    match error {
+        UpdateError::RollbackRejected { .. } => ErrorCode::RollbackRejected,
+        UpdateError::Busy => ErrorCode::Busy,
+        UpdateError::StagedArtifactNotFound => ErrorCode::NotFound,
+        UpdateError::StagedArtifactLimit => ErrorCode::ResourceExhausted,
+        UpdateError::InvalidTransition
+        | UpdateError::MismatchedTransaction
+        | UpdateError::MismatchedPriorArtifact => ErrorCode::FailedPrecondition,
+        UpdateError::CorruptJournal(_)
+        | UpdateError::InvalidRoot(_)
+        | UpdateError::InvalidStagedArtifact(_) => ErrorCode::IntegrityFailed,
+        UpdateError::Io(_) => ErrorCode::Unavailable,
+        #[cfg(not(unix))]
+        UpdateError::UnsupportedPlatform => ErrorCode::Unavailable,
     }
-    if url.chars().any(char::is_control) || url.contains([' ', '\\']) {
-        return Err("authorization URL contains invalid characters");
-    }
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return Err("authorization URL is malformed");
-    };
-    if !matches!(scheme, "http" | "https") {
-        return Err("authorization URL must use http or https");
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
-        return Err("authorization URL must have a host and no credentials");
-    }
-    let valid_host = if let Some(authority) = authority.strip_prefix('[') {
-        let Some((host, suffix)) = authority.split_once(']') else {
-            return Err("authorization URL has an invalid host");
-        };
-        host.parse::<std::net::Ipv6Addr>().is_ok()
-            && (suffix.is_empty()
-                || suffix
-                    .strip_prefix(':')
-                    .is_some_and(|port| port.parse::<u16>().is_ok()))
-    } else {
-        let (host, port) = authority
-            .rsplit_once(':')
-            .map_or((authority, None), |(host, port)| (host, Some(port)));
-        !host.is_empty()
-            && host
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-            && port.is_none_or(|port| port.parse::<u16>().is_ok())
-    };
-    if !valid_host {
-        return Err("authorization URL has an invalid host or port");
-    }
-    let bytes = url.as_bytes();
-    if bytes.iter().enumerate().any(|(index, byte)| {
-        *byte == b'%'
-            && bytes
-                .get(index + 1..index + 3)
-                .is_none_or(|hex| !hex.iter().all(u8::is_ascii_hexdigit))
-    }) {
-        return Err("authorization URL has invalid percent encoding");
-    }
-    Ok(())
 }
 
 fn apply_terminal_attach_scroll(
@@ -394,6 +439,113 @@ fn apply_terminal_attach_scroll(
     Ok(())
 }
 
+fn link_input_events(
+    event: crate::protocol::axis_link_v1::generated::InputEvent,
+) -> Vec<crate::raw_input::RawInputEvent> {
+    use crate::protocol::axis_link_v1::generated::input_event::Event;
+    match event.event {
+        Some(Event::Raw(raw)) => crate::raw_input::parse_raw_input_bytes_sync(&raw.data),
+        Some(Event::Key(key)) => link_key_event(key).into_iter().collect(),
+        Some(Event::Mouse(mouse)) => link_mouse_event(mouse).into_iter().collect(),
+        Some(Event::Paste(paste)) => vec![crate::raw_input::RawInputEvent::Paste(paste.text)],
+        Some(Event::Focus(focus)) if focus.focused => {
+            vec![crate::raw_input::RawInputEvent::OuterFocusGained]
+        }
+        Some(Event::Focus(_)) => vec![crate::raw_input::RawInputEvent::OuterFocusLost],
+        Some(Event::Scroll(scroll)) => {
+            let kind = if scroll.lines < 0 {
+                crossterm::event::MouseEventKind::ScrollUp
+            } else {
+                crossterm::event::MouseEventKind::ScrollDown
+            };
+            (0..scroll.lines.unsigned_abs().min(u64::from(u16::MAX)))
+                .map(|_| {
+                    crate::raw_input::RawInputEvent::Mouse(crossterm::event::MouseEvent {
+                        kind,
+                        column: 0,
+                        row: 0,
+                        modifiers: crossterm::event::KeyModifiers::empty(),
+                    })
+                })
+                .collect()
+        }
+        // Resize is split into ClientResize by TerminalDispatch before this path.
+        Some(Event::Resize(_)) | None => Vec::new(),
+    }
+}
+
+fn link_key_event(
+    key: crate::protocol::axis_link_v1::generated::KeyEvent,
+) -> Option<crate::raw_input::RawInputEvent> {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    let code = match key.key.as_str() {
+        "backspace" => KeyCode::Backspace,
+        "enter" => KeyCode::Enter,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "page_up" => KeyCode::PageUp,
+        "page_down" => KeyCode::PageDown,
+        "tab" => KeyCode::Tab,
+        "back_tab" => KeyCode::BackTab,
+        "delete" => KeyCode::Delete,
+        "insert" => KeyCode::Insert,
+        "esc" => KeyCode::Esc,
+        "null" => KeyCode::Null,
+        value if value.starts_with("char:") => {
+            let mut chars = value[5..].chars();
+            let code = KeyCode::Char(chars.next()?);
+            if chars.next().is_some() {
+                return None;
+            }
+            code
+        }
+        value if value.starts_with("f:") => KeyCode::F(value[2..].parse().ok()?),
+        _ => return None,
+    };
+    Some(crate::raw_input::RawInputEvent::Key(
+        crate::input::TerminalKey::new(code, KeyModifiers::from_bits_truncate(key.modifiers as u8))
+            .with_kind(if key.repeat {
+                KeyEventKind::Repeat
+            } else {
+                KeyEventKind::Press
+            }),
+    ))
+}
+
+fn link_mouse_event(
+    mouse: crate::protocol::axis_link_v1::generated::MouseEvent,
+) -> Option<crate::raw_input::RawInputEvent> {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let button = match mouse.button {
+        1 => Some(MouseButton::Left),
+        2 => Some(MouseButton::Middle),
+        3 => Some(MouseButton::Right),
+        0 => None,
+        _ => return None,
+    };
+    let kind = match mouse.action.as_str() {
+        "down" => MouseEventKind::Down(button?),
+        "up" => MouseEventKind::Up(button?),
+        "drag" => MouseEventKind::Drag(button?),
+        "moved" if button.is_none() => MouseEventKind::Moved,
+        "scroll_up" if button.is_none() => MouseEventKind::ScrollUp,
+        "scroll_down" if button.is_none() => MouseEventKind::ScrollDown,
+        "scroll_left" if button.is_none() => MouseEventKind::ScrollLeft,
+        "scroll_right" if button.is_none() => MouseEventKind::ScrollRight,
+        _ => return None,
+    };
+    Some(crate::raw_input::RawInputEvent::Mouse(MouseEvent {
+        kind,
+        column: mouse.column.min(u32::from(u16::MAX)) as u16,
+        row: mouse.row.min(u32::from(u16::MAX)) as u16,
+        modifiers: KeyModifiers::from_bits_truncate(mouse.modifiers as u8),
+    }))
+}
+
 fn apply_terminal_attach_input(
     runtime: &crate::terminal::TerminalRuntime,
     data: Vec<u8>,
@@ -406,15 +558,16 @@ fn apply_terminal_attach_input(
 
 #[cfg(windows)]
 fn spawn_windows_client_accept_thread(
-    listener: LocalListener,
+    listener: LocalEndpoint,
+    runtime: SharedLinkRuntime,
     should_quit: Arc<AtomicBool>,
     server_event_tx: mpsc::Sender<ServerEvent>,
 ) {
     std::thread::spawn(move || {
         let mut next_client_id = 1_u64;
         while !should_quit.load(Ordering::Acquire) {
-            let stream = match listener.accept() {
-                Ok(stream) => stream,
+            let connection = match listener.accept() {
+                Ok(connection) => connection,
                 Err(err) => {
                     if should_quit.load(Ordering::Acquire) {
                         break;
@@ -428,17 +581,14 @@ fn spawn_windows_client_accept_thread(
             let client_id = next_client_id;
             next_client_id = next_client_id.saturating_add(1);
 
-            if let Err(err) = stream.set_nonblocking(true) {
-                warn!(err = %err, "failed to set client stream nonblocking");
-                continue;
-            }
-
+            let runtime = runtime.clone();
             let should_quit = should_quit.clone();
             let server_event_tx = server_event_tx.clone();
             std::thread::spawn(move || {
                 if let Err(err) = crate::server::client_transport::handle_client_handshake(
-                    stream,
+                    connection,
                     client_id,
+                    runtime,
                     &server_event_tx,
                     &should_quit,
                 ) {
@@ -449,70 +599,670 @@ fn spawn_windows_client_accept_thread(
     });
 }
 
+#[cfg(unix)]
+type LinkHandoff = (
+    [u8; 16],
+    [u8; 16],
+    String,
+    Vec<crate::protocol::axis_link_v1::generated::TransferableReconnectNonce>,
+    Option<crate::server::handoff::UpdateHandoffContext>,
+);
+
+#[cfg(not(unix))]
+type LinkHandoff = (
+    [u8; 16],
+    [u8; 16],
+    String,
+    Vec<crate::protocol::axis_link_v1::generated::TransferableReconnectNonce>,
+    Option<()>,
+);
+
 impl HeadlessServer {
+    /// Returns the application owned by this server loop for typed Link operation dispatch.
+    /// Callers must already be executing on the headless owner thread.
+    pub(crate) fn link_operation_app_mut(&mut self) -> &mut app::App {
+        &mut self.app
+    }
+
+    pub(crate) fn link_subscribe_state(
+        &self,
+        attachment_id: [u8; 16],
+        domain: crate::protocol::axis_link_v1::generated::Domain,
+    ) -> Result<(), crate::protocol::axis_link_v1::runtime::RuntimeError> {
+        self.link_runtime
+            .lock()
+            .map_err(|_| crate::protocol::axis_link_v1::runtime::RuntimeError::Unavailable)?
+            .subscribe_state(attachment_id, domain)
+            .map(|_| ())
+    }
+
+    pub(crate) fn link_operation_now_ms(
+        &self,
+    ) -> Result<u64, crate::protocol::axis_link_v1::generated::ErrorCode> {
+        self.link_runtime
+            .lock()
+            .map(|runtime| runtime.now_ms())
+            .map_err(|_| crate::protocol::axis_link_v1::generated::ErrorCode::Unavailable)
+    }
+
+    pub(crate) fn link_server_instance_id(
+        &self,
+    ) -> Result<[u8; 16], crate::protocol::axis_link_v1::runtime::RuntimeError> {
+        self.link_runtime
+            .lock()
+            .map_err(|_| crate::protocol::axis_link_v1::runtime::RuntimeError::Unavailable)?
+            .server_instance_id()
+    }
+
+    pub(crate) fn link_snapshot(
+        &self,
+        domain: crate::protocol::axis_link_v1::generated::Domain,
+    ) -> Result<
+        crate::protocol::axis_link_v1::generated::Snapshot,
+        crate::protocol::axis_link_v1::runtime::RuntimeError,
+    > {
+        self.link_runtime
+            .lock()
+            .map_err(|_| crate::protocol::axis_link_v1::runtime::RuntimeError::Unavailable)?
+            .snapshot(domain)
+    }
+
+    pub(crate) fn link_reload_server_config(&mut self) -> crate::config::ConfigReloadReport {
+        self.reload_server_config(true)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn update_coordinator(&self) -> Option<&crate::server::update::UpdateCoordinator> {
+        self.update_coordinator.as_ref()
+    }
+
+    pub(crate) fn update_coordinator_mut(
+        &mut self,
+    ) -> Option<&mut crate::server::update::UpdateCoordinator> {
+        self.update_coordinator.as_mut()
+    }
+
+    pub(crate) fn begin_update_activation(
+        &mut self,
+        key: crate::protocol::axis_link_v1::runtime::OperationKey,
+        owner_attachment_id: [u8; 16],
+        owner_role: crate::protocol::axis_link_v1::generated::Role,
+        staged_object_id: &str,
+        anti_rollback_sequence: u64,
+        channel: crate::protocol::axis_link_v1::generated::UpdateChannel,
+    ) -> Result<
+        crate::protocol::axis_link_v1::generated::UpdateTransaction,
+        crate::protocol::axis_link_v1::generated::ErrorCode,
+    > {
+        use crate::protocol::axis_link_v1::generated::{snapshot, AttachmentState, Domain, Role};
+
+        if key.attachment_id != owner_attachment_id {
+            return Err(crate::protocol::axis_link_v1::generated::ErrorCode::PermissionDenied);
+        }
+        if self.pending_update_activation.is_some() || self.handoff_in_progress {
+            return Err(crate::protocol::axis_link_v1::generated::ErrorCode::Busy);
+        }
+        #[cfg(windows)]
+        if !windows_update_activation_supported() {
+            // Windows cannot yet transfer the canonical Link endpoint to a verified candidate.
+            // Fail before PREPARE so COMMIT, pointer changes, and process spawning are unreachable.
+            return Err(crate::protocol::axis_link_v1::generated::ErrorCode::FailedPrecondition);
+        }
+        let peers = match self
+            .link_snapshot(Domain::PeerCatalog)
+            .map_err(|_| crate::protocol::axis_link_v1::generated::ErrorCode::Unavailable)?
+            .value
+        {
+            Some(snapshot::Value::PeerCatalog(catalog)) => catalog.peers,
+            _ => return Err(crate::protocol::axis_link_v1::generated::ErrorCode::Unavailable),
+        };
+        let mut participants = peers
+            .into_iter()
+            .filter(|peer| {
+                matches!(
+                    AttachmentState::try_from(peer.state),
+                    Ok(AttachmentState::Active | AttachmentState::Draining)
+                ) && (Role::try_from(peer.role) == Ok(Role::FullApp)
+                    || (owner_role == Role::Automation
+                        && peer.attachment_id == owner_attachment_id))
+            })
+            .map(|peer| peer.attachment_id)
+            .filter(|id| id.len() == 16)
+            .collect::<Vec<_>>();
+        participants.sort();
+        participants.dedup();
+        if participants.len() > 64 {
+            return Err(crate::protocol::axis_link_v1::generated::ErrorCode::ResourceExhausted);
+        }
+        if !participants
+            .iter()
+            .any(|id| id.as_slice() == owner_attachment_id)
+        {
+            return Err(crate::protocol::axis_link_v1::generated::ErrorCode::FailedPrecondition);
+        }
+
+        let identity = crate::server::client_transport::next_server_identity(0xe1);
+        let transaction_id = identity
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let mut epoch_bytes = [0_u8; 8];
+        epoch_bytes.copy_from_slice(&identity[..8]);
+        let ownership_epoch = u64::from_be_bytes(epoch_bytes).max(1);
+        let coordinator = self
+            .update_coordinator_mut()
+            .ok_or(crate::protocol::axis_link_v1::generated::ErrorCode::Unavailable)?;
+        let staged = coordinator
+            .staged_artifact(&owner_attachment_id, staged_object_id)
+            .map_err(update_error_code)?
+            .ok_or(crate::protocol::axis_link_v1::generated::ErrorCode::NotFound)?;
+        if staged.identity.object_id != staged_object_id
+            || staged.identity.anti_rollback_sequence != anti_rollback_sequence
+            || staged.identity.channel != channel as i32
+        {
+            return Err(crate::protocol::axis_link_v1::generated::ErrorCode::FailedPrecondition);
+        }
+        if coordinator
+            .active_artifact()
+            .map_err(update_error_code)?
+            .is_none()
+        {
+            return Err(crate::protocol::axis_link_v1::generated::ErrorCode::FailedPrecondition);
+        }
+        coordinator
+            .prepare_activation(
+                transaction_id.clone(),
+                &owner_attachment_id,
+                staged_object_id,
+                participants,
+                ownership_epoch,
+            )
+            .map_err(update_error_code)?;
+        let transaction = coordinator
+            .status()
+            .active
+            .ok_or(crate::protocol::axis_link_v1::generated::ErrorCode::Internal)?;
+        if self.publish_update_status().is_err() {
+            if let Some(coordinator) = self.update_coordinator_mut() {
+                let _ = coordinator.fail(&transaction_id);
+            }
+            return Err(crate::protocol::axis_link_v1::generated::ErrorCode::Unavailable);
+        }
+        self.pending_update_activation = Some(PendingUpdateActivation {
+            key,
+            transaction_id,
+            owner_attachment_id,
+            receiver: None,
+            deadline: Instant::now() + Duration::from_secs(5),
+        });
+        Ok(transaction)
+    }
+
+    pub(crate) fn claim_finalized_update(
+        &mut self,
+        attachment_id: [u8; 16],
+        channel: crate::protocol::axis_link_v1::generated::UpdateChannel,
+    ) -> Result<
+        crate::protocol::axis_link_v1::runtime::FinalizedArtifact,
+        crate::protocol::axis_link_v1::runtime::RuntimeError,
+    > {
+        self.link_runtime
+            .lock()
+            .map_err(|_| crate::protocol::axis_link_v1::runtime::RuntimeError::Unavailable)?
+            .claim_finalized_artifact(attachment_id, channel)
+    }
+
+    pub(crate) fn release_finalized_update(&mut self, attachment_id: [u8; 16], object_id: &str) {
+        if let Ok(mut runtime) = self.link_runtime.lock() {
+            let _ = runtime.release_finalized_artifact(attachment_id, object_id);
+        }
+    }
+
+    fn publish_update_status(&mut self) -> io::Result<()> {
+        use crate::protocol::axis_link_v1::generated::{
+            delta, snapshot, Domain, UpdateStatusDelta,
+        };
+        let status = self
+            .update_coordinator
+            .as_ref()
+            .map(crate::server::update::UpdateCoordinator::status)
+            .unwrap_or_default();
+        let mut runtime = self
+            .link_runtime
+            .lock()
+            .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?;
+        let lineage = runtime
+            .server_instance_id()
+            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        runtime
+            .publish_state(
+                Domain::UpdateStatus,
+                snapshot::Value::UpdateStatus(status.clone()),
+                delta::Change::UpdateStatus(UpdateStatusDelta {
+                    current: Some(status),
+                }),
+                lineage,
+            )
+            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        Ok(())
+    }
+
+    fn poll_link_runtime(&mut self) {
+        let events = std::iter::from_fn(crate::server::client_transport::try_take_stream_event)
+            .take(256)
+            .collect::<Vec<_>>();
+        let mut wake = {
+            let Ok(mut runtime) = self.link_runtime.lock() else {
+                return;
+            };
+            let Ok(lineage) = runtime.server_instance_id() else {
+                return;
+            };
+            let mut wake = Vec::new();
+            for event in events {
+                if event.dispatch.outbound_queued != 0 {
+                    wake.push(event.client_id);
+                }
+                self.port_relay.handle(&mut runtime, lineage, event);
+            }
+            wake.extend(self.port_relay.reconcile(&mut runtime));
+            wake
+        };
+        let actions = self.port_relay.poll_io();
+        {
+            let Ok(mut runtime) = self.link_runtime.lock() else {
+                return;
+            };
+            wake.extend(self.port_relay.apply_io(&mut runtime, actions));
+        }
+        self.port_relay.finish_apply();
+        wake.sort_unstable();
+        wake.dedup();
+        for client_id in wake {
+            if let Some(writer) = self
+                .clients
+                .get(&client_id)
+                .and_then(|client| client.writer.as_ref())
+            {
+                writer.wake_link_outbound();
+            }
+        }
+
+        let owners = self
+            .link_attachments
+            .iter()
+            .map(|(client, attachment)| (*attachment, *client))
+            .collect::<HashMap<_, _>>();
+        let foreground = self.foreground_client_id;
+        let full_apps = self
+            .clients
+            .iter()
+            .filter(|(_, client)| client.is_full_app_client())
+            .map(|(id, _)| *id)
+            .collect::<std::collections::HashSet<_>>();
+        let (pastes, clipboard_text) = {
+            let Ok(mut runtime) = self.link_runtime.lock() else {
+                return;
+            };
+            let mut pastes = Vec::new();
+            let mut clipboard_text = Vec::new();
+            while let Some(completion) = runtime.take_server_clipboard_text() {
+                let client_id = owners.get(&completion.attachment_id).copied();
+                let valid = client_id.is_some_and(|client_id| {
+                    foreground == Some(client_id)
+                        && full_apps.contains(&client_id)
+                        && runtime
+                            .client_effect_target(completion.attachment_id)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                });
+                if let Some(client_id) = client_id.filter(|_| valid) {
+                    clipboard_text.push((client_id, completion.text));
+                }
+            }
+            while let Some(paste) = runtime.take_finalized_clipboard_paste() {
+                let client_id = owners.get(&paste.attachment_id).copied();
+                let valid = client_id.is_some_and(|client_id| {
+                    foreground == Some(client_id)
+                        && full_apps.contains(&client_id)
+                        && runtime
+                            .client_effect_target(paste.attachment_id)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                });
+                if valid {
+                    match runtime.staged_object_export_path(&paste.receiver_object_id) {
+                        Ok(path) => pastes.push((client_id.unwrap_or_default(), path)),
+                        Err(_) => runtime.delete_staged_object(&paste.receiver_object_id),
+                    }
+                } else {
+                    runtime.delete_staged_object(&paste.receiver_object_id);
+                }
+            }
+            (pastes, clipboard_text)
+        };
+        for (client_id, text) in clipboard_text {
+            let _ = self.with_shared_app_state(client_id, |this| {
+                this.app.paste_into_active_text_input(&text);
+            });
+        }
+        for (client_id, path) in pastes {
+            if let Some(client) = self.clients.get_mut(&client_id) {
+                while client.staged_clipboard_files.len() >= MAX_STAGED_CLIPBOARD_FILES_PER_CLIENT {
+                    let expired = client.staged_clipboard_files.remove(0);
+                    let _ = std::fs::remove_file(expired.path);
+                }
+                client.staged_clipboard_files.push(StagedClipboardFile {
+                    path: path.clone(),
+                    expires_at: Instant::now() + STAGED_CLIPBOARD_FILE_MAX_AGE,
+                });
+                self.paste_client_clipboard_image_path(client_id, path.display().to_string());
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn cleanup_expired_staged_clipboard_files(&mut self) {
+        let now = Instant::now();
+        for client in self.clients.values_mut() {
+            client.staged_clipboard_files.retain(|file| {
+                let keep = now < file.expires_at;
+                if !keep {
+                    let _ = std::fs::remove_file(&file.path);
+                }
+                keep
+            });
+        }
+    }
+
+    pub(crate) fn link_live_handoff(
+        &mut self,
+        params: crate::api::schema::ServerLiveHandoffParams,
+    ) -> io::Result<()> {
+        self.perform_live_handoff(params)?;
+        self.pending_link_handoff_shutdown = true;
+        Ok(())
+    }
+
     /// Creates and starts the headless server.
     ///
     /// This:
     /// 1. Prepares the client socket path (cleans up stale sockets)
     /// 2. Binds the client socket listener
     /// 3. Returns the server ready to run
-    pub fn new(
+    pub fn new(app: app::App, config_diagnostics: &[String]) -> io::Result<Self> {
+        Self::new_with_link_handoff(app, config_diagnostics, None)
+    }
+
+    fn new_with_link_handoff(
         mut app: app::App,
         config_diagnostics: &[String],
-        api_tx: Option<api::ApiRequestSender>,
-        api_server: Option<api::ServerHandle>,
+        link_handoff: Option<LinkHandoff>,
     ) -> io::Result<Self> {
         app.client_owned_control_plane = true;
-        let client_path = client_socket_path();
-        prepare_socket_path(&client_path)?;
-
-        let listener = bind_local_listener(&client_path)?;
-        restrict_socket_permissions(&client_path)?;
-        let client_socket_identity = socket_file_identity(&client_path)?;
-        info!(path = %client_path.display(), "client protocol socket listening");
-
-        // Set non-blocking on Unix so we can poll it from the event loop.
         #[cfg(unix)]
-        listener.set_nonblocking(ListenerNonblockingMode::Accept)?;
+        let update_handoff = link_handoff
+            .as_ref()
+            .and_then(|(_, _, _, _, update)| update.clone());
+        let reconnect_session = crate::session::active_name()
+            .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_owned());
+        let bootstrap_owned =
+            crate::bootstrap::parse_owned_marker(&std::env::args().collect::<Vec<_>>())?;
+        let link_runtime = if let Some((server, process, context, transfers, _)) = link_handoff {
+            let mut canonical =
+                crate::protocol::axis_link_v1::runtime::CanonicalRuntime::with_system_clock(
+                    server,
+                    process,
+                    reconnect_session.clone(),
+                )
+                .map_err(|error| io::Error::other(format!("{error:?}")))?;
+            crate::server::client_transport::install_production_stream_storage(
+                &mut canonical,
+                &reconnect_session,
+            )?;
+            let runtime = std::sync::Arc::new(std::sync::Mutex::new(canonical));
+            runtime
+                .lock()
+                .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?
+                .install_transferable_reconnect_nonces(&transfers, &server, &context)
+                .map_err(|error| io::Error::other(format!("{error:?}")))?;
+            runtime
+        } else {
+            crate::server::client_transport::new_shared_runtime(reconnect_session.clone())?
+        };
+        let (verified_link_snapshots, link_generations) =
+            crate::server::client_transport::seed_runtime(
+                &link_runtime,
+                &app.state,
+                &app.terminal_runtimes,
+                &reconnect_session,
+                &reconnect_session,
+            )?;
+        let server_lineage = link_runtime
+            .lock()
+            .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?
+            .server_instance_id()
+            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        crate::server::link_runtime_state::replace_port_mappings(
+            server_lineage,
+            Default::default(),
+        );
+        #[cfg(unix)]
+        let update_coordinator = {
+            let update_root = crate::session::data_dir_for(
+                (reconnect_session != crate::session::DEFAULT_SESSION_NAME)
+                    .then_some(reconnect_session.as_str()),
+            )
+            .join("axis-link-update");
+            let mut coordinator = crate::server::update::UpdateCoordinator::open(&update_root)
+                .map_err(io::Error::other)?;
+            use crate::server::update::UpdateRecoveryAction;
+            let recovery = coordinator.recovery_action().map_err(io::Error::other)?;
+            if bootstrap_owned.is_some() && recovery != UpdateRecoveryAction::CommitPointerNew {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "bootstrap ownership marker has no matching committed transaction",
+                ));
+            }
+            match recovery {
+                UpdateRecoveryAction::None
+                | UpdateRecoveryAction::FinishOwned
+                | UpdateRecoveryAction::FinishFailed => {}
+                UpdateRecoveryAction::ResumePrepare | UpdateRecoveryAction::ResumeVerify => {
+                    let transaction_id = coordinator
+                        .status()
+                        .active
+                        .ok_or_else(|| io::Error::other("recovery transaction missing"))?
+                        .transaction_id;
+                    coordinator
+                        .fail(&transaction_id)
+                        .map_err(io::Error::other)?;
+                }
+                UpdateRecoveryAction::ResumeReady => {
+                    let active = coordinator
+                        .status()
+                        .active
+                        .ok_or_else(|| io::Error::other("recovery transaction missing"))?;
+                    let exact_handoff = update_handoff.as_ref().is_some_and(|expected| {
+                        active.transaction_id == expected.transaction_id
+                            && active.staged_object_id == expected.staged_object_id
+                            && active.ownership_epoch == expected.ownership_epoch
+                    });
+                    if !exact_handoff {
+                        coordinator
+                            .fail(&active.transaction_id)
+                            .map_err(io::Error::other)?;
+                    }
+                }
+                UpdateRecoveryAction::CommitPointerNew => {
+                    let active = coordinator
+                        .status()
+                        .active
+                        .ok_or_else(|| io::Error::other("recovery transaction missing"))?;
+                    if let Some(marker) = bootstrap_owned.as_ref() {
+                        if coordinator
+                            .validate_running_bootstrap_candidate(
+                                &marker.transaction_id,
+                                marker.ownership_epoch,
+                            )
+                            .is_err()
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "bootstrap ownership context does not match durable activation",
+                            ));
+                        }
+                        // Bootstrap ownership is finalized only after the endpoint and canonical
+                        // runtime are fully constructed below.
+                    } else {
+                        let expected = update_handoff.as_ref().ok_or_else(|| {
+                            io::Error::other(
+                                "committed update requires exact handoff or bootstrap ownership context",
+                            )
+                        })?;
+                        if active.transaction_id != expected.transaction_id
+                            || active.staged_object_id != expected.staged_object_id
+                            || active.ownership_epoch != expected.ownership_epoch
+                            || coordinator
+                                .staged_artifact(
+                                    &expected.owner_attachment_id,
+                                    &expected.staged_object_id,
+                                )
+                                .map_err(io::Error::other)?
+                                .is_none()
+                        {
+                            return Err(io::Error::other(
+                                "update handoff context does not match durable transaction",
+                            ));
+                        }
+                    }
+                }
+                UpdateRecoveryAction::CommitPointerOld | UpdateRecoveryAction::ResumeRollback => {
+                    coordinator
+                        .recover_failed_startup()
+                        .map_err(io::Error::other)?;
+                }
+            }
+            Some(coordinator)
+        };
+        #[cfg(windows)]
+        if bootstrap_owned.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "offline bootstrap ownership is unsupported on Windows",
+            ));
+        }
+        #[cfg(windows)]
+        let update_coordinator = {
+            let mut coordinator = crate::server::update::UpdateCoordinator::open(
+                crate::session::data_dir_for(
+                    (reconnect_session != crate::session::DEFAULT_SESSION_NAME)
+                        .then_some(reconnect_session.as_str()),
+                )
+                .join("axis-link-update"),
+            )
+            .map_err(io::Error::other)?;
+            use crate::server::update::UpdateRecoveryAction;
+            match coordinator.recovery_action().map_err(io::Error::other)? {
+                UpdateRecoveryAction::None
+                | UpdateRecoveryAction::FinishOwned
+                | UpdateRecoveryAction::FinishFailed => {}
+                UpdateRecoveryAction::ResumePrepare
+                | UpdateRecoveryAction::ResumeVerify
+                | UpdateRecoveryAction::ResumeReady => {
+                    let transaction_id = coordinator
+                        .status()
+                        .active
+                        .ok_or_else(|| io::Error::other("recovery transaction missing"))?
+                        .transaction_id;
+                    coordinator
+                        .fail(&transaction_id)
+                        .map_err(io::Error::other)?;
+                }
+                UpdateRecoveryAction::CommitPointerNew => {
+                    let active = coordinator
+                        .status()
+                        .active
+                        .ok_or_else(|| io::Error::other("recovery transaction missing"))?;
+                    let installed = coordinator
+                        .active_artifact()
+                        .map_err(io::Error::other)?
+                        .ok_or_else(|| io::Error::other("active release pointer missing"))?;
+                    let current = std::fs::canonicalize(std::env::current_exe()?)?;
+                    if current != std::fs::canonicalize(&installed.path)?
+                        || installed.identity.object_id != active.staged_object_id
+                    {
+                        return Err(io::Error::other(
+                            "running image is not the exact committed Windows release",
+                        ));
+                    }
+                    coordinator
+                        .finish_activation_owned(&active.transaction_id, true, true)
+                        .map_err(io::Error::other)?;
+                }
+                UpdateRecoveryAction::CommitPointerOld | UpdateRecoveryAction::ResumeRollback => {
+                    coordinator
+                        .recover_failed_startup()
+                        .map_err(io::Error::other)?;
+                }
+            }
+            Some(coordinator)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let update_coordinator = None;
+        // Validate all durable update/bootstrap authority before occupying the public endpoint.
+        let listener = LocalEndpoint::bind()?;
+        info!(path = %listener.path().display(), "Axis Link endpoint listening");
+        #[cfg(unix)]
+        listener.set_nonblocking_accept()?;
+        #[cfg(any(unix, windows))]
+        if let Some(coordinator) = update_coordinator.as_ref() {
+            let verifier = coordinator.manifest_verifier().map_err(io::Error::other)?;
+            link_runtime
+                .lock()
+                .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?
+                .install_update_manifest_verifier(verifier)
+                .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        }
+        let (operation_tx, operation_rx) = mpsc::channel(64);
+        link_runtime
+            .lock()
+            .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?
+            .register_operation_service(
+                crate::server::link_operations::HeadlessOperationService::new(operation_tx),
+            );
 
         let should_quit = Arc::new(AtomicBool::new(false));
 
         // Channel for server events from client threads.
         let (server_event_tx, server_event_rx) = mpsc::channel(64);
-        #[cfg(unix)]
-        let tcp_gateway = crate::server::tcp_gateway::TcpGateway::start(
-            &crate::session::active_name()
-                .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.into()),
-            server_event_tx.clone(),
-        )
-        .inspect_err(|error| debug!(%error, "automatic port forwarding unavailable"))
-        .ok();
         #[cfg(windows)]
-        spawn_windows_client_accept_thread(listener, should_quit.clone(), server_event_tx.clone());
+        spawn_windows_client_accept_thread(
+            listener,
+            link_runtime.clone(),
+            should_quit.clone(),
+            server_event_tx.clone(),
+        );
 
         let server_keybindings = app_keybindings(&app);
         let (server_config_diagnostic, server_config_diagnostic_without_keybindings) =
             server_config_diagnostic_summaries(config_diagnostics);
-        #[cfg(not(unix))]
-        let _ = api_tx;
-        Ok(Self {
+        let mut server = Self {
             app,
             #[cfg(unix)]
-            api_tx,
-            api_server,
-            #[cfg(unix)]
             client_listener: listener,
-            client_socket_path: client_path,
-            client_socket_identity,
-            reconnect_session: crate::session::active_name()
-                .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_owned()),
-            clients: HashMap::new(),
+            link_runtime,
+            verified_link_snapshots,
+            link_generations,
+            link_attachments: HashMap::new(),
+            automation_writers: HashMap::new(),
+            reconnect_session,
             #[cfg(unix)]
-            tcp_gateway,
-            listener_projection_demand: None,
-            port_forward_clients: std::collections::HashSet::new(),
-            pending_browser_opens: HashMap::new(),
-            next_browser_open_request_id: 0,
+            reconnect_plans: Vec::new(),
+            clients: HashMap::new(),
             control_plane_discovery_jobs: HashMap::new(),
             control_plane_discovery_pending: std::collections::HashSet::new(),
             #[cfg(unix)]
@@ -528,12 +1278,34 @@ impl HeadlessServer {
             shutting_down: false,
             shutdown_cause: None,
             handoff_in_progress: false,
+            pending_handoff_response_ack: None,
+            pending_link_handoff_shutdown: false,
+            pending_link_stop_shutdown: false,
+            pending_link_stop_response_ack: None,
+            pending_update_activation: None,
+            #[cfg(unix)]
+            update_handoff_context: None,
             #[cfg(unix)]
             pending_handoff_repaint_nudge: false,
             should_quit,
             server_event_rx,
             server_event_tx,
-        })
+            operation_rx,
+            deferred_link_operations: Vec::new(),
+            update_coordinator,
+            port_relay: Default::default(),
+        };
+        server.publish_update_status()?;
+        #[cfg(unix)]
+        if let Some(marker) = bootstrap_owned.as_ref() {
+            server
+                .update_coordinator_mut()
+                .ok_or_else(|| io::Error::other("bootstrap update coordinator unavailable"))?
+                .finish_activation_owned(&marker.transaction_id, true, true)
+                .map_err(io::Error::other)?;
+            server.publish_update_status()?;
+        }
+        Ok(server)
     }
 
     /// Runs the headless server event loop until shutdown.
@@ -565,6 +1337,10 @@ impl HeadlessServer {
             crate::render_prof::event("loop.tick");
             crate::render_prof::flush_if_due();
 
+            self.poll_handoff_response_ack();
+            self.poll_link_stop_response_ack();
+            self.poll_update_activation_response_ack();
+
             // If shutdown has been initiated, complete it and exit.
             if self.shutting_down {
                 self.complete_shutdown()?;
@@ -572,7 +1348,9 @@ impl HeadlessServer {
             }
 
             // Check if we should start shutting down.
-            if self.app.state.should_quit || self.should_quit.load(Ordering::Acquire) {
+            if (self.app.state.should_quit || self.should_quit.load(Ordering::Acquire))
+                && self.pending_link_stop_response_ack.is_none()
+            {
                 self.request_shutdown(ShutdownCause::Internal(InternalShutdownReason::AppState));
                 continue;
             }
@@ -591,6 +1369,7 @@ impl HeadlessServer {
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.internal_events");
             }
+            self.complete_deferred_link_operations();
 
             // 3. Drain API requests.
             if self.drain_api_requests_with_shutdown_check() {
@@ -611,6 +1390,7 @@ impl HeadlessServer {
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.server_events");
             }
+            self.poll_link_runtime();
 
             // 6. Handle scheduled tasks.
             let now = Instant::now();
@@ -649,12 +1429,16 @@ impl HeadlessServer {
                 } else if !pty_dirty {
                     crate::render_prof::event("retained_gate.not_pty_dirty");
                 }
+                let _ = self.publish_link_runtime_state_if_changed();
                 let rendered_retained =
                     pty_dirty && !needs_full_render && self.render_retained_pty_update_and_stream();
                 if !rendered_retained {
                     crate::render_prof::event("full_render.invoke");
                     self.render_and_stream();
                 }
+                // Virtual rendering can establish the startup pane geometry/runtime facts that
+                // the pre-render projection intentionally rejects. Reconcile those mutations now.
+                let _ = self.publish_link_runtime_state_if_changed();
                 self.app.last_render_at = Some(now);
                 needs_render = false;
                 needs_full_render = false;
@@ -685,6 +1469,10 @@ impl HeadlessServer {
                         Some(ev) => LoopEvent::ServerEvent(ev),
                         None => LoopEvent::Timer,
                     },
+                    maybe_operation = self.operation_rx.recv() => match maybe_operation {
+                        Some(operation) => LoopEvent::Operation(Box::new(operation)),
+                        None => LoopEvent::Timer,
+                    },
                     _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,
                     _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
                 }
@@ -692,6 +1480,7 @@ impl HeadlessServer {
 
             match event {
                 LoopEvent::Timer => {
+                    self.poll_link_runtime();
                     if self.app.poll_control_plane_jobs()
                         || self.poll_client_control_plane_discoveries()
                     {
@@ -699,7 +1488,6 @@ impl HeadlessServer {
                         needs_full_render = true;
                     }
                     self.poll_client_control_planes();
-                    self.expire_browser_opens(Instant::now());
                 }
                 LoopEvent::Internal(ev) => {
                     if self.handle_internal_event_with_forwarding(ev) {
@@ -718,6 +1506,11 @@ impl HeadlessServer {
                         needs_render = true;
                         needs_full_render = true;
                     }
+                }
+                LoopEvent::Operation(operation) => {
+                    self.handle_link_operation(*operation);
+                    needs_render = true;
+                    needs_full_render = true;
                 }
                 LoopEvent::RenderRequested => {
                     if self.app.render_dirty.load(Ordering::Acquire) {
@@ -889,6 +1682,7 @@ impl HeadlessServer {
                     method,
                 },
                 respond_to,
+                response_written: None,
             },
             true,
         );
@@ -1016,7 +1810,20 @@ impl HeadlessServer {
             .or_else(|| self.workspace_geometries.values().next().copied())
     }
 
-    fn with_app_client_surface<R>(
+    #[cfg(not(test))]
+    fn with_shared_app_state<R>(
+        &mut self,
+        client_id: u64,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        self.clients
+            .get(&client_id)
+            .is_some_and(ClientConnection::has_app_surface)
+            .then(|| f(self))
+    }
+
+    #[cfg(test)]
+    fn with_shared_app_state<R>(
         &mut self,
         client_id: u64,
         f: impl FnOnce(&mut Self) -> R,
@@ -1151,7 +1958,7 @@ impl HeadlessServer {
                 },
             );
         }
-        let _ = self.with_app_client_surface(client_id, |this| {
+        let _ = self.with_shared_app_state(client_id, |this| {
             this.sync_client_host_state(Some(client_id));
             let (cols, rows) = terminal_size;
             let area = Rect::new(0, 0, cols, rows);
@@ -1219,13 +2026,104 @@ impl HeadlessServer {
     }
 
     #[cfg(unix)]
+    fn perform_update_activation(
+        &mut self,
+        transaction_id: &str,
+        owner_attachment_id: [u8; 16],
+    ) -> io::Result<()> {
+        let transaction = self
+            .update_coordinator()
+            .and_then(|coordinator| coordinator.status().active)
+            .filter(|transaction| transaction.transaction_id == transaction_id)
+            .ok_or_else(|| io::Error::other("update transaction is no longer current"))?;
+        let destination_lineage = self
+            .link_runtime
+            .lock()
+            .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?
+            .server_instance_id()
+            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        self.prepare_clients_for_handoff(
+            destination_lineage.to_vec(),
+            format!("update:{transaction_id}"),
+        )?;
+        self.disconnect_all_clients_for_handoff();
+        let remaining = match self
+            .link_snapshot(crate::protocol::axis_link_v1::generated::Domain::PeerCatalog)
+        {
+            Ok(snapshot) => match snapshot.value {
+                Some(crate::protocol::axis_link_v1::generated::snapshot::Value::PeerCatalog(
+                    value,
+                )) => value.peers.into_iter().any(|peer| {
+                    transaction
+                        .participant_attachment_ids
+                        .contains(&peer.attachment_id)
+                }),
+                _ => true,
+            },
+            Err(_) => true,
+        };
+        if remaining {
+            return Err(io::Error::other(
+                "frozen update participants did not quiesce",
+            ));
+        }
+        self.update_coordinator_mut()
+            .ok_or_else(|| io::Error::other("update coordinator unavailable"))?
+            .mark_activation_ready(transaction_id)
+            .map_err(io::Error::other)?;
+        self.publish_update_status()?;
+        self.update_handoff_context = Some(crate::server::handoff::UpdateHandoffContext {
+            transaction_id: transaction_id.to_owned(),
+            staged_object_id: transaction.staged_object_id,
+            owner_attachment_id: owner_attachment_id.to_vec(),
+            ownership_epoch: transaction.ownership_epoch,
+        });
+        self.perform_live_handoff(crate::api::schema::ServerLiveHandoffParams {
+            expected_version: transaction
+                .signed_manifest
+                .as_ref()
+                .and_then(|signed| {
+                    <crate::protocol::axis_link_v1::generated::UpdateManifest as prost::Message>::decode(
+                        signed.manifest_protobuf.as_slice(),
+                    )
+                    .ok()
+                })
+                .map(|manifest| manifest.version),
+            expected_protocol: Some(
+                crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR,
+            ),
+        })
+    }
+
+    #[cfg(windows)]
+    fn perform_update_activation(
+        &mut self,
+        _transaction_id: &str,
+        _owner_attachment_id: [u8; 16],
+    ) -> io::Result<()> {
+        Err(io::Error::other(
+            "transactional Windows update activation is disabled",
+        ))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn perform_update_activation(
+        &mut self,
+        _transaction_id: &str,
+        _owner_attachment_id: [u8; 16],
+    ) -> io::Result<()> {
+        Err(io::Error::other(
+            "transactional update activation is unsupported",
+        ))
+    }
+
+    #[cfg(unix)]
     fn perform_live_handoff(
         &mut self,
         params: crate::api::schema::ServerLiveHandoffParams,
     ) -> io::Result<()> {
         crate::platform::validate_live_handoff_safety(self.app.terminal_runtimes.len() != 0)?;
         info!("starting live handoff");
-        let import_exe = params.import_exe.as_deref().map(std::path::PathBuf::from);
         let socket_path = crate::server::handoff::handoff_socket_path();
         let token = format!(
             "{}-{}",
@@ -1263,6 +2161,20 @@ impl HeadlessServer {
         }
 
         self.handoff_in_progress = true;
+        let destination_lineage = self
+            .link_runtime
+            .lock()
+            .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?
+            .server_instance_id()
+            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        let replacement_process_epoch = crate::server::client_transport::next_server_identity(0xd1);
+        let target_context_id = format!("handoff:{token}");
+        if let Err(error) = self
+            .prepare_clients_for_handoff(destination_lineage.to_vec(), target_context_id.clone())
+        {
+            self.rollback_handoff_before_commit(&socket_path, &[]);
+            return Err(error);
+        }
         self.disconnect_all_clients_for_handoff();
         let _ = reject_pending_client_connections(&self.client_listener);
 
@@ -1311,24 +2223,77 @@ impl HeadlessServer {
             .iter()
             .map(|(_, runtime)| runtime.clone())
             .collect();
-        let manifest = crate::server::handoff::manifest_for(
+        let mut manifest = crate::server::handoff::manifest_for(
             snapshot,
             self.app.state.host_terminal_theme,
             panes,
+            destination_lineage,
+            replacement_process_epoch,
+            target_context_id,
+            self.reconnect_plans
+                .drain(..)
+                .filter_map(TransferableReconnectPlan::into_transfer)
+                .map(|transfer| prost::Message::encode_to_vec(&transfer))
+                .collect(),
             params.expected_protocol,
             params.expected_version,
         );
-        let import_launch = match crate::server::handoff::spawn_handoff_import(
-            import_exe.as_deref(),
-            &socket_path,
-            &token,
-        ) {
-            Ok(launch) => launch,
-            Err(err) => {
-                self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
-                return Err(err);
+        if let Some(update) = self.update_handoff_context.clone() {
+            manifest = crate::server::handoff::manifest_for_update(manifest, update)?;
+        }
+        let mut retained_update_executable = None;
+        let mut expected_candidate_digest = None;
+        let import_launch = if let Some(update) = manifest.update.as_ref() {
+            let owner: [u8; 16] = update
+                .owner_attachment_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| io::Error::other("invalid update owner attachment"))?;
+            let coordinator = self
+                .update_coordinator()
+                .ok_or_else(|| io::Error::other("update coordinator unavailable"))?;
+            let staged = coordinator
+                .staged_artifact(&owner, &update.staged_object_id)
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::other("staged update executable missing"))?;
+            expected_candidate_digest = Some(staged.artifact_sha256);
+            let (file, path) = coordinator
+                .reopen_staged_executable(&owner, &update.staged_object_id)
+                .map_err(io::Error::other)?;
+            match crate::server::handoff::spawn_handoff_import_from_verified_path(
+                file,
+                &path,
+                &socket_path,
+                &token,
+            ) {
+                Ok((launch, file)) => {
+                    retained_update_executable = Some(file);
+                    launch
+                }
+                Err(err) => {
+                    self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
+                    return Err(err);
+                }
+            }
+        } else {
+            match crate::server::handoff::spawn_handoff_import(&socket_path, &token) {
+                Ok(launch) => launch,
+                Err(err) => {
+                    self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
+                    return Err(err);
+                }
             }
         };
+        if let Some(expected) = expected_candidate_digest.as_deref() {
+            if let Err(error) = crate::server::handoff::verify_launched_executable_digest(
+                import_launch.pid,
+                expected,
+            ) {
+                crate::server::handoff::cleanup_failed_import(&import_launch);
+                self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
+                return Err(error);
+            }
+        }
         info!(
             pid = import_launch.pid,
             owner = ?import_launch.owner,
@@ -1382,19 +2347,29 @@ impl HeadlessServer {
             return Err(err);
         }
 
-        // Clients were disconnected above, so their gateway leases and relay workers are
-        // already gone. Release the deterministic session port before the replacement
-        // constructs its gateway; otherwise every live handoff leaves forwarding disabled.
-        let restore_tcp_gateway = self.tcp_gateway.take().is_some();
-        if let Some(api_server) = &self.api_server {
-            let _ = api_server.remove_socket_file_if_owned();
-        } else {
-            let _ = std::fs::remove_file(crate::api::socket_path());
+        let update_transaction_id = manifest
+            .update
+            .as_ref()
+            .map(|update| update.transaction_id.clone());
+        if update_transaction_id.is_none() {
+            let _ = self.client_listener.remove_socket_if_owned();
         }
-        let _ = remove_socket_file_if_owned(&self.client_socket_path, &self.client_socket_identity);
+        // Every replacement opens the session coordinator during construction. Release the
+        // lifetime lock only after all runtimes are frozen and restored, never while both servers
+        // can mutate update state.
+        drop(self.update_coordinator.take());
         if let Err(err) = crate::server::handoff::wait_ready(&mut stream) {
             crate::server::handoff::cleanup_failed_import(&import_launch);
-            match self.wait_then_restore_public_sockets_after_failed_handoff(restore_tcp_gateway) {
+            if let Some(transaction_id) = update_transaction_id.as_deref() {
+                self.restore_update_before_commit_failure(transaction_id)?;
+                self.restore_public_socket_after_failed_handoff()?;
+                self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
+                return Err(io::Error::other(format!(
+                    "update replacement server did not become ready: {err}"
+                )));
+            }
+            self.reopen_update_coordinator()?;
+            match self.wait_then_restore_public_sockets_after_failed_handoff() {
                 Ok(()) => {
                     self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
                 }
@@ -1409,9 +2384,46 @@ impl HeadlessServer {
                 "handoff replacement server did not become ready: {err}"
             )));
         }
+        if let Some(transaction_id) = update_transaction_id.as_deref() {
+            self.reopen_update_coordinator()?;
+            let coordinator = self
+                .update_coordinator_mut()
+                .ok_or_else(|| io::Error::other("update coordinator unavailable at commit"))?;
+            if let Err(error) = coordinator
+                .commit(transaction_id)
+                .and_then(|()| coordinator.commit_activation_pointer(transaction_id))
+            {
+                crate::server::handoff::cleanup_failed_import(&import_launch);
+                drop(self.update_coordinator.take());
+                wait_for_old_link_socket_to_close(Duration::from_secs(2))?;
+                self.reopen_update_coordinator()?;
+                self.update_coordinator_mut()
+                    .ok_or_else(|| {
+                        io::Error::other("update coordinator unavailable after commit failure")
+                    })?
+                    .recover_failed_startup()
+                    .map_err(io::Error::other)?;
+                self.restore_public_socket_after_failed_handoff()?;
+                self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
+                return Err(io::Error::other(error));
+            }
+            if let Err(error) = self.publish_update_status() {
+                crate::server::handoff::cleanup_failed_import(&import_launch);
+                drop(self.update_coordinator.take());
+                self.rollback_committed_update(transaction_id, &socket_path, &paused_terminal_ids)?;
+                return Err(error);
+            }
+            let _ = self.client_listener.remove_socket_if_owned();
+            drop(self.update_coordinator.take());
+        }
         if let Err(err) = crate::server::handoff::report_committed(&mut stream) {
             crate::server::handoff::cleanup_failed_import(&import_launch);
-            match self.wait_then_restore_public_sockets_after_failed_handoff(restore_tcp_gateway) {
+            if let Some(transaction_id) = update_transaction_id.as_deref() {
+                self.rollback_committed_update(transaction_id, &socket_path, &paused_terminal_ids)?;
+                return Err(err);
+            }
+            self.reopen_update_coordinator()?;
+            match self.wait_then_restore_public_sockets_after_failed_handoff() {
                 Ok(()) => {
                     self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
                 }
@@ -1425,6 +2437,15 @@ impl HeadlessServer {
             return Err(err);
         }
 
+        if let Some(transaction_id) = update_transaction_id.as_deref() {
+            if let Err(error) = crate::server::handoff::wait_owned_result(&mut stream) {
+                crate::server::handoff::cleanup_failed_import(&import_launch);
+                self.rollback_committed_update(transaction_id, &socket_path, &paused_terminal_ids)?;
+                return Err(io::Error::other(format!(
+                    "update replacement did not prove ownership: {error}"
+                )));
+            }
+        }
         for (terminal_id, runtime) in self.app.terminal_runtimes.drain_for_handoff() {
             if !pane_by_terminal.contains_key(&terminal_id) {
                 continue;
@@ -1432,9 +2453,11 @@ impl HeadlessServer {
             debug!(terminal = %terminal_id, "preserving pane runtime for handoff");
             runtime.preserve_for_handoff();
         }
-        crate::server::handoff::wait_owned_ack(&mut stream);
+        if update_transaction_id.is_none() {
+            crate::server::handoff::wait_owned_ack(&mut stream);
+        }
+        drop(retained_update_executable);
 
-        self.request_shutdown(ShutdownCause::Handoff);
         self.app.no_session = true;
         info!("live handoff completed; old server exiting");
         Ok(())
@@ -1462,49 +2485,81 @@ impl HeadlessServer {
     }
 
     #[cfg(unix)]
-    fn restore_public_sockets_after_failed_handoff(
-        &mut self,
-        restore_tcp_gateway: bool,
-    ) -> io::Result<()> {
-        let api_tx = self
-            .api_tx
-            .clone()
-            .ok_or_else(|| io::Error::other("cannot restore api socket without api sender"))?;
-        let api_server = api::start_server(api_tx, self.app.event_hub.clone())?;
-
-        let client_path = client_socket_path();
-        prepare_socket_path(&client_path)?;
-        let listener = bind_local_listener(&client_path)?;
-        restrict_socket_permissions(&client_path)?;
-        let client_socket_identity = socket_file_identity(&client_path)?;
-        listener.set_nonblocking(ListenerNonblockingMode::Accept)?;
-
-        self.api_server = Some(api_server);
-        self.client_listener = listener;
-        self.client_socket_path = client_path;
-        self.client_socket_identity = client_socket_identity;
-        if restore_tcp_gateway {
-            match crate::server::tcp_gateway::TcpGateway::start(
-                &self.reconnect_session,
-                self.server_event_tx.clone(),
-            ) {
-                Ok(gateway) => self.tcp_gateway = Some(gateway),
-                Err(error) => {
-                    warn!(%error, "failed to restore automatic port forwarding after handoff rollback")
-                }
-            }
+    fn reopen_update_coordinator(&mut self) -> io::Result<()> {
+        if self.update_coordinator.is_none() {
+            let root = crate::session::data_dir_for(
+                (self.reconnect_session != crate::session::DEFAULT_SESSION_NAME)
+                    .then_some(self.reconnect_session.as_str()),
+            )
+            .join("axis-link-update");
+            self.update_coordinator = Some(
+                crate::server::update::UpdateCoordinator::open(root).map_err(io::Error::other)?,
+            );
         }
         Ok(())
     }
 
     #[cfg(unix)]
-    fn wait_then_restore_public_sockets_after_failed_handoff(
+    fn restore_update_before_commit_failure(&mut self, transaction_id: &str) -> io::Result<()> {
+        self.reopen_update_coordinator()?;
+        let coordinator = self
+            .update_coordinator_mut()
+            .ok_or_else(|| io::Error::other("update coordinator unavailable during recovery"))?;
+        let active = coordinator
+            .status()
+            .active
+            .ok_or_else(|| io::Error::other("update recovery transaction missing"))?;
+        if active.transaction_id != transaction_id {
+            return Err(io::Error::other("update recovery transaction mismatch"));
+        }
+        coordinator.fail(transaction_id).map_err(io::Error::other)
+    }
+
+    #[cfg(unix)]
+    fn rollback_committed_update(
         &mut self,
-        restore_tcp_gateway: bool,
+        transaction_id: &str,
+        socket_path: &Path,
+        paused_terminal_ids: &[crate::terminal::TerminalId],
     ) -> io::Result<()> {
+        wait_for_old_link_socket_to_close(Duration::from_secs(2))?;
+        let root = crate::session::data_dir_for(
+            (self.reconnect_session != crate::session::DEFAULT_SESSION_NAME)
+                .then_some(self.reconnect_session.as_str()),
+        )
+        .join("axis-link-update");
+        let mut coordinator =
+            crate::server::update::UpdateCoordinator::open(root).map_err(io::Error::other)?;
+        let active = coordinator
+            .status()
+            .active
+            .ok_or_else(|| io::Error::other("rollback transaction missing"))?;
+        if active.transaction_id != transaction_id {
+            return Err(io::Error::other("rollback transaction mismatch"));
+        }
+        coordinator
+            .begin_pointer_rollback(transaction_id)
+            .and_then(|()| coordinator.finish_pointer_rollback(transaction_id))
+            .map_err(io::Error::other)?;
+        self.update_coordinator = Some(coordinator);
+        self.restore_public_socket_after_failed_handoff()?;
+        self.rollback_handoff_before_commit(socket_path, paused_terminal_ids);
+        self.publish_update_status()
+    }
+
+    #[cfg(unix)]
+    fn restore_public_socket_after_failed_handoff(&mut self) -> io::Result<()> {
+        let listener = LocalEndpoint::bind()?;
+        listener.set_nonblocking_accept()?;
+        self.client_listener = listener;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn wait_then_restore_public_sockets_after_failed_handoff(&mut self) -> io::Result<()> {
         let timeout = crate::server::handoff::COMMIT_TIMEOUT + Duration::from_secs(2);
-        wait_for_old_public_sockets_to_close(timeout)?;
-        self.restore_public_sockets_after_failed_handoff(restore_tcp_gateway)
+        wait_for_old_link_socket_to_close(timeout)?;
+        self.restore_public_socket_after_failed_handoff()
     }
 
     #[cfg(unix)]
@@ -1519,6 +2574,7 @@ impl HeadlessServer {
             }
         }
         self.handoff_in_progress = false;
+        self.reconnect_plans.clear();
         let _ = std::fs::remove_file(socket_path);
     }
 
@@ -1618,86 +2674,9 @@ impl HeadlessServer {
         self.app_client_count() > 0
     }
 
-    fn reconcile_listener_projection_demand(&mut self) {
-        if self.clients.iter().any(|(client_id, client)| {
-            client.is_full_app_client() && self.port_forward_clients.contains(client_id)
-        }) {
-            if self.listener_projection_demand.is_none() {
-                self.listener_projection_demand =
-                    Some(self.app.event_hub.acquire_tcp_listener_demand());
-            }
-        } else {
-            self.listener_projection_demand = None;
-        }
-    }
-
-    fn listener_snapshot_projections(&self) -> Vec<crate::api::schema::PaneTcpListenerSnapshot> {
-        let mut projections = Vec::new();
-        for (ws_idx, workspace) in self.app.state.workspaces.iter().enumerate() {
-            for tab in &workspace.tabs {
-                for pane_id in tab.panes.keys() {
-                    let Some(snapshot) = self.app.state.pane_tcp_listener_snapshots.get(pane_id)
-                    else {
-                        continue;
-                    };
-                    let Some(public_pane_id) = self.app.public_pane_id(ws_idx, *pane_id) else {
-                        continue;
-                    };
-                    projections.push(crate::api::schema::PaneTcpListenerSnapshot {
-                        pane_id: public_pane_id,
-                        generation: snapshot.generation,
-                        supported: snapshot.supported,
-                        complete: snapshot.complete,
-                        authoritative: snapshot.authoritative,
-                        listeners: snapshot
-                            .listeners
-                            .iter()
-                            .map(|listener| crate::api::schema::PaneTcpListener {
-                                id: listener.id.clone(),
-                                port: listener.port,
-                                family: listener.family,
-                                bind: listener.bind,
-                                pid: listener.pid,
-                            })
-                            .collect(),
-                    });
-                }
-            }
-        }
-        projections
-    }
-
-    fn send_listener_snapshot_projection(&mut self, client_id: u64) {
-        self.send_to_client(
-            client_id,
-            ServerMessage::PaneTcpListeners {
-                snapshots: self.listener_snapshot_projections(),
-            },
-        );
-    }
-
-    fn broadcast_listener_snapshot_projection(&mut self) {
-        let client_ids = self
-            .clients
-            .iter()
-            .filter_map(|(client_id, client)| {
-                (client.is_full_app_client() && self.port_forward_clients.contains(client_id))
-                    .then_some(*client_id)
-            })
-            .collect::<Vec<_>>();
-        for client_id in client_ids {
-            self.send_listener_snapshot_projection(client_id);
-        }
-    }
-
     fn remove_client(&mut self, client_id: u64) -> bool {
         let was_foreground = self.foreground_client_id == Some(client_id);
         self.send_client_graphics_cleanup(client_id);
-        #[cfg(unix)]
-        if let Some(gateway) = &self.tcp_gateway {
-            gateway.revoke_client(client_id);
-        }
-        self.port_forward_clients.remove(&client_id);
         self.control_plane_discovery_pending.remove(&client_id);
         let removed = self.clients.remove(&client_id);
         self.notify_workspace_geometry_owner_disconnect(client_id);
@@ -1719,7 +2698,7 @@ impl HeadlessServer {
                     );
                 }
             }
-            crate::server::clipboard_image::remove_files(removed.staged_clipboard_files);
+            remove_staged_clipboard_files(removed.staged_clipboard_files);
             if let ClientConnectionMode::TerminalAttach { terminal_id } = removed.mode {
                 self.terminal_attach_owners.remove(&terminal_id);
                 if let Some(terminal_id) = self.terminal_id_by_string(&terminal_id) {
@@ -1730,7 +2709,6 @@ impl HeadlessServer {
                 }
             }
         }
-        self.reconcile_listener_projection_demand();
         if was_foreground {
             self.promote_latest_remaining_client()
         } else {
@@ -1760,23 +2738,52 @@ impl HeadlessServer {
     }
 
     fn send_client_graphics_cleanup(&mut self, client_id: u64) {
-        let (writer, bytes) = match self.clients.get_mut(&client_id) {
-            Some(client) => {
-                let bytes = client.graphics_cache.clear_bytes();
-                (client.writer.as_ref().cloned(), bytes)
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return;
+        };
+        let cleanup = crate::kitty_graphics::collect_link_graphics_cleanup(&client.graphics_cache);
+        client.pending_graphics = Some(cleanup.clone());
+        let Some(writer) = client.writer.as_ref().cloned() else {
+            return;
+        };
+        let Some(frame) = client.render_state.last_frame().cloned() else {
+            client.request_full_redraw();
+            client.render_pending = true;
+            return;
+        };
+        let Some(prepared) = client.render_state.prepare_full_frame(frame) else {
+            client.render_pending = true;
+            return;
+        };
+        let Some(presentation) = client
+            .render_state
+            .axis_link_presentation(&prepared, Vec::new())
+        else {
+            client.render_pending = true;
+            return;
+        };
+        let blobs = cleanup
+            .blobs
+            .iter()
+            .cloned()
+            .map(
+                |blob| crate::protocol::axis_link_v1::runtime::GraphicsBlob {
+                    purpose: blob.purpose,
+                    bytes: blob.bytes,
+                },
+            )
+            .collect();
+        match writer.render.try_publish_graphics(blobs, presentation) {
+            Ok(()) => {
+                client.graphics_cache = cleanup.next_cache;
+                client.pending_graphics = None;
+                client.render_state.commit_sent_frame(prepared);
             }
-            None => return,
-        };
-        if bytes.is_empty() {
-            return;
+            Err(_) => {
+                client.pending_graphics = Some(cleanup);
+                client.render_pending = true;
+            }
         }
-        let Some(writer) = writer else {
-            return;
-        };
-        let Ok(serialized) = Self::frame_server_message(&ServerMessage::Graphics { bytes }) else {
-            return;
-        };
-        let _ = writer.control.send(serialized);
     }
 
     fn send_all_clients_graphics_cleanup(&mut self) {
@@ -1839,6 +2846,7 @@ impl HeadlessServer {
         accept_pending_client_connections(
             &self.client_listener,
             &mut self.next_client_id,
+            &self.link_runtime,
             &self.should_quit,
             &self.server_event_tx,
         )
@@ -1889,20 +2897,6 @@ impl HeadlessServer {
             .map(|resolved| resolved.terminal_id)
     }
 
-    fn write_client_clipboard_image(
-        &mut self,
-        client_id: u64,
-        extension: &str,
-        data: &[u8],
-    ) -> std::io::Result<String> {
-        let staged = crate::server::clipboard_image::stage(client_id, extension, data)?;
-        if let Some(client) = self.clients.get_mut(&client_id) {
-            client.staged_clipboard_files.push(staged.path);
-        }
-        info!(client_id, bytes = data.len(), path = %staged.paste_text, "staged client clipboard image");
-        Ok(staged.paste_text)
-    }
-
     fn paste_client_clipboard_image_path(&mut self, client_id: u64, path: String) -> bool {
         if let Some(ClientConnection {
             mode: ClientConnectionMode::TerminalAttach { terminal_id },
@@ -1923,7 +2917,7 @@ impl HeadlessServer {
             client.request_semantic_redraw_after_input();
         }
         let routed_as_foreground = self.foreground_client_id == Some(client_id);
-        let _ = self.with_app_client_surface(client_id, |this| {
+        let _ = self.with_shared_app_state(client_id, |this| {
             this.sync_client_host_state(Some(client_id));
             this.app.route_client_events(
                 vec![crate::raw_input::RawInputEvent::Paste(path)],
@@ -1947,7 +2941,7 @@ impl HeadlessServer {
         if !self.client_is_pending_terminal_mode(client_id) {
             self.send_to_client(
                 client_id,
-                ServerMessage::ServerShutdown {
+                ServerOutput::ServerShutdown {
                     disposition: crate::protocol::ShutdownDisposition::Terminal,
                     reason: Some(
                         format!(
@@ -1963,7 +2957,7 @@ impl HeadlessServer {
         let Some(terminal_id) = self.resolve_terminal_target_id_string(target) else {
             self.send_to_client(
                 client_id,
-                ServerMessage::ServerShutdown {
+                ServerOutput::ServerShutdown {
                     disposition: crate::protocol::ShutdownDisposition::Terminal,
                     reason: Some(format!(
                         "terminal session {action} failed: terminal target {target} not found"
@@ -2099,7 +3093,7 @@ impl HeadlessServer {
                     update.agent_label.as_deref(),
                 )
             {
-                self.send_notify_to_workspace_client_or_foreground(
+                self.send_notify_to_workspace_owner(
                     &workspace_id,
                     protocol::NotifyKind::Sound,
                     sound_notify_message(sound),
@@ -2136,7 +3130,7 @@ impl HeadlessServer {
             update.ws_idx,
             update.pane_id,
         );
-        self.send_notify_to_workspace_client_or_foreground(
+        self.send_notify_to_workspace_owner(
             &workspace_id,
             toast_notify_kind(self.app.state.toast_config.delivery)
                 .expect("toast forwarding requires a client notification kind"),
@@ -2150,7 +3144,7 @@ impl HeadlessServer {
         delivery: &crate::app::state::AgentNotificationDelivery,
     ) {
         if let Some(sound) = delivery.sound {
-            self.send_notify_to_workspace_client_or_foreground(
+            self.send_notify_to_workspace_owner(
                 &delivery.workspace_id,
                 protocol::NotifyKind::Sound,
                 sound_notify_message(sound),
@@ -2160,7 +3154,7 @@ impl HeadlessServer {
 
         if should_forward_toast_to_clients(self.app.state.toast_config.delivery) {
             if let Some(toast) = &delivery.client_notification {
-                self.send_notify_to_workspace_client_or_foreground(
+                self.send_notify_to_workspace_owner(
                     &delivery.workspace_id,
                     toast_notify_kind(self.app.state.toast_config.delivery)
                         .expect("toast forwarding requires a client notification kind"),
@@ -2177,7 +3171,7 @@ impl HeadlessServer {
         message: impl Into<String>,
         body: Option<String>,
     ) -> bool {
-        self.send_to_foreground_client(ServerMessage::Notify {
+        self.send_to_current_owner(ServerOutput::Notify {
             kind,
             message: message.into(),
             body,
@@ -2193,19 +3187,14 @@ impl HeadlessServer {
         self.send_notify_to_foreground_client(kind, title, body.map(str::to_string))
     }
 
-    fn send_flat_toast_to_workspace_client_or_foreground(
+    fn send_flat_toast_to_workspace_owner(
         &mut self,
         workspace_id: &str,
         kind: protocol::NotifyKind,
         message: impl AsRef<str>,
     ) -> bool {
         let (title, body) = crate::terminal_notify::split_message(message.as_ref());
-        self.send_notify_to_workspace_client_or_foreground(
-            workspace_id,
-            kind,
-            title,
-            body.map(str::to_string),
-        )
+        self.send_notify_to_workspace_owner(workspace_id, kind, title, body.map(str::to_string))
     }
 
     fn handle_notification_show_api(
@@ -2307,7 +3296,7 @@ impl HeadlessServer {
             None => None,
         };
         let set_title = title.is_some();
-        let changed = self.send_to_foreground_client(ServerMessage::WindowTitle { title });
+        let changed = self.send_to_current_owner(ServerOutput::WindowTitle { title });
         let reason = match (changed, set_title) {
             (true, true) => ClientWindowTitleReason::Set,
             (true, false) => ClientWindowTitleReason::Cleared,
@@ -2346,9 +3335,9 @@ impl HeadlessServer {
                 // Clipboard writes are client-local side effects. Forward them only to
                 // the foreground client instead of broadcasting to every attached client.
                 let data = base64::engine::general_purpose::STANDARD.encode(content.as_slice());
-                let client_id = self.foreground_or_latest_app_client_id();
+                let client_id = self.foreground_full_app_client_id();
                 if let Some(client_id) = client_id {
-                    if self.send_to_client(client_id, ServerMessage::Clipboard { data }) {
+                    if self.send_to_client(client_id, ServerOutput::Clipboard { data }) {
                         self.app.show_clipboard_feedback();
                         self.move_copy_feedback_to_client(client_id);
                     }
@@ -2358,9 +3347,7 @@ impl HeadlessServer {
             AppEvent::PrefixInputSource { active } => {
                 // Input-source switching is a client-local host side effect; forward it to the
                 // foreground client (which owns the real TIS switch + run-loop pump), like clipboard.
-                self.send_to_foreground_client(ServerMessage::PrefixInputSource {
-                    active: *active,
-                });
+                self.send_to_current_owner(ServerOutput::PrefixInputSource { active: *active });
                 true
             }
             AppEvent::StateChanged { pane_id, agent, .. } => {
@@ -2418,7 +3405,7 @@ impl HeadlessServer {
                         )
                     {
                         if let Some(workspace_id) = workspace_id.as_deref() {
-                            self.send_notify_to_workspace_client_or_foreground(
+                            self.send_notify_to_workspace_owner(
                                 workspace_id,
                                 protocol::NotifyKind::Sound,
                                 sound_notify_message(sound),
@@ -2460,7 +3447,7 @@ impl HeadlessServer {
 
                 if let Some(msg) = toast_msg {
                     if let Some(workspace_id) = workspace_id.as_deref() {
-                        self.send_flat_toast_to_workspace_client_or_foreground(
+                        self.send_flat_toast_to_workspace_owner(
                             workspace_id,
                             toast_notify_kind(self.app.state.toast_config.delivery)
                                 .expect("toast forwarding requires a client notification kind"),
@@ -2475,9 +3462,7 @@ impl HeadlessServer {
                     }
                 }
                 if self.app.state.toast.is_some() && self.app.state.toast != toast_before {
-                    self.mirror_global_toast_to_workspace_client_or_foreground(
-                        workspace_id.as_deref(),
-                    );
+                    self.mirror_global_toast_to_workspace_owner(workspace_id.as_deref());
                 }
 
                 true
@@ -2540,7 +3525,7 @@ impl HeadlessServer {
                         )
                     {
                         if let Some(workspace_id) = workspace_id.as_deref() {
-                            self.send_notify_to_workspace_client_or_foreground(
+                            self.send_notify_to_workspace_owner(
                                 workspace_id,
                                 protocol::NotifyKind::Sound,
                                 sound_notify_message(sound),
@@ -2582,7 +3567,7 @@ impl HeadlessServer {
 
                 if let Some(msg) = toast_msg {
                     if let Some(workspace_id) = workspace_id.as_deref() {
-                        self.send_flat_toast_to_workspace_client_or_foreground(
+                        self.send_flat_toast_to_workspace_owner(
                             workspace_id,
                             toast_notify_kind(self.app.state.toast_config.delivery)
                                 .expect("toast forwarding requires a client notification kind"),
@@ -2597,9 +3582,7 @@ impl HeadlessServer {
                     }
                 }
                 if self.app.state.toast.is_some() && self.app.state.toast != toast_before {
-                    self.mirror_global_toast_to_workspace_client_or_foreground(
-                        workspace_id.as_deref(),
-                    );
+                    self.mirror_global_toast_to_workspace_owner(workspace_id.as_deref());
                 }
 
                 true
@@ -2640,14 +3623,13 @@ impl HeadlessServer {
                     );
                 }
                 if self.app.state.toast.is_some() && self.app.state.toast != toast_before {
-                    self.mirror_global_toast_to_workspace_client_or_foreground(None);
+                    self.mirror_global_toast_to_workspace_owner(None);
                 }
 
                 true
             }
             AppEvent::PaneTcpListenerSnapshotsRefreshed { .. } => {
                 self.app.handle_internal_event(ev);
-                self.broadcast_listener_snapshot_projection();
                 true
             }
             AppEvent::PaneDied { pane_id } => {
@@ -2677,7 +3659,6 @@ impl HeadlessServer {
                             format!("terminal {terminal_id} exited"),
                         );
                     }
-                    self.broadcast_listener_snapshot_projection();
                 }
 
                 true
@@ -2699,12 +3680,12 @@ impl HeadlessServer {
     ///
     /// In the headless server, there is no stdout terminal or audio subsystem,
     /// so we:
-    /// - Forward `ClipboardWrite` as `ServerMessage::Clipboard` to the
+    /// - Forward `ClipboardWrite` as `ServerOutput::Clipboard` to the
     ///   foreground client only.
     /// - Detect when a sound would be played and forward as
-    ///   `ServerMessage::Notify { kind: Sound }` to the foreground client.
+    ///   `ServerOutput::Notify { kind: Sound }` to the foreground client.
     /// - Detect when a toast is set on AppState and forward as
-    ///   `ServerMessage::Notify` to the foreground client for terminal/system delivery.
+    ///   `ServerOutput::Notify` to the foreground client for terminal/system delivery.
     fn drain_internal_events_with_forwarding(&mut self) -> bool {
         self.drain_internal_events_with_forwarding_up_to(crate::app::APP_EVENT_DRAIN_LIMIT)
             .1
@@ -2741,83 +3722,117 @@ impl HeadlessServer {
             return;
         }
         self.app.state.request_client_config_reload = false;
-        self.send_to_all_clients(ServerMessage::ReloadSoundConfig);
+        self.send_to_all_clients(ServerOutput::ReloadSoundConfig);
     }
 
-    /// Encodes a server message into a length-prefixed frame.
-    fn frame_server_message(msg: &ServerMessage) -> Result<Vec<u8>, protocol::FramingError> {
-        Self::frame_server_message_with_max(msg, MAX_FRAME_SIZE)
+    #[cfg(not(test))]
+    fn outbound_for_writer(
+        _writer: &ClientWriter,
+        attachment_id: [u8; 16],
+        message: &ServerOutput,
+    ) -> Option<LinkOutbound> {
+        link_server_message(attachment_id, message)
     }
 
-    /// Encodes a server message using an explicit payload cap.
-    fn frame_server_message_with_max(
-        msg: &ServerMessage,
-        max_frame_size: usize,
-    ) -> Result<Vec<u8>, protocol::FramingError> {
-        let mut framed = Vec::new();
-        protocol::write_message(&mut framed, msg)?;
-        let payload_len = framed.len().saturating_sub(4);
-        if payload_len > max_frame_size {
-            return Err(protocol::FramingError::Oversized {
-                claimed: payload_len,
-                max: max_frame_size,
-            });
-        }
-        Ok(framed)
-    }
-
-    /// Sends a message to all connected clients.
-    /// Broken connections are tracked and cleaned up.
-    fn send_to_all_clients(&mut self, msg: ServerMessage) {
-        let serialized = match Self::frame_server_message(&msg) {
-            Ok(framed) => framed,
-            Err(err) => {
-                warn!(err = %err, "failed to serialize message for clients");
-                return;
-            }
-        };
-
-        let mut broken_clients: Vec<u64> = Vec::new();
-        for (&client_id, client) in &mut self.clients {
-            if let Some(writer) = &client.writer {
-                if writer.control.send(serialized.clone()).is_err() {
-                    debug!(client_id, "client writer channel closed during broadcast");
-                    broken_clients.push(client_id);
-                }
-            }
-        }
-
-        // Remove broken clients.
-        for client_id in broken_clients {
-            self.remove_client_and_resize_if_needed(client_id);
+    #[cfg(test)]
+    fn outbound_for_writer(
+        writer: &ClientWriter,
+        attachment_id: [u8; 16],
+        message: &ServerOutput,
+    ) -> Option<LinkOutbound> {
+        if writer.is_test_channel() {
+            Some(crate::server::presentation_output::encode_test_output(message).into())
+        } else {
+            link_server_message(attachment_id, message)
         }
     }
 
-    fn foreground_or_latest_app_client_id(&self) -> Option<u64> {
-        self.foreground_client_id
-            .or_else(|| latest_app_client(&self.clients))
+    #[cfg(not(test))]
+    fn render_outbound_for_writer(
+        _writer: &ClientWriter,
+        render_state: &crate::server::render_stream::ClientRenderState,
+        prepared: &crate::server::render_stream::PreparedRender,
+    ) -> Option<LinkOutbound> {
+        render_state.axis_link_outbound(prepared)
     }
 
-    fn workspace_client_or_foreground_id(&self, workspace_id: &str) -> Option<u64> {
+    #[cfg(test)]
+    fn render_outbound_for_writer(
+        writer: &ClientWriter,
+        render_state: &crate::server::render_stream::ClientRenderState,
+        prepared: &crate::server::render_stream::PreparedRender,
+    ) -> Option<LinkOutbound> {
+        if writer.is_test_channel() {
+            Some(crate::server::presentation_output::encode_test_output(prepared.message()).into())
+        } else {
+            render_state.axis_link_outbound(prepared)
+        }
+    }
+
+    /// Sends a message to all connected clients through the same exact-target path.
+    fn send_to_all_clients(&mut self, msg: ServerOutput) {
+        let client_ids = self.clients.keys().copied().collect::<Vec<_>>();
+        for client_id in client_ids {
+            self.send_to_client(client_id, msg.clone());
+        }
+    }
+
+    fn foreground_full_app_client_id(&self) -> Option<u64> {
+        self.foreground_client_id.filter(|client_id| {
+            self.clients
+                .get(client_id)
+                .is_some_and(ClientConnection::is_full_app_client)
+        })
+    }
+
+    fn workspace_owner_client_id(&self, workspace_id: &str) -> Option<u64> {
+        let attachment_id = self.link_runtime.lock().ok().and_then(|runtime| {
+            runtime
+                .workspace_owner_attachment(workspace_id)
+                .ok()
+                .flatten()
+        });
+        attachment_id
+            .and_then(|attachment_id| {
+                self.link_attachments
+                    .iter()
+                    .find_map(|(client_id, candidate)| {
+                        (*candidate == attachment_id
+                            && self
+                                .clients
+                                .get(client_id)
+                                .is_some_and(ClientConnection::is_full_app_client))
+                        .then_some(*client_id)
+                    })
+            })
+            .or_else(|| self.legacy_test_workspace_client_id(workspace_id))
+    }
+
+    #[cfg(test)]
+    fn legacy_test_workspace_client_id(&self, workspace_id: &str) -> Option<u64> {
         self.latest_app_client_viewing_workspace(workspace_id)
-            .or(self.foreground_client_id)
-            .or_else(|| latest_app_client(&self.clients))
+            .filter(|client_id| {
+                self.clients
+                    .get(client_id)
+                    .and_then(|client| client.writer.as_ref())
+                    .is_some_and(ClientWriter::is_test_channel)
+            })
     }
 
-    /// Sends a client-local side effect to the foreground client, falling back to latest app client.
-    fn send_to_foreground_client(&mut self, msg: ServerMessage) -> bool {
-        let Some(client_id) = self.foreground_or_latest_app_client_id() else {
+    #[cfg(not(test))]
+    fn legacy_test_workspace_client_id(&self, _workspace_id: &str) -> Option<u64> {
+        None
+    }
+
+    fn send_to_current_owner(&mut self, msg: ServerOutput) -> bool {
+        let Some(client_id) = self.foreground_full_app_client_id() else {
             return false;
         };
         self.send_to_client(client_id, msg)
     }
 
-    fn send_to_workspace_client_or_foreground(
-        &mut self,
-        workspace_id: &str,
-        msg: ServerMessage,
-    ) -> bool {
-        let Some(client_id) = self.workspace_client_or_foreground_id(workspace_id) else {
+    fn send_to_workspace_owner(&mut self, workspace_id: &str, msg: ServerOutput) -> bool {
+        let Some(client_id) = self.workspace_owner_client_id(workspace_id) else {
             return false;
         };
         self.send_to_client(client_id, msg)
@@ -2847,28 +3862,26 @@ impl HeadlessServer {
         }
     }
 
-    fn mirror_global_toast_to_workspace_client_or_foreground(
-        &mut self,
-        workspace_id: Option<&str>,
-    ) {
-        let client_id = workspace_id
-            .and_then(|workspace_id| self.workspace_client_or_foreground_id(workspace_id))
-            .or_else(|| self.foreground_or_latest_app_client_id());
+    fn mirror_global_toast_to_workspace_owner(&mut self, workspace_id: Option<&str>) {
+        let client_id = match workspace_id {
+            Some(workspace_id) => self.workspace_owner_client_id(workspace_id),
+            None => self.foreground_full_app_client_id(),
+        };
         if let Some(client_id) = client_id {
             self.mirror_global_toast_to_client(client_id);
         }
     }
 
-    fn send_notify_to_workspace_client_or_foreground(
+    fn send_notify_to_workspace_owner(
         &mut self,
         workspace_id: &str,
         kind: protocol::NotifyKind,
         message: impl Into<String>,
         body: Option<String>,
     ) -> bool {
-        self.send_to_workspace_client_or_foreground(
+        self.send_to_workspace_owner(
             workspace_id,
-            ServerMessage::Notify {
+            ServerOutput::Notify {
                 kind,
                 message: message.into(),
                 body,
@@ -2876,20 +3889,163 @@ impl HeadlessServer {
         )
     }
 
-    /// Sends a message to a specific client. Returns false if the client
-    /// was not found or the send failed (client removed).
-    fn send_to_client(&mut self, client_id: u64, msg: ServerMessage) -> bool {
-        let serialized = match Self::frame_server_message(&msg) {
-            Ok(framed) => framed,
-            Err(err) => {
-                warn!(client_id, err = %err, "failed to serialize message for client");
-                return false;
-            }
+    #[cfg(test)]
+    fn legacy_test_writer(writer: &ClientWriter) -> bool {
+        writer.is_test_channel()
+    }
+
+    #[cfg(not(test))]
+    fn legacy_test_writer(_writer: &ClientWriter) -> bool {
+        false
+    }
+
+    fn begin_input_client_effect(
+        &mut self,
+        client_id: u64,
+        intent: crate::app::ClientHostEffectIntent,
+    ) {
+        use crate::protocol::axis_link_v1::generated::{
+            client_effect::Effect, BrowserTarget, Capability, ClipboardMediaClass, ClipboardRequest,
         };
 
+        if self.foreground_client_id != Some(client_id)
+            || !self
+                .clients
+                .get(&client_id)
+                .is_some_and(|client| client.is_full_app_client())
+        {
+            return;
+        }
+        let Some(attachment_id) = self.link_attachments.get(&client_id).copied() else {
+            return;
+        };
+        let Ok((workspace_id, pane_id, ownership_generation)) =
+            self.client_effect_target(attachment_id)
+        else {
+            return;
+        };
+        let (effect, capability) = match intent {
+            crate::app::ClientHostEffectIntent::BrowserOpen { url } => (
+                Effect::BrowserOpen(BrowserTarget {
+                    url,
+                    workspace_id,
+                    pane_id,
+                    ownership_generation,
+                    target_attachment_id: attachment_id.to_vec(),
+                }),
+                Capability::BrowserOpen,
+            ),
+            crate::app::ClientHostEffectIntent::ClipboardReadText => (
+                Effect::Clipboard(ClipboardRequest {
+                    media_class: ClipboardMediaClass::Text as i32,
+                    ..Default::default()
+                }),
+                Capability::ClipboardReadText,
+            ),
+        };
+        let started = self
+            .link_runtime
+            .lock()
+            .ok()
+            .and_then(|mut runtime| {
+                runtime
+                    .begin_server_client_effect(attachment_id, effect, capability)
+                    .ok()
+            })
+            .is_some();
+        if started {
+            if let Some(writer) = self
+                .clients
+                .get(&client_id)
+                .and_then(|client| client.writer.as_ref())
+            {
+                writer.wake_link_outbound();
+            }
+        }
+    }
+
+    fn begin_server_effect(&mut self, attachment_id: [u8; 16], msg: &ServerOutput) -> Option<bool> {
+        use crate::protocol::axis_link_v1::generated::{
+            client_effect::Effect, Capability, ClipboardMediaClass, ClipboardOffer,
+            ClipboardRequest, Notification, WindowTitle,
+        };
+        let (effect, capability) = match msg {
+            ServerOutput::WindowTitle { title } => (
+                Effect::WindowTitle(WindowTitle {
+                    title: title.clone(),
+                }),
+                Capability::RuntimeMutate,
+            ),
+            ServerOutput::Notify {
+                message,
+                body,
+                kind,
+            } => (
+                Effect::Notification(Notification {
+                    title: message.clone(),
+                    body: body.clone().unwrap_or_default(),
+                    level: format!("{kind:?}").to_lowercase(),
+                }),
+                Capability::RuntimeMutate,
+            ),
+            ServerOutput::Clipboard { data } => {
+                let bytes = match base64::engine::general_purpose::STANDARD.decode(data) {
+                    Ok(bytes) if bytes.len() <= 4096 => bytes,
+                    _ => return Some(false),
+                };
+                let text = match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(_) => return Some(false),
+                };
+                (
+                    Effect::Clipboard(ClipboardRequest {
+                        media_class: ClipboardMediaClass::Text as i32,
+                        offer: Some(ClipboardOffer {
+                            text: Some(text),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    Capability::ClipboardWriteText,
+                )
+            }
+            _ => return None,
+        };
+        Some(
+            self.link_runtime
+                .lock()
+                .ok()
+                .and_then(|mut runtime| {
+                    runtime
+                        .begin_server_client_effect(attachment_id, effect, capability)
+                        .ok()
+                })
+                .is_some(),
+        )
+    }
+
+    /// Sends a message to a specific client. Returns false if the client
+    /// was not found or the send failed (client removed).
+    fn send_to_client(&mut self, client_id: u64, msg: ServerOutput) -> bool {
+        let attachment_id = self
+            .link_attachments
+            .get(&client_id)
+            .copied()
+            .unwrap_or_else(|| fallback_attachment_id(client_id));
         if let Some(client) = self.clients.get(&client_id) {
-            if let Some(writer) = &client.writer {
-                if writer.control.send(serialized).is_err() {
+            if let Some(writer) = client.writer.clone() {
+                if !Self::legacy_test_writer(&writer) {
+                    if let Some(sent) = self.begin_server_effect(attachment_id, &msg) {
+                        if sent {
+                            writer.wake_link_outbound();
+                        }
+                        return sent;
+                    }
+                }
+                let Some(outbound) = Self::outbound_for_writer(&writer, attachment_id, &msg) else {
+                    return false;
+                };
+                if writer.control.send(outbound).is_err() {
                     debug!(
                         client_id,
                         "client writer channel closed during targeted send"
@@ -2910,7 +4066,7 @@ impl HeadlessServer {
         for client_id in client_ids {
             self.send_to_client(
                 client_id,
-                ServerMessage::ServerShutdown {
+                ServerOutput::ServerShutdown {
                     disposition: crate::protocol::ShutdownDisposition::Terminal,
                     reason: Some(reason.clone()),
                 },
@@ -2929,7 +4085,7 @@ impl HeadlessServer {
         ) {
             self.send_to_client(
                 client_id,
-                ServerMessage::ServerShutdown {
+                ServerOutput::ServerShutdown {
                     disposition: crate::protocol::ShutdownDisposition::Terminal,
                     reason: Some("detached".to_owned()),
                 },
@@ -2937,7 +4093,7 @@ impl HeadlessServer {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     fn handoff_disposition(mode: &ClientConnectionMode) -> crate::protocol::ShutdownDisposition {
         if matches!(
             mode,
@@ -2951,28 +4107,87 @@ impl HeadlessServer {
     }
 
     #[cfg(unix)]
+    fn prepare_clients_for_handoff(
+        &mut self,
+        destination_lineage: Vec<u8>,
+        target_context_id: String,
+    ) -> io::Result<()> {
+        let eligible = self
+            .clients
+            .iter()
+            .filter_map(|(client_id, client)| {
+                (client.mode == ClientConnectionMode::App)
+                    .then(|| client.writer.clone().map(|writer| (*client_id, writer)))
+                    .flatten()
+            })
+            .collect::<Vec<_>>();
+        let mut waiting = Vec::with_capacity(eligible.len());
+        for (client_id, writer) in eligible {
+            match writer
+                .prepare_reconnect_drain(destination_lineage.clone(), target_context_id.clone())
+            {
+                Ok(plan) => waiting.push((client_id, writer, plan)),
+                Err(error) => {
+                    warn!(client_id, %error, "closing client after reconnect preparation failure");
+                    self.send_to_client(
+                        client_id,
+                        ServerOutput::ServerShutdown {
+                            disposition: crate::protocol::ShutdownDisposition::Terminal,
+                            reason: Some(format!("reconnect preparation failed: {error}")),
+                        },
+                    );
+                    self.remove_client_and_resize_if_needed(client_id);
+                }
+            }
+        }
+        let mut prepared = Vec::with_capacity(waiting.len());
+        for (client_id, writer, plan) in waiting {
+            match writer.wait_reconnect_drain() {
+                ReconnectDrainOutcome::Ready => prepared.push(plan),
+                outcome => {
+                    warn!(
+                        client_id,
+                        ?outcome,
+                        "closing client after reconnect drain failure"
+                    );
+                    self.send_to_client(
+                        client_id,
+                        ServerOutput::ServerShutdown {
+                            disposition: crate::protocol::ShutdownDisposition::Terminal,
+                            reason: Some(format!("reconnect drain failed: {outcome:?}")),
+                        },
+                    );
+                    self.remove_client_and_resize_if_needed(client_id);
+                }
+            }
+        }
+        self.reconnect_plans = prepared;
+        Ok(())
+    }
+
+    #[cfg(unix)]
     fn disconnect_all_clients_for_handoff(&mut self) {
         let client_ids = self.clients.keys().copied().collect::<Vec<_>>();
         for client_id in client_ids {
-            let disposition = self
+            if self
                 .clients
                 .get(&client_id)
-                .map(|client| Self::handoff_disposition(&client.mode))
-                .unwrap_or(crate::protocol::ShutdownDisposition::Terminal);
-            self.send_to_client(
-                client_id,
-                ServerMessage::ServerShutdown {
-                    disposition,
-                    reason: Some(
-                        "live update in progress; reconnect after handoff completes".to_owned(),
-                    ),
-                },
-            );
+                .is_some_and(|client| client.mode != ClientConnectionMode::App)
+            {
+                self.send_to_client(
+                    client_id,
+                    ServerOutput::ServerShutdown {
+                        disposition: crate::protocol::ShutdownDisposition::Terminal,
+                        reason: Some("live update in progress".to_owned()),
+                    },
+                );
+            }
             if let Some(client) = self.clients.get_mut(&client_id) {
                 client.writer = None;
             }
             let _ = self.remove_client(client_id);
         }
+        self.automation_writers.clear();
         self.foreground_client_id = None;
         self.sync_foreground_client_state();
         self.resize_shared_runtime_to_effective_size();
@@ -2987,7 +4202,7 @@ impl HeadlessServer {
         if !self.client_is_pending_terminal_mode(client_id) {
             self.send_to_client(
                 client_id,
-                ServerMessage::ServerShutdown {
+                ServerOutput::ServerShutdown {
                     disposition: crate::protocol::ShutdownDisposition::Terminal,
                     reason: Some(
                         "terminal attach failed: connection is not pending terminal attach"
@@ -3002,7 +4217,7 @@ impl HeadlessServer {
         let Some(real_terminal_id) = self.terminal_id_by_string(&terminal_id) else {
             self.send_to_client(
                 client_id,
-                ServerMessage::ServerShutdown {
+                ServerOutput::ServerShutdown {
                     disposition: crate::protocol::ShutdownDisposition::Terminal,
                     reason: Some(format!(
                         "terminal attach failed: terminal {terminal_id} not found"
@@ -3017,7 +4232,7 @@ impl HeadlessServer {
             if existing_owner != client_id && !takeover {
                 self.send_to_client(
                     client_id,
-                    ServerMessage::ServerShutdown {
+                    ServerOutput::ServerShutdown {
                         disposition: crate::protocol::ShutdownDisposition::Terminal,
                         reason: Some(format!(
                             "terminal attach failed: terminal {terminal_id} already has an attached client; retry with --takeover"
@@ -3030,7 +4245,7 @@ impl HeadlessServer {
             if existing_owner != client_id {
                 self.send_to_client(
                     existing_owner,
-                    ServerMessage::ServerShutdown {
+                    ServerOutput::ServerShutdown {
                         disposition: crate::protocol::ShutdownDisposition::Terminal,
                         reason: Some("terminal attach taken over".to_owned()),
                     },
@@ -3120,9 +4335,12 @@ impl HeadlessServer {
         }
         let mut detached = false;
         let mut deferred_changed = false;
-        let _ = self.with_app_client_surface(client_id, |this| {
+        let _ = self.with_shared_app_state(client_id, |this| {
             this.sync_client_host_state(Some(client_id));
             this.app.route_client_events(events, routed_as_foreground);
+            for intent in this.app.take_client_host_effects() {
+                this.begin_input_client_effect(client_id, intent);
+            }
             deferred_changed |= this.drain_internal_events_with_forwarding();
             if this.app.take_config_reloaded_from_disk() {
                 this.reload_server_config(false);
@@ -3157,7 +4375,7 @@ impl HeadlessServer {
                 .unwrap_or(0);
             self.send_to_client(
                 client_id,
-                ServerMessage::Reconnect {
+                ServerOutput::Reconnect {
                     client_id,
                     epoch,
                     target,
@@ -3178,7 +4396,7 @@ impl HeadlessServer {
             self.send_client_graphics_cleanup(client_id);
             self.send_to_client(
                 client_id,
-                ServerMessage::ServerShutdown {
+                ServerOutput::ServerShutdown {
                     disposition: crate::protocol::ShutdownDisposition::Terminal,
                     reason: Some("detached".to_owned()),
                 },
@@ -3239,7 +4457,7 @@ impl HeadlessServer {
                 changed = true;
             }
             if restart {
-                let _ = self.with_app_client_surface(client_id, |this| {
+                let _ = self.with_shared_app_state(client_id, |this| {
                     this.app.start_control_plane_discovery();
                 });
                 if let Some(job) = self.app.control_plane_discovery_job.take() {
@@ -3268,7 +4486,7 @@ impl HeadlessServer {
             })
             .collect::<Vec<_>>();
         for client_id in client_ids {
-            let _ = self.with_app_client_surface(client_id, |this| {
+            let _ = self.with_shared_app_state(client_id, |this| {
                 this.app.state.control_plane.next_client_poll = None;
                 this.app.pending_client_control_plane =
                     Some(crate::protocol::ClientControlPlaneOperation::Refresh);
@@ -3311,7 +4529,7 @@ impl HeadlessServer {
         };
         if !self.send_to_client(
             client_id,
-            ServerMessage::ControlPlaneRequest {
+            ServerOutput::ControlPlaneRequest {
                 client_id,
                 epoch,
                 request_id,
@@ -3357,7 +4575,7 @@ impl HeadlessServer {
             );
             return false;
         }
-        let _ = self.with_app_client_surface(client_id, |this| {
+        let _ = self.with_shared_app_state(client_id, |this| {
             {
                 let state = &mut this.app.state.control_plane;
                 state.pending_client_request_id = None;
@@ -3406,7 +4624,7 @@ impl HeadlessServer {
                 .unwrap_or(0);
             self.send_to_client(
                 client_id,
-                ServerMessage::Reconnect {
+                ServerOutput::Reconnect {
                     client_id,
                     epoch: reconnect_epoch,
                     target,
@@ -3423,7 +4641,7 @@ impl HeadlessServer {
         let provisional_client_id = match &ev {
             ServerEvent::ClientInput { client_id, .. }
             | ServerEvent::ClientInputEvents { client_id, .. }
-            | ServerEvent::ClientClipboardImage { client_id, .. }
+            | ServerEvent::ClientLinkInputEvents { client_id, .. }
             | ServerEvent::ClientAttachTerminal { client_id, .. }
             | ServerEvent::ClientObserveTerminal { client_id, .. }
             | ServerEvent::ClientControlTerminal { client_id, .. }
@@ -3442,6 +4660,31 @@ impl HeadlessServer {
         }
 
         match ev {
+            ServerEvent::AutomationConnected {
+                attachment_id,
+                owner_id,
+                wake,
+                ack,
+            } => {
+                self.automation_writers
+                    .insert(attachment_id, (owner_id, wake));
+                let _ = ack.send(());
+                false
+            }
+            ServerEvent::ResponseDrained => false,
+            ServerEvent::AutomationDisconnected {
+                attachment_id,
+                owner_id,
+            } => {
+                if self
+                    .automation_writers
+                    .get(&attachment_id)
+                    .is_some_and(|(registered_owner, _)| *registered_owner == owner_id)
+                {
+                    self.automation_writers.remove(&attachment_id);
+                }
+                false
+            }
             ServerEvent::ClientConnected {
                 client_id,
                 cols,
@@ -3454,21 +4697,27 @@ impl HeadlessServer {
                 direct_attach_requested,
                 provisional_reconnect,
             } => {
+                let attachment_id = writer.attachment_id().unwrap_or_else(|| {
+                    let mut id = [0_u8; 16];
+                    id[8..].copy_from_slice(&client_id.to_be_bytes());
+                    id
+                });
+                self.link_attachments.insert(client_id, attachment_id);
                 if self.handoff_in_progress {
-                    if let Ok(message) =
-                        Self::frame_server_message(&ServerMessage::ServerShutdown {
-                            disposition: if direct_attach_requested {
-                                crate::protocol::ShutdownDisposition::Terminal
-                            } else {
-                                crate::protocol::ShutdownDisposition::LiveHandoff
-                            },
-                            reason: Some(
-                                "live update in progress; reconnect after handoff completes"
-                                    .to_owned(),
-                            ),
-                        })
+                    let message = ServerOutput::ServerShutdown {
+                        disposition: if direct_attach_requested {
+                            crate::protocol::ShutdownDisposition::Terminal
+                        } else {
+                            crate::protocol::ShutdownDisposition::LiveHandoff
+                        },
+                        reason: Some(
+                            "live update in progress; reconnect after handoff completes".to_owned(),
+                        ),
+                    };
+                    if let Some(outbound) =
+                        Self::outbound_for_writer(&writer, attachment_id, &message)
                     {
-                        let _ = writer.control.send(message);
+                        let _ = writer.control.send(outbound);
                     }
                     return false;
                 }
@@ -3482,7 +4731,7 @@ impl HeadlessServer {
                     cell_width_px,
                     cell_height_px,
                     ?render_encoding,
-                    "client connected"
+                    "Axis Link client connected"
                 );
                 let last_activity = if provisional_reconnect {
                     0
@@ -3505,6 +4754,7 @@ impl HeadlessServer {
                     provisional_reconnect,
                     Some(writer),
                 );
+                connection.render_state.seed_axis_link_baseline(1);
                 if !direct_attach_requested {
                     connection.surface = Some(ClientSurfaceState::new(&self.app.state));
                 }
@@ -3512,19 +4762,7 @@ impl HeadlessServer {
                 if provisional_reconnect {
                     return true;
                 }
-                #[cfg(unix)]
-                if self
-                    .tcp_gateway
-                    .as_ref()
-                    .is_some_and(|gateway| gateway.activate_client(client_id))
-                {
-                    self.port_forward_clients.insert(client_id);
-                }
                 if !direct_attach_requested {
-                    self.reconcile_listener_projection_demand();
-                    if self.port_forward_clients.contains(&client_id) {
-                        self.send_listener_snapshot_projection(client_id);
-                    }
                     if let Some(workspace_id) = self
                         .app
                         .state
@@ -3561,6 +4799,7 @@ impl HeadlessServer {
                 target,
                 takeover,
             } => self.control_terminal_client(client_id, target, takeover),
+            ServerEvent::ClientScrollAttach { .. } => true,
             ServerEvent::ClientAttachScroll {
                 client_id,
                 source,
@@ -3614,18 +4853,8 @@ impl HeadlessServer {
             }
             ServerEvent::ClientInputEvents { client_id, events } => {
                 if self.handoff_in_progress {
-                    debug!(
-                        client_id,
-                        len = events.len(),
-                        "ignored client input events during handoff"
-                    );
                     return false;
                 }
-                debug!(
-                    client_id,
-                    len = events.len(),
-                    "client input events received"
-                );
                 if matches!(
                     self.clients.get(&client_id).map(|client| &client.mode),
                     Some(ClientConnectionMode::TerminalObserve { .. })
@@ -3638,30 +4867,44 @@ impl HeadlessServer {
                     .collect();
                 self.handle_client_input_events(client_id, events)
             }
-            ServerEvent::ClientClipboardImage {
-                client_id,
-                extension,
-                data,
-            } => {
-                debug!(
-                    client_id,
-                    len = data.len(),
-                    extension = %extension,
-                    "client clipboard image received"
-                );
+            ServerEvent::ClientLinkInputEvents { client_id, events } => {
+                if self.handoff_in_progress {
+                    return false;
+                }
+                if let Some(ClientConnection {
+                    mode: ClientConnectionMode::TerminalAttach { terminal_id },
+                    ..
+                }) = self.clients.get(&client_id)
+                {
+                    let bytes = events
+                        .into_iter()
+                        .filter_map(|event| match event.event {
+                            Some(
+                                crate::protocol::axis_link_v1::generated::input_event::Event::Raw(
+                                    raw,
+                                ),
+                            ) => Some(raw.data),
+                            _ => None,
+                        })
+                        .flatten()
+                        .collect::<Vec<_>>();
+                    if let Some(runtime) = self.runtime_for_terminal_id_string(terminal_id) {
+                        if let Err(err) = apply_terminal_attach_input(runtime, bytes) {
+                            warn!(client_id, terminal_id = %terminal_id, err = %err);
+                        }
+                    }
+                    return true;
+                }
                 if matches!(
                     self.clients.get(&client_id).map(|client| &client.mode),
                     Some(ClientConnectionMode::TerminalObserve { .. })
                 ) {
                     return false;
                 }
-                match self.write_client_clipboard_image(client_id, &extension, &data) {
-                    Ok(path) => self.paste_client_clipboard_image_path(client_id, path),
-                    Err(err) => {
-                        warn!(client_id, err = %err, "failed to stage client clipboard image");
-                        true
-                    }
-                }
+                self.handle_client_input_events(
+                    client_id,
+                    events.into_iter().flat_map(link_input_events).collect(),
+                )
             }
             ServerEvent::ClientResize {
                 client_id,
@@ -3730,7 +4973,7 @@ impl HeadlessServer {
                 let reject = |this: &mut Self, error: &str| {
                     this.send_to_client(
                         client_id,
-                        ServerMessage::ReconnectAccepted {
+                        ServerOutput::ReconnectAccepted {
                             error: Some(error.into()),
                         },
                     );
@@ -3765,7 +5008,7 @@ impl HeadlessServer {
                     }
                 }
                 let applied = self
-                    .with_app_client_surface(client_id, |this| {
+                    .with_shared_app_state(client_id, |this| {
                         if let Some(workspace_id) = workspace_id.as_deref() {
                             this.app
                                 .focus_workspace_by_id(workspace_id)
@@ -3812,7 +5055,7 @@ impl HeadlessServer {
                     workspace_id = target.workspace_id.as_deref().unwrap_or(""),
                     "client reconnect arrived"
                 );
-                self.send_to_client(client_id, ServerMessage::ReconnectAccepted { error: None });
+                self.send_to_client(client_id, ServerOutput::ReconnectAccepted { error: None });
                 true
             }
             ServerEvent::ClientReconnectResult {
@@ -3847,7 +5090,7 @@ impl HeadlessServer {
                     ?error,
                     "client reconnect result received"
                 );
-                let _ = self.with_app_client_surface(client_id, |this| {
+                let _ = self.with_shared_app_state(client_id, |this| {
                     this.app.state.control_plane.pending_reconnect = None;
                     if let Some(error) = error {
                         this.app.state.control_plane.reconnect_retry_target = Some(target);
@@ -3886,85 +5129,27 @@ impl HeadlessServer {
                 reconnect,
                 error,
             ),
-            ServerEvent::ClientBrowserOpenResult {
-                client_id,
-                claimed_client_id,
-                request_id,
-                error,
-            } => {
-                let Some(pending) = self.pending_browser_opens.get(&request_id) else {
-                    return false;
-                };
-                if claimed_client_id != client_id || pending.client_id != client_id {
-                    warn!(
-                        client_id,
-                        claimed_client_id, request_id, "ignored stale or misrouted browser result"
-                    );
-                    return false;
-                }
-                let Some(pending) = self.pending_browser_opens.remove(&request_id) else {
-                    return false;
-                };
-                let response = if let Some(message) = error {
-                    serde_json::to_string(&api::schema::ErrorResponse {
-                        id: pending.api_id,
-                        error: api::schema::ErrorBody {
-                            code: "browser_open_failed".into(),
-                            message,
-                        },
-                    })
-                } else {
-                    serde_json::to_string(&api::schema::SuccessResponse {
-                        id: pending.api_id,
-                        result: api::schema::ResponseResult::Ok {},
-                    })
-                };
-                let _ = pending
-                    .respond_to
-                    .send(response.unwrap_or_else(|_| "{}".into()));
-                false
-            }
             ServerEvent::ClientDetach { client_id } => {
                 info!(client_id, "client detached");
-                self.fail_browser_opens_for_client(client_id);
                 self.send_terminal_stream_detach_shutdown(client_id);
                 self.remove_client_and_resize_if_needed(client_id);
                 true
             }
             ServerEvent::ClientDisconnected { client_id } => {
-                info!(client_id, "client disconnected");
-                self.fail_browser_opens_for_client(client_id);
+                info!(client_id, "Axis Link client disconnected");
+                if let Some(attachment) = self.link_attachments.remove(&client_id) {
+                    self.port_relay.remove_attachment(attachment);
+                }
                 self.remove_client_and_resize_if_needed(client_id);
-                self.reconcile_listener_projection_demand();
                 true
             }
-            #[cfg(unix)]
-            ServerEvent::GatewayGrant {
-                client_id,
-                lease,
-                reply,
-            } => {
-                let accepted = self
-                    .tcp_gateway
-                    .as_ref()
-                    .is_some_and(|gateway| gateway.grant(lease.capability, client_id).is_ok());
-                let _ = reply.send(accepted);
-                false
-            }
-            #[cfg(unix)]
-            ServerEvent::GatewayResolve {
-                pane_id,
-                listener_id,
-                reply,
-            } => {
-                let result = self
-                    .app
-                    .resolve_pane_tcp_listener_fresh(&pane_id, &listener_id)
-                    .map(|endpoint| {
-                        crate::server::tcp_gateway::endpoint(endpoint.address, endpoint.port)
-                    })
-                    .map_err(|_| ());
-                let _ = reply.send(result);
+            ServerEvent::ClientDrainReady { client_id, ready } => {
+                debug!(
+                    client_id,
+                    active_requests = ready.active_request_ids.len(),
+                    active_streams = ready.active_stream_ids.len(),
+                    "client reconnect drain ready recorded"
+                );
                 false
             }
             ServerEvent::ClientWriterDrained { client_id } => {
@@ -3988,13 +5173,15 @@ impl HeadlessServer {
     fn ignore_client_event_during_handoff(ev: &ServerEvent) -> bool {
         !matches!(
             ev,
-            ServerEvent::ClientConnected { .. }
+            ServerEvent::AutomationConnected { .. }
+                | ServerEvent::AutomationDisconnected { .. }
+                | ServerEvent::ClientConnected { .. }
                 | ServerEvent::ClientReconnectArrived { .. }
                 | ServerEvent::ClientReconnectResult { .. }
                 | ServerEvent::ClientControlPlaneResult { .. }
-                | ServerEvent::ClientBrowserOpenResult { .. }
                 | ServerEvent::ClientDisconnected { .. }
                 | ServerEvent::ClientWriterDrained { .. }
+                | ServerEvent::ClientDrainReady { .. }
                 | ServerEvent::ShutdownSignal(_)
         )
     }
@@ -4020,147 +5207,97 @@ impl HeadlessServer {
         self.handle_api_request_with_shutdown_check_inner(msg, false)
     }
 
-    fn handle_browser_open_api(
-        &mut self,
-        id: String,
-        params: api::schema::BrowserOpenParams,
-        respond_to: std::sync::mpsc::Sender<String>,
-    ) {
-        let error = |code: &str, message: &str| {
-            serde_json::to_string(&api::schema::ErrorResponse {
-                id: id.clone(),
-                error: api::schema::ErrorBody {
-                    code: code.into(),
-                    message: message.into(),
-                },
-            })
-            .unwrap_or_else(|_| "{}".into())
+    fn poll_link_stop_response_ack(&mut self) {
+        let Some(pending) = &self.pending_link_stop_response_ack else {
+            return;
         };
-        if let Err(message) = validate_browser_url(&params.url) {
-            let _ = respond_to.send(error("invalid_url", message));
+        match pending.receiver.try_recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "server stop response writer failed; shutting down"),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                warn!("server stop response writer disconnected; shutting down")
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+        }
+        let cause = self
+            .pending_link_stop_response_ack
+            .take()
+            .expect("pending stop response acknowledgment")
+            .cause;
+        self.request_shutdown(cause);
+    }
+
+    fn poll_update_activation_response_ack(&mut self) {
+        let Some(pending) = &self.pending_update_activation else {
+            return;
+        };
+        let Some(receiver) = pending.receiver.as_ref() else {
+            return;
+        };
+        let failure = match receiver.try_recv() {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(format!("activation response write failed: {error}")),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some("activation response writer disconnected".into())
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() >= pending.deadline => {
+                Some("activation response drain acknowledgment timed out".into())
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+        };
+        if let Some(failure) = failure {
+            self.fail_pending_update_activation(&failure);
             return;
         }
-        let workspace_id = self
-            .app
-            .state
-            .workspaces
-            .iter()
-            .enumerate()
-            .find_map(|(ws_idx, ws)| {
-                ws.tabs
-                    .iter()
-                    .flat_map(|tab| tab.panes.keys())
-                    .any(|pane_id| {
-                        self.app.public_pane_id(ws_idx, *pane_id).as_deref()
-                            == Some(&params.pane_id)
-                    })
-                    .then(|| ws.id.clone())
-            });
-        let Some(workspace_id) = workspace_id else {
-            let _ = respond_to.send(error("pane_not_found", "pane not found"));
-            return;
-        };
-        let client_id = self
-            .clients
-            .iter()
-            .filter(|(client_id, client)| {
-                self.port_forward_clients.contains(client_id)
-                    && client.is_full_app_client()
-                    && client
-                        .surface
-                        .as_ref()
-                        .and_then(ClientSurfaceState::active_workspace_id)
-                        == Some(workspace_id.as_str())
-            })
-            .max_by_key(|(_, client)| client.last_activity)
-            .map(|(&client_id, _)| client_id);
-        let Some(client_id) = client_id else {
-            let _ = respond_to.send(error(
-                "browser_client_unavailable",
-                "no capable local app client is viewing this pane's workspace",
-            ));
-            return;
-        };
-        self.next_browser_open_request_id = self.next_browser_open_request_id.wrapping_add(1);
-        let request_id = self.next_browser_open_request_id;
-        self.pending_browser_opens.insert(
-            request_id,
-            PendingBrowserOpen {
-                client_id,
-                api_id: id,
-                respond_to,
-                deadline: Instant::now() + BROWSER_OPEN_TIMEOUT,
-            },
-        );
-        if !self.send_to_client(
-            client_id,
-            ServerMessage::BrowserOpenRequest {
-                client_id,
-                request_id,
-                pane_id: params.pane_id,
-                url: params.url,
-                callback_port: params.callback_port,
-            },
-        ) {
-            if let Some(pending) = self.pending_browser_opens.remove(&request_id) {
-                let _ = pending.respond_to.send(
-                    serde_json::to_string(&api::schema::ErrorResponse {
-                        id: pending.api_id,
-                        error: api::schema::ErrorBody {
-                            code: "browser_client_unavailable".into(),
-                            message: "local app client disconnected".into(),
-                        },
-                    })
-                    .unwrap_or_else(|_| "{}".into()),
-                );
+        let pending = self
+            .pending_update_activation
+            .take()
+            .expect("pending update activation");
+        let transaction_id = pending.transaction_id;
+        if let Err(error) =
+            self.perform_update_activation(&transaction_id, pending.owner_attachment_id)
+        {
+            warn!(%error, %transaction_id, "transactional update activation failed");
+            if let Some(coordinator) = self.update_coordinator_mut() {
+                let _ = coordinator.fail(&transaction_id);
             }
+            let _ = self.publish_update_status();
+        } else {
+            self.request_shutdown(ShutdownCause::Handoff);
         }
     }
 
-    fn fail_browser_opens_for_client(&mut self, client_id: u64) {
-        let request_ids = self
-            .pending_browser_opens
-            .iter()
-            .filter_map(|(&request_id, pending)| {
-                (pending.client_id == client_id).then_some(request_id)
-            })
-            .collect::<Vec<_>>();
-        for request_id in request_ids {
-            if let Some(pending) = self.pending_browser_opens.remove(&request_id) {
-                let _ = pending.respond_to.send(
-                    serde_json::to_string(&api::schema::ErrorResponse {
-                        id: pending.api_id,
-                        error: api::schema::ErrorBody {
-                            code: "browser_client_unavailable".into(),
-                            message: "local app client disconnected".into(),
-                        },
-                    })
-                    .unwrap_or_else(|_| "{}".into()),
-                );
-            }
+    fn fail_pending_update_activation(&mut self, reason: &str) {
+        let Some(pending) = self.pending_update_activation.take() else {
+            return;
+        };
+        warn!(transaction_id = %pending.transaction_id, %reason, "update activation response fence failed");
+        if let Some(coordinator) = self.update_coordinator_mut() {
+            let _ = coordinator.fail(&pending.transaction_id);
         }
+        let _ = self.publish_update_status();
     }
 
-    fn expire_browser_opens(&mut self, now: Instant) {
-        let expired = self
-            .pending_browser_opens
-            .iter()
-            .filter_map(|(&request_id, pending)| (pending.deadline <= now).then_some(request_id))
-            .collect::<Vec<_>>();
-        for request_id in expired {
-            if let Some(pending) = self.pending_browser_opens.remove(&request_id) {
-                let _ = pending.respond_to.send(
-                    serde_json::to_string(&api::schema::ErrorResponse {
-                        id: pending.api_id,
-                        error: api::schema::ErrorBody {
-                            code: "browser_open_timeout".into(),
-                            message: "local app client did not acknowledge browser launch".into(),
-                        },
-                    })
-                    .unwrap_or_else(|_| "{}".into()),
-                );
+    fn poll_handoff_response_ack(&mut self) {
+        let Some(pending) = &self.pending_handoff_response_ack else {
+            return;
+        };
+        let failure = match pending.receiver.try_recv() {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(format!("response write failed: {error}")),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some("response writer disconnected before acknowledgment".into())
             }
+            Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() >= pending.deadline => {
+                Some("response write acknowledgment timed out".into())
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+        };
+        self.pending_handoff_response_ack = None;
+        if let Some(failure) = failure {
+            warn!(%failure, "live handoff committed; exiting old owner without response acknowledgment");
         }
+        self.request_shutdown(ShutdownCause::Handoff);
     }
 
     fn handle_api_request_with_shutdown_check_inner(
@@ -4186,7 +5323,9 @@ impl HeadlessServer {
         }
 
         if let api::schema::Method::ServerLiveHandoff(params) = &msg.request.method {
-            let response = match self.perform_live_handoff(params.clone()) {
+            let result = self.perform_live_handoff(params.clone());
+            let handoff_succeeded = result.is_ok();
+            let response = match result {
                 Ok(()) => serde_json::to_string(&api::schema::SuccessResponse {
                     id: msg.request.id,
                     result: api::schema::ResponseResult::Ok {},
@@ -4201,6 +5340,38 @@ impl HeadlessServer {
             }
             .unwrap_or_else(|_| "{}".to_string());
             let _ = msg.respond_to.send(response);
+            if handoff_succeeded {
+                if let Some(receiver) = msg.response_written {
+                    self.pending_handoff_response_ack = Some(PendingHandoffResponseAck {
+                        receiver,
+                        deadline: Instant::now() + Duration::from_secs(5),
+                    });
+                } else {
+                    warn!(
+                        "live handoff response has no write acknowledgment; exiting committed owner"
+                    );
+                    self.request_shutdown(ShutdownCause::Handoff);
+                }
+            }
+            return true;
+        }
+
+        if matches!(&msg.request.method, api::schema::Method::ServerStop(_)) {
+            let response = serde_json::to_string(&api::schema::SuccessResponse {
+                id: msg.request.id.clone(),
+                result: api::schema::ResponseResult::Ok {},
+            })
+            .unwrap_or_else(|_| "{}".to_string());
+            let _ = msg.respond_to.send(response);
+            let cause = ShutdownCause::Api {
+                request_id: msg.request.id,
+            };
+            if let Some(receiver) = msg.response_written {
+                self.pending_link_stop_response_ack =
+                    Some(PendingStopResponseAck { receiver, cause });
+            } else {
+                self.request_shutdown(cause);
+            }
             return true;
         }
 
@@ -4251,7 +5422,7 @@ impl HeadlessServer {
                             .unwrap_or(0);
                         self.send_to_client(
                             client_id,
-                            ServerMessage::Reconnect {
+                            ServerOutput::Reconnect {
                                 client_id,
                                 epoch,
                                 target,
@@ -4278,8 +5449,16 @@ impl HeadlessServer {
             }
         }
 
-        if let api::schema::Method::BrowserOpen(params) = msg.request.method.clone() {
-            self.handle_browser_open_api(msg.request.id, params, msg.respond_to);
+        if matches!(&msg.request.method, api::schema::Method::BrowserOpen(_)) {
+            let response = serde_json::to_string(&api::schema::ErrorResponse {
+                id: msg.request.id,
+                error: api::schema::ErrorBody {
+                    code: "unsupported_operation".into(),
+                    message: "browser.open requires an initiating Axis Link attachment".into(),
+                },
+            })
+            .unwrap_or_else(|_| "{}".into());
+            let _ = msg.respond_to.send(response);
             return false;
         }
 
@@ -4362,8 +5541,6 @@ impl HeadlessServer {
                 .handle_deferred_worktree_api_request(msg.request, msg.respond_to);
             return changed | deferred_changed;
         }
-        let shutdown_request_id = matches!(&msg.request.method, api::schema::Method::ServerStop(_))
-            .then(|| msg.request.id.clone());
         let response = if matches!(
             &msg.request.method,
             api::schema::Method::ServerReloadConfig(_)
@@ -4507,7 +5684,7 @@ impl HeadlessServer {
                             *pane_id,
                         );
                         if let Some(workspace_id) = workspace_id.as_deref() {
-                            self.send_notify_to_workspace_client_or_foreground(
+                            self.send_notify_to_workspace_owner(
                                 workspace_id,
                                 toast_notify_kind(self.app.state.toast_config.delivery)
                                     .expect("toast forwarding requires a client notification kind"),
@@ -4541,7 +5718,7 @@ impl HeadlessServer {
                 {
                     debug!(sound = ?sound, "forwarding sound notification from API request");
                     if let Some(workspace_id) = workspace_id.as_deref() {
-                        self.send_notify_to_workspace_client_or_foreground(
+                        self.send_notify_to_workspace_owner(
                             workspace_id,
                             protocol::NotifyKind::Sound,
                             sound_notify_message(sound),
@@ -4567,9 +5744,6 @@ impl HeadlessServer {
         if changed {
             changed |= self.adopt_server_workspace_for_unclaimed_clients();
         }
-        if let Some(request_id) = shutdown_request_id {
-            self.request_shutdown(ShutdownCause::Api { request_id });
-        }
 
         changed
     }
@@ -4582,21 +5756,18 @@ impl HeadlessServer {
             .collect::<Vec<_>>();
         let mut broken_clients: Vec<u64> = Vec::new();
         for client_id in client_ids {
-            let Some(enabled) = self.with_app_client_surface(client_id, |this| {
+            let Some(enabled) = self.with_shared_app_state(client_id, |this| {
                 this.app
                     .state
                     .should_capture_host_mouse_from(&this.app.terminal_runtimes)
             }) else {
                 continue;
             };
-            let serialized =
-                match Self::frame_server_message(&ServerMessage::MouseCapture { enabled }) {
-                    Ok(framed) => framed,
-                    Err(err) => {
-                        warn!(err = %err, "failed to serialize mouse capture mode for clients");
-                        return;
-                    }
-                };
+            let attachment_id = self
+                .link_attachments
+                .get(&client_id)
+                .copied()
+                .unwrap_or_else(|| fallback_attachment_id(client_id));
             let Some(client) = self.clients.get_mut(&client_id) else {
                 continue;
             };
@@ -4606,7 +5777,14 @@ impl HeadlessServer {
             let Some(writer) = &client.writer else {
                 continue;
             };
-            if writer.control.send(serialized).is_err() {
+            let Some(outbound) = Self::outbound_for_writer(
+                writer,
+                attachment_id,
+                &ServerOutput::MouseCapture { enabled },
+            ) else {
+                continue;
+            };
+            if writer.control.send(outbound).is_err() {
                 debug!(
                     client_id,
                     "client writer channel closed during mouse capture update"
@@ -4649,7 +5827,7 @@ impl HeadlessServer {
         let (cols, rows) = (*cols, *rows);
         let cell_size = *cell_size;
 
-        self.with_app_client_surface(client_id, |this| {
+        self.with_shared_app_state(client_id, |this| {
             macro_rules! retained_fallback {
                 ($reason:literal) => {{
                     crate::render_prof::event(concat!("retained_fallback.", $reason));
@@ -4782,7 +5960,7 @@ impl HeadlessServer {
         cell_size: crate::kitty_graphics::HostCellSize,
         resize_panes: bool,
     ) -> Option<FrameData> {
-        self.with_app_client_surface(client_id, |this| {
+        self.with_shared_app_state(client_id, |this| {
             this.sync_client_host_state(Some(client_id));
             let render_started = crate::render_prof::timer();
             let (buffer, cursor) = if this.app.state.kitty_graphics_enabled && cell_size.is_known()
@@ -4844,29 +6022,12 @@ impl HeadlessServer {
         };
         crate::render_prof::duration_since("retained_send.prepare_frame", prepare_started);
         let serialize_started = crate::render_prof::timer();
-        let serialized = match Self::frame_server_message(prepared.message()) {
-            Ok(framed) => {
-                crate::render_prof::duration_since("retained_send.serialize", serialize_started);
-                framed
-            }
-            Err(protocol::FramingError::Oversized { claimed, max }) => {
-                warn!(
-                    client_id,
-                    claimed, max, "skipping oversized retained frame for client"
-                );
-                crate::render_prof::event("retained_send_fallback.serialize_oversized");
-                crate::render_prof::duration_since("retained_send.serialize", serialize_started);
-                return false;
-            }
-            Err(err) => {
-                warn!(client_id, err = %err, "failed to serialize retained frame for client");
-                broken_clients.push(client_id);
-                crate::render_prof::event("retained_send_fallback.serialize_error");
-                crate::render_prof::duration_since("retained_send.serialize", serialize_started);
-                return false;
-            }
+        let Some(serialized) =
+            Self::render_outbound_for_writer(&writer, &client.render_state, &prepared)
+        else {
+            return false;
         };
-        crate::render_prof::counter("retained_send.bytes", serialized.len() as u64);
+        crate::render_prof::duration_since("retained_send.serialize", serialize_started);
 
         let send_started = crate::render_prof::timer();
         match writer.render.try_send(serialized) {
@@ -4893,6 +6054,293 @@ impl HeadlessServer {
                 crate::render_prof::event("retained_send_fallback.writer_disconnected");
                 crate::render_prof::duration_since("retained_send.try_send", send_started);
                 false
+            }
+        }
+    }
+
+    pub(crate) fn begin_client_effect(
+        &self,
+        key: crate::protocol::axis_link_v1::runtime::OperationKey,
+        effect: crate::protocol::axis_link_v1::generated::ClientEffect,
+        success: crate::protocol::axis_link_v1::runtime::ServiceCompletion,
+    ) -> Result<(), crate::protocol::axis_link_v1::generated::ErrorCode> {
+        self.link_runtime
+            .lock()
+            .map_err(|_| crate::protocol::axis_link_v1::generated::ErrorCode::Unavailable)?
+            .begin_client_effect(key, effect, success)
+    }
+
+    pub(crate) fn browser_effect_target(
+        &self,
+        key: crate::protocol::axis_link_v1::runtime::OperationKey,
+        workspace_id: &str,
+        pane_id: &str,
+        ownership_generation: u64,
+        explicit_target: Option<[u8; 16]>,
+    ) -> Result<([u8; 16], u64), crate::protocol::axis_link_v1::generated::ErrorCode> {
+        self.link_runtime
+            .lock()
+            .map_err(|_| crate::protocol::axis_link_v1::generated::ErrorCode::Unavailable)?
+            .browser_effect_target(
+                key,
+                workspace_id,
+                pane_id,
+                ownership_generation,
+                explicit_target,
+            )
+    }
+
+    pub(crate) fn client_effect_target(
+        &self,
+        attachment_id: [u8; 16],
+    ) -> Result<(String, String, u64), crate::protocol::axis_link_v1::generated::ErrorCode> {
+        let is_full_app = self.link_attachments.iter().any(|(client_id, candidate)| {
+            *candidate == attachment_id
+                && self
+                    .clients
+                    .get(client_id)
+                    .is_some_and(|client| client.is_full_app_client())
+        });
+        if !is_full_app {
+            return Err(crate::protocol::axis_link_v1::generated::ErrorCode::PermissionDenied);
+        }
+        self.link_runtime
+            .lock()
+            .map_err(|_| crate::protocol::axis_link_v1::generated::ErrorCode::Unavailable)?
+            .client_effect_target(attachment_id)
+            .map_err(|_| crate::protocol::axis_link_v1::generated::ErrorCode::Unavailable)?
+            .ok_or(crate::protocol::axis_link_v1::generated::ErrorCode::PermissionDenied)
+    }
+
+    fn handle_link_operation(
+        &mut self,
+        operation: crate::server::link_operations::ScheduledOperation,
+    ) {
+        let key = operation.key;
+        let valid = self
+            .link_runtime
+            .lock()
+            .map_err(|_| crate::protocol::axis_link_v1::generated::ErrorCode::Unavailable)
+            .and_then(|runtime| runtime.validate_scheduled_operation(key));
+        let dispatch = match valid {
+            Ok(()) if !operation.context.cancellation.is_cancelled() => {
+                crate::server::link_operations::dispatch(self, operation)
+            }
+            Ok(()) => crate::server::link_operations::OperationDispatch::Complete(Box::new(Err(
+                crate::protocol::axis_link_v1::generated::ErrorCode::Cancelled,
+            ))),
+            Err(error) => {
+                crate::server::link_operations::OperationDispatch::Complete(Box::new(Err(error)))
+            }
+        };
+        match dispatch {
+            crate::server::link_operations::OperationDispatch::Complete(completion) => {
+                self.complete_link_operation(key, *completion);
+            }
+            crate::server::link_operations::OperationDispatch::Deferred(operation) => {
+                self.deferred_link_operations.push((key, operation));
+            }
+            crate::server::link_operations::OperationDispatch::AwaitingClientEffect => {
+                for writer in self
+                    .clients
+                    .values()
+                    .filter_map(|client| client.writer.as_ref())
+                {
+                    if writer.attachment_id() == Some(key.attachment_id) {
+                        writer.wake_link_outbound();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn complete_deferred_link_operations(&mut self) {
+        let mut index = 0;
+        while index < self.deferred_link_operations.len() {
+            let response = self.deferred_link_operations[index].1.response.try_recv();
+            let completion = match response {
+                Ok(response) => {
+                    crate::server::link_operations::worktree_deferred::complete_response(response)
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    index += 1;
+                    continue;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err(crate::protocol::axis_link_v1::generated::ErrorCode::Unavailable)
+                }
+            };
+            let key = self.deferred_link_operations.swap_remove(index).0;
+            self.complete_link_operation(key, completion);
+        }
+    }
+
+    fn complete_link_operation(
+        &mut self,
+        key: crate::protocol::axis_link_v1::runtime::OperationKey,
+        completion: crate::protocol::axis_link_v1::runtime::ServiceResult,
+    ) {
+        // Domain handlers run above on the sole App/PTY owner without the runtime mutex.
+        let completion = if completion
+            .as_ref()
+            .is_ok_and(|completion| completion.is_owner_reconciled())
+        {
+            match self.publish_link_runtime_state_if_changed() {
+                Ok(()) => completion,
+                Err(crate::protocol::axis_link_v1::runtime::RuntimeError::Unavailable) => {
+                    Err(crate::protocol::axis_link_v1::generated::ErrorCode::Unavailable)
+                }
+                Err(_) => Err(crate::protocol::axis_link_v1::generated::ErrorCode::Internal),
+            }
+        } else {
+            let _ = self.publish_link_runtime_state_if_changed();
+            completion
+        };
+        let delivered = self
+            .link_runtime
+            .lock()
+            .map(|mut runtime| runtime.complete_operation(key, completion))
+            .unwrap_or(0);
+        if self
+            .pending_update_activation
+            .as_ref()
+            .is_some_and(|pending| pending.key == key && pending.receiver.is_none())
+        {
+            let receiver = if delivered == 0 {
+                None
+            } else if let Some((_, wake)) = self.automation_writers.get(&key.attachment_id) {
+                Some(wake.drain_ack())
+            } else {
+                self.clients
+                    .values()
+                    .filter_map(|client| client.writer.as_ref())
+                    .find(|writer| writer.attachment_id() == Some(key.attachment_id))
+                    .map(ClientWriter::drain_ack)
+            };
+            if let Some(receiver) = receiver {
+                if let Some(pending) = self.pending_update_activation.as_mut() {
+                    pending.receiver = Some(receiver);
+                }
+            } else {
+                self.fail_pending_update_activation("activation response was not delivered");
+            }
+        }
+        if self.pending_link_stop_shutdown {
+            self.pending_link_stop_shutdown = false;
+            if delivered > 0 {
+                if let Some((_, wake)) = self.automation_writers.get(&key.attachment_id) {
+                    self.pending_link_stop_response_ack = Some(PendingStopResponseAck {
+                        receiver: wake.drain_ack(),
+                        cause: ShutdownCause::Internal(InternalShutdownReason::AppState),
+                    });
+                } else {
+                    self.request_shutdown(ShutdownCause::Internal(
+                        InternalShutdownReason::AppState,
+                    ));
+                }
+            } else {
+                self.request_shutdown(ShutdownCause::Internal(InternalShutdownReason::AppState));
+            }
+        }
+        if delivered > 0 {
+            if let Some((_, wake)) = self.automation_writers.get(&key.attachment_id) {
+                wake.wake();
+            } else {
+                for writer in self
+                    .clients
+                    .values()
+                    .filter_map(|client| client.writer.as_ref())
+                {
+                    if writer.attachment_id() == Some(key.attachment_id) {
+                        writer.wake_link_outbound();
+                    }
+                }
+            }
+        }
+        if self.pending_link_handoff_shutdown {
+            self.pending_link_handoff_shutdown = false;
+            self.request_shutdown(ShutdownCause::Handoff);
+        }
+    }
+
+    pub(crate) fn link_stop_after_response(
+        &mut self,
+    ) -> Result<(), crate::protocol::axis_link_v1::generated::ErrorCode> {
+        if self.pending_link_stop_shutdown || self.pending_link_stop_response_ack.is_some() {
+            return Err(crate::protocol::axis_link_v1::generated::ErrorCode::Conflict);
+        }
+        self.pending_link_stop_shutdown = true;
+        Ok(())
+    }
+
+    pub(crate) fn publish_link_runtime_state_if_changed(
+        &mut self,
+    ) -> Result<(), crate::protocol::axis_link_v1::runtime::RuntimeError> {
+        let ownership_candidate = self.foreground_client_id.and_then(|client_id| {
+            let client = self
+                .clients
+                .get(&client_id)
+                .filter(|client| client.is_full_app_client())?;
+            let attachment_id = client.writer.as_ref()?.attachment_id()?;
+            self.link_attachments
+                .get(&client_id)
+                .filter(|stored| **stored == attachment_id)
+                .copied()
+        });
+        let result = self
+            .link_runtime
+            .lock()
+            .map_err(|_| crate::protocol::axis_link_v1::runtime::RuntimeError::Unavailable)
+            .and_then(|mut runtime| {
+                let changed = crate::server::link_runtime_state::reconcile(
+                    &mut runtime,
+                    &mut self.verified_link_snapshots,
+                    &self.app.state,
+                    &self.app.terminal_runtimes,
+                    &self.reconnect_session,
+                    &self.reconnect_session,
+                    self.link_generations,
+                )?;
+                let ownership_claimed = ownership_candidate
+                    .map(|attachment_id| runtime.claim_focused_target_if_available(attachment_id))
+                    .transpose()?
+                    .unwrap_or(false);
+                Ok((changed, ownership_claimed, Vec::<u64>::new()))
+            });
+        match result {
+            Ok((changed, ownership_claimed, relay_wake))
+                if !changed.is_empty() || ownership_claimed || !relay_wake.is_empty() =>
+            {
+                debug!(
+                    ?changed,
+                    ownership_claimed, "published authoritative Axis Link state"
+                );
+                for writer in self
+                    .clients
+                    .values()
+                    .filter_map(|client| client.writer.as_ref())
+                {
+                    writer.wake_link_outbound();
+                }
+                for client_id in relay_wake {
+                    if let Some(writer) = self
+                        .clients
+                        .get(&client_id)
+                        .and_then(|client| client.writer.as_ref())
+                    {
+                        writer.wake_link_outbound();
+                    }
+                }
+                for (_, wake) in self.automation_writers.values() {
+                    wake.wake();
+                }
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(error) => {
+                error!(?error, "failed to reconcile authoritative Axis Link state");
+                Err(error)
             }
         }
     }
@@ -4957,7 +6405,7 @@ impl HeadlessServer {
                     let Some(runtime) = self.runtime_for_terminal_id_string(&terminal_id) else {
                         self.send_to_client(
                             client_id,
-                            ServerMessage::ServerShutdown {
+                            ServerOutput::ServerShutdown {
                                 disposition: crate::protocol::ShutdownDisposition::Terminal,
                                 reason: Some(format!(
                                     "terminal attach ended: terminal {terminal_id} not found"
@@ -4991,65 +6439,52 @@ impl HeadlessServer {
                 }
             };
 
-            let Some((mut next_graphics_cache, graphics_surface_reset_pending)) =
-                self.clients.get(&client_id).map(|client| {
-                    (
-                        client.graphics_cache.clone(),
-                        client.graphics_surface_reset_pending,
-                    )
-                })
-            else {
-                continue;
-            };
-            if is_app_client && self.app.state.kitty_graphics_enabled && cell_size.is_known() {
-                if graphics_surface_reset_pending {
-                    frame.graphics = next_graphics_cache.clear_bytes();
-                }
-                let graphics_started = crate::render_prof::timer();
-                let graphics = self
-                    .with_app_client_surface(client_id, |this| {
-                        crate::kitty_graphics::encode_local_pane_graphics(
-                            &this.app.state,
-                            &this.app.terminal_runtimes,
-                            cell_size,
-                            &mut next_graphics_cache,
-                        )
+            frame.graphics.clear();
+            let graphics_started = crate::render_prof::timer();
+            let collected = if is_app_client && self.app.state.kitty_graphics_enabled {
+                let cache = self
+                    .clients
+                    .get(&client_id)
+                    .map(|client| {
+                        if client.graphics_surface_reset_pending {
+                            crate::kitty_graphics::HostGraphicsCache::default()
+                        } else {
+                            client.graphics_cache.clone()
+                        }
                     })
                     .unwrap_or_default();
-                frame.graphics.extend(graphics);
-                crate::render_prof::duration_since("full_render.graphics_encode", graphics_started);
+                self.with_shared_app_state(client_id, |this| {
+                    crate::kitty_graphics::collect_link_pane_graphics(
+                        &this.app.state,
+                        &this.app.terminal_runtimes,
+                        cell_size,
+                        &cache,
+                    )
+                })
+                .unwrap_or_default()
             } else {
-                frame.graphics = next_graphics_cache.clear_bytes();
-            }
+                self.clients
+                    .get(&client_id)
+                    .map(|client| {
+                        crate::kitty_graphics::collect_link_graphics_cleanup(&client.graphics_cache)
+                    })
+                    .unwrap_or_default()
+            };
+            crate::render_prof::duration_since("full_render.graphics_collect", graphics_started);
 
             let Some(client) = self.clients.get_mut(&client_id) else {
                 continue;
             };
+            if client.pending_graphics.is_none() && !collected.blobs.is_empty() {
+                client.pending_graphics = Some(collected);
+                client.render_state.reset_baseline();
+            }
             let Some(writer) = client.writer.as_ref().cloned() else {
                 crate::render_prof::event("full_render.writer_missing");
                 continue;
             };
-
-            let mut commit_graphics_cache = true;
-            if frame.graphics.len() > MAX_GRAPHICS_FRAME_SIZE {
-                warn!(
-                    client_id,
-                    graphics_bytes = frame.graphics.len(),
-                    max = MAX_GRAPHICS_FRAME_SIZE,
-                    "dropping oversized graphics payload for client frame"
-                );
-                frame.graphics.clear();
-                commit_graphics_cache = false;
-            }
-
-            let max_frame_size = if frame.graphics.is_empty() {
-                MAX_FRAME_SIZE
-            } else {
-                MAX_GRAPHICS_FRAME_SIZE
-            };
-            let has_graphics = !frame.graphics.is_empty();
             let prepare_started = crate::render_prof::timer();
-            let Some(mut prepared) = client.render_state.prepare_frame(frame) else {
+            let Some(prepared) = client.render_state.prepare_frame(frame) else {
                 client.render_pending = false;
                 crate::render_prof::event("full_render.skip_identical");
                 crate::render_prof::duration_since("full_render.prepare_frame", prepare_started);
@@ -5058,83 +6493,44 @@ impl HeadlessServer {
             crate::render_prof::duration_since("full_render.prepare_frame", prepare_started);
 
             let serialize_started = crate::render_prof::timer();
-            let serialized = match Self::frame_server_message_with_max(
-                prepared.message(),
-                max_frame_size,
-            ) {
-                Ok(framed) => {
-                    crate::render_prof::duration_since("full_render.serialize", serialize_started);
-                    framed
-                }
-                Err(protocol::FramingError::Oversized { claimed, max }) if has_graphics => {
-                    warn!(
-                        client_id,
-                        claimed, max, "dropping graphics from oversized frame for client"
-                    );
-                    let Some(mut text_only_frame) = prepared.into_frame() else {
-                        crate::render_prof::event("full_render.serialize_error");
-                        crate::render_prof::duration_since(
-                            "full_render.serialize",
-                            serialize_started,
-                        );
-                        continue;
-                    };
-                    text_only_frame.graphics.clear();
-                    let Some(text_only_prepared) =
-                        client.render_state.prepare_frame(text_only_frame)
-                    else {
-                        client.render_pending = false;
-                        crate::render_prof::event("full_render.skip_identical_text_only");
-                        crate::render_prof::duration_since(
-                            "full_render.serialize",
-                            serialize_started,
-                        );
-                        continue;
-                    };
-                    let framed = match Self::frame_server_message(text_only_prepared.message()) {
-                        Ok(framed) => framed,
-                        Err(err) => {
-                            warn!(client_id, err = %err, "failed to serialize text-only frame for client");
-                            broken_clients.push(client_id);
-                            crate::render_prof::event("full_render.serialize_error");
-                            crate::render_prof::duration_since(
-                                "full_render.serialize",
-                                serialize_started,
-                            );
-                            continue;
-                        }
-                    };
-                    prepared = text_only_prepared;
-                    commit_graphics_cache = false;
-                    crate::render_prof::duration_since("full_render.serialize", serialize_started);
-                    framed
-                }
-                Err(protocol::FramingError::Oversized { claimed, max }) => {
-                    warn!(
-                        client_id,
-                        claimed, max, "skipping oversized frame for client"
-                    );
-                    crate::render_prof::event("full_render.serialize_oversized");
-                    crate::render_prof::duration_since("full_render.serialize", serialize_started);
-                    continue;
-                }
-                Err(err) => {
-                    warn!(client_id, err = %err, "failed to serialize frame for client");
-                    broken_clients.push(client_id);
-                    crate::render_prof::event("full_render.serialize_error");
-                    crate::render_prof::duration_since("full_render.serialize", serialize_started);
-                    continue;
-                }
-            };
-            crate::render_prof::counter("full_render.bytes", serialized.len() as u64);
-
+            let pending_graphics = client.pending_graphics.clone();
             let send_started = crate::render_prof::timer();
-            match writer.render.try_send(serialized) {
+            let send_result = if let Some(graphics) = pending_graphics.as_ref() {
+                let Some(presentation) = client
+                    .render_state
+                    .axis_link_presentation(&prepared, graphics.placements.clone())
+                else {
+                    continue;
+                };
+                let blobs = graphics
+                    .blobs
+                    .iter()
+                    .cloned()
+                    .map(
+                        |blob| crate::protocol::axis_link_v1::runtime::GraphicsBlob {
+                            purpose: blob.purpose,
+                            bytes: blob.bytes,
+                        },
+                    )
+                    .collect();
+                writer.render.try_publish_graphics(blobs, presentation)
+            } else {
+                let Some(serialized) =
+                    Self::render_outbound_for_writer(&writer, &client.render_state, &prepared)
+                else {
+                    continue;
+                };
+                writer.render.try_send(serialized)
+            };
+            crate::render_prof::duration_since("full_render.serialize", serialize_started);
+
+            match send_result {
                 Ok(()) => {
                     client.render_pending = false;
-                    if commit_graphics_cache {
-                        client.graphics_cache = next_graphics_cache;
+                    if let Some(graphics) = pending_graphics {
+                        client.graphics_cache = graphics.next_cache;
                         client.graphics_surface_reset_pending = false;
+                        client.pending_graphics = None;
                     }
                     client.render_state.commit_sent_frame(prepared);
                     crate::render_prof::event("full_render.sent");
@@ -5180,6 +6576,7 @@ impl HeadlessServer {
     fn handle_scheduled_tasks_headless(&mut self, now: Instant, geometry_dirty: bool) -> bool {
         let mut changed = false;
 
+        self.cleanup_expired_staged_clipboard_files();
         self.app.sync_headless_animation_timer(now);
 
         // No resize polling needed — server has no terminal.
@@ -5354,7 +6751,6 @@ impl HeadlessServer {
                 sender_uid = ?signal.sender_uid,
                 "server shutdown requested"
             ),
-            #[cfg(unix)]
             ShutdownCause::Handoff => info!(
                 event = "shutdown_request",
                 cause = "handoff",
@@ -5381,7 +6777,7 @@ impl HeadlessServer {
 
         // Clear client-local host graphics, then send ServerShutdown to all connected clients.
         self.send_all_clients_graphics_cleanup();
-        let shutdown_msg = ServerMessage::ServerShutdown {
+        let shutdown_msg = ServerOutput::ServerShutdown {
             disposition: crate::protocol::ShutdownDisposition::Terminal,
             reason: Some("server is shutting down".to_owned()),
         };
@@ -5401,11 +6797,12 @@ impl HeadlessServer {
     /// close client connections, remove socket files, and clean up.
     fn complete_shutdown(&mut self) -> io::Result<()> {
         info!("completing server shutdown");
+        self.port_relay.shutdown();
 
         // Send ServerShutdown to all remaining clients.
         if !self.clients.is_empty() {
             self.send_all_clients_graphics_cleanup();
-            let shutdown_msg = ServerMessage::ServerShutdown {
+            let shutdown_msg = ServerOutput::ServerShutdown {
                 disposition: crate::protocol::ShutdownDisposition::Terminal,
                 reason: Some("server is shutting down".to_owned()),
             };
@@ -5418,13 +6815,14 @@ impl HeadlessServer {
         // Drain remaining API requests with server_unavailable.
         self.drain_api_requests_with_shutdown_check();
 
-        // Close all client connections.
+        // Close all client connections and release non-TUI writer ownership.
+        self.automation_writers.clear();
         let staged_files = self
             .clients
             .drain()
             .flat_map(|(_, client)| client.staged_clipboard_files)
             .collect::<Vec<_>>();
-        crate::server::clipboard_image::remove_files(staged_files);
+        remove_staged_clipboard_files(staged_files);
 
         // Remove socket files.
         self.cleanup_sockets()?;
@@ -5433,18 +6831,23 @@ impl HeadlessServer {
     }
 
     /// Removes socket files created by the server.
+    #[cfg(unix)]
     fn cleanup_sockets(&self) -> io::Result<()> {
-        if let Err(err) =
-            remove_socket_file_if_owned(&self.client_socket_path, &self.client_socket_identity)
-        {
+        if let Err(err) = self.client_listener.remove_socket_if_owned() {
             if err.kind() != io::ErrorKind::NotFound {
                 warn!(
-                    path = %self.client_socket_path.display(),
+                    path = %self.client_listener.path().display(),
                     err = %err,
-                    "failed to remove client socket on shutdown"
+                    "failed to remove Axis Link endpoint on shutdown"
                 );
             }
         }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn cleanup_sockets(&self) -> io::Result<()> {
+        // The Windows accept thread owns and removes its named endpoint.
         Ok(())
     }
 }
@@ -5456,7 +6859,7 @@ impl Drop for HeadlessServer {
             .drain()
             .flat_map(|(_, client)| client.staged_clipboard_files)
             .collect::<Vec<_>>();
-        crate::server::clipboard_image::remove_files(staged_files);
+        remove_staged_clipboard_files(staged_files);
         let _ = self.cleanup_sockets();
     }
 }
@@ -5464,6 +6867,12 @@ impl Drop for HeadlessServer {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+fn remove_staged_clipboard_files(files: Vec<StagedClipboardFile>) {
+    for file in files {
+        let _ = std::fs::remove_file(file.path);
+    }
+}
 
 /// Sleep until a deadline, or return pending if none.
 async fn sleep_until_or_pending(deadline: Option<Instant>) {
@@ -5551,11 +6960,7 @@ pub fn run_server() -> io::Result<()> {
             Some([socket_path, token]) => {
                 #[cfg(unix)]
                 {
-                    crate::server::handoff::spawn_handoff_import(
-                        None,
-                        Path::new(socket_path),
-                        token,
-                    )?;
+                    crate::server::handoff::spawn_handoff_import(Path::new(socket_path), token)?;
                     return Ok(());
                 }
                 #[cfg(not(unix))]
@@ -5585,25 +6990,16 @@ pub fn run_server() -> io::Result<()> {
         }
     }
 
-    if let Some(owner) = crate::platform::attest_managed_server_child(&client_socket_path())? {
+    if let Some(owner) = crate::platform::attest_managed_server_child(&api::link_socket_path())? {
         info!(pid = std::process::id(), owner = ?owner, "managed server ownership attested");
     }
 
     let loaded_config = config::Config::load();
-    let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let event_hub = api::EventHub::default();
 
-    // Start the JSON API socket server.
-    let _api_server = match api::start_server(api_tx.clone(), event_hub.clone()) {
-        Ok(server) => server,
-        Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
-            eprintln!("error: axis server is already running");
-            eprintln!("api socket: {}", api::socket_path().display());
-            std::process::exit(1);
-        }
-        Err(err) => return Err(err),
-    };
-
+    // Axis Link is the only public command endpoint. Keep the internal receiver until the
+    // typed app-dispatch channel replaces it; no JSON listener is bound or started.
     let no_session = false; // Server always does session persistence.
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -5618,7 +7014,7 @@ pub fn run_server() -> io::Result<()> {
             no_session,
             config::config_diagnostic_summary(&loaded_config.diagnostics),
             api_rx,
-            event_hub,
+            event_hub.clone(),
         );
         seed_startup_workspace_if_empty(&mut app, &loaded_config.config);
         if let Err(err) = crate::session::remember_root_if_missing(
@@ -5630,35 +7026,29 @@ pub fn run_server() -> io::Result<()> {
 
         // The server runs headless — disable local notification side effects.
         // Sound and terminal notifications are forwarded to connected clients
-        // as ServerMessage::Notify instead of emitted by the server process.
+        // as ServerOutput::Notify instead of emitted by the server process.
         // The prefix input-source switch is likewise forwarded to the foreground
-        // client (ServerMessage::PrefixInputSource), never applied in-process.
+        // client (ServerOutput::PrefixInputSource), never applied in-process.
         app.state.local_sound_playback = false;
         app.local_terminal_notifications = false;
         app.local_input_source_switch = false;
 
         // Create the headless server.
-        let mut server = match HeadlessServer::new(
-            app,
-            &loaded_config.diagnostics,
-            Some(api_tx.clone()),
-            Some(_api_server),
-        ) {
+        let mut server = match HeadlessServer::new(app, &loaded_config.diagnostics) {
             Ok(server) => server,
             Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
                 eprintln!("error: axis server is already running");
-                eprintln!("client socket: {}", client_socket_path().display());
+                eprintln!("Link socket: {}", api::link_socket_path().display());
                 std::process::exit(1);
             }
             Err(err) => return Err(err),
         };
 
         info!(
-            api_socket = %api::socket_path().display(),
-            client_socket = %client_socket_path().display(),
-            "axis server started"
+            link_socket = %api::link_socket_path().display(),
+            "Axis Link server started"
         );
-        print_ready_message(&api::socket_path(), &client_socket_path());
+        print_ready_message(&api::link_socket_path());
 
         server.run().await
     });
@@ -5722,10 +7112,24 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     let mut received = crate::server::handoff::receive(socket_path, token)?;
     crate::server::handoff::log_import_result(received.manifest.panes.len());
 
-    let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let event_hub = api::EventHub::default();
 
     let host_terminal_theme = received.manifest.host_terminal_theme;
+    let link_server_instance_id = received.manifest.link_server_instance_id;
+    let link_process_epoch = received.manifest.link_process_epoch;
+    let link_reconnect_context_id = received.manifest.link_reconnect_context_id.clone();
+    let link_transfers = received
+        .manifest
+        .link_transferable_nonces
+        .iter()
+        .map(|bytes| {
+            <crate::protocol::axis_link_v1::generated::TransferableReconnectNonce as prost::Message>::decode(
+                bytes.as_slice(),
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let mut imports = HashMap::new();
     for (pane, fd) in received.manifest.panes.into_iter().zip(received.fds) {
         let pane_id = pane.pane_id;
@@ -5762,30 +7166,90 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
                 "test handoff import failure after restored",
             ));
         }
-        wait_for_old_public_sockets_to_close(Duration::from_secs(5))?;
+        let update = received.manifest.update.clone();
+        wait_for_old_link_socket_to_close(Duration::from_secs(5))?;
 
-        let api_server = api::start_server(api_tx.clone(), event_hub.clone())?;
-        let mut server = HeadlessServer::new(
+        let mut server = HeadlessServer::new_with_link_handoff(
             app,
             &loaded_config.diagnostics,
-            Some(api_tx.clone()),
-            Some(api_server),
+            Some((
+                link_server_instance_id,
+                link_process_epoch,
+                link_reconnect_context_id,
+                link_transfers,
+                update.clone(),
+            )),
         )?;
-        if std::env::var("AXIS_TEST_HANDOFF_IMPORT_FAIL").as_deref() == Ok("after_gateway_bind") {
+        if std::env::var("AXIS_TEST_HANDOFF_IMPORT_FAIL").as_deref() == Ok("after_link_bind") {
             return Err(io::Error::other(
-                "test handoff import failure after gateway bind",
+                "test handoff import failure after Link bind",
             ));
+        }
+        if let Some(update) = update.as_ref() {
+            let coordinator = server
+                .update_coordinator()
+                .ok_or_else(|| io::Error::other("update coordinator unavailable after handoff"))?;
+            let active = coordinator
+                .status()
+                .active
+                .ok_or_else(|| io::Error::other("update transaction missing after handoff"))?;
+            if active.transaction_id != update.transaction_id
+                || active.ownership_epoch != update.ownership_epoch
+                || coordinator.recovery_action().map_err(io::Error::other)?
+                    != crate::server::update::UpdateRecoveryAction::ResumeReady
+            {
+                return Err(io::Error::other(
+                    "update handoff journal readiness mismatch",
+                ));
+            }
+            drop(server.update_coordinator.take());
         }
         crate::server::handoff::report_ready(&mut received.stream)?;
         crate::server::handoff::wait_committed(&mut received.stream)?;
+        if let Some(update) = update {
+            server.reopen_update_coordinator()?;
+            let coordinator = server
+                .update_coordinator_mut()
+                .ok_or_else(|| io::Error::other("update coordinator unavailable after handoff"))?;
+            let active = coordinator
+                .status()
+                .active
+                .ok_or_else(|| io::Error::other("update transaction missing after handoff"))?;
+            if active.transaction_id != update.transaction_id
+                || active.ownership_epoch != update.ownership_epoch
+                || coordinator.recovery_action().map_err(io::Error::other)?
+                    != crate::server::update::UpdateRecoveryAction::CommitPointerNew
+            {
+                return Err(io::Error::other(
+                    "update handoff journal ownership mismatch",
+                ));
+            }
+        }
         server.app.assume_handoff_ownership();
         server.app.unpause_handoff_readers();
         server.pending_handoff_repaint_nudge = true;
-        if let Err(err) = crate::server::handoff::report_owned(&mut received.stream) {
-            warn!(err = %err, "failed to report handoff ownership; continuing as owner");
+        if let Some(update) = received.manifest.update.as_ref() {
+            server
+                .update_coordinator_mut()
+                .ok_or_else(|| io::Error::other("update coordinator unavailable"))?
+                .finish_activation_owned(&update.transaction_id, true, true)
+                .map_err(io::Error::other)?;
+            let verifier = server
+                .update_coordinator()
+                .ok_or_else(|| io::Error::other("update coordinator unavailable"))?
+                .manifest_verifier()
+                .map_err(io::Error::other)?;
+            server
+                .link_runtime
+                .lock()
+                .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?
+                .install_update_manifest_verifier(verifier)
+                .map_err(|error| io::Error::other(format!("{error:?}")))?;
+            server.publish_update_status()?;
         }
-        info!("handoff import server started");
-        print_ready_message(&api::socket_path(), &client_socket_path());
+        crate::server::handoff::report_owned(&mut received.stream)?;
+        info!("handoff import Axis Link server started");
+        print_ready_message(&api::link_socket_path());
         server.run().await
     });
 
@@ -5795,22 +7259,18 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
 }
 
 #[cfg(unix)]
-fn wait_for_old_public_sockets_to_close(timeout: Duration) -> io::Result<()> {
+fn wait_for_old_link_socket_to_close(timeout: Duration) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
-    let api_socket = api::socket_path();
-    let client_socket = client_socket_path();
+    let socket = api::link_socket_path();
     while Instant::now() < deadline {
-        let api_open = api_socket.exists() && crate::ipc::connect_local_stream(&api_socket).is_ok();
-        let client_open =
-            client_socket.exists() && crate::ipc::connect_local_stream(&client_socket).is_ok();
-        if !api_open && !client_open {
+        if !socket.exists() || crate::ipc::connect_local_stream(&socket).is_err() {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
-        "old server sockets did not close before handoff import bind",
+        "old Axis Link endpoint did not close before handoff import bind",
     ))
 }
 
@@ -5819,10 +7279,11 @@ fn run_handoff_import_server(_socket_path: &Path, _token: &str) -> io::Result<()
     Err(io::Error::other("live handoff is only supported on Unix"))
 }
 
-fn print_ready_message(api_socket: &Path, client_socket: &Path) {
-    eprintln!("axis server running; you can use any axis CLI command in another terminal.");
-    eprintln!("api socket: {}", api_socket.display());
-    eprintln!("client socket: {}", client_socket.display());
+fn print_ready_message(link_socket: &Path) {
+    eprintln!(
+        "axis candidate Link server running; legacy CLI/API surfaces are disabled on this migration branch."
+    );
+    eprintln!("Axis Link socket: {}", link_socket.display());
     eprintln!(
         "logs: {}",
         crate::session::data_dir().join("axis-server.log").display()
@@ -5847,83 +7308,96 @@ mod tests {
     use crate::protocol::CursorState;
 
     #[test]
-    fn browser_open_targets_latest_capable_workspace_client_and_correlates_result() {
-        let mut server = workspace_test_server(&["browser"]);
-        let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
-        let public_pane_id = server.app.public_pane_id(0, pane_id).unwrap();
-        let (older_control, _) = connect_test_app_client(&mut server, 1, 80, 24);
-        let (latest_control, _) = connect_test_app_client(&mut server, 2, 80, 24);
-        server.port_forward_clients.extend([1, 2]);
-        let (respond_to, response) = std::sync::mpsc::channel();
-
-        server.handle_browser_open_api(
-            "browser-test".into(),
-            api::schema::BrowserOpenParams {
-                pane_id: public_pane_id.clone(),
-                url: "https://example.com/authorize?mode=demo".into(),
-                callback_port: Some(43123),
-            },
-            respond_to,
-        );
-
-        assert!(older_control.try_recv().is_err());
-        let request = protocol::read_message::<_, ServerMessage>(
-            &mut std::io::Cursor::new(latest_control.recv().unwrap()),
-            MAX_FRAME_SIZE,
-        )
-        .unwrap();
-        let request_id = match request {
-            ServerMessage::BrowserOpenRequest {
-                client_id: 2,
-                request_id,
-                pane_id,
-                callback_port: Some(43123),
-                ..
-            } if pane_id == public_pane_id => request_id,
-            other => panic!("unexpected browser request: {other:?}"),
-        };
-        assert!(
-            !server.handle_server_event(ServerEvent::ClientBrowserOpenResult {
-                client_id: 1,
-                claimed_client_id: 1,
-                request_id,
-                error: None,
-            })
-        );
-        assert!(response.try_recv().is_err());
-        assert!(
-            !server.handle_server_event(ServerEvent::ClientBrowserOpenResult {
-                client_id: 2,
-                claimed_client_id: 2,
-                request_id,
-                error: None,
-            })
-        );
-        let response: serde_json::Value = serde_json::from_str(&response.recv().unwrap()).unwrap();
-        assert_eq!(response["id"], "browser-test");
-        assert_eq!(response["result"]["type"], "ok");
+    fn windows_update_activation_is_always_precommit_disabled() {
+        assert!(!windows_update_activation_supported());
     }
 
     #[test]
-    fn browser_url_validation_accepts_only_bounded_http_urls_without_credentials() {
-        assert!(validate_browser_url("https://example.com/callback?label=a%20b").is_ok());
-        assert!(validate_browser_url("http://127.0.0.1:43123/callback").is_ok());
-        for invalid in [
-            "ftp://example.com",
-            "https://user:secret@example.com/",
-            "https://example.com/bad\nheader",
-            "https://example.com/%zz",
-            "https://",
-            "not a url",
-        ] {
-            assert!(
-                validate_browser_url(invalid).is_err(),
-                "accepted {invalid:?}"
-            );
-        }
+    fn link_normalized_input_maps_to_real_raw_input_events() {
+        use crate::protocol::axis_link_v1::generated::{
+            self, input_event, FocusEvent, KeyEvent, MouseEvent, PasteEvent, ResizeEvent,
+            ScrollEvent,
+        };
+        use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+
+        let key = link_input_events(generated::InputEvent {
+            event: Some(input_event::Event::Key(KeyEvent {
+                key: "char:k".into(),
+                modifiers: u32::from((KeyModifiers::CONTROL | KeyModifiers::SHIFT).bits()),
+                repeat: true,
+            })),
+        });
         assert!(
-            validate_browser_url(&format!("https://example.com/{}", "x".repeat(4096))).is_err()
+            matches!(key.as_slice(), [crate::raw_input::RawInputEvent::Key(key)]
+            if key.code == KeyCode::Char('k')
+                && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                && key.kind == KeyEventKind::Repeat)
         );
+
+        let mouse = link_input_events(generated::InputEvent {
+            event: Some(input_event::Event::Mouse(MouseEvent {
+                column: 12,
+                row: 7,
+                button: 3,
+                modifiers: u32::from(KeyModifiers::ALT.bits()),
+                action: "drag".into(),
+            })),
+        });
+        assert!(
+            matches!(mouse.as_slice(), [crate::raw_input::RawInputEvent::Mouse(mouse)]
+            if mouse.kind == MouseEventKind::Drag(MouseButton::Right)
+                && (mouse.column, mouse.row) == (12, 7)
+                && mouse.modifiers == KeyModifiers::ALT)
+        );
+
+        let scroll = link_input_events(generated::InputEvent {
+            event: Some(input_event::Event::Scroll(ScrollEvent {
+                lines: -2,
+                attach_to_bottom: false,
+            })),
+        });
+        assert_eq!(scroll.len(), 2);
+        assert!(scroll.iter().all(|event| matches!(event,
+            crate::raw_input::RawInputEvent::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp)));
+
+        assert!(matches!(link_input_events(generated::InputEvent {
+            event: Some(input_event::Event::Paste(PasteEvent { text: "paste".into() })),
+        }).as_slice(), [crate::raw_input::RawInputEvent::Paste(text)] if text == "paste"));
+        assert!(matches!(
+            link_input_events(generated::InputEvent {
+                event: Some(input_event::Event::Focus(FocusEvent { focused: false })),
+            })
+            .as_slice(),
+            [crate::raw_input::RawInputEvent::OuterFocusLost]
+        ));
+        assert!(link_input_events(generated::InputEvent {
+            event: Some(input_event::Event::Resize(ResizeEvent { dimensions: None })),
+        })
+        .is_empty());
+    }
+
+    #[test]
+    fn internal_browser_open_is_synchronously_unsupported() {
+        let mut server = test_headless_server();
+        let (respond_to, response) = std::sync::mpsc::channel();
+
+        assert!(
+            !server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+                request: api::schema::Request {
+                    id: "browser-test".into(),
+                    method: api::schema::Method::BrowserOpen(api::schema::BrowserOpenParams {
+                        pane_id: "pane".into(),
+                        url: "https://example.com".into(),
+                    }),
+                },
+                respond_to,
+                response_written: None,
+            })
+        );
+
+        let response: serde_json::Value = serde_json::from_str(&response.recv().unwrap()).unwrap();
+        assert_eq!(response["id"], "browser-test");
+        assert_eq!(response["error"]["code"], "unsupported_operation");
     }
 
     fn test_headless_server() -> HeadlessServer {
@@ -5949,37 +7423,54 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let socket_path = dir.join("client.sock");
         let _ = fs::remove_file(&socket_path);
-        let listener = bind_local_listener(&socket_path).expect("bind test listener");
-        let client_socket_identity =
-            socket_file_identity(&socket_path).expect("test listener socket identity");
+        let listener =
+            LocalEndpoint::bind_at(socket_path.clone()).expect("bind test Link endpoint");
         #[cfg(unix)]
         listener
-            .set_nonblocking(ListenerNonblockingMode::Accept)
+            .set_nonblocking_accept()
             .expect("set listener nonblocking");
+        let link_runtime = crate::server::client_transport::new_shared_runtime(
+            crate::session::DEFAULT_SESSION_NAME.to_owned(),
+        )
+        .expect("test Link runtime");
+        let (verified_link_snapshots, link_generations) =
+            crate::server::client_transport::seed_runtime(
+                &link_runtime,
+                &app.state,
+                &app.terminal_runtimes,
+                crate::session::DEFAULT_SESSION_NAME,
+                crate::session::DEFAULT_SESSION_NAME,
+            )
+            .expect("seed test Link runtime");
         let (server_event_tx, server_event_rx) = mpsc::channel(64);
+        let (operation_tx, operation_rx) = mpsc::channel(64);
+        link_runtime.lock().unwrap().register_operation_service(
+            crate::server::link_operations::HeadlessOperationService::new(operation_tx),
+        );
         #[cfg(windows)]
         let should_quit = Arc::new(AtomicBool::new(false));
         #[cfg(windows)]
-        spawn_windows_client_accept_thread(listener, should_quit.clone(), server_event_tx.clone());
+        spawn_windows_client_accept_thread(
+            listener,
+            link_runtime.clone(),
+            should_quit.clone(),
+            server_event_tx.clone(),
+        );
         let server_keybindings = app_keybindings(&app);
 
         HeadlessServer {
             app,
             #[cfg(unix)]
-            api_tx: None,
-            api_server: None,
-            #[cfg(unix)]
             client_listener: listener,
-            client_socket_path: socket_path,
-            client_socket_identity,
+            link_runtime,
+            verified_link_snapshots,
+            link_generations,
+            link_attachments: HashMap::new(),
+            automation_writers: HashMap::new(),
             reconnect_session: crate::session::DEFAULT_SESSION_NAME.to_owned(),
-            clients: HashMap::new(),
             #[cfg(unix)]
-            tcp_gateway: None,
-            listener_projection_demand: None,
-            port_forward_clients: std::collections::HashSet::new(),
-            pending_browser_opens: HashMap::new(),
-            next_browser_open_request_id: 0,
+            reconnect_plans: Vec::new(),
+            clients: HashMap::new(),
             control_plane_discovery_jobs: HashMap::new(),
             control_plane_discovery_pending: std::collections::HashSet::new(),
             #[cfg(unix)]
@@ -5995,6 +7486,13 @@ mod tests {
             shutting_down: false,
             shutdown_cause: None,
             handoff_in_progress: false,
+            pending_handoff_response_ack: None,
+            pending_link_handoff_shutdown: false,
+            pending_link_stop_shutdown: false,
+            pending_link_stop_response_ack: None,
+            pending_update_activation: None,
+            #[cfg(unix)]
+            update_handoff_context: None,
             #[cfg(unix)]
             pending_handoff_repaint_nudge: false,
             #[cfg(unix)]
@@ -6003,6 +7501,10 @@ mod tests {
             should_quit,
             server_event_rx,
             server_event_tx,
+            operation_rx,
+            deferred_link_operations: Vec::new(),
+            update_coordinator: None,
+            port_relay: Default::default(),
         }
     }
 
@@ -6010,6 +7512,285 @@ mod tests {
         for (_, runtime) in server.app.terminal_runtimes.drain() {
             runtime.shutdown();
         }
+    }
+
+    #[test]
+    fn automation_writer_owner_wakes_on_reconcile_and_stale_disconnect_cannot_remove_replacement() {
+        let mut server = test_headless_server();
+        let attachment_id = [7; 16];
+        let first = AutomationWriterWake::test_new(server.link_runtime.clone(), attachment_id);
+        let replacement =
+            AutomationWriterWake::test_new(server.link_runtime.clone(), attachment_id);
+
+        for (owner_id, wake) in [(11, first.clone()), (12, replacement.clone())] {
+            let (ack, registered) = std::sync::mpsc::sync_channel(1);
+            server.handle_server_event(ServerEvent::AutomationConnected {
+                attachment_id,
+                owner_id,
+                wake,
+                ack,
+            });
+            registered.recv().expect("Automation registration ack");
+        }
+        server.handle_server_event(ServerEvent::AutomationDisconnected {
+            attachment_id,
+            owner_id: 11,
+        });
+        assert_eq!(server.automation_writers[&attachment_id].0, 12);
+
+        server
+            .app
+            .state
+            .workspaces
+            .push(crate::workspace::Workspace::test_new("reconciled"));
+        let _ = server.publish_link_runtime_state_if_changed();
+        assert!(!first.was_woken());
+        assert!(replacement.was_woken());
+
+        server.handle_server_event(ServerEvent::AutomationDisconnected {
+            attachment_id,
+            owner_id: 12,
+        });
+        assert!(!server.automation_writers.contains_key(&attachment_id));
+        shutdown_test_runtimes(&mut server);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_app_connected_before_startup_pane_receives_authoritative_target_after_render() {
+        use crate::protocol::axis_link_v1::carrier::LocalConnection;
+        use crate::protocol::axis_link_v1::client_runtime::ClientLinkRuntime;
+        use crate::protocol::axis_link_v1::generated::{
+            envelope, presentation_control, snapshot, Domain, KeybindingConfig,
+            PresentationControl, PresentationEncoding, Role,
+        };
+
+        let mut server = test_headless_server();
+        let mut connection = LocalConnection::connect_at(server.client_listener.path()).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+        server.accept_client_connections().unwrap();
+
+        let attachment = [0x41; 16];
+        let mut client = ClientLinkRuntime::new(
+            attachment,
+            attachment,
+            Role::FullApp,
+            vec![PresentationEncoding::AnsiBytes],
+        )
+        .unwrap();
+        connection
+            .write_envelope(&client.hello_envelope(None))
+            .unwrap();
+        let mut connected_handled = false;
+        for _ in 0..64 {
+            if !client.presentation.baseline_required() {
+                break;
+            }
+            let envelope = match connection.read_envelope() {
+                Ok(Some(envelope)) => envelope,
+                Ok(None) => panic!("Axis Link closed before baseline completed"),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    while let Ok(event) = server.server_event_rx.try_recv() {
+                        connected_handled |= matches!(event, ServerEvent::ClientConnected { .. });
+                        server.handle_server_event(event);
+                    }
+                    let _ = server.publish_link_runtime_state_if_changed();
+                    continue;
+                }
+                Err(error) => panic!("failed to read baseline: {error}"),
+            };
+            client.accept_server_envelope(envelope).unwrap();
+            while let Some(outbound) = client.take_stream_outbound() {
+                connection.write_envelope(&outbound).unwrap();
+            }
+        }
+        assert!(!client.presentation.baseline_required());
+        connection
+            .write_envelope(
+                &client
+                    .presentation_control(PresentationControl {
+                        control: Some(presentation_control::Control::KeybindingConfig(
+                            KeybindingConfig {
+                                revision: String::new(),
+                            },
+                        )),
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+        if !connected_handled {
+            let connected = server.server_event_rx.recv().await.unwrap();
+            assert!(matches!(connected, ServerEvent::ClientConnected { .. }));
+            server.handle_server_event(connected);
+        }
+
+        let projected_target = |client: &ClientLinkRuntime| {
+            let snapshot::Value::Session(session) = client.runtime_state.value(Domain::Session)?
+            else {
+                return None;
+            };
+            let workspace_id = session.focused_workspace_id.as_deref()?;
+            let snapshot::Value::Workspaces(workspaces) =
+                client.runtime_state.value(Domain::Workspaces)?
+            else {
+                return None;
+            };
+            let tab_id = workspaces
+                .workspaces
+                .iter()
+                .find(|workspace| workspace.workspace_id == workspace_id)?
+                .focused_tab_id
+                .as_deref()?;
+            let snapshot::Value::Tabs(tabs) = client.runtime_state.value(Domain::Tabs)? else {
+                return None;
+            };
+            let pane_id = tabs
+                .tabs
+                .iter()
+                .find(|tab| tab.tab_id == tab_id)?
+                .focused_pane_id
+                .as_deref()?;
+            let snapshot::Value::Panes(panes) = client.runtime_state.value(Domain::Panes)? else {
+                return None;
+            };
+            panes
+                .panes
+                .iter()
+                .find(|pane| pane.pane_id == pane_id)
+                .map(|pane| (pane.pane_id.clone(), pane.ownership_generation))
+        };
+        assert!(projected_target(&client).is_none());
+
+        server.app.state.mode = crate::app::Mode::Navigate;
+        assert!(server.app.ensure_default_workspace());
+        server.adopt_server_workspace_for_unclaimed_clients();
+        let _ = crate::server::render_stream::render_virtual_with_runtime_registry(
+            &mut server.app.state,
+            &server.app.terminal_runtimes,
+            Rect::new(0, 0, 80, 24),
+            true,
+            crate::kitty_graphics::HostCellSize::default(),
+        );
+        let _ = server.publish_link_runtime_state_if_changed();
+
+        let mut revisions = [0_u64; 5];
+        let mut ready_transitions = 0;
+        let mut was_ready = false;
+        for _ in 0..64 {
+            while let Ok(event) = server.server_event_rx.try_recv() {
+                server.handle_server_event(event);
+            }
+            let _ = server.publish_link_runtime_state_if_changed();
+            let envelope = match connection.read_envelope() {
+                Ok(Some(envelope)) => envelope,
+                Ok(None) => panic!("Axis Link closed before startup projection completed"),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => panic!("failed to read startup projection: {error}"),
+            };
+            if let Some(envelope::Body::Delta(delta)) = &envelope.body {
+                let domain = Domain::try_from(delta.domain).unwrap();
+                let index = domain as usize - Domain::Session as usize;
+                assert!(delta.revision > revisions[index]);
+                revisions[index] = delta.revision;
+            }
+            client.accept_server_envelope(envelope).unwrap();
+            let ready = projected_target(&client).is_some();
+            ready_transitions += usize::from(ready && !was_ready);
+            was_ready = ready;
+            while let Some(outbound) = client.take_stream_outbound() {
+                connection.write_envelope(&outbound).unwrap();
+            }
+            let ready = matches!(
+                client.runtime_state.value(Domain::Panes),
+                Some(snapshot::Value::Panes(panes)) if panes.panes.len() == 1
+            ) && matches!(
+                client.runtime_state.value(Domain::Terminals),
+                Some(snapshot::Value::Terminals(terminals)) if terminals.terminals.len() == 1
+            );
+            if ready {
+                break;
+            }
+        }
+
+        let snapshot::Value::Panes(panes) = client.runtime_state.value(Domain::Panes).unwrap()
+        else {
+            panic!("missing pane projection")
+        };
+        assert_eq!(panes.panes.len(), 1);
+        let pane = &panes.panes[0];
+        let projected_pane_id = pane.pane_id.clone();
+        let projected_workspace_id = pane.workspace_id.clone();
+        assert!(!projected_pane_id.is_empty());
+        assert!(!projected_workspace_id.is_empty());
+        assert!(pane.dimensions.is_some());
+        assert_eq!(ready_transitions, 1);
+        assert!(revisions.iter().all(|revision| *revision > 0));
+
+        let (pane_id, generation) = projected_target(&client).unwrap();
+        assert_eq!(pane_id, projected_pane_id);
+        let foreground_client_id = server.foreground_client_id.expect("foreground FullApp");
+        assert_eq!(server.link_attachments[&foreground_client_id], attachment);
+        let ownership = server
+            .link_runtime
+            .lock()
+            .unwrap()
+            .target_ownership_for_test(&projected_workspace_id, &pane_id)
+            .unwrap()
+            .expect("server-assigned focused target ownership");
+        assert_eq!(ownership.active_attachment_id, attachment);
+        assert_eq!(ownership.generation, generation);
+        assert!(ownership.foreground);
+
+        connection
+            .write_envelope(
+                &client
+                    .input_batch(
+                        pane_id,
+                        generation,
+                        vec![crate::protocol::axis_link_v1::generated::InputEvent {
+                            event: Some(
+                                crate::protocol::axis_link_v1::generated::input_event::Event::Raw(
+                                    crate::protocol::axis_link_v1::generated::RawInput {
+                                        data: b"link-startup-marker".to_vec(),
+                                    },
+                                ),
+                            ),
+                        }],
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+        let input = tokio::time::timeout(Duration::from_secs(2), server.server_event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            input,
+            ServerEvent::ClientLinkInputEvents { client_id, events }
+                if client_id == foreground_client_id && matches!(
+                    events.as_slice(),
+                    [crate::protocol::axis_link_v1::generated::InputEvent {
+                        event: Some(crate::protocol::axis_link_v1::generated::input_event::Event::Raw(raw)),
+                    }] if raw.data == b"link-startup-marker"
+                )
+        ));
+        drop(connection);
+        server.should_quit.store(true, Ordering::Release);
+        shutdown_test_runtimes(&mut server);
     }
 
     #[test]
@@ -6034,14 +7815,13 @@ mod tests {
         shutdown_test_runtimes(&mut server);
     }
 
-    fn read_server_message(bytes: Vec<u8>) -> ServerMessage {
-        let mut cursor = std::io::Cursor::new(bytes);
-        protocol::read_message(&mut cursor, MAX_FRAME_SIZE).expect("decode server message")
+    fn read_server_message(bytes: Vec<u8>) -> ServerOutput {
+        serde_json::from_slice(&bytes).expect("decode test server output")
     }
 
     fn read_server_frame(bytes: Vec<u8>) -> FrameData {
         match read_server_message(bytes) {
-            ServerMessage::Frame(frame) => frame,
+            ServerOutput::Frame(frame) => frame,
             other => panic!("expected frame, got {other:?}"),
         }
     }
@@ -6061,7 +7841,7 @@ mod tests {
 
     fn read_server_shutdown_reason(bytes: Vec<u8>) -> Option<String> {
         match read_server_message(bytes) {
-            ServerMessage::ServerShutdown { reason, .. } => reason,
+            ServerOutput::ServerShutdown { reason, .. } => reason,
             other => panic!("expected shutdown, got {other:?}"),
         }
     }
@@ -6073,10 +7853,7 @@ mod tests {
             server
                 .app
                 .event_tx
-                .try_send(AppEvent::UpdateReady {
-                    version: format!("4.0.{i}"),
-                    install_command: "axis install".into(),
-                })
+                .try_send(AppEvent::PrefixInputSource { active: i % 2 == 0 })
                 .unwrap();
         }
 
@@ -6084,10 +7861,13 @@ mod tests {
         assert!(
             server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
                 request: api::schema::Request {
-                    id: "headless_stop_after_events".into(),
-                    method: api::schema::Method::ServerStop(api::schema::EmptyParams::default()),
+                    id: "headless_attention_after_events".into(),
+                    method: api::schema::Method::AttentionList(
+                        api::schema::EmptyParams::default(),
+                    ),
                 },
                 respond_to,
+                response_written: None,
             })
         );
         let response = response_rx
@@ -6095,13 +7875,46 @@ mod tests {
             .unwrap();
         let response: serde_json::Value = serde_json::from_str(&response).unwrap();
 
-        assert_eq!(response["result"]["type"], "ok");
-        let expected_version = format!("4.0.{}", crate::app::APP_EVENT_DRAIN_LIMIT);
-        assert_eq!(
-            server.app.state.update_available.as_deref(),
-            Some(expected_version.as_str())
-        );
+        assert_eq!(response["result"]["type"], "attention_list");
         assert!(server.app.event_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn link_server_stop_arms_response_ack_only_after_completion() {
+        let mut server = test_headless_server();
+
+        assert_eq!(server.link_stop_after_response(), Ok(()));
+        assert!(server.pending_link_stop_shutdown);
+        assert!(server.pending_link_stop_response_ack.is_none());
+        assert_eq!(
+            server.link_stop_after_response(),
+            Err(crate::protocol::axis_link_v1::generated::ErrorCode::Conflict)
+        );
+    }
+
+    #[test]
+    fn server_stop_waits_for_response_write_ack_before_shutdown() {
+        let mut server = test_headless_server();
+        let (respond_to, response_rx) = std::sync::mpsc::channel();
+        let (written, response_written) = std::sync::mpsc::channel();
+
+        assert!(
+            server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+                request: api::schema::Request {
+                    id: "response-first-stop".into(),
+                    method: api::schema::Method::ServerStop(api::schema::EmptyParams::default()),
+                },
+                respond_to,
+                response_written: Some(response_written),
+            })
+        );
+        assert!(response_rx.recv().unwrap().contains("response-first-stop"));
+        server.poll_link_stop_response_ack();
+        assert!(!server.shutting_down);
+
+        written.send(Ok(())).unwrap();
+        server.poll_link_stop_response_ack();
+        assert!(server.shutting_down);
     }
 
     #[tokio::test]
@@ -6199,7 +8012,7 @@ mod tests {
         let message = read_server_message(first_control.recv().expect("reconnect message"));
         assert_eq!(
             message,
-            ServerMessage::Reconnect {
+            ServerOutput::Reconnect {
                 client_id: 1,
                 epoch: 1,
                 target: crate::control_plane::ReconnectTarget::session_only(
@@ -6366,7 +8179,7 @@ mod tests {
 
         // Simulate opening the control plane: seed local runtime rows into the
         // client's surface catalog before the estate catalog arrives.
-        let _ = server.with_app_client_surface(1, |this| {
+        let _ = server.with_shared_app_state(1, |this| {
             this.app.state.control_plane.current_session = Some(crate::control_plane::SessionRef {
                 connection: "local".into(),
                 session: "default".into(),
@@ -6470,7 +8283,7 @@ mod tests {
         );
         assert!(matches!(
             read_server_message(control.recv().expect("queued request")),
-            ServerMessage::ControlPlaneRequest {
+            ServerOutput::ControlPlaneRequest {
                 request_id: 1,
                 operation: crate::protocol::ClientControlPlaneOperation::Refresh,
                 ..
@@ -6571,6 +8384,13 @@ mod tests {
             .unwrap();
         surface.control_plane.reconnect_epoch = 2;
         surface.control_plane.pending_reconnect = Some(target.clone());
+        let other_session_before = server.clients[&2]
+            .surface
+            .as_ref()
+            .unwrap()
+            .control_plane
+            .current_session
+            .clone();
 
         assert!(
             server.handle_server_event(ServerEvent::ClientReconnectResult {
@@ -6599,252 +8419,8 @@ mod tests {
             .current_session
             .as_ref()
             .expect("local session context");
-        assert_eq!(other.connection, "local");
-        assert_eq!(other.session, crate::session::DEFAULT_SESSION_NAME);
+        assert_eq!(Some(other.clone()), other_session_before);
         shutdown_test_runtimes(&mut server);
-    }
-
-    #[test]
-    fn attached_client_receives_initial_and_changed_listener_projections() {
-        let mut server = workspace_test_server(&["listeners"]);
-        let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
-        let snapshot = crate::platform::PaneTcpListenerSnapshot {
-            generation: 4,
-            supported: true,
-            complete: true,
-            authoritative: true,
-            listeners: vec![crate::platform::PaneTcpListener {
-                id: "l_0000000000000000000000000000000000000000000000000000000000000000".into(),
-                port: 8080,
-                family: crate::api::schema::TcpListenerFamily::Ipv4,
-                bind: crate::api::schema::TcpListenerBind::Loopback,
-                pid: 42,
-                address: std::net::Ipv4Addr::LOCALHOST.into(),
-            }],
-        };
-        server
-            .app
-            .state
-            .pane_tcp_listener_snapshots
-            .insert(pane_id, snapshot.clone());
-        server.port_forward_clients.insert(1);
-        let (control, _) = connect_test_app_client(&mut server, 1, 80, 24);
-        let initial = control.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(matches!(
-            protocol::read_message::<_, ServerMessage>(
-                &mut std::io::Cursor::new(initial),
-                MAX_FRAME_SIZE,
-            )
-            .unwrap(),
-            ServerMessage::PaneTcpListeners { snapshots }
-                if snapshots[0].generation == 4 && snapshots[0].listeners[0].port == 8080
-        ));
-
-        let mut changed = snapshot;
-        changed.listeners.clear();
-        server.handle_internal_event_with_forwarding(AppEvent::PaneTcpListenerSnapshotsRefreshed {
-            snapshots: vec![(pane_id, changed)],
-        });
-        let update = control.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(matches!(
-            protocol::read_message::<_, ServerMessage>(
-                &mut std::io::Cursor::new(update),
-                MAX_FRAME_SIZE,
-            )
-            .unwrap(),
-            ServerMessage::PaneTcpListeners { snapshots }
-                if snapshots[0].generation == 5 && snapshots[0].listeners.is_empty()
-        ));
-
-        server.app.state.workspaces[0].tabs[0]
-            .panes
-            .remove(&pane_id);
-        server
-            .app
-            .state
-            .pane_tcp_listener_snapshots
-            .remove(&pane_id);
-        server.broadcast_listener_snapshot_projection();
-        let removed = control.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(matches!(
-            protocol::read_message::<_, ServerMessage>(
-                &mut std::io::Cursor::new(removed),
-                MAX_FRAME_SIZE,
-            )
-            .unwrap(),
-            ServerMessage::PaneTcpListeners { snapshots } if snapshots.is_empty()
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn production_gateway_path_resolves_through_headless_app_and_fails_closed() {
-        use std::io::{Read as _, Write as _};
-        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _runtime_guard = runtime.enter();
-        let mut server = workspace_test_server(&["gateway"]);
-        let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
-        let public_pane_id = server.app.public_pane_id(0, pane_id).unwrap();
-        let listener_id = format!("l_{}", "7".repeat(64));
-        let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let target_address = target.local_addr().unwrap();
-        let echo = std::thread::spawn(move || {
-            let (mut stream, _) = target.accept().unwrap();
-            let mut bytes = [0; 4];
-            stream.read_exact(&mut bytes).unwrap();
-            stream.write_all(&bytes).unwrap();
-        });
-        let terminal_id = server.app.state.workspaces[0]
-            .pane_state(pane_id)
-            .unwrap()
-            .attached_terminal_id
-            .clone();
-        let runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b"");
-        runtime.set_child_pid_for_test(std::process::id());
-        server.app.terminal_runtimes.insert(terminal_id, runtime);
-        let expected_pane = public_pane_id.clone();
-        let expected_listener = listener_id.clone();
-        let _observer = crate::platform::set_test_tcp_listener_observer(move |request, _| {
-            assert_eq!(request.pane_id, expected_pane);
-            assert_eq!(request.shell_pid, std::process::id());
-            crate::platform::PaneTcpListenerSnapshot {
-                generation: 1,
-                supported: true,
-                complete: true,
-                authoritative: true,
-                listeners: vec![crate::platform::PaneTcpListener {
-                    id: expected_listener.clone(),
-                    port: target_address.port(),
-                    family: crate::api::schema::TcpListenerFamily::Ipv4,
-                    bind: crate::api::schema::TcpListenerBind::Loopback,
-                    pid: std::process::id(),
-                    address: target_address.ip(),
-                }],
-            }
-        });
-
-        let mut gateway = None;
-        for attempt in 0..1000 {
-            let session = format!("headless-gateway-path-{}-{attempt}", std::process::id());
-            if let Ok(started) = crate::server::tcp_gateway::TcpGateway::start(
-                &session,
-                server.server_event_tx.clone(),
-            ) {
-                gateway = Some((
-                    started,
-                    SocketAddr::from((
-                        Ipv4Addr::LOCALHOST,
-                        crate::server::tcp_gateway::port_for_session(&session),
-                    )),
-                ));
-                break;
-            }
-        }
-        let (gateway, gateway_address) = gateway.expect("gateway port");
-        server.tcp_gateway = Some(gateway);
-        let capability = "8".repeat(64);
-        let (grant_reply, granted) = std::sync::mpsc::sync_channel(1);
-        server.handle_server_event(ServerEvent::GatewayGrant {
-            client_id: 77,
-            lease: crate::protocol::PortForwardLease {
-                capability: capability.clone(),
-            },
-            reply: grant_reply,
-        });
-        assert!(granted.recv().unwrap());
-        let _client = connect_test_app_client(&mut server, 77, 80, 24);
-
-        let local_port = (0..100)
-            .find_map(|_| {
-                let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
-                let port = ipv4.local_addr().ok()?.port();
-                let ipv6 = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).ok()?;
-                drop((ipv4, ipv6));
-                Some(port)
-            })
-            .expect("dual-stack port");
-        server.app.state.pane_tcp_listener_snapshots.insert(
-            pane_id,
-            crate::platform::PaneTcpListenerSnapshot {
-                generation: 1,
-                supported: true,
-                complete: true,
-                authoritative: true,
-                listeners: vec![crate::platform::PaneTcpListener {
-                    id: listener_id,
-                    port: local_port,
-                    family: crate::api::schema::TcpListenerFamily::Ipv4,
-                    bind: crate::api::schema::TcpListenerBind::Loopback,
-                    pid: std::process::id(),
-                    address: Ipv4Addr::LOCALHOST.into(),
-                }],
-            },
-        );
-        let projected = server.listener_snapshot_projections();
-        let mut runtime =
-            crate::remote::port_forward::PortForwardRuntime::new(gateway_address, capability);
-        runtime.reconcile(projected.clone());
-        let relay = std::thread::spawn(move || {
-            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, local_port)).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            stream.write_all(b"ping").unwrap();
-            let mut bytes = [0; 4];
-            stream.read_exact(&mut bytes).unwrap();
-            bytes
-        });
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !relay.is_finished() && Instant::now() < deadline {
-            server.drain_server_events();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(relay.join().unwrap(), *b"ping");
-        echo.join().unwrap();
-
-        let mut stale = projected[0].clone();
-        stale.generation = 0;
-        stale.listeners.clear();
-        runtime.reconcile(vec![stale]);
-        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, local_port)).is_ok());
-
-        let mut conflict = projected[0].clone();
-        conflict.pane_id = "p_conflict".into();
-        runtime.reconcile(vec![projected[0].clone(), conflict]);
-        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, local_port)).is_ok());
-        assert!(TcpListener::bind((Ipv6Addr::LOCALHOST, local_port)).is_ok());
-
-        runtime.reconcile(Vec::new());
-        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, local_port)).is_ok());
-        drop(runtime);
-        server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 77 });
-        assert!(!server.port_forward_clients.contains(&77));
-    }
-
-    #[test]
-    fn app_client_attachment_owns_listener_projection_demand_until_last_disconnect() {
-        let event_hub = api::EventHub::default();
-        let mut server = test_headless_server_with_event_hub(event_hub.clone());
-        server.port_forward_clients.extend([1, 2]);
-        let _first = connect_test_app_client(&mut server, 1, 80, 24);
-        let _second = connect_test_app_client(&mut server, 2, 80, 24);
-        assert!(event_hub.tcp_listener_demanded());
-        assert!(server.listener_projection_demand.is_some());
-        assert!(server.app.listener_snapshot_query_demand_until.is_none());
-
-        server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 1 });
-        assert!(event_hub.tcp_listener_demanded());
-        server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 2 });
-        assert!(!event_hub.tcp_listener_demanded());
-        assert!(server.listener_projection_demand.is_none());
-        server.drain_internal_events_with_forwarding();
-        assert!(!server.app.listener_snapshot_demanded_at(Instant::now()));
-        assert!(server.app.listener_snapshot_query_demand_until.is_none());
     }
 
     #[test]
@@ -6984,7 +8560,7 @@ mod tests {
 
         assert_eq!(
             read_server_message(control.recv().expect("reconnect accepted")),
-            ServerMessage::ReconnectAccepted { error: None }
+            ServerOutput::ReconnectAccepted { error: None }
         );
         assert_eq!(server.foreground_client_id, Some(2));
         assert!(!server.clients[&2].provisional_reconnect);
@@ -7034,7 +8610,7 @@ mod tests {
         );
         assert_eq!(
             read_server_message(first_control.recv().expect("reconnect accepted")),
-            ServerMessage::ReconnectAccepted { error: None }
+            ServerOutput::ReconnectAccepted { error: None }
         );
         assert_eq!(client_active_workspace_id(&server, 1), Some(w2));
         assert_eq!(client_active_workspace_id(&server, 2), Some(w1.clone()));
@@ -7127,7 +8703,7 @@ mod tests {
             );
             assert_eq!(
                 read_server_message(control.recv().expect("destination rejection")),
-                ServerMessage::ReconnectAccepted {
+                ServerOutput::ReconnectAccepted {
                     error: Some(expected_error.into())
                 }
             );
@@ -7180,7 +8756,7 @@ mod tests {
         );
         assert_eq!(
             read_server_message(control.recv().expect("collection rejection")),
-            ServerMessage::ReconnectAccepted {
+            ServerOutput::ReconnectAccepted {
                 error: Some("reconnect workspace was not found".into())
             }
         );
@@ -7285,7 +8861,7 @@ mod tests {
         let _client1 = connect_test_app_client(&mut server, 1, 80, 24);
         let _client2 = connect_test_app_client(&mut server, 2, 90, 30);
 
-        let _ = server.with_app_client_surface(2, |server| server.app.state.switch_workspace(1));
+        let _ = server.with_shared_app_state(2, |server| server.app.state.switch_workspace(1));
         assert_eq!(
             client_active_workspace_id(&server, 1).as_deref(),
             Some(w1.as_str())
@@ -7336,6 +8912,7 @@ mod tests {
                     }),
                 },
                 respond_to,
+                response_written: None,
             })
         );
         let response: serde_json::Value = serde_json::from_str(
@@ -7363,13 +8940,13 @@ mod tests {
         let _client1 = connect_test_app_client(&mut server, 1, 80, 24);
         let _client2 = connect_test_app_client(&mut server, 2, 80, 24);
 
-        let _ = server.with_app_client_surface(1, |server| {
+        let _ = server.with_shared_app_state(1, |server| {
             server.app.state.workspaces[0].switch_tab(1);
             server.app.state.workspaces[0].switch_tab(0);
             server.app.state.focus_pane_in_workspace(0, second_pane);
         });
 
-        let _ = server.with_app_client_surface(2, |server| {
+        let _ = server.with_shared_app_state(2, |server| {
             assert_eq!(server.app.state.workspaces[0].active_tab, 0);
             assert_eq!(
                 server.app.state.workspaces[0].focused_pane_id(),
@@ -7385,7 +8962,7 @@ mod tests {
         let w2 = server.app.state.workspaces[1].id.clone();
         let _client1 = connect_test_app_client(&mut server, 1, 80, 24);
         let _client2 = connect_test_app_client(&mut server, 2, 100, 40);
-        let _ = server.with_app_client_surface(2, |server| server.app.state.switch_workspace(1));
+        let _ = server.with_shared_app_state(2, |server| server.app.state.switch_workspace(1));
         server.resize_app_client_workspace_to_client(2, false);
         let w2_before = server.workspace_geometries.get(&w2).copied();
 
@@ -7428,7 +9005,7 @@ mod tests {
         );
         let _client1 = connect_test_app_client(&mut server, 1, 80, 24);
         let _client2 = connect_test_app_client(&mut server, 2, 100, 40);
-        let _ = server.with_app_client_surface(2, |server| server.app.state.switch_workspace(1));
+        let _ = server.with_shared_app_state(2, |server| server.app.state.switch_workspace(1));
         server.resize_app_client_workspace_to_client(2, false);
         let owner_size = server
             .app
@@ -7490,7 +9067,7 @@ mod tests {
         let _client1 = connect_test_app_client(&mut server, 1, 80, 24);
         let _client2 = connect_test_app_client(&mut server, 2, 100, 40);
         server.resize_app_client_workspace_to_client(1, false);
-        let _ = server.with_app_client_surface(1, |server| server.app.state.switch_workspace(1));
+        let _ = server.with_shared_app_state(1, |server| server.app.state.switch_workspace(1));
 
         assert!(server.transfer_workspace_geometry_owner_if_owned_by(&w1, 1));
 
@@ -7833,7 +9410,7 @@ next_tab = ""
             provisional_reconnect: false,
             writer,
         }));
-        let _ = server.with_app_client_surface(1, |server| {
+        let _ = server.with_shared_app_state(1, |server| {
             server.app.state.mode = crate::app::Mode::Settings;
             server.app.state.settings.section = crate::app::state::SettingsSection::Toast;
             server.app.state.settings.list.selected = 1;
@@ -7844,7 +9421,7 @@ next_tab = ""
             data: b"\r".to_vec(),
         }));
 
-        let _ = server.with_app_client_surface(1, |server| {
+        let _ = server.with_shared_app_state(1, |server| {
             assert_eq!(
                 server.app.state.prefix_code,
                 crossterm::event::KeyCode::Char('a')
@@ -7913,7 +9490,7 @@ next_tab = ""
             provisional_reconnect: false,
             writer: writer_a,
         }));
-        let _ = server.with_app_client_surface(1, |server| {
+        let _ = server.with_shared_app_state(1, |server| {
             server.app.state.mode = crate::app::Mode::Settings;
             server.app.state.settings.section = crate::app::state::SettingsSection::Toast;
             server.app.state.settings.list.selected = 1;
@@ -9708,7 +11285,7 @@ next_tab = ""
             data: b"\x1b".to_vec(),
         }));
 
-        let _ = server.with_app_client_surface(1, |server| {
+        let _ = server.with_shared_app_state(1, |server| {
             assert_eq!(server.app.state.mode, crate::app::Mode::Terminal);
         });
     }
@@ -9741,7 +11318,7 @@ next_tab = ""
             }],
         }));
 
-        let _ = server.with_app_client_surface(1, |server| {
+        let _ = server.with_shared_app_state(1, |server| {
             assert_eq!(server.app.state.mode, crate::app::Mode::Settings);
             assert_eq!(
                 server.app.state.settings.section,
@@ -9779,7 +11356,7 @@ next_tab = ""
             }],
         }));
 
-        let _ = server.with_app_client_surface(1, |server| {
+        let _ = server.with_shared_app_state(1, |server| {
             assert_eq!(server.app.state.mode, crate::app::Mode::Navigate);
         });
     }
@@ -9804,7 +11381,7 @@ next_tab = ""
         server.sync_foreground_client_state();
         server.resize_shared_runtime_to_effective_size();
 
-        let _ = server.with_app_client_surface(1, |server| {
+        let _ = server.with_shared_app_state(1, |server| {
             assert!(server.app.state.keybind_help_max_scroll() > 0);
         });
         assert!(server.handle_server_event(ServerEvent::ClientInputEvents {
@@ -9816,7 +11393,7 @@ next_tab = ""
             }],
         }));
 
-        let _ = server.with_app_client_surface(1, |server| {
+        let _ = server.with_shared_app_state(1, |server| {
             assert_eq!(server.app.state.mode, crate::app::Mode::KeybindHelp);
             assert_eq!(server.app.state.keybind_help.scroll, 1);
         });
@@ -9963,7 +11540,7 @@ next_tab = ""
         server.sync_foreground_client_state();
         server.resize_shared_runtime_to_effective_size();
 
-        let _ = server.with_app_client_surface(1, |server| {
+        let _ = server.with_shared_app_state(1, |server| {
             let terminal_area = server.app.state.view.terminal_area;
             let expected = (terminal_area.height, terminal_area.width.saturating_sub(1));
             assert_eq!(
@@ -10114,7 +11691,7 @@ next_tab = ""
                 .recv_timeout(Duration::from_millis(100))
                 .expect("terminal frame"),
         ) {
-            ServerMessage::Terminal(frame) => {
+            ServerOutput::Terminal(frame) => {
                 assert_eq!(frame.seq, 1);
                 assert_eq!((frame.width, frame.height), (80, 24));
                 assert!(frame.full);
@@ -10132,6 +11709,164 @@ next_tab = ""
                 .unwrap(),
             1
         );
+    }
+
+    fn test_graphics_collection() -> crate::kitty_graphics::LinkGraphicsCollection {
+        use crate::protocol::axis_link_v1::generated::{GraphicPlacement, GraphicsBlobPurpose};
+
+        let mut next_cache = crate::kitty_graphics::HostGraphicsCache::default();
+        next_cache.test_mark_non_empty();
+        crate::kitty_graphics::LinkGraphicsCollection {
+            placements: vec![GraphicPlacement {
+                object_id: "graphic".into(),
+                width_cells: 1,
+                height_cells: 1,
+                ..Default::default()
+            }],
+            blobs: vec![crate::kitty_graphics::LinkGraphicsBlob {
+                purpose: GraphicsBlobPurpose {
+                    object_id: "graphic".into(),
+                    declared_size: 4,
+                    sha256: <sha2::Sha256 as sha2::Digest>::digest(b"blob").to_vec(),
+                },
+                bytes: b"blob".to_vec(),
+            }],
+            next_cache,
+        }
+    }
+
+    #[test]
+    fn graphics_admission_commits_cache_and_backpressure_retains_latest_pending() {
+        let mut server = test_headless_server();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let writer = ClientWriter::test_outbound_channel(sender);
+        let mut client = ClientConnection::new(
+            (80, 24),
+            crate::kitty_graphics::HostCellSize::default(),
+            crate::terminal_theme::TerminalTheme::default(),
+            None,
+            1,
+            RenderEncoding::TerminalAnsi,
+            Some(writer),
+        );
+        client.pending_graphics = Some(test_graphics_collection());
+        server.clients.insert(1, client);
+        server.foreground_client_id = Some(1);
+
+        server.render_and_stream();
+
+        assert!(matches!(
+            receiver.recv().unwrap(),
+            LinkOutbound::Graphics { .. }
+        ));
+        let client = server.clients.get(&1).unwrap();
+        assert!(!client.graphics_cache.is_empty());
+        assert!(client.pending_graphics.is_none());
+
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        sender.send(LinkOutbound::Legacy(Vec::new())).unwrap();
+        let client = server.clients.get_mut(&1).unwrap();
+        client.writer = Some(ClientWriter::test_outbound_channel(sender));
+        client.graphics_cache = Default::default();
+        client.pending_graphics = Some(test_graphics_collection());
+        server.render_and_stream();
+        let client = server.clients.get(&1).unwrap();
+        assert!(client.graphics_cache.is_empty());
+        assert_eq!(
+            client.pending_graphics.as_ref().unwrap().blobs[0].bytes,
+            b"blob"
+        );
+        drop(receiver);
+        server.render_and_stream();
+        assert!(server.clients.get(&1).unwrap().pending_graphics.is_some());
+    }
+
+    #[test]
+    fn targeted_graphics_cleanup_commits_only_when_admitted() {
+        let mut server = test_headless_server();
+        let (legacy_writer, _control, legacy_rx) = test_client_writer();
+        server.clients.insert(
+            1,
+            ClientConnection::new(
+                (80, 24),
+                Default::default(),
+                Default::default(),
+                None,
+                1,
+                RenderEncoding::TerminalAnsi,
+                Some(legacy_writer),
+            ),
+        );
+        server.foreground_client_id = Some(1);
+        server.render_and_stream();
+        let _ = legacy_rx.recv().unwrap();
+        server
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .graphics_cache
+            .test_mark_non_empty();
+
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        sender.send(LinkOutbound::Legacy(Vec::new())).unwrap();
+        server.clients.get_mut(&1).unwrap().writer =
+            Some(ClientWriter::test_outbound_channel(sender));
+        server.send_client_graphics_cleanup(1);
+        assert!(!server.clients.get(&1).unwrap().graphics_cache.is_empty());
+        assert!(server.clients.get(&1).unwrap().pending_graphics.is_some());
+
+        let _ = receiver.try_recv().unwrap();
+        server.send_client_graphics_cleanup(1);
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            LinkOutbound::Graphics { .. }
+        ));
+        assert!(server.clients.get(&1).unwrap().graphics_cache.is_empty());
+        assert!(server.clients.get(&1).unwrap().pending_graphics.is_none());
+
+        server
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .graphics_cache
+            .test_mark_non_empty();
+        drop(receiver);
+        server.send_client_graphics_cleanup(1);
+        assert!(!server.clients.get(&1).unwrap().graphics_cache.is_empty());
+        assert!(server.clients.get(&1).unwrap().pending_graphics.is_some());
+    }
+
+    #[test]
+    fn terminal_control_and_observe_render_without_graphics_blobs() {
+        with_terminal_session_test_server(|server, terminal_id, _, _| {
+            for mode in [
+                ClientConnectionMode::TerminalAttach {
+                    terminal_id: terminal_id.to_string(),
+                },
+                ClientConnectionMode::TerminalObserve {
+                    terminal_id: terminal_id.to_string(),
+                },
+            ] {
+                let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                let mut client = ClientConnection::new(
+                    (80, 24),
+                    Default::default(),
+                    Default::default(),
+                    None,
+                    1,
+                    RenderEncoding::TerminalAnsi,
+                    Some(ClientWriter::test_outbound_channel(sender)),
+                );
+                client.mode = mode;
+                server.clients.insert(1, client);
+                server.foreground_client_id = Some(1);
+                server.render_and_stream();
+                let outbound = receiver.recv().expect("terminal presentation");
+                assert!(!matches!(outbound, LinkOutbound::Graphics { .. }));
+                assert!(server.clients.get(&1).unwrap().pending_graphics.is_none());
+                server.clients.clear();
+            }
+        });
     }
 
     #[test]
@@ -10218,7 +11953,7 @@ next_tab = ""
         server.render_and_stream();
 
         match read_server_message(client_rx.recv_timeout(Duration::from_millis(100)).unwrap()) {
-            ServerMessage::Terminal(frame) => {
+            ServerOutput::Terminal(frame) => {
                 assert_eq!(frame.seq, 2);
                 assert!(frame.full);
             }
@@ -10235,8 +11970,9 @@ next_tab = ""
             .recv_timeout(Duration::from_millis(100))
             .expect("initial semantic frame");
 
-        let queued = HeadlessServer::frame_server_message(&ServerMessage::ReloadSoundConfig)
-            .expect("serialize dummy message");
+        let queued = crate::server::presentation_output::encode_test_output(
+            &ServerOutput::ReloadSoundConfig,
+        );
         server
             .clients
             .get(&1)
@@ -10259,7 +11995,7 @@ next_tab = ""
         assert!(server.clients.get(&1).unwrap().render_pending);
         assert!(matches!(
             read_server_message(client_rx.recv_timeout(Duration::from_millis(100)).unwrap()),
-            ServerMessage::ReloadSoundConfig
+            ServerOutput::ReloadSoundConfig
         ));
 
         let runtime = server
@@ -10278,7 +12014,7 @@ next_tab = ""
         assert!(!server.clients.get(&1).unwrap().render_pending);
         assert!(matches!(
             read_server_message(client_rx.recv_timeout(Duration::from_millis(100)).unwrap()),
-            ServerMessage::Frame(_)
+            ServerOutput::Frame(_)
         ));
     }
 
@@ -10363,8 +12099,9 @@ next_tab = ""
     fn full_render_queue_does_not_advance_terminal_ansi_baseline() {
         let mut server = test_headless_server();
         let (client_tx, _client_control_rx, client_rx) = test_client_writer();
-        let queued = HeadlessServer::frame_server_message(&ServerMessage::ReloadSoundConfig)
-            .expect("serialize dummy message");
+        let queued = crate::server::presentation_output::encode_test_output(
+            &ServerOutput::ReloadSoundConfig,
+        );
         client_tx
             .render
             .try_send(queued)
@@ -10398,7 +12135,7 @@ next_tab = ""
         );
         assert!(matches!(
             read_server_message(client_rx.recv_timeout(Duration::from_millis(100)).unwrap()),
-            ServerMessage::ReloadSoundConfig
+            ServerOutput::ReloadSoundConfig
         ));
         assert!(client_rx.recv_timeout(Duration::from_millis(50)).is_err());
     }
@@ -10407,8 +12144,9 @@ next_tab = ""
     fn writer_drained_retries_pending_terminal_ansi_render() {
         let mut server = test_headless_server();
         let (client_tx, _client_control_rx, client_rx) = test_client_writer();
-        let queued = HeadlessServer::frame_server_message(&ServerMessage::ReloadSoundConfig)
-            .expect("serialize dummy message");
+        let queued = crate::server::presentation_output::encode_test_output(
+            &ServerOutput::ReloadSoundConfig,
+        );
         client_tx
             .render
             .try_send(queued)
@@ -10432,14 +12170,14 @@ next_tab = ""
         assert!(server.clients.get(&1).unwrap().render_pending);
         assert!(matches!(
             read_server_message(client_rx.recv_timeout(Duration::from_millis(100)).unwrap()),
-            ServerMessage::ReloadSoundConfig
+            ServerOutput::ReloadSoundConfig
         ));
 
         assert!(server.handle_server_event(ServerEvent::ClientWriterDrained { client_id: 1 }));
         server.render_and_stream();
 
         match read_server_message(client_rx.recv_timeout(Duration::from_millis(100)).unwrap()) {
-            ServerMessage::Terminal(frame) => assert_eq!(frame.seq, 1),
+            ServerOutput::Terminal(frame) => assert_eq!(frame.seq, 1),
             other => panic!("expected terminal frame, got {other:?}"),
         }
         assert_eq!(
@@ -10542,7 +12280,7 @@ next_tab = ""
         );
 
         let (toast_row, inner_rect) = server
-            .with_app_client_surface(1, |server| {
+            .with_shared_app_state(1, |server| {
                 (
                     server.app.state.view.toast_hit_area.y,
                     server.app.state.view.pane_infos[0].inner_rect,
@@ -10591,7 +12329,7 @@ next_tab = ""
             .position(|line| line.contains("copied to clipboard"))
             .expect("copy feedback row") as u16;
         let inner_rect = server
-            .with_app_client_surface(1, |server| server.app.state.view.pane_infos[0].inner_rect)
+            .with_shared_app_state(1, |server| server.app.state.view.pane_infos[0].inner_rect)
             .unwrap();
         let pane_row = feedback_row
             .checked_sub(inner_rect.y)
@@ -10725,13 +12463,13 @@ next_tab = ""
             .expect("runtime");
         runtime.test_process_pty_bytes(b"\rZ");
 
-        let _ = server.with_app_client_surface(1, |server| {
+        let _ = server.with_shared_app_state(1, |server| {
             server.app.state.mode = crate::app::Mode::Navigate;
         });
         assert!(!server.render_retained_pty_update_and_stream());
         assert!(client_rx.recv_timeout(Duration::from_millis(50)).is_err());
 
-        let _ = server.with_app_client_surface(1, |server| {
+        let _ = server.with_shared_app_state(1, |server| {
             server.app.state.mode = crate::app::Mode::Terminal;
         });
         assert!(server.render_retained_pty_update_and_stream());
@@ -10772,7 +12510,7 @@ next_tab = ""
             .recv_timeout(Duration::from_millis(100))
             .expect("initial frame");
         let inner_rect = server
-            .with_app_client_surface(1, |server| server.app.state.view.pane_infos[0].inner_rect)
+            .with_shared_app_state(1, |server| server.app.state.view.pane_infos[0].inner_rect)
             .unwrap();
         let client = server.clients.get_mut(&1).unwrap();
         let mut frame = client.render_state.last_frame().unwrap().clone();
@@ -10900,8 +12638,9 @@ next_tab = ""
     #[tokio::test]
     async fn full_redraw_pending_survives_full_render_queue_full() {
         let (mut server, client_rx, pane_id) = retained_test_server(b"aaaa");
-        let queued = HeadlessServer::frame_server_message(&ServerMessage::ReloadSoundConfig)
-            .expect("serialize dummy message");
+        let queued = crate::server::presentation_output::encode_test_output(
+            &ServerOutput::ReloadSoundConfig,
+        );
         server
             .clients
             .get(&1)
@@ -10920,7 +12659,7 @@ next_tab = ""
         assert!(server.clients.get(&1).unwrap().render_pending);
         assert!(matches!(
             read_server_message(client_rx.recv_timeout(Duration::from_millis(100)).unwrap()),
-            ServerMessage::ReloadSoundConfig
+            ServerOutput::ReloadSoundConfig
         ));
 
         let runtime = server
@@ -10960,7 +12699,7 @@ next_tab = ""
                 .recv_timeout(Duration::from_millis(100))
                 .expect("client config reload message"),
         ) {
-            ServerMessage::ReloadSoundConfig => {}
+            ServerOutput::ReloadSoundConfig => {}
             other => panic!("expected ReloadSoundConfig, got {other:?}"),
         }
         assert!(!server.app.state.request_client_config_reload);
@@ -11029,7 +12768,7 @@ next_tab = ""
                 .recv_timeout(Duration::from_millis(100))
                 .expect("foreground clipboard message"),
         ) {
-            ServerMessage::Clipboard { data } => assert_eq!(data, "dGVzdA=="),
+            ServerOutput::Clipboard { data } => assert_eq!(data, "dGVzdA=="),
             other => panic!("expected clipboard message, got {other:?}"),
         }
         assert!(
@@ -11138,7 +12877,7 @@ next_tab = ""
                 .recv_timeout(Duration::from_millis(100))
                 .expect("foreground prefix input-source message"),
         ) {
-            ServerMessage::PrefixInputSource { active } => assert!(active),
+            ServerOutput::PrefixInputSource { active } => assert!(active),
             other => panic!("expected prefix input-source message, got {other:?}"),
         }
         assert!(
@@ -11193,7 +12932,35 @@ next_tab = ""
     }
 
     #[test]
-    fn workspace_notification_falls_back_to_foreground_client() {
+    fn link_static_conversion_never_fabricates_host_effects() {
+        let attachment = [9; 16];
+        assert!(link_server_message(
+            attachment,
+            &ServerOutput::WindowTitle {
+                title: Some("title".into())
+            }
+        )
+        .is_none());
+        assert!(link_server_message(
+            attachment,
+            &ServerOutput::Notify {
+                kind: protocol::NotifyKind::Toast,
+                message: "title".into(),
+                body: None,
+            }
+        )
+        .is_none());
+        assert!(link_server_message(
+            attachment,
+            &ServerOutput::Clipboard {
+                data: "dGVzdA==".into()
+            }
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn workspace_notification_has_no_foreground_fallback() {
         let mut server = test_headless_server();
         let (client_tx, client_control_rx, _client_rx) = test_client_writer();
         server.clients.insert(
@@ -11210,20 +12977,15 @@ next_tab = ""
         );
         server.foreground_client_id = Some(1);
 
-        assert!(server.send_notify_to_workspace_client_or_foreground(
+        assert!(!server.send_notify_to_workspace_owner(
             "missing-workspace",
             protocol::NotifyKind::Toast,
             "done",
             None,
         ));
-        assert!(matches!(
-            read_server_message(
-                client_control_rx
-                    .recv_timeout(Duration::from_millis(100))
-                    .expect("foreground fallback notification"),
-            ),
-            ServerMessage::Notify { message, .. } if message == "done"
-        ));
+        assert!(client_control_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_err());
     }
 
     #[test]
@@ -11272,7 +13034,7 @@ next_tab = ""
                     .recv_timeout(Duration::from_millis(100))
                     .expect("second client mouse capture"),
             ),
-            ServerMessage::MouseCapture { enabled } if enabled == server.app.state.mouse_capture
+            ServerOutput::MouseCapture { enabled } if enabled == server.app.state.mouse_capture
         ));
     }
 
@@ -11309,7 +13071,7 @@ next_tab = ""
         server.foreground_client_id = Some(2);
         server.sync_foreground_client_state();
 
-        assert!(server.send_to_foreground_client(ServerMessage::Notify {
+        assert!(server.send_to_current_owner(ServerOutput::Notify {
             kind: protocol::NotifyKind::Toast,
             message: "pi finished".to_string(),
             body: Some("workspace 1".to_string()),
@@ -11320,7 +13082,7 @@ next_tab = ""
                 .recv_timeout(Duration::from_millis(100))
                 .expect("foreground toast message"),
         ) {
-            ServerMessage::Notify {
+            ServerOutput::Notify {
                 kind,
                 message,
                 body,
@@ -11405,7 +13167,7 @@ next_tab = ""
                 .recv_timeout(Duration::from_millis(100))
                 .expect("system toast message"),
         ) {
-            ServerMessage::Notify {
+            ServerOutput::Notify {
                 kind,
                 message,
                 body,
@@ -11440,6 +13202,7 @@ next_tab = ""
                 }),
             },
             respond_to,
+            response_written: None,
         });
         assert!(changed);
         let response: api::schema::SuccessResponse = serde_json::from_str(
@@ -11461,6 +13224,7 @@ next_tab = ""
                 method: api::schema::Method::AttentionList(api::schema::EmptyParams::default()),
             },
             respond_to,
+            response_written: None,
         });
         assert!(!changed);
         let response: api::schema::SuccessResponse = serde_json::from_str(
@@ -11509,6 +13273,7 @@ next_tab = ""
                 ),
             },
             respond_to,
+            response_written: None,
         });
 
         assert!(changed);
@@ -11535,7 +13300,7 @@ next_tab = ""
         );
 
         match first {
-            ServerMessage::Notify {
+            ServerOutput::Notify {
                 kind,
                 message,
                 body,
@@ -11547,7 +13312,7 @@ next_tab = ""
             other => panic!("expected api notification, got {other:?}"),
         }
         match second {
-            ServerMessage::Notify {
+            ServerOutput::Notify {
                 kind,
                 message,
                 body,
@@ -11594,6 +13359,7 @@ next_tab = ""
                 ),
             },
             respond_to,
+            response_written: None,
         });
 
         assert!(changed);
@@ -11613,7 +13379,7 @@ next_tab = ""
                 .recv_timeout(Duration::from_millis(100))
                 .expect("api notification message"),
         ) {
-            ServerMessage::Notify {
+            ServerOutput::Notify {
                 kind,
                 message,
                 body,
@@ -11645,6 +13411,7 @@ next_tab = ""
                 ),
             },
             respond_to,
+            response_written: None,
         });
 
         assert!(changed);
@@ -11676,6 +13443,7 @@ next_tab = ""
                 ),
             },
             respond_to,
+            response_written: None,
         });
 
         assert!(changed);
@@ -11712,6 +13480,7 @@ next_tab = ""
                     ),
                 },
                 respond_to,
+                response_written: None,
             })
         );
 
@@ -11767,6 +13536,7 @@ next_tab = ""
                     ),
                 },
                 respond_to,
+                response_written: None,
             })
         );
 
@@ -11786,7 +13556,7 @@ next_tab = ""
                 .recv_timeout(Duration::from_millis(100))
                 .expect("api sound message"),
         ) {
-            ServerMessage::Notify {
+            ServerOutput::Notify {
                 kind,
                 message,
                 body,
@@ -11800,7 +13570,7 @@ next_tab = ""
     }
 
     #[test]
-    fn delayed_agent_notification_forwards_after_deadline() {
+    fn delayed_background_notification_has_no_foreground_fallback() {
         let mut server = test_headless_server();
         let background = crate::workspace::Workspace::test_new("background");
         let pane_id = background.tabs[0].root_pane;
@@ -11855,41 +13625,14 @@ next_tab = ""
             .expect("pending notification deadline");
         assert!(server.handle_scheduled_tasks_headless(deadline, false));
 
-        let first = read_server_message(
-            client_control_rx
-                .recv_timeout(Duration::from_millis(100))
-                .expect("delayed sound message"),
-        );
-        let second = read_server_message(
-            client_control_rx
-                .recv_timeout(Duration::from_millis(100))
-                .expect("delayed toast message"),
-        );
-
-        assert!(matches!(
-            first,
-            ServerMessage::Notify {
-                kind: protocol::NotifyKind::Sound,
-                ..
-            }
-        ));
-        match second {
-            ServerMessage::Notify {
-                kind,
-                message,
-                body,
-            } => {
-                assert_eq!(kind, protocol::NotifyKind::SystemToast);
-                assert_eq!(message, "pi needs attention");
-                assert_eq!(body.as_deref(), Some("background · 1"));
-            }
-            other => panic!("expected delayed system toast, got {other:?}"),
-        }
+        assert!(client_control_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_err());
         assert!(server.app.state.pending_agent_notifications.is_empty());
     }
 
     #[test]
-    fn delayed_active_tab_unfocused_agent_notification_forwards_after_deadline() {
+    fn delayed_unfocused_agent_notification_has_no_owner_fallback() {
         let mut server = test_headless_server();
         let workspace = crate::workspace::Workspace::test_new("active");
         let pane_id = workspace.tabs[0].root_pane;
@@ -11943,36 +13686,9 @@ next_tab = ""
             .expect("pending notification deadline");
         assert!(server.handle_scheduled_tasks_headless(deadline, false));
 
-        let first = read_server_message(
-            client_control_rx
-                .recv_timeout(Duration::from_millis(100))
-                .expect("delayed sound message"),
-        );
-        let second = read_server_message(
-            client_control_rx
-                .recv_timeout(Duration::from_millis(100))
-                .expect("delayed toast message"),
-        );
-
-        assert!(matches!(
-            first,
-            ServerMessage::Notify {
-                kind: protocol::NotifyKind::Sound,
-                ..
-            }
-        ));
-        match second {
-            ServerMessage::Notify {
-                kind,
-                message,
-                body,
-            } => {
-                assert_eq!(kind, protocol::NotifyKind::SystemToast);
-                assert_eq!(message, "pi needs attention");
-                assert_eq!(body.as_deref(), Some("active · 1"));
-            }
-            other => panic!("expected delayed system toast, got {other:?}"),
-        }
+        assert!(client_control_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_err());
     }
 
     #[test]
@@ -12039,6 +13755,7 @@ next_tab = ""
                 }),
             },
             respond_to,
+            response_written: None,
         });
 
         assert!(changed);

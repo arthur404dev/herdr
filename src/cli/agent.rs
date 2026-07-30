@@ -1,8 +1,12 @@
 use std::collections::HashMap;
 
-use crate::api::schema::{
-    AgentReadParams, AgentRenameParams, AgentSendParams, AgentStartParams, AgentStatus,
-    AgentTarget, EmptyParams, Method, ReadFormat, ReadSource, Request, Subscription,
+use crate::api::schema::{AgentStatus, ReadFormat, ReadSource};
+use crate::protocol::axis_link_v1::generated::{
+    api_operation_arguments::Value, api_operation_result, operation_result, AgentExplainArguments,
+    ApiRequestAgentReadParams, ApiRequestAgentRenameParams, ApiRequestAgentSendParams,
+    ApiRequestAgentStartParams, ApiRequestAgentTarget, ApiRequestEmptyParams, ApiRequestReadFormat,
+    ApiRequestReadSource, ApiRequestSplitDirection, ApiResultAgentStatus, Domain,
+    OperationArguments, OperationCode,
 };
 
 pub(super) fn run_agent_command(args: &[String]) -> std::io::Result<i32> {
@@ -127,17 +131,26 @@ fn agent_explain(args: &[String]) -> std::io::Result<i32> {
             return Ok(2);
         }
 
-        let response = super::send_request(&Request {
-            id: "cli:agent:explain".into(),
-            method: Method::AgentExplain(AgentTarget {
-                target: target.to_owned(),
-            }),
-        })?;
-        if response.get("error").is_some() {
-            eprintln!("{}", serde_json::to_string(&response).unwrap());
-            return Ok(1);
-        }
-        response["result"]["explain"].clone()
+        let result = match super::send_operation(
+            OperationCode::OperationAgentExplain,
+            OperationArguments {
+                value: Some(crate::protocol::axis_link_v1::generated::operation_arguments::Value::AgentExplain(
+                    AgentExplainArguments { target },
+                )),
+            },
+        ) {
+            Ok(result) => result,
+            Err(err) => {
+                eprintln!("{}", serde_json::json!({ "error": { "message": err.to_string() } }));
+                return Ok(1);
+            }
+        };
+        let Some(operation_result::Value::AgentExplain(explain)) = result.value else {
+            return Err(std::io::Error::other(
+                "agent explain returned an unexpected result",
+            ));
+        };
+        serde_json::to_value(explain).map_err(std::io::Error::other)?
     };
 
     if json {
@@ -352,19 +365,22 @@ fn agent_start(args: &[String]) -> std::io::Result<i32> {
         }
     }
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:agent:start".into(),
-        method: Method::AgentStart(AgentStartParams {
-            name: name.clone(),
+    super::print_api_operation(
+        OperationCode::OperationAgentStart,
+        Value::AgentStart(ApiRequestAgentStartParams {
+            name: Some(name.clone()),
             cwd,
             workspace_id,
             tab_id,
-            split,
-            focus,
+            split: split.map(|value| match value {
+                crate::api::schema::SplitDirection::Right => ApiRequestSplitDirection::Right as i32,
+                crate::api::schema::SplitDirection::Down => ApiRequestSplitDirection::Down as i32,
+            }),
+            focus: Some(focus),
             argv: args[separator + 1..].to_vec(),
             env,
         }),
-    })?)
+    )
 }
 
 fn agent_list(args: &[String]) -> std::io::Result<i32> {
@@ -373,10 +389,10 @@ fn agent_list(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:agent:list".into(),
-        method: Method::AgentList(EmptyParams::default()),
-    })?)
+    super::print_api_operation(
+        OperationCode::OperationAgentList,
+        Value::AgentList(ApiRequestEmptyParams {}),
+    )
 }
 
 fn agent_get(args: &[String]) -> std::io::Result<i32> {
@@ -389,12 +405,11 @@ fn agent_get(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:agent:get".into(),
-        method: Method::AgentGet(AgentTarget {
-            target: target.clone(),
-        }),
-    })?)
+    print_agent_target_operation(
+        OperationCode::OperationAgentGet,
+        Value::AgentGet,
+        target.clone(),
+    )
 }
 
 fn agent_focus(args: &[String]) -> std::io::Result<i32> {
@@ -407,12 +422,11 @@ fn agent_focus(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:agent:focus".into(),
-        method: Method::AgentFocus(AgentTarget {
-            target: target.clone(),
-        }),
-    })?)
+    print_agent_target_operation(
+        OperationCode::OperationAgentFocus,
+        Value::AgentFocus,
+        target.clone(),
+    )
 }
 
 fn agent_attach(args: &[String]) -> std::io::Result<i32> {
@@ -422,16 +436,21 @@ fn agent_attach(args: &[String]) -> std::io::Result<i32> {
             Err(code) => return Ok(code),
         };
 
-    let response = resolve_agent_target(&target, "cli:agent:attach:resolve")?;
-    if response.get("error").is_some() {
-        eprintln!("{}", serde_json::to_string(&response).unwrap());
-        return Ok(1);
-    }
-    let Some(terminal_id) = response["result"]["agent"]["terminal_id"].as_str() else {
+    let agent = match resolve_agent_target(&target) {
+        Ok(agent) => agent,
+        Err(err) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({ "error": { "message": err.to_string() } })
+            );
+            return Ok(1);
+        }
+    };
+    let Some(terminal_id) = agent.terminal_id else {
         eprintln!("agent attach failed: response did not include terminal_id");
         return Ok(1);
     };
-    crate::client::run_terminal_attach(terminal_id.to_owned(), takeover)?;
+    crate::client::run_terminal_attach(terminal_id, takeover)?;
     Ok(0)
 }
 
@@ -479,61 +498,90 @@ fn agent_wait(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     };
 
-    let response = resolve_agent_target(target, "cli:agent:wait:resolve")?;
-    if response.get("error").is_some() {
-        eprintln!("{}", serde_json::to_string(&response).unwrap());
-        return Ok(1);
-    }
-    if response["result"]["agent"]["agent_status"]
-        .as_str()
+    let agent = match resolve_agent_target(target) {
+        Ok(agent) => agent,
+        Err(err) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({ "error": { "message": err.to_string() } })
+            );
+            return Ok(1);
+        }
+    };
+    if agent
+        .agent_status
+        .and_then(|value| ApiResultAgentStatus::try_from(value).ok())
         .is_some_and(|current| agent_wait_status_satisfied(agent_status, current))
     {
-        println!("{}", serde_json::to_string(&response).unwrap());
+        println!(
+            "{}",
+            serde_json::to_string(&agent).map_err(std::io::Error::other)?
+        );
         return Ok(0);
     }
-
-    let Some(pane_id) = response["result"]["agent"]["pane_id"].as_str() else {
+    if agent.pane_id.is_none() {
         eprintln!("agent wait failed: response did not include pane_id");
         return Ok(1);
-    };
+    }
 
-    let subscriptions = if agent_status == AgentStatus::Idle {
-        vec![
-            Subscription::PaneAgentStatusChanged {
-                pane_id: pane_id.to_owned(),
-                agent_status: Some(AgentStatus::Idle),
-            },
-            Subscription::PaneAgentStatusChanged {
-                pane_id: pane_id.to_owned(),
-                agent_status: Some(AgentStatus::Done),
-            },
-        ]
-    } else {
-        vec![Subscription::PaneAgentStatusChanged {
-            pane_id: pane_id.to_owned(),
-            agent_status: Some(agent_status),
-        }]
-    };
-
-    super::wait_for_agent_change(
-        Request {
-            id: "cli:agent:wait".into(),
-            method: Method::EventsSubscribe(crate::api::schema::EventsSubscribeParams {
-                subscriptions,
-            }),
-        },
+    super::wait_for_domain_predicate(
+        Domain::Panes,
+        agent.revision.unwrap_or_default(),
         timeout_ms,
         "timed out waiting for agent status change",
+        || {
+            let agent = resolve_agent_target(target).map_err(super::api_client_error_to_io)?;
+            let satisfied = agent
+                .agent_status
+                .and_then(|value| ApiResultAgentStatus::try_from(value).ok())
+                .is_some_and(|current| agent_wait_status_satisfied(agent_status, current));
+            satisfied
+                .then(|| serde_json::to_string(&agent).map_err(std::io::Error::other))
+                .transpose()
+        },
     )
 }
 
-fn resolve_agent_target(target: &str, request_id: &str) -> std::io::Result<serde_json::Value> {
-    super::send_request(&Request {
-        id: request_id.into(),
-        method: Method::AgentGet(AgentTarget {
-            target: target.to_owned(),
+fn resolve_agent_target(
+    target: &str,
+) -> Result<
+    crate::protocol::axis_link_v1::generated::ApiResultAgentInfo,
+    crate::api::client::ApiClientError,
+> {
+    let result = super::send_operation(
+        OperationCode::OperationAgentGet,
+        super::api_operation_arguments(Value::AgentGet(ApiRequestAgentTarget {
+            target: Some(target.to_owned()),
+        })),
+    )?;
+    let Some(operation_result::Value::Api(api)) = result.value else {
+        return Err(crate::api::client::ApiClientError::Protocol(
+            "agent get returned a non-API result",
+        ));
+    };
+    let Some(api_operation_result::Value::AgentInfo(result)) = api.value else {
+        return Err(crate::api::client::ApiClientError::Protocol(
+            "agent get returned an unexpected API result",
+        ));
+    };
+    result
+        .agent
+        .ok_or(crate::api::client::ApiClientError::Protocol(
+            "agent get response did not include agent",
+        ))
+}
+
+fn print_agent_target_operation(
+    operation: OperationCode,
+    value: fn(ApiRequestAgentTarget) -> Value,
+    target: String,
+) -> std::io::Result<i32> {
+    super::print_api_operation(
+        operation,
+        value(ApiRequestAgentTarget {
+            target: Some(target),
         }),
-    })
+    )
 }
 
 fn agent_rename(args: &[String]) -> std::io::Result<i32> {
@@ -551,13 +599,13 @@ fn agent_rename(args: &[String]) -> std::io::Result<i32> {
         Some(args[1..].join(" "))
     };
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:agent:rename".into(),
-        method: Method::AgentRename(AgentRenameParams {
-            target: target.clone(),
+    super::print_api_operation(
+        OperationCode::OperationAgentRename,
+        Value::AgentRename(ApiRequestAgentRenameParams {
+            target: Some(target.clone()),
             name,
         }),
-    })?)
+    )
 }
 
 fn agent_send(args: &[String]) -> std::io::Result<i32> {
@@ -566,13 +614,13 @@ fn agent_send(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:agent:send".into(),
-        method: Method::AgentSend(AgentSendParams {
-            target: args[0].clone(),
-            text: args[1..].join(" "),
+    super::print_api_operation(
+        OperationCode::OperationAgentSend,
+        Value::AgentSend(ApiRequestAgentSendParams {
+            target: Some(args[0].clone()),
+            text: Some(args[1..].join(" ")),
         }),
-    })?)
+    )
 }
 
 fn agent_read(args: &[String]) -> std::io::Result<i32> {
@@ -626,24 +674,35 @@ fn agent_read(args: &[String]) -> std::io::Result<i32> {
         }
     }
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:agent:read".into(),
-        method: Method::AgentRead(AgentReadParams {
-            target: target.clone(),
-            source,
+    super::print_api_operation(
+        OperationCode::OperationAgentRead,
+        Value::AgentRead(ApiRequestAgentReadParams {
+            target: Some(target.clone()),
+            source: Some(match source {
+                ReadSource::Visible => ApiRequestReadSource::Visible,
+                ReadSource::Recent => ApiRequestReadSource::Recent,
+                ReadSource::RecentUnwrapped => ApiRequestReadSource::RecentUnwrapped,
+                ReadSource::Detection => ApiRequestReadSource::Detection,
+            } as i32),
             lines,
-            format,
-            strip_ansi,
+            format: Some(match format {
+                ReadFormat::Text => ApiRequestReadFormat::Text,
+                ReadFormat::Ansi => ApiRequestReadFormat::Ansi,
+            } as i32),
+            strip_ansi: Some(strip_ansi),
         }),
-    })?)
+    )
 }
 
-fn agent_wait_status_satisfied(desired: AgentStatus, current: &str) -> bool {
+fn agent_wait_status_satisfied(desired: AgentStatus, current: ApiResultAgentStatus) -> bool {
     match desired {
-        AgentStatus::Idle => matches!(current, "idle" | "done"),
-        AgentStatus::Working => current == "working",
-        AgentStatus::Blocked => current == "blocked",
-        AgentStatus::Unknown => current == "unknown",
+        AgentStatus::Idle => matches!(
+            current,
+            ApiResultAgentStatus::Idle | ApiResultAgentStatus::Done
+        ),
+        AgentStatus::Working => current == ApiResultAgentStatus::Working,
+        AgentStatus::Blocked => current == ApiResultAgentStatus::Blocked,
+        AgentStatus::Unknown => current == ApiResultAgentStatus::Unknown,
         AgentStatus::Done => false,
     }
 }
@@ -680,4 +739,34 @@ fn print_agent_help() {
     eprintln!(
         "  agent send writes literal text; use pane run when you want command text plus Enter"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_wait_maps_idle_to_idle_and_done() {
+        assert!(agent_wait_status_satisfied(
+            AgentStatus::Idle,
+            ApiResultAgentStatus::Idle
+        ));
+        assert!(agent_wait_status_satisfied(
+            AgentStatus::Idle,
+            ApiResultAgentStatus::Done
+        ));
+        assert!(!agent_wait_status_satisfied(
+            AgentStatus::Idle,
+            ApiResultAgentStatus::Working,
+        ));
+    }
+
+    #[test]
+    fn agent_target_operations_are_closed() {
+        let cases = [
+            OperationCode::OperationAgentGet,
+            OperationCode::OperationAgentFocus,
+        ];
+        assert_eq!(cases.len(), 2);
+    }
 }

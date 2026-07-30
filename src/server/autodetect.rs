@@ -16,8 +16,6 @@ use std::time::Duration;
 
 use tracing::info;
 
-use super::socket_paths::client_socket_path;
-
 /// Maximum time to wait for the server's client socket to become ready
 /// after spawning the server process.
 const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -25,8 +23,7 @@ const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Poll interval when waiting for the server socket to appear.
 const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Timeout for checking the stable JSON API before attaching to the binary protocol socket.
-const STATUS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const LINK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Private daemon-start hint used to seed a fresh headless server from the
 /// directory where the user ran `axis`.
@@ -45,132 +42,127 @@ pub(crate) const STARTUP_CWD_ENV_VAR: &str = "AXIS_STARTUP_CWD";
 /// when nobody is listening.
 #[allow(dead_code)] // Public API for external use and testing
 pub fn is_server_listening() -> bool {
-    is_server_listening_at(&client_socket_path())
+    is_server_listening_at(&crate::api::link_socket_path())
 }
 
 /// Checks whether a axis server is listening at a specific socket path.
 fn is_server_listening_at(socket_path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        let _ = socket_path;
-        read_server_status().ok().flatten().is_some()
-    }
+    link_endpoint_accepts_hello(socket_path).unwrap_or(false)
+}
 
-    #[cfg(not(windows))]
-    {
-        if !socket_path.exists() {
-            return false;
-        }
+pub(crate) fn link_endpoint_accepts_hello(socket_path: &Path) -> io::Result<bool> {
+    link_endpoint_matches_product(socket_path, None)
+}
 
-        match crate::ipc::connect_local_stream(socket_path) {
-            Ok(_) => {
-                // Server is listening. Close the test connection immediately.
-                // The server's handshake handler will time out on this connection
-                // since we don't send Hello, which is fine.
-                true
-            }
-            Err(err)
+fn link_endpoint_matches_product(
+    socket_path: &Path,
+    expected: Option<&crate::protocol::axis_link_v1::generated::UpdateManifest>,
+) -> io::Result<bool> {
+    use crate::protocol::axis_link_v1::client_runtime::ClientLinkRuntime;
+    use crate::protocol::axis_link_v1::generated::{PresentationEncoding, Role};
+
+    let mut connection =
+        match crate::protocol::axis_link_v1::carrier::LocalConnection::connect_at(socket_path) {
+            Ok(connection) => connection,
+            Err(error)
                 if matches!(
-                    err.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::NotFound
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
                 ) =>
             {
-                // Socket file exists but nobody is listening — stale socket.
-                false
+                return Ok(false);
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                // Socket file disappeared between exists() and connect().
-                false
-            }
-            Err(err) => {
-                // Other errors (permission denied, etc.) — assume not listening.
-                tracing::warn!(err = %err, "unexpected error checking server socket");
-                false
-            }
-        }
-    }
-}
-
-fn read_server_status() -> io::Result<Option<crate::api::RuntimeStatus>> {
-    crate::api::read_runtime_status_at(&crate::api::socket_path(), STATUS_REQUEST_TIMEOUT)
-}
-
-#[cfg(windows)]
-fn client_protocol_accepts_hello(socket_path: &Path) -> io::Result<bool> {
-    if !socket_path.exists() {
-        return Ok(false);
-    }
-
-    let mut stream = match crate::ipc::connect_local_stream(socket_path) {
-        Ok(stream) => stream,
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::NotFound
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::WouldBlock
-            ) =>
-        {
+            Err(error) => return Err(error),
+        };
+    connection.set_read_timeout(Some(LINK_PROBE_TIMEOUT))?;
+    let mut id = [0_u8; 16];
+    id[8..].copy_from_slice(&(std::process::id() as u64).to_be_bytes());
+    id[0] = 1;
+    let mut runtime = ClientLinkRuntime::new(
+        id,
+        id,
+        Role::Automation,
+        vec![PresentationEncoding::AnsiBytes],
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
+    if let Err(error) = connection.write_envelope(&runtime.hello_envelope(None)) {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::UnexpectedEof
+        ) {
             return Ok(false);
         }
-        Err(err) => return Err(err),
-    };
-
-    let hello = crate::protocol::ClientMessage::Hello {
-        version: crate::protocol::PROTOCOL_VERSION,
-        cols: 80,
-        rows: 24,
-        cell_width_px: 0,
-        cell_height_px: 0,
-        requested_encoding: crate::protocol::RenderEncoding::SemanticFrame,
-        keybindings: crate::protocol::ClientKeybindings::Server,
-        launch_mode: crate::protocol::ClientLaunchMode::App,
-        auto_forward_ports: false,
-    };
-
-    match crate::protocol::write_message(&mut stream, &hello) {
-        Ok(()) => Ok(true),
-        Err(crate::protocol::FramingError::Io(err))
-            if matches!(
-                err.kind(),
-                io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::NotFound
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::WouldBlock
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::ConnectionReset
-            ) =>
+        return Err(error);
+    }
+    let mut hello = false;
+    let mut baseline = false;
+    for _ in 0..8 {
+        let envelope = match connection.read_envelope() {
+            Ok(Some(envelope)) => envelope,
+            Ok(None) => return Ok(false),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(crate::protocol::axis_link_v1::generated::envelope::Body::ServerHello(value)) =
+            &envelope.body
         {
-            Ok(false)
+            if let Some(expected) = expected {
+                let Some(product) = value.product.as_ref() else {
+                    return Ok(false);
+                };
+                let channel = crate::protocol::axis_link_v1::generated::UpdateChannel::try_from(
+                    expected.channel,
+                )
+                .ok()
+                .map(|value| match value {
+                    crate::protocol::axis_link_v1::generated::UpdateChannel::Stable => "stable",
+                    crate::protocol::axis_link_v1::generated::UpdateChannel::Preview => "preview",
+                    _ => "",
+                });
+                if product.version != expected.version
+                    || product.build_id != expected.build_id
+                    || product.target_triple != expected.target_triple
+                    || Some(product.channel.as_str()) != channel
+                    || product.protocol_major_min != expected.protocol_major_min
+                    || product.protocol_major_max != expected.protocol_major_max
+                    || product.protocol_minor_max != expected.protocol_minor_max
+                {
+                    return Ok(false);
+                }
+            }
+            hello = true;
         }
-        Err(err) => Err(io::Error::other(err.to_string())),
+        baseline |= matches!(
+            &envelope.body,
+            Some(crate::protocol::axis_link_v1::generated::envelope::Body::PresentationBaseline(_))
+        );
+        runtime
+            .accept_server_envelope(envelope)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
+        while let Some(envelope) = runtime.take_stream_outbound() {
+            connection.write_envelope(&envelope)?;
+        }
+        if hello && baseline {
+            return Ok(true);
+        }
     }
-}
-
-fn validate_running_server_compatibility() -> io::Result<()> {
-    let Some(status) = read_server_status()? else {
-        return Err(io::Error::other(format!(
-            "a axis server is listening, but its status API is unavailable.\n\n{}\nIf that fails, stop the old server process manually.",
-            crate::session::active_restart_after_update_guidance()
-        )));
-    };
-
-    if status.protocol == Some(crate::protocol::PROTOCOL_VERSION) {
-        return Ok(());
-    }
-
-    Err(io::Error::other(format!(
-        "Axis was updated, but this session is still running the old server.\n\nserver: v{} protocol {}\nclient: v{} protocol {}\n\n{}",
-        status.version.as_deref().unwrap_or("unknown"),
-        status
-            .protocol
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "unknown".to_string()),
-        crate::build_info::version(),
-        crate::protocol::PROTOCOL_VERSION,
-        crate::session::active_restart_after_update_guidance()
-    )))
+    Ok(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -192,13 +184,14 @@ pub fn spawn_server_daemon() -> io::Result<crate::platform::ManagedDaemonLaunch>
     info!(exe = %exe.display(), "spawning server daemon");
 
     let command = build_server_daemon_command(exe);
-    let launched = crate::platform::launch_managed_server_daemon(command, &client_socket_path())
-        .map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!("failed to launch managed axis server: {err}"),
-            )
-        })?;
+    let launched =
+        crate::platform::launch_managed_server_daemon(command, &crate::api::link_socket_path())
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("failed to launch managed axis server: {err}"),
+                )
+            })?;
 
     info!(
         pid = launched.pid,
@@ -206,6 +199,97 @@ pub fn spawn_server_daemon() -> io::Result<crate::platform::ManagedDaemonLaunch>
         disposition = ?launched.disposition,
         "server daemon launch completed"
     );
+    Ok(launched)
+}
+
+pub(crate) fn spawn_server_daemon_from_verified_path_with_marker(
+    retained_executable: std::fs::File,
+    executable: PathBuf,
+    marker: Option<&str>,
+) -> io::Result<crate::platform::ManagedDaemonLaunch> {
+    if !executable.is_absolute() || !retained_executable.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unverified server executable",
+        ));
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let expected_digest = {
+        use sha2::Digest as _;
+        use std::io::Seek as _;
+        let mut retained_executable = &retained_executable;
+        retained_executable.rewind()?;
+        let mut hash = sha2::Sha256::new();
+        std::io::copy(&mut retained_executable, &mut hash)?;
+        hash.finalize().to_vec()
+    };
+    let mut command = build_server_daemon_command(executable);
+    if let Some(marker) = marker {
+        if !marker.starts_with("--axis-bootstrap-owned=") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid bootstrap marker",
+            ));
+        }
+        command.arg(marker);
+    }
+    let launched =
+        crate::platform::launch_managed_server_daemon(command, &crate::api::link_socket_path())?;
+    if launched.disposition != crate::platform::ManagedDaemonLaunchDisposition::Started {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "another managed server won the bootstrap launch",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    let running_path = PathBuf::from(format!("/proc/{}/exe", launched.pid));
+    #[cfg(target_os = "macos")]
+    let running_path = {
+        let mut bytes = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let length = unsafe {
+            libc::proc_pidpath(
+                launched.pid as i32,
+                bytes.as_mut_ptr().cast(),
+                bytes.len() as u32,
+            )
+        };
+        if length <= 0 {
+            let error = io::Error::last_os_error();
+            let _ = crate::platform::terminate_managed_daemon(&launched);
+            return Err(error);
+        }
+        bytes.truncate(length as usize);
+        PathBuf::from(std::ffi::OsString::from(String::from_utf8(bytes).map_err(
+            |_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "managed executable path is not UTF-8",
+                )
+            },
+        )?))
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use sha2::Digest as _;
+        let mut running = match std::fs::File::open(running_path) {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = crate::platform::terminate_managed_daemon(&launched);
+                return Err(error);
+            }
+        };
+        let mut hash = sha2::Sha256::new();
+        if std::io::copy(&mut running, &mut hash).is_err()
+            || hash.finalize().as_slice() != expected_digest
+        {
+            let _ = crate::platform::terminate_managed_daemon(&launched);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "managed server executable digest mismatch",
+            ));
+        }
+    }
+    drop(retained_executable);
     Ok(launched)
 }
 
@@ -234,9 +318,7 @@ fn build_server_daemon_command(exe: PathBuf) -> Command {
     }
 
     if crate::session::explicit_session_requested() {
-        command
-            .env_remove(crate::api::SOCKET_PATH_ENV_VAR)
-            .env_remove("AXIS_CLIENT_SOCKET_PATH");
+        command.env_remove(crate::api::SOCKET_PATH_ENV_VAR);
     }
 
     command
@@ -255,13 +337,6 @@ pub fn wait_for_server_socket(socket_path: &Path, timeout: Duration) -> io::Resu
     let deadline = std::time::Instant::now() + timeout;
 
     while std::time::Instant::now() < deadline {
-        #[cfg(windows)]
-        if client_protocol_accepts_hello(socket_path)? {
-            info!(path = %socket_path.display(), "server client protocol ready");
-            return Ok(());
-        }
-
-        #[cfg(not(windows))]
         if is_server_listening_at(socket_path) {
             info!(path = %socket_path.display(), "server socket ready");
             return Ok(());
@@ -295,11 +370,10 @@ pub fn wait_for_server_socket(socket_path: &Path, timeout: Duration) -> io::Resu
 /// 2. If no server → spawn server daemon → wait for socket readiness
 /// 3. Run the thin client (which connects to the server)
 pub fn ensure_server_ready() -> io::Result<()> {
-    let socket_path = client_socket_path();
-    info!(path = %socket_path.display(), "auto-detect launch starting");
+    let socket_path = crate::api::link_socket_path();
+    info!(path = %socket_path.display(), "Axis Link auto-detect launch starting");
 
     if is_server_listening_at(&socket_path) {
-        validate_running_server_compatibility()?;
         info!("server already running, attaching as client");
     } else {
         info!("no server running, spawning server daemon");
@@ -324,9 +398,8 @@ pub fn auto_detect_launch() -> io::Result<()> {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
-    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{atomic::AtomicBool, Arc, Mutex, OnceLock};
 
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -341,6 +414,58 @@ mod tests {
         std::path::PathBuf::from(format!("/tmp/ha-{name}-{}-{nanos}", std::process::id()))
     }
 
+    fn spawn_link_probe_server(
+        path: PathBuf,
+        delay: Duration,
+    ) -> std::thread::JoinHandle<io::Result<()>> {
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let endpoint = crate::protocol::axis_link_v1::carrier::LocalEndpoint::bind_at(path)?;
+            endpoint.set_nonblocking_accept()?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let connection = loop {
+                match endpoint.accept() {
+                    Ok(connection) => break connection,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "test Link probe was not received",
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            connection.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let runtime = crate::server::client_transport::new_shared_runtime(format!(
+                "probe-test-{}",
+                std::process::id()
+            ))?;
+            let (events, mut event_rx) = tokio::sync::mpsc::channel(8);
+            let owner = std::thread::spawn(move || {
+                let Some(crate::server::client_transport::ServerEvent::AutomationConnected {
+                    ack,
+                    ..
+                }) = event_rx.blocking_recv()
+                else {
+                    panic!("expected Automation owner registration")
+                };
+                ack.send(()).unwrap();
+            });
+            let result = crate::server::client_transport::handle_client_handshake(
+                connection,
+                1,
+                runtime,
+                &events,
+                &Arc::new(AtomicBool::new(false)),
+            );
+            owner.join().unwrap();
+            result
+        })
+    }
+
     #[test]
     fn is_server_listening_returns_false_for_nonexistent_path() {
         let dir = unique_test_dir("nonexistent");
@@ -352,7 +477,6 @@ mod tests {
     fn server_daemon_command_clears_socket_overrides_for_explicit_session() {
         let _guard = env_lock().lock().unwrap();
         std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, "/tmp/inherited.sock");
-        std::env::set_var("AXIS_CLIENT_SOCKET_PATH", "/tmp/inherited-client.sock");
         std::env::remove_var(crate::session::SESSION_ENV_VAR);
         crate::session::clear_explicit_session_for_test();
         let args = vec![
@@ -375,11 +499,7 @@ mod tests {
         assert!(envs.iter().any(|(key, value)| {
             *key == OsStr::new(crate::api::SOCKET_PATH_ENV_VAR) && value.is_none()
         }));
-        assert!(envs.iter().any(|(key, value)| {
-            *key == OsStr::new("AXIS_CLIENT_SOCKET_PATH") && value.is_none()
-        }));
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
-        std::env::remove_var("AXIS_CLIENT_SOCKET_PATH");
         std::env::remove_var(crate::session::SESSION_ENV_VAR);
         crate::session::clear_explicit_session_for_test();
     }
@@ -451,13 +571,13 @@ cat /proc/self/cgroup
     }
 
     #[test]
-    fn is_server_listening_returns_true_for_live_socket() {
+    fn is_server_listening_rejects_non_link_listener() {
         let dir = unique_test_dir("live");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.sock");
 
         let _listener = UnixListener::bind(&path).unwrap();
-        assert!(is_server_listening_at(&path));
+        assert!(!is_server_listening_at(&path));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -499,11 +619,10 @@ cat /proc/self/cgroup
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.sock");
 
-        let _listener = UnixListener::bind(&path).unwrap();
-
-        // Should succeed immediately (socket is already ready).
-        let result = wait_for_server_socket(&path, Duration::from_millis(100));
+        let server = spawn_link_probe_server(path.clone(), Duration::ZERO);
+        let result = wait_for_server_socket(&path, Duration::from_secs(1));
         assert!(result.is_ok());
+        server.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -526,115 +645,10 @@ cat /proc/self/cgroup
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.sock");
 
-        // Spawn a thread that will create the listener after a short delay.
-        let path_clone = path.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            let _listener = UnixListener::bind(&path_clone).unwrap();
-            // Keep the listener alive for a bit.
-            std::thread::sleep(Duration::from_secs(1));
-        });
-
-        // Wait with a generous timeout — should succeed.
+        let server = spawn_link_probe_server(path.clone(), Duration::from_millis(50));
         let result = wait_for_server_socket(&path, Duration::from_secs(2));
         assert!(result.is_ok());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn read_server_status_at_reads_ping_response() {
-        let dir = unique_test_dir("status");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("api.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = String::new();
-            BufReader::new(stream.try_clone().unwrap())
-                .read_line(&mut request)
-                .unwrap();
-            assert!(request.contains("ping"));
-            stream
-                .write_all(
-                    b"{\"id\":\"autodetect:server:status\",\"result\":{\"type\":\"pong\",\"version\":\"0.5.5\",\"protocol\":2}}\n",
-                )
-                .unwrap();
-            stream.flush().unwrap();
-        });
-
-        let status = crate::api::read_runtime_status_at(&path, Duration::from_millis(200))
-            .unwrap()
-            .unwrap();
-        let _ = handle.join();
-        assert_eq!(status.version.as_deref(), Some("0.5.5"));
-        assert_eq!(status.protocol, Some(2));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn validate_running_server_compatibility_fails_when_status_api_missing() {
-        let _guard = env_lock().lock().unwrap();
-        let dir = unique_test_dir("missing-api");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("api.sock");
-        std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, &path);
-
-        let err = validate_running_server_compatibility().unwrap_err();
-
-        assert!(
-            err.to_string().contains("status API is unavailable"),
-            "unexpected error: {err}"
-        );
-        std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn validate_running_server_compatibility_names_session_commands_for_protocol_mismatch() {
-        let _guard = env_lock().lock().unwrap();
-        let dir = unique_test_dir("named-protocol");
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
-        std::env::set_var(crate::session::SESSION_ENV_VAR, "work");
-        std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
-        crate::session::clear_explicit_session_for_test();
-        let path = crate::session::api_socket_path_for(Some("work"));
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let listener = UnixListener::bind(&path).unwrap();
-        let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = String::new();
-            BufReader::new(stream.try_clone().unwrap())
-                .read_line(&mut request)
-                .unwrap();
-            assert!(request.contains("ping"));
-            let body = format!(
-                "{{\"id\":\"autodetect:server:status\",\"result\":{{\"type\":\"pong\",\"version\":\"0.5.5\",\"protocol\":{}}}}}\n",
-                crate::protocol::PROTOCOL_VERSION + 1
-            );
-            stream.write_all(body.as_bytes()).unwrap();
-            stream.flush().unwrap();
-        });
-
-        let err = validate_running_server_compatibility().unwrap_err();
-        let message = err.to_string();
-
-        let _ = handle.join();
-        assert!(
-            message.contains("Stop the old server to use the new version"),
-            "unexpected error: {message}"
-        );
-        assert!(
-            message.contains("Run `axis session stop work`"),
-            "unexpected error: {message}"
-        );
-        assert!(
-            message.contains("then run `axis session attach work` again"),
-            "unexpected error: {message}"
-        );
-        std::env::remove_var("XDG_CONFIG_HOME");
-        std::env::remove_var(crate::session::SESSION_ENV_VAR);
-        std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
-        crate::session::clear_explicit_session_for_test();
+        server.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

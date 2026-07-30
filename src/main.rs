@@ -58,9 +58,9 @@ mod agent_resume;
 mod api;
 mod app;
 mod attention;
+mod bootstrap;
+mod browser_url;
 mod build_info;
-#[cfg(not(windows))]
-mod checksum;
 mod cli;
 mod client;
 mod config;
@@ -71,7 +71,6 @@ mod detect;
 mod events;
 mod ghostty;
 mod handoff_runtime;
-mod host_control;
 mod input;
 mod integration;
 mod ipc;
@@ -84,7 +83,7 @@ mod platform;
 mod plugin_command;
 mod plugin_paths;
 mod product_announcements;
-mod protocol;
+pub mod protocol;
 mod pty;
 mod raw_input;
 mod release_notes;
@@ -99,7 +98,6 @@ mod remote_boundary_tests {
             axis: "axis".into(),
             session: "default".into(),
             local_socket: "axis.sock".into(),
-            gateway: None,
             require_running: false,
         };
         let capabilities = TransportCapabilities {
@@ -461,7 +459,6 @@ max_depth = 4
 # type = "remote"
 # transport = "openssh" # or "netbird"
 # target = "user@example-host"
-# auto_forward_ports = false
 # default_session = "default"
 
 # Optional aggregate limits for each Axis-owned workspace process group.
@@ -540,8 +537,12 @@ fn exit_if_nested_disabled(config: &config::Config) {
 }
 
 fn main() -> io::Result<()> {
-    let raw_args: Vec<String> = std::env::args().collect();
-    if let Some(code) = cli::maybe_run_browser_opener(&raw_args)? {
+    let raw_os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let raw_args = raw_os_args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    if let Some(code) = bootstrap::maybe_run(&raw_args)? {
         std::process::exit(code);
     }
     let args = match session::configure_from_args(&raw_args) {
@@ -552,6 +553,11 @@ fn main() -> io::Result<()> {
             std::process::exit(2);
         }
     };
+    bootstrap::parse_owned_marker(&args)?;
+    bootstrap::launch_active_if_needed(&raw_os_args)?;
+    if let Some(code) = cli::maybe_run_browser_opener(&raw_args)? {
+        std::process::exit(code);
+    }
     let (args, remote_launch) = match remote::extract_remote_args(&args) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -575,17 +581,6 @@ fn main() -> io::Result<()> {
         std::process::exit(2);
     }
 
-    if args.get(1).map(String::as_str) == Some("host-control") && args.len() == 2 {
-        return host_control::serve_stdio(std::io::stdin().lock(), std::io::stdout().lock());
-    }
-    #[cfg(not(windows))]
-    if args.get(1).map(String::as_str) == Some("fleet-update-helper") && args.len() == 2 {
-        return update::serve_fleet_update_helper(
-            std::io::stdin().lock(),
-            std::io::stdout().lock(),
-        );
-    }
-
     if let cli::CommandOutcome::Handled(code) = cli::maybe_run(&args)? {
         std::process::exit(code);
     }
@@ -607,22 +602,6 @@ fn main() -> io::Result<()> {
     }
 
     if args.get(1).map(|s| s.as_str()) == Some("update") {
-        #[cfg(not(windows))]
-        match update::parse_fleet_update_args(&args[2..]) {
-            Ok(Some(options)) => {
-                if let Err(err) = update::fleet_update(options) {
-                    eprintln!("update failed: {err}");
-                    std::process::exit(1);
-                }
-                return Ok(());
-            }
-            Ok(None) => {}
-            Err(err) => {
-                eprintln!("{err}");
-                eprintln!("{}", update::UPDATE_USAGE);
-                std::process::exit(2);
-            }
-        }
         let options = match update::parse_self_update_args(&args[2..]) {
             Ok(options) => options,
             Err(err) if err.starts_with("usage:") => {
@@ -656,8 +635,7 @@ fn main() -> io::Result<()> {
         println!("       axis --remote <ssh-target> [--session <name>]");
         println!("       axis session attach <name>");
         println!("       axis completion zsh");
-        println!("       axis update [--handoff]");
-        println!("       axis update --target <local|connection> [--target <local|connection> ...] [--source <binary>]");
+        println!("       axis update");
         println!("       axis channel set <stable|preview>");
         println!("       axis server stop");
         println!("       axis server reload-config");
@@ -671,7 +649,7 @@ fn main() -> io::Result<()> {
         println!("       axis tab <subcommand> ...");
         println!("       axis notification <subcommand> ...");
         println!("       axis attention <subcommand> ...");
-        println!("       axis browser open <url> [--callback-port PORT]");
+        println!("       axis browser open <url>");
         println!("       axis agent <subcommand> ...");
         println!("       axis pane <subcommand> ...");
         println!("       axis wait <subcommand> ...");
@@ -689,7 +667,7 @@ fn main() -> io::Result<()> {
             ("axis completion zsh", "Generate shell completions for zsh"),
             (
                 "axis server stop",
-                "Stop the running server via the API socket",
+                "Stop the running server through Axis Link",
             ),
             (
                 "axis channel set <stable|preview>",
@@ -713,20 +691,20 @@ fn main() -> io::Result<()> {
             ),
             (
                 "axis api <subcommand>",
-                "Inspect socket API metadata and live runtime state",
+                "Inspect Axis Link metadata and live runtime state",
             ),
             (
                 "axis workspace <subcommand>",
-                "Workspace helpers over the socket API",
+                "Workspace helpers over Axis Link",
             ),
             (
                 "axis worktree <subcommand>",
-                "Git worktree helpers over the socket API",
+                "Git worktree helpers over Axis Link",
             ),
-            ("axis tab <subcommand>", "Tab helpers over the socket API"),
+            ("axis tab <subcommand>", "Tab helpers over Axis Link"),
             (
                 "axis notification <subcommand>",
-                "Notification helpers over the socket API",
+                "Notification helpers over Axis Link",
             ),
             (
                 "axis attention <subcommand>",
@@ -734,15 +712,15 @@ fn main() -> io::Result<()> {
             ),
             (
                 "axis agent <subcommand>",
-                "Agent/terminal helpers over the socket API",
+                "Agent/terminal helpers over Axis Link",
             ),
             (
                 "axis pane <subcommand>",
-                "Pane control helpers over the socket API",
+                "Pane control helpers over Axis Link",
             ),
             (
                 "axis wait <subcommand>",
-                "Blocking wait helpers over the socket API",
+                "Blocking wait helpers over Axis Link",
             ),
             (
                 "axis session <subcommand>",
@@ -765,7 +743,9 @@ fn main() -> io::Result<()> {
         println!("  --remote <target>   Attach through SSH to a remote Axis server");
         println!("  --remote-keybindings <local|server>");
         println!("                      Keybindings for --remote app attach (default: local)");
-        println!("  --handoff           Opt into live handoff for update or remote attach");
+        println!("  --handoff           Opt into live handoff for remote attach");
+        println!("  --no-port-map-loopback");
+        println!("                      Disable remote loopback port mapping");
         println!("  --default-config    Print default configuration and exit");
         println!("  --version, -V       Print version and exit");
         println!("  --help, -h          Show this help");
@@ -793,6 +773,7 @@ fn main() -> io::Result<()> {
         "--session",
         "--remote",
         "--remote-keybindings",
+        "--no-port-map-loopback",
         "--version",
         "-V",
         "--default-config",
@@ -861,17 +842,10 @@ fn main() -> io::Result<()> {
 
     init_logging();
 
-    let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    // Monolithic mode has no public command endpoint. Automation is served only by the
+    // canonical Axis Link endpoint in server mode.
+    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let event_hub = api::EventHub::default();
-    let _api_server = match api::start_server_with_capabilities(api_tx, event_hub.clone(), None) {
-        Ok(server) => server,
-        Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
-            eprintln!("error: axis is already running");
-            eprintln!("socket: {}", api::socket_path().display());
-            std::process::exit(1);
-        }
-        Err(err) => return Err(err),
-    };
 
     let modify_other_keys_mode = crate::input::host_modify_other_keys_mode();
 

@@ -1,0 +1,2228 @@
+{
+  "deny_by_default": true,
+  "exceptions": [
+    "finite bootstrap grammar",
+    "server-server Unix descriptor handoff"
+  ],
+  "final_client_server_allowlist": [
+    "axis.link.v1.carrier"
+  ],
+  "site_count": 246,
+  "sites": {
+    "source:src/api/mod.rs:module:endpoint_env:128c808fcb80:1": {
+      "current_classification": "LINK_REQUEST",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/api/mod.rs",
+      "primitive": "endpoint_env",
+      "reason": "physical carrier for Link request/stream semantics",
+      "symbol": "module"
+    },
+    "source:src/api/mod.rs:module:endpoint_env:d979eef5ec4b:1": {
+      "current_classification": "LINK_REQUEST",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/api/mod.rs",
+      "primitive": "endpoint_env",
+      "reason": "physical carrier for Link request/stream semantics",
+      "symbol": "module"
+    },
+    "source:src/app/api/plugins/mod.rs:link_plugin_pane_launch_env:endpoint_env:8f6535ec0c1b:1": {
+      "current_classification": "LINK_CONTROL",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "server",
+      "path": "src/app/api/plugins/mod.rs",
+      "primitive": "endpoint_env",
+      "reason": "injects the sole canonical Axis Link endpoint into a bounded plugin pane child",
+      "symbol": "link_plugin_pane_launch_env"
+    },
+    "source:src/app/api/plugins/mod.rs:link_plugin_pane_protected_env_key:endpoint_env:a3332a4addc3:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.endpoint_env",
+      "owner": "server",
+      "path": "src/app/api/plugins/mod.rs",
+      "primitive": "endpoint_env",
+      "reason": "in-process policy check that prevents plugin override of the canonical Link endpoint",
+      "symbol": "link_plugin_pane_protected_env_key"
+    },
+    "source:src/app/api/plugins/panes.rs:plugin_pane_launch_env:endpoint_env:8f6535ec0c1b:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.endpoint_env",
+      "owner": "local_process",
+      "path": "src/app/api/plugins/panes.rs",
+      "primitive": "endpoint_env",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "plugin_pane_launch_env"
+    },
+    "source:src/app/api/plugins/panes.rs:plugin_pane_protected_env_key:endpoint_env:a3332a4addc3:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.endpoint_env",
+      "owner": "local_process",
+      "path": "src/app/api/plugins/panes.rs",
+      "primitive": "endpoint_env",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "plugin_pane_protected_env_key"
+    },
+    "source:src/app/api/plugins/runtime.rs:start_plugin_command:child_stdio:3474ab04e0d0:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/app/api/plugins/runtime.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "start_plugin_command"
+    },
+    "source:src/app/api/plugins/runtime.rs:start_plugin_command:child_stdio:7b2a892e1d4c:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/app/api/plugins/runtime.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "start_plugin_command"
+    },
+    "source:src/app/api/plugins/runtime.rs:start_plugin_command:child_stdio:d1a87c0f7719:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/app/api/plugins/runtime.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "start_plugin_command"
+    },
+    "source:src/app/api/plugins/runtime.rs:start_plugin_command:endpoint_env:8f6535ec0c1b:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.endpoint_env",
+      "owner": "local_process",
+      "path": "src/app/api/plugins/runtime.rs",
+      "primitive": "endpoint_env",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "start_plugin_command"
+    },
+    "source:src/app/input/navigate.rs:custom_command_env:endpoint_env:8f6535ec0c1b:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.endpoint_env",
+      "owner": "local_process",
+      "path": "src/app/input/navigate.rs",
+      "primitive": "endpoint_env",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "custom_command_env"
+    },
+    "source:src/app/input/navigate.rs:write_scrollback_temp_file:framing_write:5c18274a80ea:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/app/input/navigate.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "write_scrollback_temp_file"
+    },
+    "source:src/app/mod.rs:begin:framing_write:5578d5c33d22:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/app/mod.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "begin"
+    },
+    "source:src/app/mod.rs:drop:framing_write:d0312398e516:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/app/mod.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "drop"
+    },
+    "source:src/app/theme_sync.rs:query_host_terminal_theme:framing_write:f2916a4c2b54:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/app/theme_sync.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "query_host_terminal_theme"
+    },
+    "source:src/bootstrap.rs:read_block:framing_read:a82570845033:1": {
+      "current_classification": "BOOTSTRAP_EXCEPTION",
+      "final_target": "exception.bootstrap.framing_read",
+      "owner": "runtime",
+      "path": "src/bootstrap.rs",
+      "primitive": "framing_read",
+      "reason": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "symbol": "read_block"
+    },
+    "source:src/bootstrap.rs:read_len:framing_read:74f9db44eb86:1": {
+      "current_classification": "BOOTSTRAP_EXCEPTION",
+      "final_target": "exception.bootstrap.framing_read",
+      "owner": "runtime",
+      "path": "src/bootstrap.rs",
+      "primitive": "framing_read",
+      "reason": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "symbol": "read_len"
+    },
+    "source:src/cli/completion.rs:run_completion_command:framing_write:c0b560c38b0e:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/cli/completion.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_completion_command"
+    },
+    "source:src/cli/plugin.rs:git_output:process_spawn:337a5da3a6a7:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/cli/plugin.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "git_output"
+    },
+    "source:src/cli/plugin.rs:run_git:process_spawn:337a5da3a6a7:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/cli/plugin.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_git"
+    },
+    "source:src/cli/plugin.rs:run_plugin_build_command:child_stdio:3474ab04e0d0:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/cli/plugin.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_plugin_build_command"
+    },
+    "source:src/cli/plugin.rs:run_plugin_build_command:child_stdio:7b2a892e1d4c:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/cli/plugin.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_plugin_build_command"
+    },
+    "source:src/cli/plugin.rs:run_plugin_build_command:child_stdio:d1a87c0f7719:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/cli/plugin.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_plugin_build_command"
+    },
+    "source:src/cli/plugin.rs:scrub_axis_runtime_env:endpoint_env:bb49373297d9:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.endpoint_env",
+      "owner": "local_process",
+      "path": "src/cli/plugin.rs",
+      "primitive": "endpoint_env",
+      "reason": "scrubs inherited runtime identity from a local plugin installer child",
+      "symbol": "scrub_axis_runtime_env"
+    },
+    "source:src/client/mod.rs:drop:framing_write:736c505cf3a0:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/client/mod.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "drop"
+    },
+    "source:src/client/mod.rs:impl_Write:framing_write:51939b9ee73f:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/client/mod.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "impl_Write"
+    },
+    "source:src/client/mod.rs:impl_Write:framing_write:91a6a630d86e:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/client/mod.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "impl_Write"
+    },
+    "source:src/client/mod.rs:impl_Write:framing_write:d39e6237c9c7:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/client/mod.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "impl_Write"
+    },
+    "source:src/client/mod.rs:impl_Write:framing_write:de87b7a25d56:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/client/mod.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "impl_Write"
+    },
+    "source:src/client/mod.rs:render_projection:framing_write:ff4eceb0c673:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/client/mod.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "render_projection"
+    },
+    "source:src/client/port_loopback.rs:reconcile:tcp_socket:bd3052b7c6ab:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/client/port_loopback.rs",
+      "primitive": "tcp_socket",
+      "reason": "physical carrier for Link",
+      "symbol": "reconcile"
+    },
+    "source:src/client/port_loopback.rs:tick:listener_accept:43889f0984ca:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/client/port_loopback.rs",
+      "primitive": "listener_accept",
+      "reason": "physical carrier for Link",
+      "symbol": "tick"
+    },
+    "source:src/config/io.rs:create_remote_connection:framing_write:5c18274a80ea:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/config/io.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "create_remote_connection"
+    },
+    "source:src/config/io.rs:delete_remote_connection:framing_write:f7cc557ca2d1:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/config/io.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "delete_remote_connection"
+    },
+    "source:src/config/io.rs:write_config_candidate:framing_write:c11f155edbd8:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/config/io.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "write_config_candidate"
+    },
+    "source:src/detect/manifest_update.rs:atomic_write:framing_write:de87b7a25d56:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/detect/manifest_update.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "atomic_write"
+    },
+    "source:src/detect/manifest_update.rs:fetch_text:child_stdio:3474ab04e0d0:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/detect/manifest_update.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "fetch_text"
+    },
+    "source:src/detect/manifest_update.rs:fetch_text:child_stdio:67303c034622:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/detect/manifest_update.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "fetch_text"
+    },
+    "source:src/integration/env.rs:apply_pane_base_env:endpoint_env:66c52c9c495c:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.endpoint_env",
+      "owner": "local_process",
+      "path": "src/integration/env.rs",
+      "primitive": "endpoint_env",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "apply_pane_base_env"
+    },
+    "source:src/integration/version.rs:enforce_agent_version:process_spawn:02ebc6b52c9a:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/integration/version.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "enforce_agent_version"
+    },
+    "source:src/ipc.rs:bind_local_listener:interprocess_socket:6d1cf0fa6b94:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/ipc.rs",
+      "primitive": "interprocess_socket",
+      "reason": "physical carrier for Link",
+      "symbol": "bind_local_listener"
+    },
+    "source:src/ipc.rs:bind_local_listener:interprocess_socket:6d1cf0fa6b94:2": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/ipc.rs",
+      "primitive": "interprocess_socket",
+      "reason": "physical carrier for Link",
+      "symbol": "bind_local_listener"
+    },
+    "source:src/ipc.rs:bind_local_listener:interprocess_socket:82977e04950a:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/ipc.rs",
+      "primitive": "interprocess_socket",
+      "reason": "physical carrier for Link",
+      "symbol": "bind_local_listener"
+    },
+    "source:src/ipc.rs:bind_local_listener:interprocess_socket:82977e04950a:2": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/ipc.rs",
+      "primitive": "interprocess_socket",
+      "reason": "physical carrier for Link",
+      "symbol": "bind_local_listener"
+    },
+    "source:src/ipc.rs:connect_local_stream:interprocess_socket:075c275bf1d7:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/ipc.rs",
+      "primitive": "interprocess_socket",
+      "reason": "physical carrier for Link",
+      "symbol": "connect_local_stream"
+    },
+    "source:src/ipc.rs:connect_local_stream:interprocess_socket:075c275bf1d7:2": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/ipc.rs",
+      "primitive": "interprocess_socket",
+      "reason": "physical carrier for Link",
+      "symbol": "connect_local_stream"
+    },
+    "source:src/ipc.rs:connect_local_stream:interprocess_socket:bc06387294d9:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/ipc.rs",
+      "primitive": "interprocess_socket",
+      "reason": "physical carrier for Link",
+      "symbol": "connect_local_stream"
+    },
+    "source:src/ipc.rs:connect_local_stream:interprocess_socket:bc06387294d9:2": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/ipc.rs",
+      "primitive": "interprocess_socket",
+      "reason": "physical carrier for Link",
+      "symbol": "connect_local_stream"
+    },
+    "source:src/kitty_graphics.rs:clear_all_host_graphics:framing_write:d3ff90eb8562:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/kitty_graphics.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "clear_all_host_graphics"
+    },
+    "source:src/kitty_graphics.rs:paint_local_pane_graphics:framing_write:981445715cf7:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/kitty_graphics.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "paint_local_pane_graphics"
+    },
+    "source:src/main.rs:main:framing_write:59b9e7fc2fe8:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/main.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "main"
+    },
+    "source:src/main.rs:main:framing_write:5dcd1628655a:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/main.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "main"
+    },
+    "source:src/main.rs:main:framing_write:8eeb9c3e7ca4:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/main.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "main"
+    },
+    "source:src/main.rs:set_host_color_scheme_reports:framing_write:3e7f0929f9df:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/main.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "set_host_color_scheme_reports"
+    },
+    "source:src/pane.rs:from_handoff_fd:inherited_fd:5f1ad1de86cc:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.inherited_fd",
+      "owner": "local_process",
+      "path": "src/pane.rs",
+      "primitive": "inherited_fd",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "from_handoff_fd"
+    },
+    "source:src/platform/fallback.rs:detached_custom_command_process_platform:process_spawn:55c7e837cbef:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/platform/fallback.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "detached_custom_command_process_platform"
+    },
+    "source:src/platform/linux.rs:detached_custom_command_process_platform:process_spawn:55c7e837cbef:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/platform/linux.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "detached_custom_command_process_platform"
+    },
+    "source:src/platform/linux.rs:exec_staged_client_platform:process_spawn:f5f05bdd0562:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/platform/linux.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "exec_staged_client_platform"
+    },
+    "source:src/platform/linux.rs:impl_Fn:framing_read:74f9db44eb86:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_read",
+      "owner": "local_process",
+      "path": "src/platform/linux.rs",
+      "primitive": "framing_read",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "impl_Fn"
+    },
+    "source:src/platform/linux.rs:impl_Fn:inherited_fd:6d29786fdff8:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.inherited_fd",
+      "owner": "local_process",
+      "path": "src/platform/linux.rs",
+      "primitive": "inherited_fd",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "impl_Fn"
+    },
+    "source:src/platform/linux.rs:read_clipboard_image_with_spawned_command_max:child_stdio:3474ab04e0d0:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/platform/linux.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "read_clipboard_image_with_spawned_command_max"
+    },
+    "source:src/platform/linux.rs:read_clipboard_image_with_spawned_command_max:child_stdio:d1a87c0f7719:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/platform/linux.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "read_clipboard_image_with_spawned_command_max"
+    },
+    "source:src/platform/linux.rs:read_clipboard_text_with_command:child_stdio:3474ab04e0d0:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/platform/linux.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "read_clipboard_text_with_command"
+    },
+    "source:src/platform/linux.rs:read_clipboard_text_with_command:child_stdio:d1a87c0f7719:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/platform/linux.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "read_clipboard_text_with_command"
+    },
+    "source:src/platform/linux.rs:run_clipboard_command:child_stdio:95eb105ddf47:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/platform/linux.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_clipboard_command"
+    },
+    "source:src/platform/linux.rs:run_clipboard_command:child_stdio:e5ed18108d8e:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/platform/linux.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_clipboard_command"
+    },
+    "source:src/platform/linux.rs:run_clipboard_command:framing_write:de87b7a25d56:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/platform/linux.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_clipboard_command"
+    },
+    "source:src/platform/linux.rs:run_clipboard_image_command:child_stdio:95eb105ddf47:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/platform/linux.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_clipboard_image_command"
+    },
+    "source:src/platform/linux.rs:run_clipboard_image_command:child_stdio:e5ed18108d8e:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/platform/linux.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_clipboard_image_command"
+    },
+    "source:src/platform/linux.rs:run_clipboard_image_command:framing_write:de87b7a25d56:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/platform/linux.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_clipboard_image_command"
+    },
+    "source:src/platform/linux.rs:write_managed_live_handoff_drop_in:framing_write:be72912f4f4f:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/platform/linux.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "write_managed_live_handoff_drop_in"
+    },
+    "source:src/platform/macos.rs:detached_custom_command_process_platform:process_spawn:55c7e837cbef:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "detached_custom_command_process_platform"
+    },
+    "source:src/platform/macos.rs:exec_staged_client_platform:process_spawn:f5f05bdd0562:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "exec_staged_client_platform"
+    },
+    "source:src/platform/macos.rs:impl_Fn:framing_read:74f9db44eb86:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_read",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "framing_read",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "impl_Fn"
+    },
+    "source:src/platform/macos.rs:impl_Fn:inherited_fd:6d29786fdff8:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.inherited_fd",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "inherited_fd",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "impl_Fn"
+    },
+    "source:src/platform/macos.rs:open_url:process_spawn:8303ab00c435:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "open_url"
+    },
+    "source:src/platform/macos.rs:read_clipboard_image:process_spawn:960c82203401:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "read_clipboard_image"
+    },
+    "source:src/platform/macos.rs:read_clipboard_text:child_stdio:3474ab04e0d0:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "read_clipboard_text"
+    },
+    "source:src/platform/macos.rs:read_clipboard_text:child_stdio:d1a87c0f7719:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "read_clipboard_text"
+    },
+    "source:src/platform/macos.rs:read_clipboard_text:process_spawn:d3fafb0ede45:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "read_clipboard_text"
+    },
+    "source:src/platform/macos.rs:run_clipboard_command:child_stdio:95eb105ddf47:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_clipboard_command"
+    },
+    "source:src/platform/macos.rs:run_clipboard_command:child_stdio:e5ed18108d8e:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.child_stdio",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "child_stdio",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_clipboard_command"
+    },
+    "source:src/platform/macos.rs:run_clipboard_command:framing_write:de87b7a25d56:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_clipboard_command"
+    },
+    "source:src/platform/macos.rs:run_clipboard_command:process_spawn:e1b6ce5862b2:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_clipboard_command"
+    },
+    "source:src/platform/macos.rs:show_desktop_notification:process_spawn:05a7d5f9569c:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "show_desktop_notification"
+    },
+    "source:src/platform/macos.rs:write_clipboard_image:framing_write:de87b7a25d56:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "write_clipboard_image"
+    },
+    "source:src/platform/macos.rs:write_clipboard_image:process_spawn:960c82203401:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/platform/macos.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "write_clipboard_image"
+    },
+    "source:src/platform/mod.rs:acquire_with_timeout:framing_write:b8a5fa7dc530:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/platform/mod.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "acquire_with_timeout"
+    },
+    "source:src/platform/mod.rs:attest_managed_server_child:framing_write:2f6380257e85:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/platform/mod.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "attest_managed_server_child"
+    },
+    "source:src/platform/mod.rs:terminate_managed_daemon:process_spawn:531a2700630b:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/platform/mod.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "terminate_managed_daemon"
+    },
+    "source:src/platform/windows.rs:detached_custom_command_process_with_comspec:process_spawn:72ed5dbf038f:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/platform/windows.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "detached_custom_command_process_with_comspec"
+    },
+    "source:src/plugin_command.rs:command_for_program:process_spawn:05a7d5f9569c:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/plugin_command.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "command_for_program"
+    },
+    "source:src/plugin_command.rs:command_for_program:process_spawn:67ff42cafba6:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/plugin_command.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "command_for_program"
+    },
+    "source:src/plugin_command.rs:command_for_program:process_spawn:ca78767147ed:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/plugin_command.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "command_for_program"
+    },
+    "source:src/protocol/axis_link_v1/carrier.rs:accept:listener_accept:43889f0984ca:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/axis_link_v1/carrier.rs",
+      "primitive": "listener_accept",
+      "reason": "physical carrier for Link",
+      "symbol": "accept"
+    },
+    "source:src/protocol/axis_link_v1/carrier.rs:bridge_unchanged:framing_write:fb1a01d3368b:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/axis_link_v1/carrier.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "bridge_unchanged"
+    },
+    "source:src/protocol/axis_link_v1/carrier.rs:spawn_tasks:framing_write:e55576538169:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/axis_link_v1/carrier.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "spawn_tasks"
+    },
+    "source:src/protocol/axis_link_v1/carrier.rs:write_envelope:framing_write:e55576538169:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/axis_link_v1/carrier.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "write_envelope"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:delete_finalized:filesystem_unlinkat:878f27027742:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_unlinkat",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_unlinkat",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "delete_finalized"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:link_anonymous_payload:filesystem_linkat:bd256f29cd72:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_linkat",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_linkat",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "link_anonymous_payload"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_create_file:filesystem_openat:6a11196b1436:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_openat",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_openat",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "mac_create_file"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_create_file:inherited_fd:13dd9b917e21:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.inherited_fd",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "inherited_fd",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "mac_create_file"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_link:filesystem_linkat:8a6947c2cf50:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_linkat",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_linkat",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "mac_link"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_open_directory:filesystem_openat:41b3528a17ae:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_openat",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_openat",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "mac_open_directory"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_open_directory:inherited_fd:13dd9b917e21:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.inherited_fd",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "inherited_fd",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "mac_open_directory"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_open_file:filesystem_openat:7b9d4dbf668a:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_openat",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_openat",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "mac_open_file"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_open_file:inherited_fd:13dd9b917e21:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.inherited_fd",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "inherited_fd",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "mac_open_file"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_open_root:filesystem_mkdirat:8008e122d5de:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_mkdirat",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_mkdirat",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "mac_open_root"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_open_root:inherited_fd:13dd9b917e21:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.inherited_fd",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "inherited_fd",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "mac_open_root"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_read_dir_names:filesystem_dirfd:388be43bbc9d:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_dirfd",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_dirfd",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "mac_read_dir_names"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_read_dir_names:filesystem_dirfd:7a26aa7c0d36:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_dirfd",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_dirfd",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "mac_read_dir_names"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_read_dir_names:filesystem_dirfd:c4778682cfd7:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_dirfd",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_dirfd",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "mac_read_dir_names"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_read_dir_names:filesystem_openat:65223e581624:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_openat",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_openat",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "mac_read_dir_names"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:mac_unlink_exact:filesystem_unlinkat:2ae797097bea:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_unlinkat",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_unlinkat",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "mac_unlink_exact"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:open_anonymous_payload:filesystem_openat:4107bcf9e98c:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_openat",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_openat",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "open_anonymous_payload"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:open_anonymous_payload:inherited_fd:13dd9b917e21:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.inherited_fd",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "inherited_fd",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "open_anonymous_payload"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:open_root:filesystem_mkdirat:93925077fdba:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_mkdirat",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_mkdirat",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "open_root"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:open_root:filesystem_openat:0cc607758353:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_openat",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_openat",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "open_root"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:open_root:inherited_fd:13dd9b917e21:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.inherited_fd",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "inherited_fd",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "open_root"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:openat_directory:filesystem_openat:41b3528a17ae:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_openat",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_openat",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "openat_directory"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:openat_directory:inherited_fd:13dd9b917e21:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.inherited_fd",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "inherited_fd",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "openat_directory"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:openat_file:filesystem_openat:65f883efedf3:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_openat",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_openat",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "openat_file"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:openat_file:inherited_fd:13dd9b917e21:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.inherited_fd",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "inherited_fd",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "openat_file"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:read_dir_names:filesystem_dirfd:388be43bbc9d:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_dirfd",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_dirfd",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "read_dir_names"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:read_dir_names:filesystem_dirfd:7a26aa7c0d36:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_dirfd",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_dirfd",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "read_dir_names"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:read_dir_names:filesystem_dirfd:c4778682cfd7:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_dirfd",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_dirfd",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "read_dir_names"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:read_dir_names:filesystem_openat:51761cb77ad1:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.filesystem_openat",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "filesystem_openat",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "read_dir_names"
+    },
+    "source:src/protocol/axis_link_v1/staging.rs:write:framing_write:de87b7a25d56:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "in_process_storage",
+      "path": "src/protocol/axis_link_v1/staging.rs",
+      "primitive": "framing_write",
+      "reason": "private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC",
+      "symbol": "write"
+    },
+    "source:src/protocol/render_ansi.rs:close_hyperlink:framing_write:6072126a86ff:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "close_hyperlink"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:08429fd90c2c:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "impl_Write"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:3a7534f665b7:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "impl_Write"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:5578d5c33d22:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "impl_Write"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:6072126a86ff:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "impl_Write"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:6072126a86ff:2": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "impl_Write"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:719b687ae6cb:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "impl_Write"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:d0312398e516:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "impl_Write"
+    },
+    "source:src/protocol/render_ansi.rs:impl_Write:framing_write:fffb646e9164:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "impl_Write"
+    },
+    "source:src/protocol/render_ansi.rs:write_all_cells:framing_write:08429fd90c2c:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "write_all_cells"
+    },
+    "source:src/protocol/render_ansi.rs:write_all_cells:framing_write:a9aab158f92e:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "write_all_cells"
+    },
+    "source:src/protocol/render_ansi.rs:write_all_cells:framing_write:fffb646e9164:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "write_all_cells"
+    },
+    "source:src/protocol/render_ansi.rs:write_changed_cells:framing_write:a9aab158f92e:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "write_changed_cells"
+    },
+    "source:src/protocol/render_ansi.rs:write_host_cursor_state:framing_write:719b687ae6cb:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "write_host_cursor_state"
+    },
+    "source:src/protocol/render_ansi.rs:write_host_cursor_state:framing_write:9d52ae16260d:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "write_host_cursor_state"
+    },
+    "source:src/protocol/render_ansi.rs:write_ime_anchor_cursor_state:framing_write:719b687ae6cb:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "write_ime_anchor_cursor_state"
+    },
+    "source:src/protocol/render_ansi.rs:write_ime_anchor_cursor_state:framing_write:9d52ae16260d:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/protocol/render_ansi.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "write_ime_anchor_cursor_state"
+    },
+    "source:src/pty/actor.rs:write_all_locked:framing_write:de87b7a25d56:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/pty/actor.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "write_all_locked"
+    },
+    "source:src/pty/backend/unix.rs:spawn_with_portable_pty:inherited_fd:ccf237dd7f76:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.inherited_fd",
+      "owner": "local_process",
+      "path": "src/pty/backend/unix.rs",
+      "primitive": "inherited_fd",
+      "reason": "explicit PTY-internal allowlist",
+      "symbol": "spawn_with_portable_pty"
+    },
+    "source:src/pty/fd.rs:create_wake_pipe:inherited_fd:690544dbc894:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.inherited_fd",
+      "owner": "local_process",
+      "path": "src/pty/fd.rs",
+      "primitive": "inherited_fd",
+      "reason": "explicit PTY-internal allowlist",
+      "symbol": "create_wake_pipe"
+    },
+    "source:src/pty/fd.rs:create_wake_pipe:inherited_fd:6d29786fdff8:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.inherited_fd",
+      "owner": "local_process",
+      "path": "src/pty/fd.rs",
+      "primitive": "inherited_fd",
+      "reason": "explicit PTY-internal allowlist",
+      "symbol": "create_wake_pipe"
+    },
+    "source:src/remote/bridge.rs:bridge_command_process:process_spawn:bc05e2cc1408:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/remote/bridge.rs",
+      "primitive": "process_spawn",
+      "reason": "transparent OpenSSH/NetBird Axis Link carrier",
+      "symbol": "bridge_command_process"
+    },
+    "source:src/remote/bridge.rs:bridge_command_process:process_spawn:bc3d871eb0b6:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/remote/bridge.rs",
+      "primitive": "process_spawn",
+      "reason": "transparent OpenSSH/NetBird Axis Link carrier",
+      "symbol": "bridge_command_process"
+    },
+    "source:src/remote/bridge.rs:bridge_connection:child_stdio:95eb105ddf47:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/remote/bridge.rs",
+      "primitive": "child_stdio",
+      "reason": "carrier/helper; application protocol migrates to Link",
+      "symbol": "bridge_connection"
+    },
+    "source:src/remote/bridge.rs:bridge_connection:child_stdio:d1a87c0f7719:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/remote/bridge.rs",
+      "primitive": "child_stdio",
+      "reason": "carrier/helper; application protocol migrates to Link",
+      "symbol": "bridge_connection"
+    },
+    "source:src/remote/bridge.rs:copy_flush_counted:framing_write:8e4ccc8a3504:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/remote/bridge.rs",
+      "primitive": "framing_write",
+      "reason": "carrier/helper; application protocol migrates to Link",
+      "symbol": "copy_flush_counted"
+    },
+    "source:src/remote/bridge.rs:copy_flush_until_exit:framing_write:8e4ccc8a3504:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/remote/bridge.rs",
+      "primitive": "framing_write",
+      "reason": "carrier/helper; application protocol migrates to Link",
+      "symbol": "copy_flush_until_exit"
+    },
+    "source:src/remote/bridge.rs:impl_FnOnce:endpoint_env:24d7f35c05b9:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/remote/bridge.rs",
+      "primitive": "endpoint_env",
+      "reason": "passes the canonical local endpoint to a transparent Axis Link client carrier",
+      "symbol": "impl_FnOnce"
+    },
+    "source:src/remote/bridge.rs:impl_FnOnce:process_spawn:e078c0ea21bd:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/remote/bridge.rs",
+      "primitive": "process_spawn",
+      "reason": "carrier/helper; application protocol migrates to Link",
+      "symbol": "impl_FnOnce"
+    },
+    "source:src/remote/bridge.rs:spawn_bridge_child:child_stdio:3474ab04e0d0:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/remote/bridge.rs",
+      "primitive": "child_stdio",
+      "reason": "carrier/helper; application protocol migrates to Link",
+      "symbol": "spawn_bridge_child"
+    },
+    "source:src/remote/bridge.rs:spawn_bridge_child:child_stdio:e5ed18108d8e:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/remote/bridge.rs",
+      "primitive": "child_stdio",
+      "reason": "carrier/helper; application protocol migrates to Link",
+      "symbol": "spawn_bridge_child"
+    },
+    "source:src/remote/bridge.rs:start:listener_accept:43889f0984ca:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/remote/bridge.rs",
+      "primitive": "listener_accept",
+      "reason": "carrier/helper; application protocol migrates to Link",
+      "symbol": "start"
+    },
+    "source:src/remote/bridge.rs:start:unix_socket:60bab16295db:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/remote/bridge.rs",
+      "primitive": "unix_socket",
+      "reason": "carrier/helper; application protocol migrates to Link",
+      "symbol": "start"
+    },
+    "source:src/remote/bridge.rs:write_managed_ssh_config:framing_write:c6cc57c568fe:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/remote/bridge.rs",
+      "primitive": "framing_write",
+      "reason": "carrier/helper; application protocol migrates to Link",
+      "symbol": "write_managed_ssh_config"
+    },
+    "source:src/remote/host.rs:base_command:process_spawn:bc3d871eb0b6:1": {
+      "current_classification": "BOOTSTRAP_EXCEPTION",
+      "final_target": "exception.bootstrap.process_spawn",
+      "owner": "runtime",
+      "path": "src/remote/host.rs",
+      "primitive": "process_spawn",
+      "reason": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "symbol": "base_command"
+    },
+    "source:src/remote/host.rs:command:process_spawn:bc05e2cc1408:1": {
+      "current_classification": "BOOTSTRAP_EXCEPTION",
+      "final_target": "exception.bootstrap.process_spawn",
+      "owner": "runtime",
+      "path": "src/remote/host.rs",
+      "primitive": "process_spawn",
+      "reason": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "symbol": "command"
+    },
+    "source:src/remote/host.rs:run_bootstrap_command:child_stdio:3474ab04e0d0:1": {
+      "current_classification": "BOOTSTRAP_EXCEPTION",
+      "final_target": "exception.bootstrap.child_stdio",
+      "owner": "runtime",
+      "path": "src/remote/host.rs",
+      "primitive": "child_stdio",
+      "reason": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "symbol": "run_bootstrap_command"
+    },
+    "source:src/remote/host.rs:run_bootstrap_command:child_stdio:7b2a892e1d4c:1": {
+      "current_classification": "BOOTSTRAP_EXCEPTION",
+      "final_target": "exception.bootstrap.child_stdio",
+      "owner": "runtime",
+      "path": "src/remote/host.rs",
+      "primitive": "child_stdio",
+      "reason": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "symbol": "run_bootstrap_command"
+    },
+    "source:src/remote/host.rs:run_bootstrap_command:child_stdio:95eb105ddf47:1": {
+      "current_classification": "BOOTSTRAP_EXCEPTION",
+      "final_target": "exception.bootstrap.child_stdio",
+      "owner": "runtime",
+      "path": "src/remote/host.rs",
+      "primitive": "child_stdio",
+      "reason": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "symbol": "run_bootstrap_command"
+    },
+    "source:src/remote/host.rs:run_bootstrap_command:child_stdio:e5ed18108d8e:1": {
+      "current_classification": "BOOTSTRAP_EXCEPTION",
+      "final_target": "exception.bootstrap.child_stdio",
+      "owner": "runtime",
+      "path": "src/remote/host.rs",
+      "primitive": "child_stdio",
+      "reason": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "symbol": "run_bootstrap_command"
+    },
+    "source:src/remote/unix.rs:run_remote_client_bridge:unix_socket:1e264d1f1039:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/remote/unix.rs",
+      "primitive": "unix_socket",
+      "reason": "carrier/helper; application protocol migrates to Link",
+      "symbol": "run_remote_client_bridge"
+    },
+    "source:src/selection.rs:write_osc52_bytes:framing_write:3e7f0929f9df:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/selection.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "write_osc52_bytes"
+    },
+    "source:src/server/autodetect.rs:build_server_daemon_command:endpoint_env:65c4028d2c34:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.endpoint_env",
+      "owner": "local_process",
+      "path": "src/server/autodetect.rs",
+      "primitive": "endpoint_env",
+      "reason": "local daemon/session orchestration; not a client-server protocol",
+      "symbol": "build_server_daemon_command"
+    },
+    "source:src/server/autodetect.rs:build_server_daemon_command:process_spawn:5ed2b05bc206:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/server/autodetect.rs",
+      "primitive": "process_spawn",
+      "reason": "local daemon/session orchestration; not a client-server protocol",
+      "symbol": "build_server_daemon_command"
+    },
+    "source:src/server/client_transport.rs:fill:framing_read:5b5846d2bd50:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_read",
+      "owner": "local_process",
+      "path": "src/server/client_transport.rs",
+      "primitive": "framing_read",
+      "reason": "OS entropy read for typed reconnect nonce; not client-server IPC",
+      "symbol": "fill"
+    },
+    "source:src/server/handoff.rs:accept_and_validate_on:framing_write:ff4eceb0c673:1": {
+      "current_classification": "SERVER_HANDOFF_EXCEPTION",
+      "final_target": "exception.server_handoff.framing_write",
+      "owner": "runtime",
+      "path": "src/server/handoff.rs",
+      "primitive": "framing_write",
+      "reason": "finite reviewed live-server handoff operation",
+      "symbol": "accept_and_validate_on"
+    },
+    "source:src/server/handoff.rs:accept_with_timeout:listener_accept:43889f0984ca:1": {
+      "current_classification": "SERVER_HANDOFF_EXCEPTION",
+      "final_target": "exception.server_handoff.listener_accept",
+      "owner": "runtime",
+      "path": "src/server/handoff.rs",
+      "primitive": "listener_accept",
+      "reason": "finite reviewed live-server handoff operation",
+      "symbol": "accept_with_timeout"
+    },
+    "source:src/server/handoff.rs:bind_listener:unix_socket:12143bcca95a:1": {
+      "current_classification": "SERVER_HANDOFF_EXCEPTION",
+      "final_target": "exception.server_handoff.unix_socket",
+      "owner": "runtime",
+      "path": "src/server/handoff.rs",
+      "primitive": "unix_socket",
+      "reason": "finite reviewed live-server handoff operation",
+      "symbol": "bind_listener"
+    },
+    "source:src/server/handoff.rs:receive:framing_write:2b8144716312:1": {
+      "current_classification": "SERVER_HANDOFF_EXCEPTION",
+      "final_target": "exception.server_handoff.framing_write",
+      "owner": "runtime",
+      "path": "src/server/handoff.rs",
+      "primitive": "framing_write",
+      "reason": "finite reviewed live-server handoff operation",
+      "symbol": "receive"
+    },
+    "source:src/server/handoff.rs:receive:framing_write:42b719957551:1": {
+      "current_classification": "SERVER_HANDOFF_EXCEPTION",
+      "final_target": "exception.server_handoff.framing_write",
+      "owner": "runtime",
+      "path": "src/server/handoff.rs",
+      "primitive": "framing_write",
+      "reason": "finite reviewed live-server handoff operation",
+      "symbol": "receive"
+    },
+    "source:src/server/handoff.rs:receive:framing_write:ff4eceb0c673:1": {
+      "current_classification": "SERVER_HANDOFF_EXCEPTION",
+      "final_target": "exception.server_handoff.framing_write",
+      "owner": "runtime",
+      "path": "src/server/handoff.rs",
+      "primitive": "framing_write",
+      "reason": "finite reviewed live-server handoff operation",
+      "symbol": "receive"
+    },
+    "source:src/server/handoff.rs:receive:unix_socket:2ba41579b3ca:1": {
+      "current_classification": "SERVER_HANDOFF_EXCEPTION",
+      "final_target": "exception.server_handoff.unix_socket",
+      "owner": "runtime",
+      "path": "src/server/handoff.rs",
+      "primitive": "unix_socket",
+      "reason": "finite reviewed live-server handoff operation",
+      "symbol": "receive"
+    },
+    "source:src/server/handoff.rs:report_committed:framing_write:ece0da2c98a9:1": {
+      "current_classification": "SERVER_HANDOFF_EXCEPTION",
+      "final_target": "exception.server_handoff.framing_write",
+      "owner": "runtime",
+      "path": "src/server/handoff.rs",
+      "primitive": "framing_write",
+      "reason": "finite reviewed live-server handoff operation",
+      "symbol": "report_committed"
+    },
+    "source:src/server/handoff.rs:report_owned:framing_write:b7067de991f5:1": {
+      "current_classification": "SERVER_HANDOFF_EXCEPTION",
+      "final_target": "exception.server_handoff.framing_write",
+      "owner": "runtime",
+      "path": "src/server/handoff.rs",
+      "primitive": "framing_write",
+      "reason": "finite reviewed live-server handoff operation",
+      "symbol": "report_owned"
+    },
+    "source:src/server/handoff.rs:report_ready:framing_write:99dd3af1f2ec:1": {
+      "current_classification": "SERVER_HANDOFF_EXCEPTION",
+      "final_target": "exception.server_handoff.framing_write",
+      "owner": "runtime",
+      "path": "src/server/handoff.rs",
+      "primitive": "framing_write",
+      "reason": "finite reviewed live-server handoff operation",
+      "symbol": "report_ready"
+    },
+    "source:src/server/handoff.rs:report_restored:framing_write:2c75c073c4b4:1": {
+      "current_classification": "SERVER_HANDOFF_EXCEPTION",
+      "final_target": "exception.server_handoff.framing_write",
+      "owner": "runtime",
+      "path": "src/server/handoff.rs",
+      "primitive": "framing_write",
+      "reason": "finite reviewed live-server handoff operation",
+      "symbol": "report_restored"
+    },
+    "source:src/server/handoff.rs:spawn_handoff_import:process_spawn:5ed2b05bc206:1": {
+      "current_classification": "SERVER_HANDOFF_EXCEPTION",
+      "final_target": "exception.server_handoff.process_spawn",
+      "owner": "runtime",
+      "path": "src/server/handoff.rs",
+      "primitive": "process_spawn",
+      "reason": "finite reviewed live-server handoff operation",
+      "symbol": "spawn_handoff_import"
+    },
+    "source:src/server/handoff.rs:spawn_handoff_import_from_verified_path:process_spawn:f4d75e18e800:1": {
+      "current_classification": "SERVER_HANDOFF_EXCEPTION",
+      "final_target": "exception.server_handoff.process_spawn",
+      "owner": "runtime",
+      "path": "src/server/handoff.rs",
+      "primitive": "process_spawn",
+      "reason": "finite reviewed live-server handoff operation",
+      "symbol": "spawn_handoff_import_from_verified_path"
+    },
+    "source:src/server/headless.rs:spawn_windows_client_accept_thread:listener_accept:43889f0984ca:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/headless.rs",
+      "primitive": "listener_accept",
+      "reason": "canonical Axis Link listener acceptance",
+      "symbol": "spawn_windows_client_accept_thread"
+    },
+    "source:src/server/update.rs:append:framing_write:583f62adaf6e:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "append"
+    },
+    "source:src/server/update.rs:append:framing_write:d3ff90eb8562:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "append"
+    },
+    "source:src/server/update.rs:append:framing_write:e47ac492d592:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "append"
+    },
+    "source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "atomic_write"
+    },
+    "source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:2": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "atomic_write"
+    },
+    "source:src/server/update.rs:copy_bounded_hash:framing_write:0484b0eb24a5:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "copy_bounded_hash"
+    },
+    "source:src/server/update.rs:create_private_file:filesystem_openat:6a11196b1436:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "filesystem_openat",
+      "reason": "physical carrier for Link",
+      "symbol": "create_private_file"
+    },
+    "source:src/server/update.rs:create_private_file:inherited_fd:13dd9b917e21:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "inherited_fd",
+      "reason": "physical carrier for Link",
+      "symbol": "create_private_file"
+    },
+    "source:src/server/update.rs:directory_names:filesystem_dirfd:388be43bbc9d:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "filesystem_dirfd",
+      "reason": "physical carrier for Link",
+      "symbol": "directory_names"
+    },
+    "source:src/server/update.rs:directory_names:filesystem_dirfd:7a26aa7c0d36:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "filesystem_dirfd",
+      "reason": "physical carrier for Link",
+      "symbol": "directory_names"
+    },
+    "source:src/server/update.rs:directory_names:filesystem_dirfd:c4778682cfd7:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "filesystem_dirfd",
+      "reason": "physical carrier for Link",
+      "symbol": "directory_names"
+    },
+    "source:src/server/update.rs:directory_names:filesystem_openat:65223e581624:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "filesystem_openat",
+      "reason": "physical carrier for Link",
+      "symbol": "directory_names"
+    },
+    "source:src/server/update.rs:impl_Read:framing_read:09cedc257c82:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "framing_read",
+      "reason": "physical carrier for Link",
+      "symbol": "impl_Read"
+    },
+    "source:src/server/update.rs:impl_Read:framing_write:d7cb09e1ed2a:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "impl_Read"
+    },
+    "source:src/server/update.rs:link_named_noreplace:filesystem_linkat:483f0e9d8c8a:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "filesystem_linkat",
+      "reason": "physical carrier for Link",
+      "symbol": "link_named_noreplace"
+    },
+    "source:src/server/update.rs:open_artifact_unverified:filesystem_openat:65f883efedf3:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "filesystem_openat",
+      "reason": "physical carrier for Link",
+      "symbol": "open_artifact_unverified"
+    },
+    "source:src/server/update.rs:open_artifact_unverified:inherited_fd:13dd9b917e21:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "inherited_fd",
+      "reason": "physical carrier for Link",
+      "symbol": "open_artifact_unverified"
+    },
+    "source:src/server/update.rs:open_private_file:filesystem_openat:230cbf93bc51:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "filesystem_openat",
+      "reason": "physical carrier for Link",
+      "symbol": "open_private_file"
+    },
+    "source:src/server/update.rs:open_private_file:inherited_fd:13dd9b917e21:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "inherited_fd",
+      "reason": "physical carrier for Link",
+      "symbol": "open_private_file"
+    },
+    "source:src/server/update.rs:open_private_file_unverified:filesystem_openat:bc35772a3813:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "filesystem_openat",
+      "reason": "physical carrier for Link",
+      "symbol": "open_private_file_unverified"
+    },
+    "source:src/server/update.rs:open_private_file_unverified:inherited_fd:13dd9b917e21:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "inherited_fd",
+      "reason": "physical carrier for Link",
+      "symbol": "open_private_file_unverified"
+    },
+    "source:src/server/update.rs:open_source_artifact:inherited_fd:13dd9b917e21:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "inherited_fd",
+      "reason": "physical carrier for Link",
+      "symbol": "open_source_artifact"
+    },
+    "source:src/server/update.rs:open_update_root_with_creation:filesystem_mkdirat:8008e122d5de:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "filesystem_mkdirat",
+      "reason": "physical carrier for Link",
+      "symbol": "open_update_root_with_creation"
+    },
+    "source:src/server/update.rs:open_update_root_with_creation:inherited_fd:13dd9b917e21:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "inherited_fd",
+      "reason": "physical carrier for Link",
+      "symbol": "open_update_root_with_creation"
+    },
+    "source:src/server/update.rs:openat_directory:filesystem_openat:41b3528a17ae:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "filesystem_openat",
+      "reason": "physical carrier for Link",
+      "symbol": "openat_directory"
+    },
+    "source:src/server/update.rs:openat_directory:inherited_fd:13dd9b917e21:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "inherited_fd",
+      "reason": "physical carrier for Link",
+      "symbol": "openat_directory"
+    },
+    "source:src/server/update.rs:persist_staged_index:framing_write:d3ff90eb8562:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "framing_write",
+      "reason": "physical carrier for Link",
+      "symbol": "persist_staged_index"
+    },
+    "source:src/server/update.rs:recover_journal:framing_read:0f263d3f436e:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "framing_read",
+      "reason": "physical carrier for Link",
+      "symbol": "recover_journal"
+    },
+    "source:src/server/update.rs:recover_journal:framing_read:112c306e5767:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "framing_read",
+      "reason": "physical carrier for Link",
+      "symbol": "recover_journal"
+    },
+    "source:src/server/update.rs:recover_journal:framing_read:74f9db44eb86:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "framing_read",
+      "reason": "physical carrier for Link",
+      "symbol": "recover_journal"
+    },
+    "source:src/server/update.rs:remove_named:filesystem_unlinkat:2ae797097bea:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "filesystem_unlinkat",
+      "reason": "physical carrier for Link",
+      "symbol": "remove_named"
+    },
+    "source:src/server/update.rs:rename_named:filesystem_renameat:31bdb5b26d5f:1": {
+      "current_classification": "TRANSPORT_ONLY",
+      "final_target": "axis.link.v1.carrier",
+      "owner": "runtime",
+      "path": "src/server/update.rs",
+      "primitive": "filesystem_renameat",
+      "reason": "physical carrier for Link",
+      "symbol": "rename_named"
+    },
+    "source:src/session.rs:active_api_socket_path:endpoint_env:14d952511f85:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.endpoint_env",
+      "owner": "local_process",
+      "path": "src/session.rs",
+      "primitive": "endpoint_env",
+      "reason": "local daemon/session orchestration; not a client-server protocol",
+      "symbol": "active_api_socket_path"
+    },
+    "source:src/session.rs:active_restart_after_update_guidance:endpoint_env:23327ca308bd:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.endpoint_env",
+      "owner": "local_process",
+      "path": "src/session.rs",
+      "primitive": "endpoint_env",
+      "reason": "local daemon/session orchestration; not a client-server protocol",
+      "symbol": "active_restart_after_update_guidance"
+    },
+    "source:src/session.rs:active_restart_after_update_guidance:endpoint_env:5bf1022b2e68:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.endpoint_env",
+      "owner": "local_process",
+      "path": "src/session.rs",
+      "primitive": "endpoint_env",
+      "reason": "local daemon/session orchestration; not a client-server protocol",
+      "symbol": "active_restart_after_update_guidance"
+    },
+    "source:src/session.rs:configure_from_args:endpoint_env:0d186d459f85:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.endpoint_env",
+      "owner": "local_process",
+      "path": "src/session.rs",
+      "primitive": "endpoint_env",
+      "reason": "local daemon/session orchestration; not a client-server protocol",
+      "symbol": "configure_from_args"
+    },
+    "source:src/session.rs:impl_FnOnce:endpoint_env:65c4028d2c34:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.endpoint_env",
+      "owner": "local_process",
+      "path": "src/session.rs",
+      "primitive": "endpoint_env",
+      "reason": "local daemon/session orchestration; not a client-server protocol",
+      "symbol": "impl_FnOnce"
+    },
+    "source:src/session.rs:impl_FnOnce:process_spawn:e078c0ea21bd:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/session.rs",
+      "primitive": "process_spawn",
+      "reason": "local daemon/session orchestration; not a client-server protocol",
+      "symbol": "impl_FnOnce"
+    },
+    "source:src/sound.rs:output:process_spawn:fffab0dc8bff:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/sound.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "output"
+    },
+    "source:src/sound.rs:play_bytes:framing_write:528f9e7ec13c:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/sound.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "play_bytes"
+    },
+    "source:src/sound.rs:run_player:process_spawn:cfb16d6364f8:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/sound.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_player"
+    },
+    "source:src/sound.rs:run_windows_player:process_spawn:4dd2b204a0d7:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/sound.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_windows_player"
+    },
+    "source:src/terminal_modes.rs:clear_host_mouse_reporting:framing_write:c35e2cdede9e:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/terminal_modes.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "clear_host_mouse_reporting"
+    },
+    "source:src/terminal_notify.rs:show_notification:framing_write:9278c652102c:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.framing_write",
+      "owner": "local_process",
+      "path": "src/terminal_notify.rs",
+      "primitive": "framing_write",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "show_notification"
+    },
+    "source:src/update.rs:check_homebrew_latest:process_spawn:93608dbba91b:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/update.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "check_homebrew_latest"
+    },
+    "source:src/update.rs:download_signed_artifact:process_spawn:93608dbba91b:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/update.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "download_signed_artifact"
+    },
+    "source:src/update.rs:fetch_json_manifest:process_spawn:93608dbba91b:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/update.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "fetch_json_manifest"
+    },
+    "source:src/update.rs:running_update_targets:endpoint_env:9781959c9362:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.endpoint_env",
+      "owner": "local_process",
+      "path": "src/update.rs",
+      "primitive": "endpoint_env",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "running_update_targets"
+    },
+    "source:src/update.rs:write_framed:framing_write:45fa685b5cc6:1": {
+      "current_classification": "BOOTSTRAP_EXCEPTION",
+      "final_target": "exception.bootstrap.framing_write",
+      "owner": "runtime",
+      "path": "src/update.rs",
+      "primitive": "framing_write",
+      "reason": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "symbol": "write_framed"
+    },
+    "source:src/update.rs:write_framed:framing_write:8114cb18c03c:1": {
+      "current_classification": "BOOTSTRAP_EXCEPTION",
+      "final_target": "exception.bootstrap.framing_write",
+      "owner": "runtime",
+      "path": "src/update.rs",
+      "primitive": "framing_write",
+      "reason": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "symbol": "write_framed"
+    },
+    "source:src/update.rs:write_framed:framing_write:b51fb0f78e2d:1": {
+      "current_classification": "BOOTSTRAP_EXCEPTION",
+      "final_target": "exception.bootstrap.framing_write",
+      "owner": "runtime",
+      "path": "src/update.rs",
+      "primitive": "framing_write",
+      "reason": "finite signed AXIS_BOOTSTRAP/1 incompatible-host installer",
+      "symbol": "write_framed"
+    },
+    "source:src/workspace/git/discovery.rs:git_trimmed_stdout:process_spawn:16ac8e4591bf:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/workspace/git/discovery.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "git_trimmed_stdout"
+    },
+    "source:src/workspace/git/status.rs:git_ahead_behind_between:process_spawn:16ac8e4591bf:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/workspace/git/status.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "git_ahead_behind_between"
+    },
+    "source:src/workspace/git/test_support.rs:run_git:process_spawn:16ac8e4591bf:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/workspace/git/test_support.rs",
+      "primitive": "process_spawn",
+      "reason": "explicit test-only helper allowlist",
+      "symbol": "run_git"
+    },
+    "source:src/worktree.rs:checkout_has_dirty_files:process_spawn:16ac8e4591bf:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/worktree.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "checkout_has_dirty_files"
+    },
+    "source:src/worktree.rs:git_common_worktrees_dir:process_spawn:16ac8e4591bf:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/worktree.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "git_common_worktrees_dir"
+    },
+    "source:src/worktree.rs:list_existing_worktrees:process_spawn:16ac8e4591bf:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/worktree.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "list_existing_worktrees"
+    },
+    "source:src/worktree.rs:local_branch_exists:process_spawn:16ac8e4591bf:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/worktree.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "local_branch_exists"
+    },
+    "source:src/worktree.rs:run_worktree_command:process_spawn:f6ce5449a4fa:1": {
+      "current_classification": "IN_PROCESS_NO_BOUNDARY",
+      "final_target": "in_process.process_spawn",
+      "owner": "local_process",
+      "path": "src/worktree.rs",
+      "primitive": "process_spawn",
+      "reason": "local helper, not a client-server boundary",
+      "symbol": "run_worktree_command"
+    }
+  },
+  "version": 1
+}

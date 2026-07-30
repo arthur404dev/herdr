@@ -392,6 +392,8 @@ pub struct EventEnvelope {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+// Local JSON/SDK schema representation; runtime delivery uses typed Axis Link state.
+#[allow(dead_code)]
 pub enum SubscriptionEventKind {
     #[serde(rename = "pane.output_matched")]
     PaneOutputMatched,
@@ -402,6 +404,8 @@ pub enum SubscriptionEventKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+// Local JSON/SDK schema representation; runtime delivery uses typed Axis Link state.
+#[allow(dead_code)]
 pub struct SubscriptionEventEnvelope {
     pub event: SubscriptionEventKind,
     pub data: SubscriptionEventData,
@@ -409,6 +413,8 @@ pub struct SubscriptionEventEnvelope {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
+// Local JSON/SDK schema representation; runtime delivery uses typed Axis Link state.
+#[allow(dead_code)]
 pub enum SubscriptionEventData {
     PaneOutputMatched(PaneOutputMatchedEvent),
     PaneAgentStatusChanged(PaneAgentStatusChangedEvent),
@@ -416,6 +422,8 @@ pub enum SubscriptionEventData {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+// Local JSON/SDK schema representation; runtime delivery uses typed Axis Link state.
+#[allow(dead_code)]
 pub struct PaneOutputMatchedEvent {
     pub pane_id: String,
     pub matched_line: String,
@@ -423,6 +431,8 @@ pub struct PaneOutputMatchedEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+// Local JSON/SDK schema representation; runtime delivery uses typed Axis Link state.
+#[allow(dead_code)]
 pub struct PaneAgentStatusChangedEvent {
     pub pane_id: String,
     pub workspace_id: String,
@@ -440,6 +450,8 @@ pub struct PaneAgentStatusChangedEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+// Local JSON/SDK schema representation; runtime delivery uses typed Axis Link state.
+#[allow(dead_code)]
 pub struct PaneScrollChangedEvent {
     pub pane_id: String,
     pub workspace_id: String,

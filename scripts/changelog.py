@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
 import re
 import subprocess
@@ -18,7 +20,7 @@ VERSION_WITH_DATE_RE = re.compile(r"^(?P<version>.+?)\s+-\s+\d{4}-\d{2}-\d{2}$")
 DEFAULT_RELEASE_REPO = "ogulcancelik/axis"
 DEFAULT_LATEST_JSON_PATH = Path("website/latest.json")
 DEFAULT_PRODUCT_ANNOUNCEMENT_PATH = Path("docs/next/product-announcement.json")
-PROTOCOL_SOURCE_PATH = Path("src/protocol/wire.rs")
+PROTOCOL_SOURCE_PATH = Path("src/protocol/axis_link_v1.rs")
 ASSET_TARGETS = (
     "linux-x86_64",
     "linux-aarch64",
@@ -128,9 +130,9 @@ def prepare_release(text: str, version: str, release_date: str) -> str:
 
 def read_protocol_version(source_path: Path = PROTOCOL_SOURCE_PATH) -> int:
     content = source_path.read_text(encoding="utf-8")
-    match = re.search(r"pub const PROTOCOL_VERSION: u32 = (\d+);", content)
+    match = re.search(r"pub const PROTOCOL_MAJOR: u32 = (\d+);", content)
     if not match:
-        raise ChangelogError(f"could not read PROTOCOL_VERSION from {source_path}")
+        raise ChangelogError(f"could not read PROTOCOL_MAJOR from {source_path}")
     return int(match.group(1))
 
 
@@ -169,7 +171,29 @@ def infer_protocol_from_notes(notes: str) -> int | None:
     return int(match.group(1))
 
 
-def normalize_assets(value: Any, label: str) -> dict[str, str]:
+def normalize_hosted_assets(value: Any, label: str) -> dict[str, dict[str, Any]]:
+    if not isinstance(value, dict):
+        raise ChangelogError(f"{label} must be an object")
+    result: dict[str, dict[str, Any]] = {}
+    for target in ASSET_TARGETS:
+        entry = value.get(target)
+        if not isinstance(entry, dict) or set(entry) != {"url", "size", "sha256", "signed_manifest"}:
+            raise ChangelogError(f"{label}.{target} must contain url, size, sha256, and signed_manifest")
+        if not isinstance(entry["url"], str) or not entry["url"].strip():
+            raise ChangelogError(f"{label}.{target} has invalid url")
+        if not isinstance(entry["size"], int) or entry["size"] <= 0:
+            raise ChangelogError(f"{label}.{target} has invalid size")
+        if not isinstance(entry["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]):
+            raise ChangelogError(f"{label}.{target} has invalid sha256")
+        try:
+            base64.b64decode(str(entry["signed_manifest"]), validate=True)
+        except (ValueError, binascii.Error):
+            raise ChangelogError(f"{label}.{target} has invalid signed_manifest") from None
+        result[target] = {**entry, "url": entry["url"].strip()}
+    return result
+
+
+def normalize_assets(value: Any, label: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ChangelogError(f"{label} must be an object")
 
@@ -177,7 +201,9 @@ def normalize_assets(value: Any, label: str) -> dict[str, str]:
     if missing_targets:
         raise ChangelogError(f"{label} is missing asset URL for {', '.join(missing_targets)}")
 
-    normalized_assets: dict[str, str] = {}
+    if all(isinstance(value.get(target), dict) for target in ASSET_TARGETS):
+        return normalize_hosted_assets(value, label)
+    normalized_assets: dict[str, Any] = {}
     for target in ASSET_TARGETS:
         url = value.get(target)
         if not isinstance(url, str) or not url.strip():
@@ -294,7 +320,8 @@ def default_release_assets(version: str, repo: str = DEFAULT_RELEASE_REPO) -> di
 
 
 def manifest_from_release_payload(
-    payload: dict[str, Any], version: str, protocol: int | None = None
+    payload: dict[str, Any], version: str, protocol: int | None = None,
+    hosted_assets: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     normalized_version = normalize_version(version)
     tag_name = str(payload.get("tagName") or "")
@@ -331,6 +358,13 @@ def manifest_from_release_payload(
         if not url:
             raise ChangelogError(f"GitHub release asset {asset_name} is missing a download URL")
         manifest_assets[target] = url
+
+    if hosted_assets is not None:
+        signed_assets = normalize_hosted_assets(hosted_assets, "signed assets")
+        for target, url in manifest_assets.items():
+            if signed_assets[target]["url"] != url:
+                raise ChangelogError(f"signed asset URL mismatch for {target}")
+        manifest_assets = signed_assets
 
     return {
         "version": normalized_version,
@@ -585,7 +619,8 @@ def cmd_sync_latest_json(args: argparse.Namespace) -> int:
     ensure_manifest_is_outdated(current_manifest, version)
 
     release_payload = fetch_release_payload(version, args.repo)
-    new_manifest = manifest_from_release_payload(release_payload, version, args.protocol)
+    hosted_assets = load_json(Path(args.asset_file))
+    new_manifest = manifest_from_release_payload(release_payload, version, args.protocol, hosted_assets)
     announcement_path = Path(args.announcement)
     announcement = load_product_announcement(announcement_path)
     output = build_latest_json(
@@ -689,6 +724,7 @@ def build_parser() -> argparse.ArgumentParser:
     sync_latest_json.add_argument("--output", default=str(DEFAULT_LATEST_JSON_PATH))
     sync_latest_json.add_argument("--announcement", default=str(DEFAULT_PRODUCT_ANNOUNCEMENT_PATH))
     sync_latest_json.add_argument("--protocol", type=int)
+    sync_latest_json.add_argument("--asset-file", required=True)
     sync_latest_json.set_defaults(func=cmd_sync_latest_json)
 
     validate_product_announcement = subparsers.add_parser(

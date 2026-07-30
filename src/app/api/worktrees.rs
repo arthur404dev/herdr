@@ -10,9 +10,22 @@ use super::responses::{encode_error, encode_success};
 
 mod deferred;
 
-struct ApiFailure {
-    code: &'static str,
+pub(crate) struct ApiFailure {
+    pub(crate) code: &'static str,
     message: String,
+}
+
+pub(crate) struct LinkWorktreeList {
+    pub(crate) source: WorktreeSourceInfo,
+    pub(crate) worktrees: Vec<WorktreeInfo>,
+}
+
+pub(crate) struct LinkWorktreeOpened {
+    pub(crate) workspace: crate::api::schema::WorkspaceInfo,
+    pub(crate) tab: crate::api::schema::TabInfo,
+    pub(crate) root_pane: crate::api::schema::PaneInfo,
+    pub(crate) worktree: WorktreeInfo,
+    pub(crate) already_open: bool,
 }
 
 impl ApiFailure {
@@ -50,26 +63,32 @@ impl App {
         id: String,
         params: WorktreeListParams,
     ) -> String {
-        let source = match self.resolve_worktree_list_source(params.workspace_id, params.cwd) {
-            Ok(source) => source,
-            Err(err) => return encode_error(id, err.code, err.message),
-        };
-        let entries = match crate::worktree::list_existing_worktrees(&source.source_repo_root) {
-            Ok(entries) => entries,
-            Err(err) => return encode_error(id, "worktree_list_failed", err),
-        };
-        let worktrees = entries
+        match self.link_worktree_list(params) {
+            Ok(result) => encode_success(
+                id,
+                ResponseResult::WorktreeList {
+                    source: result.source,
+                    worktrees: result.worktrees,
+                },
+            ),
+            Err(err) => encode_error(id, err.code, err.message),
+        }
+    }
+
+    pub(crate) fn link_worktree_list(
+        &mut self,
+        params: WorktreeListParams,
+    ) -> Result<LinkWorktreeList, ApiFailure> {
+        let source = self.resolve_worktree_list_source(params.workspace_id, params.cwd)?;
+        let worktrees = crate::worktree::list_existing_worktrees(&source.source_repo_root)
+            .map_err(|err| ApiFailure::new("worktree_list_failed", err))?
             .into_iter()
             .map(|entry| self.worktree_info_for_entry(&source, entry))
             .collect();
-
-        encode_success(
-            id,
-            ResponseResult::WorktreeList {
-                source: self.worktree_source_info(&source),
-                worktrees,
-            },
-        )
+        Ok(LinkWorktreeList {
+            source: self.worktree_source_info(&source),
+            worktrees,
+        })
     }
 
     pub(super) fn handle_worktree_open(
@@ -77,23 +96,38 @@ impl App {
         id: String,
         params: WorktreeOpenParams,
     ) -> String {
-        if params.path.is_some() == params.branch.is_some() {
-            return encode_error(
+        match self.link_worktree_open(params) {
+            Ok(result) => encode_success(
                 id,
+                ResponseResult::WorktreeOpened {
+                    workspace: result.workspace,
+                    tab: result.tab,
+                    root_pane: result.root_pane,
+                    worktree: result.worktree,
+                    already_open: result.already_open,
+                },
+            ),
+            Err(err) => encode_error(id, err.code, err.message),
+        }
+    }
+
+    pub(crate) fn link_worktree_open(
+        &mut self,
+        params: WorktreeOpenParams,
+    ) -> Result<LinkWorktreeOpened, ApiFailure> {
+        if params.path.is_some() == params.branch.is_some() {
+            return Err(ApiFailure::new(
                 "invalid_request",
                 "exactly one of path or branch is required",
-            );
+            ));
         }
-        let mut source = match self.resolve_worktree_source(params.workspace_id, params.cwd) {
-            Ok(source) => source,
-            Err(err) => return encode_error(id, err.code, err.message),
-        };
-        let entry = match self.find_worktree_entry(&source, params.path, params.branch) {
-            Ok(entry) => entry,
-            Err(err) => return encode_error(id, err.code, err.message),
-        };
+        let mut source = self.resolve_worktree_source(params.workspace_id, params.cwd)?;
+        let entry = self.find_worktree_entry(&source, params.path, params.branch)?;
         if entry.is_bare || entry.is_prunable {
-            return encode_error(id, "worktree_not_found", "worktree cannot be opened");
+            return Err(ApiFailure::new(
+                "worktree_not_found",
+                "worktree cannot be opened",
+            ));
         }
         let canonical_path = crate::worktree::canonical_or_original(&entry.path);
         let canonical_source = crate::worktree::canonical_or_original(&source.source_checkout_path);
@@ -101,10 +135,7 @@ impl App {
         let already_open = self.open_workspace_idx_for_checkout(&canonical_path);
         let defer_source_created_event = target_is_source && already_open.is_none();
         let created_source_workspace =
-            match self.ensure_source_parent_membership(&mut source, !defer_source_created_event) {
-                Ok(created) => created,
-                Err(err) => return encode_error(id, err.code, err.message),
-            };
+            self.ensure_source_parent_membership(&mut source, !defer_source_created_event)?;
         let (ws_idx, created_workspace) = if let Some(ws_idx) = already_open {
             if params.focus {
                 self.state.switch_workspace(ws_idx);
@@ -119,10 +150,10 @@ impl App {
             }
             (ws_idx, created_source_workspace)
         } else {
-            match self.create_workspace_with_options(entry.path.clone(), params.focus) {
-                Ok(ws_idx) => (ws_idx, true),
-                Err(err) => return encode_error(id, "worktree_open_failed", err.to_string()),
-            }
+            let ws_idx = self
+                .create_workspace_with_options(entry.path.clone(), params.focus)
+                .map_err(|err| ApiFailure::new("worktree_open_failed", err.to_string()))?;
+            (ws_idx, true)
         };
         self.mark_worktree_membership(
             &source,
@@ -155,20 +186,17 @@ impl App {
         let tab_idx = self.state.workspaces[ws_idx].active_tab;
         let worktree = self.worktree_info_for_entry(&source, entry);
         self.emit_worktree_opened_event(ws_idx, worktree.clone(), already_open.is_some());
-        encode_success(
-            id,
-            ResponseResult::WorktreeOpened {
-                workspace: self.workspace_info(ws_idx),
-                tab: self
-                    .tab_info(ws_idx, tab_idx)
-                    .expect("opened worktree workspace should have an active tab"),
-                root_pane: self
-                    .root_pane_info(ws_idx, tab_idx)
-                    .expect("opened worktree workspace should have an active root pane"),
-                worktree,
-                already_open: already_open.is_some(),
-            },
-        )
+        Ok(LinkWorktreeOpened {
+            workspace: self.workspace_info(ws_idx),
+            tab: self
+                .tab_info(ws_idx, tab_idx)
+                .expect("opened worktree workspace should have an active tab"),
+            root_pane: self
+                .root_pane_info(ws_idx, tab_idx)
+                .expect("opened worktree workspace should have an active root pane"),
+            worktree,
+            already_open: already_open.is_some(),
+        })
     }
 
     fn resolve_worktree_source(
@@ -544,6 +572,33 @@ impl App {
                 .open_workspace_idx_for_checkout(&canonical_path)
                 .map(|idx| self.public_workspace_id(idx)),
             label: source.repo_name.clone(),
+        }
+    }
+
+    pub(crate) fn link_worktree_list_source(
+        item: WorktreeSourceInfo,
+    ) -> crate::protocol::axis_link_v1::generated::WorktreeSourceInfo {
+        crate::protocol::axis_link_v1::generated::WorktreeSourceInfo {
+            repo_key: item.repo_key,
+            repo_name: item.repo_name,
+            repo_root: item.repo_root,
+            source_checkout_path: item.source_checkout_path,
+            source_workspace_id: item.source_workspace_id,
+        }
+    }
+
+    pub(crate) fn link_worktree_list_info(
+        item: WorktreeInfo,
+    ) -> crate::protocol::axis_link_v1::generated::WorktreeInfo {
+        crate::protocol::axis_link_v1::generated::WorktreeInfo {
+            path: item.path,
+            branch: item.branch,
+            is_bare: item.is_bare,
+            is_detached: item.is_detached,
+            is_prunable: item.is_prunable,
+            is_linked_worktree: item.is_linked_worktree,
+            open_workspace_id: item.open_workspace_id,
+            label: item.label,
         }
     }
 
@@ -1181,7 +1236,6 @@ mod tests {
         app.handle_api_worktree_add_finished(WorktreeAddResult {
             path: checkout.clone(),
             api_request: Some(ApiWorktreeAddRequest {
-                id: "req".into(),
                 operation_id: 9,
                 checkout_key,
                 source_workspace_id: Some(source_id),
@@ -1192,7 +1246,10 @@ mod tests {
                 repo_name: "axis".into(),
                 label: None,
                 focus: false,
-                respond_to,
+                responder: crate::events::DeferredWorktreeResponder::Api {
+                    id: "req".into(),
+                    respond_to,
+                },
             }),
             result: Ok(()),
         });
@@ -2216,10 +2273,12 @@ mod tests {
             worktree: Some(Box::new(worktree_snapshot)),
             forced: true,
             api_request: Some(ApiWorktreeRemoveRequest {
-                id: "req".into(),
                 operation_id: 7,
                 checkout_key: crate::worktree::canonical_or_original(&checkout),
-                respond_to,
+                responder: crate::events::DeferredWorktreeResponder::Api {
+                    id: "req".into(),
+                    respond_to,
+                },
             }),
             result: Ok(()),
         });

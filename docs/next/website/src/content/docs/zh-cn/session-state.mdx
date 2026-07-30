@@ -93,13 +93,10 @@ Axis 只会恢复那些通过当前官方 Axis 集成上报了原生会话引用
 
 这与快照恢复、窗格历史回放和智能体原生会话恢复不同。交接尝试让当前进程活下去,其他路径则是在旧服务器已经停止之后重建状态。
 
-实时交接是实验性功能,需要主动开启:
+已签名更新会自动协调实时交接。远程连接仍可显式请求同构建交接:
 
 ```bash
-axis update --handoff
 axis --remote workbox --handoff
 ```
 
-普通的 `axis update` 和普通的 `axis --remote workbox` 默认使用常规的重启/停止流程。
-
-`axis update --handoff` 只适用于由 Axis 自带更新器管理的安装。Homebrew、mise 和 Nix 安装通过各自的包管理器更新,因此那些安装中 `axis update` 被禁用,无法执行实时交接。
+更新协调器拥有已验证的可执行文件、活动和上一版本指针、排空、转移、提交与回滚。普通协议不匹配不会自动执行任意路径。Homebrew、mise 和 Nix 安装仍由各自的包管理器管理。

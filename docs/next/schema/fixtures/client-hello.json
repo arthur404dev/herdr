@@ -1,0 +1,15 @@
+{
+  "attachmentId": "IiIiIiIiIiIiIiIiIiIiIg==",
+  "messageId": "1",
+  "priority": "PRIORITY_CONTROL",
+  "protocolMajor": 1,
+  "request": {
+    "arguments": {
+      "empty": {}
+    },
+    "deadlineMs": 5000,
+    "operation": "OPERATION_PING",
+    "requestId": "1"
+  },
+  "serverInstanceId": "EREREREREREREREREREREQ=="
+}

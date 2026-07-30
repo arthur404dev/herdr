@@ -8,7 +8,7 @@ param([string]$Action = "")
 
 if (@("session", "working", "blocked", "idle") -notcontains $Action) { exit 0 }
 if ($env:AXIS_ENV -ne "1") { exit 0 }
-if ([string]::IsNullOrWhiteSpace($env:AXIS_PANE_ID)) { exit 0 }
+if ([string]::IsNullOrWhiteSpace($env:AXIS_PANE_ID) -or [string]::IsNullOrWhiteSpace($env:AXIS_BIN_PATH)) { exit 0 }
 
 $inputText = [Console]::In.ReadToEnd()
 try {
@@ -23,12 +23,12 @@ $sessionId = if ($null -ne $payload -and -not [string]::IsNullOrWhiteSpace($payl
 try {
     if ($Action -eq "session") {
         if ([string]::IsNullOrWhiteSpace($sessionId)) { exit 0 }
-        & axis pane report-agent-session $env:AXIS_PANE_ID --source axis:kimi --agent kimi --agent-session-id $sessionId --seq $seq 2>$null | Out-Null
+        & $env:AXIS_BIN_PATH pane report-agent-session $env:AXIS_PANE_ID --source axis:kimi --agent kimi --agent-session-id $sessionId --seq $seq 2>$null | Out-Null
     } else {
         if ([string]::IsNullOrWhiteSpace($sessionId)) {
-            & axis pane report-agent $env:AXIS_PANE_ID --source axis:kimi --agent kimi --state $Action --seq $seq 2>$null | Out-Null
+            & $env:AXIS_BIN_PATH pane report-agent $env:AXIS_PANE_ID --source axis:kimi --agent kimi --state $Action --seq $seq 2>$null | Out-Null
         } else {
-            & axis pane report-agent $env:AXIS_PANE_ID --source axis:kimi --agent kimi --state $Action --agent-session-id $sessionId --seq $seq 2>$null | Out-Null
+            & $env:AXIS_BIN_PATH pane report-agent $env:AXIS_PANE_ID --source axis:kimi --agent kimi --state $Action --agent-session-id $sessionId --seq $seq 2>$null | Out-Null
         }
     }
 } catch {

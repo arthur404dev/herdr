@@ -5,40 +5,40 @@
 // AXIS_INTEGRATION_VERSION=7
 // @ts-nocheck
 
-import { createConnection } from "node:net";
+import { spawn } from "node:child_process";
 
 const AXIS_ENV = process.env.AXIS_ENV;
-const socketPath = process.env.AXIS_SOCKET_PATH;
+const axisBin = process.env.AXIS_BIN_PATH;
 const paneId = process.env.AXIS_PANE_ID;
 const source = "axis:omp";
 
 function enabled() {
-  return AXIS_ENV === "1" && !!socketPath && !!paneId;
+  return AXIS_ENV === "1" && !!axisBin && !!paneId;
 }
 
 let requestQueue = Promise.resolve();
 
-function sendRequestNow(request: unknown): Promise<void> {
-  if (!enabled()) {
-    return Promise.resolve();
-  }
-
+function sendRequestNow(request: any): Promise<void> {
+  if (!enabled()) return Promise.resolve();
+  const params = request.params ?? {};
+  const operation = request.method === "pane.report_agent_session"
+    ? "report-agent-session"
+    : request.method === "pane.release_agent"
+      ? "release-agent"
+      : "report-agent";
+  const args = ["pane", operation, paneId!, "--source", source, "--agent", "omp"];
+  for (const [flag, value] of [
+    ["--state", params.state], ["--message", params.message], ["--seq", params.seq],
+    ["--agent-session-id", params.agent_session_id],
+    ["--agent-session-path", params.agent_session_path],
+    ["--session-start-source", params.session_start_source],
+  ]) if (value !== undefined) args.push(flag as string, String(value));
   return new Promise((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      socket.destroy();
-      resolve();
-    };
-
-    const socket = createConnection(socketPath!);
-    socket.on("error", finish);
-    socket.on("connect", () => socket.write(`${JSON.stringify(request)}\n`));
-    socket.on("data", finish);
-    socket.on("end", finish);
-    const timeout = setTimeout(finish, 500);
-    timeout.unref?.();
+    const child = spawn(axisBin!, args, { stdio: "ignore" });
+    const timer = setTimeout(() => { child.kill(); resolve(); }, 500);
+    timer.unref?.();
+    child.on("error", () => { clearTimeout(timer); resolve(); });
+    child.on("exit", () => { clearTimeout(timer); resolve(); });
   });
 }
 

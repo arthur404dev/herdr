@@ -8,7 +8,7 @@ param([string]$Action = "")
 
 if ($Action -ne "session") { exit 0 }
 if ($env:AXIS_ENV -ne "1") { exit 0 }
-if ([string]::IsNullOrWhiteSpace($env:AXIS_PANE_ID)) { exit 0 }
+if ([string]::IsNullOrWhiteSpace($env:AXIS_PANE_ID) -or [string]::IsNullOrWhiteSpace($env:AXIS_BIN_PATH)) { exit 0 }
 
 $inputText = [Console]::In.ReadToEnd()
 try {
@@ -21,6 +21,6 @@ if ($null -eq $payload -or [string]::IsNullOrWhiteSpace($payload.session_id)) { 
 
 $seq = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 try {
-    & axis pane report-agent-session $env:AXIS_PANE_ID --source axis:qodercli --agent qodercli --agent-session-id $payload.session_id --seq $seq 2>$null | Out-Null
+    & $env:AXIS_BIN_PATH pane report-agent-session $env:AXIS_PANE_ID --source axis:qodercli --agent qodercli --agent-session-id $payload.session_id --seq $seq 2>$null | Out-Null
 } catch {
 }

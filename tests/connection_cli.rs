@@ -135,7 +135,6 @@ fn connection_add_preserves_config_and_is_immediately_listable() {
             "netbird",
             "--target",
             "dev@example.mesh",
-            "--auto-forward-ports",
             "--json",
         ],
     );
@@ -149,7 +148,7 @@ fn connection_add_preserves_config_and_is_immediately_listable() {
     assert!(config.contains("[connections.\"build.host\"]"));
     assert!(config.contains("target = \"dev@example.mesh\""));
     assert!(config.contains("propagate_keybindings = true"));
-    assert!(config.contains("auto_forward_ports = true"));
+    assert!(!config.contains("auto_forward_ports"));
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&added.stdout).unwrap()["type"],
         "connection_added"
@@ -164,7 +163,7 @@ fn connection_add_preserves_config_and_is_immediately_listable() {
         .any(|connection| {
             connection["name"] == "build.host"
                 && connection["propagate_keybindings"] == true
-                && connection["auto_forward_ports"] == true
+                && connection.get("auto_forward_ports").is_none()
         }));
 
     let server_keys = run(
@@ -186,47 +185,39 @@ fn connection_add_preserves_config_and_is_immediately_listable() {
     let updated = fs::read_to_string(dir.path().join("config.toml")).unwrap();
     assert!(updated.contains("[connections.\"server-keys\"]"));
     assert!(updated.contains("propagate_keybindings = false"));
+
+    let legacy = run(
+        &dir,
+        &updated,
+        &[
+            "add",
+            "legacy",
+            "--transport",
+            "openssh",
+            "--target",
+            "legacy.example",
+            "--auto-forward-ports",
+        ],
+    );
+    assert_eq!(legacy.status.code(), Some(2));
 }
 
 #[test]
-fn connection_check_selects_named_transports_and_reports_timeout_and_malformed_json() {
+fn connection_check_reports_local_readiness_and_remote_link_failure() {
     let dir = TestDir::new();
-    let response = format!(
-        r#"cat >/dev/null; printf '%s\n' '{{"version":1,"id":"connection-check","result":{{"type":"host_status","axis_version":"{}","protocol_version":1,"executable":"/fake/axis"}}}}'"#,
-        env!("CARGO_PKG_VERSION")
-    );
-    fake(&dir, "ssh", &response);
-    fake(&dir, "netbird", &response);
-    for name in ["ssh", "mesh"] {
-        let output = run(&dir, CONFIG, &["check", name, "--json"]);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(output.stderr.is_empty());
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["ready"], true);
-        assert_eq!(value["axis_version"], env!("CARGO_PKG_VERSION"));
-    }
+    let local = run(&dir, CONFIG, &["check", "local", "--json"]);
+    assert!(local.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&local.stdout).unwrap();
+    assert_eq!(value["ready"], true);
+    assert_eq!(value["axis_version"], env!("CARGO_PKG_VERSION"));
 
-    fake(&dir, "ssh", "while :; do :; done");
-    let timeout = run(&dir, CONFIG, &["check", "ssh", "--timeout", "30", "--json"]);
-    assert_eq!(timeout.status.code(), Some(1));
-    assert!(timeout.stderr.is_empty());
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&timeout.stdout).unwrap()["error"]["code"],
-        "timeout"
-    );
-
-    fake(&dir, "netbird", "cat >/dev/null; printf 'not-json'");
-    let malformed = run(&dir, CONFIG, &["check", "mesh", "--json"]);
-    assert_eq!(malformed.status.code(), Some(1));
-    assert!(malformed.stderr.is_empty());
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&malformed.stdout).unwrap()["error"]["code"],
-        "protocol"
-    );
+    fake(&dir, "ssh", "exit 1");
+    let remote = run(&dir, CONFIG, &["check", "ssh", "--json"]);
+    assert_eq!(remote.status.code(), Some(1));
+    assert!(remote.stderr.is_empty());
+    let value: serde_json::Value = serde_json::from_slice(&remote.stdout).unwrap();
+    assert_eq!(value["ready"], false);
+    assert_eq!(value["error"]["code"], "unavailable");
 }
 
 #[test]
@@ -240,8 +231,16 @@ fn named_attach_selects_openssh_and_netbird_without_authentication() {
     );
 
     for (name, program, expected) in [
-        ("ssh", "ssh", "-T ssh.example /bin/sh -s"),
-        ("mesh", "netbird", "ssh mesh.example /bin/sh -s"),
+        (
+            "ssh",
+            "ssh",
+            "-T ssh.example axis __bootstrap probe --format axis-bootstrap-v1",
+        ),
+        (
+            "mesh",
+            "netbird",
+            "ssh mesh.example axis __bootstrap probe --format axis-bootstrap-v1",
+        ),
     ] {
         let output = run(&dir, CONFIG, &["attach", name, "--session", "override"]);
         assert_eq!(output.status.code(), Some(1));

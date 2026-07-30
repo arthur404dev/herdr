@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 
-use crate::api::schema::{BrowserOpenParams, Method, Request};
+use crate::protocol::axis_link_v1::generated::{
+    api_operation_arguments, ApiRequestBrowserOpenParams, OperationCode,
+};
 
-const USAGE: &str = "usage: axis browser open <url> [--callback-port PORT]";
+const USAGE: &str = "usage: axis browser open <url>";
 
 pub(super) fn run_browser_command(args: &[String]) -> std::io::Result<i32> {
     match args.first().map(String::as_str) {
@@ -27,33 +29,12 @@ fn browser_open_inner(
     print_response: bool,
 ) -> std::io::Result<(i32, Option<String>)> {
     let mut url = None;
-    let mut callback_port = None;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--callback-port" => {
-                let Some(value) = args.get(index + 1) else {
-                    eprintln!("{USAGE}");
-                    return Ok((2, None));
-                };
-                callback_port = match value.parse::<u16>() {
-                    Ok(0) | Err(_) => {
-                        eprintln!("callback port must be between 1 and 65535");
-                        return Ok((2, None));
-                    }
-                    Ok(port) => Some(port),
-                };
-                index += 2;
-            }
-            value if value.starts_with('-') || url.is_some() => {
-                eprintln!("{USAGE}");
-                return Ok((2, None));
-            }
-            value => {
-                url = Some(value.to_owned());
-                index += 1;
-            }
+    for value in args {
+        if value.starts_with('-') || url.is_some() {
+            eprintln!("{USAGE}");
+            return Ok((2, None));
         }
+        url = Some(value.to_owned());
     }
     let Some(url) = url else {
         eprintln!("{USAGE}");
@@ -66,25 +47,42 @@ fn browser_open_inner(
             return Ok((1, None));
         }
     };
-    let response = super::send_request(&Request {
-        id: "cli:browser:open".into(),
-        method: Method::BrowserOpen(BrowserOpenParams {
-            pane_id,
-            url,
-            callback_port,
-        }),
-    })?;
-    let error_code = response
-        .get("error")
-        .and_then(|error| error.get("code"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let code = if print_response {
-        super::print_response(&response)?
-    } else if error_code.is_some() {
-        1
-    } else {
-        0
+    let authority = super::pane_authority(&pane_id)?;
+    let result = super::send_operation(
+        OperationCode::OperationBrowserOpen,
+        super::api_operation_arguments_with_authority(
+            api_operation_arguments::Value::BrowserOpen(ApiRequestBrowserOpenParams {
+                pane_id: Some(pane_id),
+                url: Some(url),
+            }),
+            Some(authority),
+        ),
+    );
+    let (code, error_code) = match result {
+        Ok(result) => {
+            if print_response {
+                println!(
+                    "{}",
+                    serde_json::to_string(&result).map_err(std::io::Error::other)?
+                );
+            }
+            (0, None)
+        }
+        Err(error) => {
+            let code = match &error {
+                crate::api::client::ApiClientError::Remote(error) => {
+                    Some(format!("{:?}", error.code).to_ascii_lowercase())
+                }
+                _ => None,
+            };
+            if print_response {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"error": {"message": error.to_string()}})
+                );
+            }
+            (1, code)
+        }
     };
     Ok((code, error_code))
 }
@@ -105,48 +103,7 @@ pub(crate) fn maybe_run_opener(raw_args: &[String]) -> std::io::Result<Option<i3
         return Ok(Some(2));
     }
     let args = vec![raw_args[1].clone()];
-    match browser_open_inner(&args, mode == "axis-browser") {
-        Ok((_code, error))
-            if mode == "xdg-open" && error.as_deref() == Some("browser_client_unavailable") =>
-        {
-            Ok(Some(run_downstream_xdg_open(&raw_args[1])?))
-        }
-        Ok((code, _)) => Ok(Some(code)),
-        Err(_error) if mode == "xdg-open" => Ok(Some(run_downstream_xdg_open(&raw_args[1])?)),
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(unix)]
-fn run_downstream_xdg_open(url: &str) -> std::io::Result<i32> {
-    use std::os::unix::process::CommandExt;
-
-    let helper_dir = helper_dir();
-    let current_exe = std::env::current_exe()?.canonicalize()?;
-    let downstream = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|dir| dir != &helper_dir)
-        .map(|dir| dir.join("xdg-open"))
-        .find(|candidate| {
-            candidate.is_file()
-                && candidate
-                    .canonicalize()
-                    .is_ok_and(|path| path != current_exe)
-        })
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "downstream xdg-open not found",
-            )
-        })?;
-    Err(std::process::Command::new(downstream).arg(url).exec())
-}
-
-#[cfg(not(unix))]
-fn run_downstream_xdg_open(_url: &str) -> std::io::Result<i32> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "xdg-open fallback is unsupported",
-    ))
+    browser_open_inner(&args, mode == "axis-browser").map(|(code, _)| Some(code))
 }
 
 #[cfg(unix)]
@@ -214,11 +171,11 @@ fn helper_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn callback_port_rejects_zero() {
+    fn callback_port_option_is_not_a_cli_surface() {
         let args = vec![
             "https://example.com".to_owned(),
             "--callback-port".to_owned(),
-            "0".to_owned(),
+            "9".to_owned(),
         ];
         assert_eq!(super::browser_open(&args).unwrap(), 2);
     }

@@ -12,7 +12,7 @@ trap 'rm -f "$hook_input_file"' EXIT HUP INT TERM
 cat >"$hook_input_file" 2>/dev/null || true
 
 [ "${AXIS_ENV:-}" = "1" ] || exit 0
-[ -n "${AXIS_SOCKET_PATH:-}" ] || exit 0
+[ -n "${AXIS_BIN_PATH:-}" ] || exit 0
 [ -n "${AXIS_PANE_ID:-}" ] || exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
 
@@ -20,15 +20,15 @@ AXIS_HOOK_INPUT_FILE="$hook_input_file" python3 - <<'PY'
 import json
 import os
 import random
-import socket
+import subprocess
 import time
 
 source = "axis:copilot"
 pane_id = os.environ.get("AXIS_PANE_ID")
-socket_path = os.environ.get("AXIS_SOCKET_PATH")
+axis_bin = os.environ.get("AXIS_BIN_PATH")
 hook_input_file = os.environ.get("AXIS_HOOK_INPUT_FILE")
 
-if not pane_id or not socket_path:
+if not pane_id or not axis_bin:
     raise SystemExit(0)
 
 hook_input = {}
@@ -79,15 +79,11 @@ request = {
 }
 
 try:
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    client.settimeout(0.5)
-    client.connect(socket_path)
-    client.sendall((json.dumps(request) + "\n").encode("utf-8"))
-    try:
-        client.recv(4096)
-    except Exception:
-        pass
-    client.close()
+    subprocess.run([axis_bin, "pane", "report-agent-session", pane_id,
+                    "--source", source, "--agent", "copilot", "--seq", str(request["params"]["seq"]),
+                    "--agent-session-id", session_id], stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=2, check=False)
 except Exception:
     pass
 PY

@@ -24,7 +24,7 @@ mod terminal_targets;
 mod theme_sync;
 mod worktrees;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::pending;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,6 +94,12 @@ impl PaneClickState {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum ClientHostEffectIntent {
+    BrowserOpen { url: String },
+    ClipboardReadText,
+}
+
 pub struct App {
     pub state: AppState,
     pub(crate) terminal_runtimes: crate::terminal::TerminalRuntimeRegistry,
@@ -153,6 +159,8 @@ pub struct App {
     pub(crate) full_redraw_pending: bool,
     pub(crate) overlay_panes: HashMap<crate::layout::PaneId, OverlayPaneState>,
     pub(crate) local_terminal_notifications: bool,
+    route_host_effects_to_client: bool,
+    client_host_effect_intents: VecDeque<ClientHostEffectIntent>,
     /// Whether this process applies `AppEvent::PrefixInputSource` to the host input source.
     /// The headless server sets this to false: the switch belongs to the foreground client,
     /// even when an App-internal drain consumes the event before the forwarding drain.
@@ -420,7 +428,6 @@ impl App {
         let (prefix_code, prefix_mods) = config.prefix_key();
         crate::kitty_graphics::set_enabled(config.experimental.kitty_graphics);
         let (event_tx, event_rx) = mpsc::channel::<AppEvent>(APP_EVENT_CHANNEL_CAPACITY);
-        event_hub.set_app_event_sender(event_tx.clone());
         let render_notify = Arc::new(Notify::new());
         let render_dirty = Arc::new(AtomicBool::new(false));
 
@@ -880,6 +887,8 @@ impl App {
             full_redraw_pending: false,
             overlay_panes: HashMap::new(),
             local_terminal_notifications: true,
+            route_host_effects_to_client: false,
+            client_host_effect_intents: VecDeque::new(),
             local_input_source_switch: true,
             config_reloaded_from_disk: false,
             control_plane_service,
@@ -1733,6 +1742,7 @@ impl App {
         events: Vec<crate::raw_input::RawInputEvent>,
         apply_host_terminal_theme: bool,
     ) {
+        self.route_host_effects_to_client = true;
         for event in events {
             let previous_mode = self.state.mode;
             match event {
@@ -1821,6 +1831,17 @@ impl App {
             }
             self.sync_prefix_input_source(previous_mode);
         }
+        self.route_host_effects_to_client = false;
+    }
+
+    pub(crate) fn queue_client_host_effect(&mut self, intent: ClientHostEffectIntent) {
+        if self.route_host_effects_to_client && self.client_host_effect_intents.len() < 64 {
+            self.client_host_effect_intents.push_back(intent);
+        }
+    }
+
+    pub(crate) fn take_client_host_effects(&mut self) -> Vec<ClientHostEffectIntent> {
+        self.client_host_effect_intents.drain(..).collect()
     }
 
     /// Handles a key event in non-terminal mode for the headless server.
@@ -1832,9 +1853,7 @@ impl App {
         if input::modal_paste_target_active(&self.state)
             && input::is_modal_paste_shortcut(&key_event)
         {
-            if let Some(text) = crate::platform::read_clipboard_text() {
-                self.paste_into_active_text_input(&text);
-            }
+            self.queue_client_host_effect(ClientHostEffectIntent::ClipboardReadText);
             return;
         }
 
@@ -3726,52 +3745,6 @@ density = "detailed"
     }
 
     #[test]
-    fn workspace_create_response_includes_initial_tab_and_root_pane() {
-        let mut app = test_app();
-        app.state.workspaces = vec![Workspace::test_new("api-root-pane")];
-        app.state.ensure_test_terminals();
-        app.state.active = Some(0);
-        app.state.selected = 0;
-
-        let crate::api::schema::ResponseResult::WorkspaceCreated {
-            workspace,
-            tab,
-            root_pane,
-        } = app.workspace_created_result(0).unwrap()
-        else {
-            panic!("expected workspace_created response");
-        };
-
-        assert_eq!(workspace.label, "api-root-pane");
-        assert_eq!(tab.workspace_id, workspace.workspace_id);
-        assert_eq!(root_pane.workspace_id, workspace.workspace_id);
-        assert_eq!(root_pane.tab_id, tab.tab_id);
-        assert!(root_pane.terminal_id.starts_with("term_"));
-        assert_ne!(root_pane.terminal_id, root_pane.pane_id);
-    }
-
-    #[test]
-    fn tab_create_response_includes_root_pane() {
-        let mut app = test_app();
-        let mut workspace = Workspace::test_new("api-tab-root-pane");
-        workspace.test_add_tab(None);
-        app.state.workspaces = vec![workspace];
-        app.state.ensure_test_terminals();
-        app.state.active = Some(0);
-        app.state.selected = 0;
-
-        let crate::api::schema::ResponseResult::TabCreated { tab, root_pane } =
-            app.tab_created_result(0, 1).unwrap()
-        else {
-            panic!("expected tab_created response");
-        };
-
-        assert_eq!(tab.workspace_id, root_pane.workspace_id);
-        assert_eq!(root_pane.tab_id, tab.tab_id);
-        assert_eq!(tab.pane_count, 1);
-    }
-
-    #[test]
     fn tab_info_number_uses_stable_public_tab_number() {
         let mut app = test_app();
         let mut workspace = Workspace::test_new("api-tab-public-number");
@@ -5105,6 +5078,17 @@ last_pane = "prefix+tab"
         };
 
         assert!(input::is_modal_paste_shortcut(&key.as_key_event()));
+    }
+
+    #[test]
+    fn headless_modal_paste_queues_client_effect_instead_of_reading_server_clipboard() {
+        let mut app = test_app();
+        app.state.mode = Mode::RenameTab;
+        app.route_client_events(crate::raw_input::parse_raw_input_bytes_sync(&[0x16]), false);
+        assert!(matches!(
+            app.take_client_host_effects().as_slice(),
+            [ClientHostEffectIntent::ClipboardReadText]
+        ));
     }
 
     #[test]

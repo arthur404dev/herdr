@@ -2642,7 +2642,7 @@ fn bundled_integration_assets_report_session_refs() {
     assert!(!KILO_PLUGIN_ASSET.contains("pane.release_agent"));
     assert!(HERMES_PLUGIN_INIT_ASSET.contains("session_id = _session_id(kwargs)"));
     assert!(HERMES_PLUGIN_INIT_ASSET.contains("agent_session_id"));
-    assert!(HERMES_PLUGIN_INIT_ASSET.contains("pane.report_agent\","));
+    assert!(HERMES_PLUGIN_INIT_ASSET.contains("report-agent"));
     assert!(HERMES_PLUGIN_INIT_ASSET.contains("on_session_end"));
     assert!(!HERMES_PLUGIN_INIT_ASSET.contains("on_session_finalize"));
     assert!(!HERMES_PLUGIN_INIT_ASSET.contains("pane.release_agent"));
@@ -2821,19 +2821,58 @@ fn omp_session_reports_include_start_source() {
 }
 
 #[test]
-fn omp_socket_requests_are_serialized() {
+fn bundled_assets_use_fixed_cli_operations_without_raw_socket_framing() {
+    for asset in [
+        PI_EXTENSION_ASSET,
+        OMP_EXTENSION_ASSET,
+        CLAUDE_HOOK_ASSET,
+        CODEX_HOOK_ASSET,
+        KIMI_HOOK_ASSET,
+        COPILOT_HOOK_ASSET,
+        DEVIN_HOOK_ASSET,
+        DROID_HOOK_ASSET,
+        OPENCODE_PLUGIN_ASSET,
+        KILO_PLUGIN_ASSET,
+        HERMES_PLUGIN_INIT_ASSET,
+        QODERCLI_HOOK_ASSET,
+        CURSOR_HOOK_ASSET,
+        MASTRACODE_HOOK_ASSET,
+    ] {
+        assert!(!asset.contains("AF_UNIX"));
+        assert!(!asset.contains("createConnection"));
+        assert!(!asset.contains("sendall"));
+        assert!(!asset.contains("axis api"));
+        assert!(asset.contains("AXIS_BIN_PATH"));
+        assert!(asset.contains("report-agent"));
+    }
+    for asset in [
+        include_str!("assets/claude/axis-agent-state.ps1"),
+        include_str!("assets/codex/axis-agent-state.ps1"),
+        include_str!("assets/kimi/axis-agent-state.ps1"),
+        include_str!("assets/copilot/axis-agent-state.ps1"),
+        include_str!("assets/droid/axis-agent-state.ps1"),
+        include_str!("assets/qodercli/axis-agent-state.ps1"),
+    ] {
+        assert!(asset.contains("AXIS_BIN_PATH"));
+        assert!(!asset.contains("Test-Path"));
+        assert!(!asset.contains("& axis"));
+    }
+}
+
+#[test]
+fn omp_cli_requests_are_serialized() {
     let queue = OMP_EXTENSION_ASSET
         .find("let requestQueue = Promise.resolve();")
-        .expect("omp extension should keep socket reports ordered");
+        .expect("omp extension should keep CLI reports ordered");
     let send_request = OMP_EXTENSION_ASSET[queue..]
         .find("function sendRequest(request: unknown): Promise<void>")
-        .expect("omp extension should wrap socket sends in an ordered queue");
+        .expect("omp extension should wrap CLI sends in an ordered queue");
     let queued_send = OMP_EXTENSION_ASSET[queue + send_request..]
         .find("requestQueue = requestQueue.then(")
-        .expect("omp extension should serialize socket requests through the queue");
+        .expect("omp extension should serialize CLI requests through the queue");
     let raw_send = OMP_EXTENSION_ASSET[queue + send_request..]
         .find("sendRequestNow(request)")
-        .expect("omp extension should enqueue the raw socket send");
+        .expect("omp extension should enqueue the fixed CLI operation");
 
     assert!(queued_send < raw_send);
 }

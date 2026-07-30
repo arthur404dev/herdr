@@ -1,6 +1,9 @@
-//! Shared wire protocol and presentation encoding code.
+//! Axis Link protocol plus canonical in-process presentation and input types.
 
+pub mod axis_link_v1;
+mod client_input;
+mod presentation;
 pub(crate) mod render_ansi;
-mod wire;
 
-pub use wire::*;
+pub use client_input::*;
+pub use presentation::*;

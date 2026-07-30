@@ -13,7 +13,9 @@
 //! coordinates. That keeps selection stable while the pane scrolls.
 
 use ratatui::layout::Rect;
-use std::{ffi::OsStr, io::Write};
+use std::ffi::OsStr;
+#[cfg(not(test))]
+use std::io::Write;
 
 use crate::{layout::PaneId, pane::ScrollMetrics};
 
@@ -288,6 +290,7 @@ fn is_wsl_for_env(
         || runtime_marker_exists
 }
 
+#[cfg(not(test))]
 fn is_wsl() -> bool {
     let os_release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok();
     let proc_version = std::fs::read_to_string("/proc/version").ok();
@@ -309,6 +312,7 @@ fn should_prefer_osc52_for_env(
     ssh_connection.is_some() || ssh_tty.is_some() || wsl
 }
 
+#[cfg(not(test))]
 fn should_prefer_osc52() -> bool {
     should_prefer_osc52_for_env(
         std::env::var_os("SSH_CONNECTION").as_deref(),
@@ -323,6 +327,7 @@ fn should_prefer_osc52() -> bool {
 ///
 /// Some terminals still only honor BEL-terminated OSC 52 writes, so axis
 /// emits BEL here even though ST works in newer emulators.
+#[cfg(not(test))]
 pub fn write_osc52_bytes(bytes: &[u8]) {
     if !should_prefer_osc52() && crate::platform::write_clipboard(bytes) {
         return;

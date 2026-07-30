@@ -140,7 +140,7 @@ fn attach(service: &ConnectionService, args: &[String]) -> std::io::Result<i32> 
 
 fn add(args: &[String]) -> std::io::Result<i32> {
     let usage =
-        "usage: axis connection add <name> --transport <openssh|netbird> --target <host> [--keybindings <local|server>] [--auto-forward-ports] [--json]";
+        "usage: axis connection add <name> --transport <openssh|netbird> --target <host> [--keybindings <local|server>] [--json]";
     let json = args.iter().any(|argument| argument == "--json");
     let Some(name) = args.first().filter(|name| !name.starts_with('-')) else {
         print_add_usage(json, usage);
@@ -150,17 +150,11 @@ fn add(args: &[String]) -> std::io::Result<i32> {
     let mut target = None;
     let mut propagate_keybindings = true;
     let mut keybindings_seen = false;
-    let mut auto_forward_ports = false;
     let mut json_seen = false;
     let mut index = 1;
     while index < args.len() {
         if args[index] == "--json" && !json_seen {
             json_seen = true;
-            index += 1;
-            continue;
-        }
-        if args[index] == "--auto-forward-ports" && !auto_forward_ports {
-            auto_forward_ports = true;
             index += 1;
             continue;
         }
@@ -204,7 +198,7 @@ fn add(args: &[String]) -> std::io::Result<i32> {
         transport,
         &target,
         propagate_keybindings,
-        auto_forward_ports,
+        false,
     ) {
         Ok(()) => {
             if json {
@@ -221,7 +215,6 @@ fn add(args: &[String]) -> std::io::Result<i32> {
                             },
                             "target": target,
                             "propagate_keybindings": propagate_keybindings,
-                            "auto_forward_ports": auto_forward_ports,
                         }
                     })
                 );
@@ -337,7 +330,7 @@ fn print_help() {
     eprintln!("  axis connection check <name> [--timeout MS] [--json]");
     eprintln!("  axis connection attach <name> [--session <name>]");
     eprintln!(
-        "  axis connection add <name> --transport <openssh|netbird> --target <host> [--keybindings <local|server>] [--auto-forward-ports] [--json]"
+        "  axis connection add <name> --transport <openssh|netbird> --target <host> [--keybindings <local|server>] [--json]"
     );
 }
 

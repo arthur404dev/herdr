@@ -1,0 +1,22 @@
+[workspace]
+members = [".", "smoke"]
+default-members = ["."]
+resolver = "2"
+
+[package]
+name = "axis-link-schema"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "=1.0.98"
+heck = "=0.5.0"
+pbjson-build = "=0.7.0"
+prost = "=0.13.5"
+prost-build = "=0.13.5"
+prost-types = "=0.13.5"
+protoc-bin-vendored = "=3.2.0"
+serde = { version = "=1.0.219", features = ["derive"] }
+serde_json = "=1.0.140"
+sha2 = "=0.10.9"

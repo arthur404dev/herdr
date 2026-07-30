@@ -842,6 +842,7 @@ pub fn explain_to_json_value(explain: &DetectionExplain) -> serde_json::Value {
         "visible_blocker": explain.visible_blocker,
         "visible_working": explain.visible_working,
         "screen_detection_skipped": explain.screen_detection_skipped,
+        "screen_detection_skip_reason": null,
         "skip_state_update": explain.skip_state_update,
         "skipped_update_reason": explain.skipped_update_reason,
         "fallback_reason": explain.fallback_reason,

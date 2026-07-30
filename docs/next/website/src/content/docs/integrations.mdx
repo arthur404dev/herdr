@@ -56,7 +56,7 @@ Axis uses integrations in two different ways:
 | Lifecycle authority | Pi, OMP, Kimi Code CLI, OpenCode, Kilo Code CLI, Hermes Agent, MastraCode | When installed and actively reporting for the pane, hook or plugin events author `idle`, `working`, and `blocked`. Axis does not also use screen manifest fallback for that same lifecycle authority. |
 | Session identity | Claude Code, Codex, GitHub Copilot CLI, Devin CLI, Droid, Qoder CLI, Cursor Agent CLI | The integration reports native session references for restore. State still comes from Axis's screen manifest detection. |
 
-Custom socket integrations can also report state when they define state that is not visible in the native terminal UI.
+Custom integrations can report state that is not visible in the native terminal UI by invoking fixed `AXIS_BIN_PATH` operations such as `axis pane report-agent`. These operations use Axis Link; integrations do not write newline-delimited JSON to `AXIS_SOCKET_PATH`.
 
 Some integrations report native agent session references. Axis uses official session references to resume Claude Code, Codex, Devin CLI, Droid, Kimi Code CLI, Qoder CLI, Cursor Agent CLI, GitHub Copilot CLI, Pi, OMP, Hermes Agent, OpenCode, Kilo Code CLI, and MastraCode panes after a Axis server restart unless `[session] resume_agents_on_restore = false` disables it.
 
@@ -94,7 +94,7 @@ Axis writes the bundled extension to:
 
 If `PI_CODING_AGENT_DIR` is set, Axis writes to `$PI_CODING_AGENT_DIR/extensions/axis-omp-agent-state.ts` instead. The extensions directory must already exist. Uninstall removes only that extension file.
 
-The OMP integration reports `omp` as the agent label, lifecycle state, and native session identity through Axis's socket API. It does not require native process detection for the `omp` executable, and Axis can resume an OMP pane with `omp --resume=<session>` after a server restart.
+The OMP integration reports `omp` as the agent label, lifecycle state, and native session identity through Axis's Link-backed fixed CLI operations. It does not require native process detection for the `omp` executable, and Axis can resume an OMP pane with `omp --resume=<session>` after a server restart.
 
 ## Claude Code
 
@@ -104,7 +104,7 @@ Install the Claude Code hook:
 axis integration install claude
 ```
 
-The hook reports Claude Code session identity to the local Axis socket on session start. Claude Code state comes from Axis's screen manifest detection.
+The hook reports Claude Code session identity through `AXIS_BIN_PATH` on session start. Claude Code state comes from Axis's screen manifest detection.
 
 Axis uses `~/.claude` by default, or `CLAUDE_CONFIG_DIR` when set. The Claude config directory must already exist. Install writes `hooks/axis-agent-state.sh` and updates `settings.json` with Axis hook entries. Uninstall removes the matching hook entries and deletes the hook script.
 
@@ -116,7 +116,7 @@ Install the Codex hook:
 axis integration install codex
 ```
 
-The Codex hook reports session identity through the same local socket API used by other integrations. Codex state comes from Axis's screen manifest detection.
+The Codex hook reports session identity through the same Link-backed fixed CLI operations used by other integrations. Codex state comes from Axis's screen manifest detection.
 
 Axis uses `~/.codex` by default, or `CODEX_HOME` when set. The Codex config directory must already exist. Install writes `axis-agent-state.sh`, updates `hooks.json`, and ensures `[features] hooks = true` in `config.toml`. It also removes the deprecated top-level `codex_hooks` flag when present. Uninstall removes Axis entries from `hooks.json` and deletes the hook script, but leaves `config.toml` unchanged.
 
@@ -128,7 +128,7 @@ Install the GitHub Copilot CLI hook:
 axis integration install copilot
 ```
 
-The Copilot hook reports session identity through the same local socket API used by other integrations. Copilot state comes from Axis's screen manifest detection.
+The Copilot hook reports session identity through the same Link-backed fixed CLI operations used by other integrations. Copilot state comes from Axis's screen manifest detection.
 
 Axis uses `~/.copilot` by default, or `COPILOT_HOME` when set. The Copilot config directory must already exist. Install writes `hooks/axis-agent-state.sh` and updates `settings.json` with a `SessionStart` hook entry. Uninstall removes Axis entries from `settings.json` and deletes the hook script.
 
@@ -170,7 +170,7 @@ Install the Droid hook:
 axis integration install droid
 ```
 
-The Droid hook reports session identity through the same local socket API used by other integrations. Lifecycle state still comes from Axis's screen manifest detection because Droid hooks do not cover every lifecycle transition.
+The Droid hook reports session identity through the same Link-backed fixed CLI operations used by other integrations. Lifecycle state still comes from Axis's screen manifest detection because Droid hooks do not cover every lifecycle transition.
 
 Axis uses `~/.factory` for Droid hooks. The Factory config directory must already exist. Install writes `hooks/axis-agent-state.sh`, updates `settings.json` with a Axis `SessionStart` hook entry, and removes older Axis Droid hook entries from `hooks.json` if present. Uninstall removes Axis entries from both config files and deletes the hook script.
 

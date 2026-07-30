@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
 import re
 import subprocess
@@ -171,24 +173,32 @@ def default_asset_urls(repo: str, tag: str) -> dict[str, str]:
     }
 
 
-def read_sha_file(path: Path | None) -> dict[str, str]:
-    if path is None:
-        return {}
+def read_asset_file(path: Path) -> dict[str, dict[str, object]]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        raise SystemExit("sha file must be a JSON object")
-    return {str(key): str(value) for key, value in data.items()}
+        raise SystemExit("asset file must be a JSON object")
+    return asset_objects(data)
 
 
-def asset_objects(urls: dict[str, str], shas: dict[str, str]) -> dict[str, dict[str, str]]:
-    assets: dict[str, dict[str, str]] = {}
+def asset_objects(value: dict[str, object]) -> dict[str, dict[str, object]]:
+    assets: dict[str, dict[str, object]] = {}
     for target in ASSET_TARGETS:
-        url = urls[target]
-        entry = {"url": url}
-        sha = shas.get(target)
-        if sha:
-            entry["sha256"] = sha
-        assets[target] = entry
+        entry = value.get(target)
+        if not isinstance(entry, dict):
+            raise SystemExit(f"missing signed asset object for {target}")
+        if set(entry) != {"url", "size", "sha256", "signed_manifest"}:
+            raise SystemExit(f"asset {target} must contain url, size, sha256, and signed_manifest")
+        if not isinstance(entry["url"], str) or not entry["url"]:
+            raise SystemExit(f"asset {target} has invalid url")
+        if not isinstance(entry["size"], int) or entry["size"] <= 0:
+            raise SystemExit(f"asset {target} has invalid size")
+        if not isinstance(entry["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]):
+            raise SystemExit(f"asset {target} has invalid sha256")
+        try:
+            base64.b64decode(str(entry["signed_manifest"]), validate=True)
+        except (ValueError, binascii.Error):
+            raise SystemExit(f"asset {target} has invalid signed_manifest") from None
+        assets[target] = dict(entry)
     return assets
 
 
@@ -202,11 +212,10 @@ def build_manifest(
     base_version: str,
     protocol: int,
     notes: str,
-    shas: dict[str, str],
+    assets: dict[str, dict[str, object]],
     retain: int,
 ) -> str:
-    urls = default_asset_urls(repo, tag)
-    assets = asset_objects(urls, shas)
+    assets = asset_objects(assets)
     current = read_json(output) or {}
     builds = current.get("builds") if isinstance(current.get("builds"), dict) else {}
     builds = dict(builds)
@@ -250,7 +259,7 @@ def cmd_notes(args: argparse.Namespace) -> int:
 
 def cmd_manifest(args: argparse.Namespace) -> int:
     notes = Path(args.notes).read_text(encoding="utf-8")
-    shas = read_sha_file(Path(args.sha_file) if args.sha_file else None)
+    assets = read_asset_file(Path(args.asset_file))
     content = build_manifest(
         output=Path(args.output),
         repo=args.repo,
@@ -261,7 +270,7 @@ def cmd_manifest(args: argparse.Namespace) -> int:
         base_version=args.base_version,
         protocol=args.protocol,
         notes=notes,
-        shas=shas,
+        assets=assets,
         retain=args.retain,
     )
     Path(args.output).write_text(content, encoding="utf-8")
@@ -309,7 +318,7 @@ def main() -> int:
     manifest.add_argument("--base-version", required=True)
     manifest.add_argument("--protocol", required=True, type=int)
     manifest.add_argument("--notes", required=True)
-    manifest.add_argument("--sha-file")
+    manifest.add_argument("--asset-file", required=True)
     manifest.add_argument("--retain", type=int, default=30)
     manifest.set_defaults(func=cmd_manifest)
 

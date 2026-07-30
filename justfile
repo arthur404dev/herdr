@@ -2,9 +2,9 @@
 set shell := ["scripts/hermetic-test-runner.sh", "sh", "-cu"]
 
 # Run tests
-test:
+test: docs-next-translation-parity
     scripts/hermetic-test-runner.sh cargo nextest run --locked --status-level fail --final-status-level fail --failure-output final --success-output never
-    scripts/hermetic-test-runner.sh python3 -m unittest scripts.test_agent_detection_manifest_check scripts.test_changelog scripts.test_docs_translation_parity scripts.test_preview scripts.test_vendor_libghostty_vt scripts.test_vendor_portable_pty
+    scripts/hermetic-test-runner.sh python3 -m unittest scripts.test_agent_detection_manifest_check scripts.test_axis_link_schema scripts.test_changelog scripts.test_communication_inventory scripts.test_docs_translation_parity scripts.test_preview scripts.test_vendor_libghostty_vt scripts.test_vendor_portable_pty
     scripts/test_hermetic_test_runner.sh
     just integration-assets-test
     just plugin-marketplace-test
@@ -22,8 +22,12 @@ lint:
     cargo fmt --check
     cargo clippy --all-targets --locked -- -D warnings
 
+# Verify unreleased localized docs match the English heading structure
+docs-next-translation-parity:
+    python3 scripts/docs_translation_parity.py --docs-root docs/next/website/src/content/docs
+
 # Run PR CI checks
-ci filter='all()': lint
+ci filter='all()': lint communication-inventory link-schema-check docs-next-translation-parity
     scripts/hermetic-test-runner.sh cargo nextest run --locked -E "{{filter}}" --status-level fail --final-status-level slow --failure-output final --success-output never
     scripts/test_hermetic_test_runner.sh
     just integration-assets-test
@@ -34,9 +38,43 @@ windows-lint:
     rustup target add x86_64-pc-windows-msvc
     LIBGHOSTTY_VT_SIMD=false cargo clippy --bin axis --locked --target x86_64-pc-windows-msvc -- -D warnings
 
+# Verify the reviewed communication inventory and architecture guard
+communication-inventory:
+    scripts/hermetic-test-runner.sh python3 scripts/communication_inventory.py --check
+    scripts/hermetic-test-runner.sh python3 -m unittest scripts.test_communication_inventory
+
+# Regenerate the committed Axis Link Rust, descriptor, ProtoJSON, JSON Schema, and contract docs
+link-schema:
+    AXIS_UPDATE_API_SCHEMA=1 cargo test --locked --bin axis api::schema::tests::generated_protocol_schema_artifact_is_current -- --exact
+    python3 scripts/axis_link_api_schema.py
+    cargo run --manifest-path tools/link-schema/Cargo.toml --locked --package axis-link-schema
+
+# Prove generation is byte-for-byte clean and run schema/external-consumer conformance
+link-schema-check:
+    cargo test --locked --bin axis api::schema::tests::generated_protocol_schema_artifact_is_current -- --exact
+    python3 scripts/axis_link_api_schema.py --check
+    cargo run --manifest-path tools/link-schema/Cargo.toml --locked --package axis-link-schema -- --check
+    scripts/hermetic-test-runner.sh python3 -m unittest scripts.test_axis_link_schema
+
+# Regenerate into a synthetic baseline; git staging/commit state is irrelevant.
+link-schema-clean-diff:
+    @tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT; \
+    python3 scripts/axis_link_api_schema.py --out-root "$tmp"; \
+    for path in proto/axis_link_v1_api.proto proto/axis_link_v1_validation.json src/protocol/axis_link_v1/operation_api_contract.rs; do diff -u "$path" "$tmp/$path"; done; \
+    cargo run --manifest-path tools/link-schema/Cargo.toml --locked --package axis-link-schema -- --out-root "$tmp"; \
+    for path in src/protocol/generated/axis.link.v1.rs src/protocol/generated/axis.link.v1.serde.rs src/protocol/generated/axis.link.v1.newer.rs proto/generated/axis_link_v1_descriptor.bin proto/generated/SHA256SUMS docs/next/schema/axis-link-v1.schema.json docs/next/schema/axis-link-v1-inventory-map.json docs/next/schema/axis-link-v1-architecture-allowlist.json docs/next/schema/fixtures/client-hello.bin docs/next/schema/fixtures/client-hello.json docs/next/schema/fixtures/pane-neighbor.json docs/next/AXIS_LINK_V1_PROTOCOL.md docs/next/AXIS_LINK_V1_SCHEMA_AUDIT.md; do cmp "$path" "$tmp/$path" || { echo "Axis Link regeneration drift: $path"; exit 1; }; done
+
+# Compile only the committed generated artifacts across the supported target families
+link-schema-targets:
+    rustup target add x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-apple-darwin x86_64-pc-windows-msvc
+    cargo check --manifest-path tools/link-schema/Cargo.toml --locked --package axis-link-schema-smoke --target x86_64-unknown-linux-gnu
+    cargo check --manifest-path tools/link-schema/Cargo.toml --locked --package axis-link-schema-smoke --target x86_64-unknown-linux-musl
+    cargo check --manifest-path tools/link-schema/Cargo.toml --locked --package axis-link-schema-smoke --target aarch64-apple-darwin
+    cargo check --manifest-path tools/link-schema/Cargo.toml --locked --package axis-link-schema-smoke --target x86_64-pc-windows-msvc
+
 # Check formatting + run unit tests + Windows target lint + maintenance script tests
-check: ci windows-lint
-    scripts/hermetic-test-runner.sh python3 -m unittest scripts.test_agent_detection_manifest_check scripts.test_changelog scripts.test_docs_translation_parity scripts.test_preview scripts.test_vendor_libghostty_vt scripts.test_vendor_portable_pty
+check: ci windows-lint link-schema-targets
+    scripts/hermetic-test-runner.sh python3 -m unittest scripts.test_agent_detection_manifest_check scripts.test_axis_link_schema scripts.test_changelog scripts.test_communication_inventory scripts.test_docs_translation_parity scripts.test_preview scripts.test_vendor_libghostty_vt scripts.test_vendor_portable_pty
     @echo "docs reminder: if this changes user-facing behavior, make sure the relevant release docs are updated or called out before release."
 
 # Install repo-local git hooks
@@ -118,8 +156,11 @@ release-docs-check:
     done
     python3 scripts/docs_translation_parity.py --docs-root website/src/content/docs
 
+# Mandatory package/release gate: rescan production communication sites and generated architecture.
+axis-link-cutover-release-guard: communication-inventory link-schema-check
+
 # Prepare the release commit without tagging or pushing (usage: just release-prepare 0.1.1)
-release-prepare version:
+release-prepare version: axis-link-cutover-release-guard
     @printf '%s\n' '{{version}}' | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { \
         echo "error: version must look like 0.6.6 without a v prefix"; \
         exit 1; \

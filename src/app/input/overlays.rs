@@ -239,7 +239,6 @@ impl App {
                                             transport: input.transport,
                                             target: input.target.trim().into(),
                                             propagate_keybindings: input.propagate_keybindings,
-                                            auto_forward_ports: input.auto_forward_ports,
                                         },
                                     );
                                     self.run_control_plane_request();
@@ -293,13 +292,6 @@ impl App {
                             mouse.row,
                         ) {
                             input.propagate_keybindings = !input.propagate_keybindings;
-                            self.state.control_plane.error = None;
-                        } else if rect_contains(
-                            self.state.control_plane.connection_port_forward_button,
-                            mouse.column,
-                            mouse.row,
-                        ) {
-                            input.auto_forward_ports = !input.auto_forward_ports;
                             self.state.control_plane.error = None;
                         }
                         return true;

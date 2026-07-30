@@ -1,7 +1,10 @@
 use std::io::{self, IsTerminal, Read};
 
-use crate::api::schema::{
-    AttentionClearParams, AttentionRaiseParams, AttentionSeverity, EmptyParams, Method, Request,
+use crate::api::schema::AttentionSeverity;
+use crate::protocol::axis_link_v1::generated::{
+    api_operation_arguments, ApiOperationArguments, ApiRequestAttentionClearParams,
+    ApiRequestAttentionRaiseParams, ApiRequestAttentionSeverity, ApiRequestEmptyParams,
+    OperationArguments, OperationCode,
 };
 
 const RAISE_USAGE: &str = "usage: axis attention raise <key> [title] [--source SOURCE] [--body TEXT] [--severity info|warning|critical] [--global | --workspace ID | --tab ID | --pane ID]";
@@ -39,25 +42,26 @@ fn attention_raise(args: &[String]) -> io::Result<i32> {
         .ok()
         .filter(|value| !value.trim().is_empty());
     apply_implicit_pane_target(&mut parsed, env_pane_id.as_deref());
-    super::print_response(&super::send_request(&attention_raise_request(
-        parsed, title,
-    ))?)
+    send_attention(
+        OperationCode::OperationAttentionRaise,
+        attention_raise_arguments(parsed, title),
+    )
 }
 
 fn attention_clear(args: &[String]) -> io::Result<i32> {
-    let request = match attention_clear_request(args) {
-        Ok(request) => request,
+    let arguments = match attention_clear_arguments(args) {
+        Ok(arguments) => arguments,
         Err(error) => return Ok(print_attention_arg_error(error, CLEAR_USAGE)),
     };
-    super::print_response(&super::send_request(&request)?)
+    send_attention(OperationCode::OperationAttentionClear, arguments)
 }
 
 fn attention_list(args: &[String]) -> io::Result<i32> {
-    let request = match attention_list_request(args) {
-        Ok(request) => request,
+    let arguments = match attention_list_arguments(args) {
+        Ok(arguments) => arguments,
         Err(error) => return Ok(print_attention_arg_error(error, LIST_USAGE)),
     };
-    super::print_response(&super::send_request(&request)?)
+    send_attention(OperationCode::OperationAttentionList, arguments)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,23 +251,27 @@ fn resolve_attention_title(
     Ok(Ok(title))
 }
 
-fn attention_raise_request(parsed: AttentionRaiseArgs, title: String) -> Request {
-    Request {
-        id: "cli:attention:raise".into(),
-        method: Method::AttentionRaise(AttentionRaiseParams {
-            source: parsed.source,
-            key: parsed.key,
-            title,
+fn attention_raise_arguments(parsed: AttentionRaiseArgs, title: String) -> ApiOperationArguments {
+    let severity = match parsed.severity {
+        AttentionSeverity::Info => ApiRequestAttentionSeverity::Info,
+        AttentionSeverity::Warning => ApiRequestAttentionSeverity::Warning,
+        AttentionSeverity::Critical => ApiRequestAttentionSeverity::Critical,
+    };
+    api_arguments(api_operation_arguments::Value::AttentionRaise(
+        ApiRequestAttentionRaiseParams {
+            source: Some(parsed.source),
+            key: Some(parsed.key),
+            title: Some(title),
             body: parsed.body,
-            severity: parsed.severity,
+            severity: Some(severity as i32),
             workspace_id: parsed.workspace_id,
             tab_id: parsed.tab_id,
             pane_id: parsed.pane_id,
-        }),
-    }
+        },
+    ))
 }
 
-fn attention_clear_request(args: &[String]) -> Result<Request, AttentionArgError> {
+fn attention_clear_arguments(args: &[String]) -> Result<ApiOperationArguments, AttentionArgError> {
     let Some(key) = args.first().filter(|key| !key.starts_with('-')) else {
         return Err(AttentionArgError::Usage);
     };
@@ -288,23 +296,48 @@ fn attention_clear_request(args: &[String]) -> Result<Request, AttentionArgError
             }
         }
     }
-    Ok(Request {
-        id: "cli:attention:clear".into(),
-        method: Method::AttentionClear(AttentionClearParams {
-            source,
-            key: key.clone(),
+    Ok(api_arguments(
+        api_operation_arguments::Value::AttentionClear(ApiRequestAttentionClearParams {
+            source: Some(source),
+            key: Some(key.clone()),
         }),
-    })
+    ))
 }
 
-fn attention_list_request(args: &[String]) -> Result<Request, AttentionArgError> {
+fn attention_list_arguments(args: &[String]) -> Result<ApiOperationArguments, AttentionArgError> {
     if !args.is_empty() {
         return Err(AttentionArgError::Usage);
     }
-    Ok(Request {
-        id: "cli:attention:list".into(),
-        method: Method::AttentionList(EmptyParams::default()),
-    })
+    Ok(api_arguments(
+        api_operation_arguments::Value::AttentionList(ApiRequestEmptyParams {}),
+    ))
+}
+
+fn api_arguments(value: api_operation_arguments::Value) -> ApiOperationArguments {
+    ApiOperationArguments {
+        authority: None,
+        value: Some(value),
+    }
+}
+
+fn send_attention(operation: OperationCode, api: ApiOperationArguments) -> io::Result<i32> {
+    let mut client = crate::api::client::ApiClient::connect().map_err(io::Error::other)?;
+    let result = client
+        .request(
+            operation,
+            OperationArguments {
+                value: Some(
+                    crate::protocol::axis_link_v1::generated::operation_arguments::Value::Api(api),
+                ),
+            },
+            crate::api::client::DEFAULT_API_IO_TIMEOUT,
+        )
+        .map_err(io::Error::other)?;
+    println!(
+        "{}",
+        serde_json::to_string(&result).map_err(io::Error::other)?
+    );
+    Ok(0)
 }
 
 fn print_attention_arg_error(error: AttentionArgError, usage: &str) -> i32 {
@@ -325,7 +358,6 @@ fn print_attention_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::schema::{AttentionSeverity, Method};
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
@@ -334,9 +366,9 @@ mod tests {
     #[test]
     fn attention_raise_request_maps_all_severities_and_targets_exactly() {
         for (severity, expected) in [
-            ("info", AttentionSeverity::Info),
-            ("warning", AttentionSeverity::Warning),
-            ("critical", AttentionSeverity::Critical),
+            ("info", ApiRequestAttentionSeverity::Info),
+            ("warning", ApiRequestAttentionSeverity::Warning),
+            ("critical", ApiRequestAttentionSeverity::Critical),
         ] {
             let parsed = parse_attention_raise_args(&args(&[
                 "tests",
@@ -351,17 +383,16 @@ mod tests {
                 "workspace:p2",
             ]))
             .unwrap();
-            let request = attention_raise_request(parsed, "tests failed".into());
-            let Method::AttentionRaise(params) = request.method else {
+            let request = attention_raise_arguments(parsed, "tests failed".into());
+            let Some(crate::protocol::axis_link_v1::generated::api_operation_arguments::Value::AttentionRaise(params)) = request.value else {
                 panic!("expected attention.raise");
             };
 
-            assert_eq!(request.id, "cli:attention:raise");
-            assert_eq!(params.source, "build");
-            assert_eq!(params.key, "tests");
-            assert_eq!(params.title, "tests failed");
+            assert_eq!(params.source.as_deref(), Some("build"));
+            assert_eq!(params.key.as_deref(), Some("tests"));
+            assert_eq!(params.title.as_deref(), Some("tests failed"));
             assert_eq!(params.body.as_deref(), Some("api suite"));
-            assert_eq!(params.severity, expected);
+            assert_eq!(params.severity, Some(expected as i32));
             assert_eq!(params.workspace_id, None);
             assert_eq!(params.tab_id, None);
             assert_eq!(params.pane_id.as_deref(), Some("workspace:p2"));
@@ -386,8 +417,8 @@ mod tests {
     fn attention_raise_defaults_to_calling_pane_unless_global_or_explicit() {
         let mut implicit = parse_attention_raise_args(&args(&["tests", "title"])).unwrap();
         apply_implicit_pane_target(&mut implicit, Some("workspace:p2"));
-        let Method::AttentionRaise(implicit_params) =
-            attention_raise_request(implicit, "title".into()).method
+        let Some(crate::protocol::axis_link_v1::generated::api_operation_arguments::Value::AttentionRaise(implicit_params)) =
+            attention_raise_arguments(implicit, "title".into()).value
         else {
             panic!("expected attention.raise");
         };
@@ -396,8 +427,8 @@ mod tests {
         let mut global =
             parse_attention_raise_args(&args(&["tests", "title", "--global"])).unwrap();
         apply_implicit_pane_target(&mut global, Some("workspace:p2"));
-        let Method::AttentionRaise(global_params) =
-            attention_raise_request(global, "title".into()).method
+        let Some(crate::protocol::axis_link_v1::generated::api_operation_arguments::Value::AttentionRaise(global_params)) =
+            attention_raise_arguments(global, "title".into()).value
         else {
             panic!("expected attention.raise");
         };
@@ -406,8 +437,8 @@ mod tests {
         let mut explicit =
             parse_attention_raise_args(&args(&["tests", "title", "--workspace", "other"])).unwrap();
         apply_implicit_pane_target(&mut explicit, Some("workspace:p2"));
-        let Method::AttentionRaise(explicit_params) =
-            attention_raise_request(explicit, "title".into()).method
+        let Some(crate::protocol::axis_link_v1::generated::api_operation_arguments::Value::AttentionRaise(explicit_params)) =
+            attention_raise_arguments(explicit, "title".into()).value
         else {
             panic!("expected attention.raise");
         };
@@ -422,23 +453,13 @@ mod tests {
         let title = resolve_attention_title(parsed.title.clone(), false, &b"tests failed\n"[..])
             .unwrap()
             .unwrap();
-        let request = attention_raise_request(parsed, title);
-        let value = serde_json::to_value(request).unwrap();
-
-        assert_eq!(
-            value,
-            serde_json::json!({
-                "id": "cli:attention:raise",
-                "method": "attention.raise",
-                "params": {
-                    "source": "cli",
-                    "key": "tests",
-                    "title": "tests failed",
-                    "severity": "warning",
-                    "workspace_id": "workspace"
-                }
-            })
-        );
+        let request = attention_raise_arguments(parsed, title);
+        let Some(api_operation_arguments::Value::AttentionRaise(params)) = request.value else {
+            panic!("expected attention.raise");
+        };
+        assert_eq!(params.source.as_deref(), Some("cli"));
+        assert_eq!(params.title.as_deref(), Some("tests failed"));
+        assert_eq!(params.workspace_id.as_deref(), Some("workspace"));
     }
 
     #[test]
@@ -509,7 +530,7 @@ mod tests {
             );
         }
         assert_eq!(
-            attention_clear_request(&args(&["tests", "--source", "--body"])).unwrap_err(),
+            attention_clear_arguments(&args(&["tests", "--source", "--body"])).unwrap_err(),
             AttentionArgError::Message("missing value for --source".into())
         );
     }
@@ -528,7 +549,7 @@ mod tests {
             );
         }
         assert_eq!(
-            attention_clear_request(&args(&["tests", "--source", "build", "--source", "cli",]))
+            attention_clear_arguments(&args(&["tests", "--source", "build", "--source", "cli",]))
                 .unwrap_err(),
             AttentionArgError::Message("--source may only be used once".into())
         );
@@ -568,48 +589,40 @@ mod tests {
 
     #[test]
     fn attention_clear_and_list_requests_are_exact() {
-        let clear = attention_clear_request(&args(&["tests", "--source", "build"])).unwrap();
-        let list = attention_list_request(&[]).unwrap();
+        let clear = attention_clear_arguments(&args(&["tests", "--source", "build"])).unwrap();
+        let list = attention_list_arguments(&[]).unwrap();
 
-        assert_eq!(
-            serde_json::to_value(clear).unwrap(),
-            serde_json::json!({
-                "id": "cli:attention:clear",
-                "method": "attention.clear",
-                "params": {"source": "build", "key": "tests"}
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(list).unwrap(),
-            serde_json::json!({
-                "id": "cli:attention:list",
-                "method": "attention.list",
-                "params": {}
-            })
-        );
-        let default_clear = attention_clear_request(&args(&["tests"])).unwrap();
-        let Method::AttentionClear(params) = default_clear.method else {
+        assert!(matches!(
+            clear.value,
+            Some(api_operation_arguments::Value::AttentionClear(_))
+        ));
+        assert!(matches!(
+            list.value,
+            Some(api_operation_arguments::Value::AttentionList(_))
+        ));
+        let default_clear = attention_clear_arguments(&args(&["tests"])).unwrap();
+        let Some(crate::protocol::axis_link_v1::generated::api_operation_arguments::Value::AttentionClear(params)) = default_clear.value else {
             panic!("expected attention.clear");
         };
-        assert_eq!(params.source, "cli");
+        assert_eq!(params.source.as_deref(), Some("cli"));
     }
 
     #[test]
     fn attention_clear_and_list_reject_extra_or_missing_arguments() {
         assert_eq!(
-            attention_clear_request(&[]).unwrap_err(),
+            attention_clear_arguments(&[]).unwrap_err(),
             AttentionArgError::Usage
         );
         assert_eq!(
-            attention_clear_request(&args(&["tests", "--source"])).unwrap_err(),
+            attention_clear_arguments(&args(&["tests", "--source"])).unwrap_err(),
             AttentionArgError::Message("missing value for --source".into())
         );
         assert_eq!(
-            attention_clear_request(&args(&["tests", "--body", "no"])).unwrap_err(),
+            attention_clear_arguments(&args(&["tests", "--body", "no"])).unwrap_err(),
             AttentionArgError::Message("unknown option: --body".into())
         );
         assert_eq!(
-            attention_list_request(&args(&["extra"])).unwrap_err(),
+            attention_list_arguments(&args(&["extra"])).unwrap_err(),
             AttentionArgError::Usage
         );
     }

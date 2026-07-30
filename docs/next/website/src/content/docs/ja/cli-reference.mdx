@@ -3,9 +3,9 @@ title: CLI リファレンス
 description: セッション、ワークスペース、タブ、ペイン、通知、エージェント、wait、インテグレーション、ステータスのための Axis コマンド。
 ---
 
-Axis の CLI は、インテグレーションやエージェントが使うのと同じローカルソケット API を通じて、実行中のサーバーと通信します。
+Axis の CLI は、インテグレーションやエージェントが使うのと同じ型付き Axis Link エンドポイントへ Automation ロールでアタッチします。
 
-ほとんどのコマンドは JSON レスポンスを出力します。決定的な自動化が欲しいときはスクリプトから使ってください。
+ほとんどのコマンドは ProtoJSON 互換の JSON レスポンスを出力します。コマンドは固定 Link 操作に対応し、任意のメソッドやペイロードを通すトンネルはありません。
 
 ## 起動とステータス
 
@@ -17,14 +17,15 @@ axis --remote workbox --remote-keybindings server
 axis --remote workbox --handoff
 axis --no-session            # シングルプロセスの逃げ道
 axis --default-config        # デフォルト設定を表示
-axis update                  # 設定済みチャンネルからダウンロードしてインストール
-axis update --handoff        # 対応する実行中サーバーでライブハンドオフにオプトイン
+axis update                  # Axis Link 経由で署名済みアップデートを実行
 axis completion zsh          # zsh 補完スクリプトを生成
 axis channel show            # stable または preview を表示
 axis channel set preview     # プレビュービルドにオプトイン
 axis channel set stable      # Linux/macOS の直接インストールを安定版に戻す
 axis --version               # バージョンを表示
 ```
+
+アップデート元、対象、ハンドオフ、ロールバックのフラグは削除されました。互換セッションは Axis Link 経由で更新され、互換性がない、または存在しないリモートサーバーでは、リモートアタッチ時に固定の署名済みブートストラップだけを使います。
 
 ステータスコマンド:
 
@@ -34,15 +35,24 @@ axis status server
 axis status client
 ```
 
-API スキーマコマンド:
+API コマンド:
 
 ```bash
+axis api snapshot
 axis api schema
 axis api schema --json
 axis api schema --output axis-api.schema.json
+axis link peers
+axis link inspect
+axis link capabilities
+axis link domains
+axis link streams
+axis link events
+axis link doctor
+axis port list --json
 ```
 
-`axis api schema` は、インストール済みバイナリに同梱されたソケットプロトコルスキーマの短い概要を表示します。完全な JSON Schema ドキュメントが欲しいときは `--json` を使い、ファイルに書き出すには `--output PATH` を使ってください。
+`axis api snapshot` は固定のセッションスナップショット操作を要求します。`axis api schema` は同梱された閉じた操作スキーマのメタデータを表示し、`--json` はスキーマを出力し、`--output PATH` はファイルへ書き込みます。各 `axis link` 監視コマンドは独立して ProtoJSON を直接出力し、`--json` は受け付けません。`axis api` は動的なメソッド名を受け付けません。型付きクライアントは `proto/generated/axis_link_v1_descriptor.bin` と `docs/next/schema/axis-link-v1.schema.json` の標準 ProtoJSON スキーマを使います。
 
 ## シェル補完
 
@@ -97,21 +107,46 @@ axis notification show <title> [--body TEXT] [--position top-left|top-right|bott
 
 `notification show` は設定済みの `[ui.toast]` 配信を使います。`--position` はアプリ内の Axis トーストにのみ影響します。`--sound` のデフォルトは `none` で、`done` と `request` は通知が表示されたときにのみ、既存の完了音と要注意音を再生します。
 
-## セッション
+## ブラウザー
 
 ```bash
-axis session list [--json]
-axis session attach <name>
-axis session stop <name> [--json]
-axis session delete <name> [--json]
+axis browser open <url>
 ```
 
-デフォルトセッションを明示的に停止する必要があるときは、セッション名として `default` を使ってください。
+Axis ペイン内では、ポリシーに適合する HTTPS URL、またはループバック限定の HTTP URL を、ペインとワークスペースを所有する正確なフォアグラウンド FullApp アタッチメントへ Axis Link で送ります。所有者が利用不能または変更された場合はフェイルクローズし、最新クライアントやローカルブラウザーへのフォールバックはありません。継承またはペイン固有の `BROWSER` は保持され、それ以外では非公開の単一実行ファイルヘルパーを設定します。Linux では同じヘルパーが ACLI 1.3.22 を含む `xdg-open` を同じ相関済み Link 操作へルーティングします。
+
+## Attention
+
+```bash
+axis attention raise <key> [title] [--source SOURCE] [--body TEXT] [--severity info|warning|critical] [--global | --workspace ID | --tab ID | --pane ID]
+axis attention clear <key> [--source SOURCE]
+axis attention list
+```
+
+`raise` は `(source, key)` ごとに 1 項目を upsert します。CLI のデフォルトは source が `cli`、severity が `warning` です。タイトルは 1 個の位置引数か、stdin の空でない 1 行で指定します。Axis ペイン内で対象を省略すると `AXIS_PANE_ID` のペインが使われ、明示的に対象なしにするには `--global` を使います。対象オプションは最大 1 個です。`clear` は冪等で、同じ source と key を使う必要があります。リストはサーバー所有で最大 256 項目、clear またはサーバー停止まで保持され、永続化、TTL、期限、履歴はありません。
+
+## 接続とセッション
+
+```bash
+axis connection list [--json]
+axis connection show <name> [--json]
+axis connection check <name> [--timeout MS] [--json]
+axis connection attach <name> [--session <name>]
+axis catalog --json
+
+axis session list [--connection <name>] [--json]
+axis session create <name|connection/name> [--root PATH] [--connection <name>] [--json]
+axis session inspect|attach|stop <name|connection/name> [--connection <name>] [--json]
+axis session reset|delete <name|connection/name> [--connection <name>] [--force] [--json]
+```
+
+ローカルのセッション一覧、作成、起動と、停止中セッションの reset、delete、default、refresh はプロセス内のファイルシステム/プロセス操作です。実行中セッションの status、inspect、stop、reset、handoff は明示的に選択した Axis Link エンドポイントを使います。リモート管理は、透過 Link キャリア経由で明示的に選択した到達可能なセッションだけに対応します。実行中エンドポイントのないホスト全体の cold list、停止中 inspect、root 指定 create、start は意図的に未対応で、JSON、stdin RPC、意味的リモートシェルにはフォールバックしません。reset と delete には対話確認または `--force` が必要です。キャリア設定は[リモートコントロールプレーン](/ja/docs/remote-control-plane/)を参照してください。
 
 ## ワークスペース
 
 ```bash
 axis workspace list
+axis workspace candidates [--root PATH] [--max-depth N] [--limit N] [--json]
 axis workspace create [--cwd PATH] [--label TEXT] [--env KEY=VALUE] [--focus] [--no-focus]
 axis workspace get <workspace_id>
 axis workspace focus <workspace_id>
@@ -206,9 +241,13 @@ axis pane report-agent <pane_id> \
   [--agent-session-path PATH]
 ```
 
+`--current` を受け付けるペインコマンドでは、Axis ペイン内で実行したときに呼び出し元ペインの `AXIS_PANE_ID` を使います。`pane split` では明示的なペイン ID または `--pane ID` がそのペインを、`--current` が呼び出し元を分割し、対象省略時は UI でフォーカス中のペインを使います。
+
 公式インテグレーションがネイティブセッション参照を報告している場合、`pane get`、`pane list`、`agent get`、`agent list` は読み取り専用の `agent_session` オブジェクトを含みます。ネイティブセッション参照が保存されていない場合、このフィールドは省略されます。
 
 これらのコマンドは、ペインを制御しているフォアグラウンドプロセスの cwd を解決できる場合に `foreground_cwd` を含みます。既存の `cwd` フィールドは、ラベルと follow-cwd 挙動に使われるペイン/ワークスペースの cwd のままです。
+
+`pane get` と `pane list` は利用可能な場合に `scroll` を含み、`scroll.offset_from_bottom == 0` はスクロールバック最下部を意味します。`pane process-info` は既存のフォアグラウンドジョブ情報に加えて、親 ID、実行ファイル名、ツリー深さを持つ境界付き `processes` スナップショットを含みます。Linux cgroup が所有権を証明したときだけ `process_snapshot_authoritative` が true になります。完全な引数はシークレットを含みうるため除外されます。
 
 意味的な状態を奪わずに、表示専用のペインメタデータを報告する:
 
@@ -260,11 +299,14 @@ axis agent explain --file PATH --agent LABEL [--json|--verbose]
 
 ```bash
 axis terminal attach <terminal_id> [--takeover]
+axis terminal session control <target> [--takeover] [--cols N] [--rows N]
+axis terminal session observe <target> [--cols N] [--rows N]
 axis terminal title set <title>
 axis terminal title clear
 ```
 
 ダイレクトアタッチからは `ctrl+b q` でデタッチします。リテラルの `ctrl+b` は `ctrl+b ctrl+b` で送ります。
+`terminal session control` は書き込み可能なライブストリームを開き、observe と同じ改行区切りの `terminal.frame` / `terminal.closed` を出力します。stdin から `terminal.input`、`terminal.resize`、`terminal.scroll`、`terminal.release` を読み、同時に 1 コントローラーだけが所有できます。`--takeover` で置き換えます。`terminal session observe` は読み取り専用で、base64 ANSI バイトを持つ `terminal.frame` と終了時の `terminal.closed` を出力します。複数 observer は入力、resize、scroll、takeover 権限なしで監視できます。
 `terminal title clear` は Axis のデフォルトの外側ターミナルウィンドウタイトルを復元します。
 
 ## Wait
@@ -385,6 +427,19 @@ axis plugin pane close <pane_id>
 | `recent` | ターミナルの折り返しを含む直近のスクロールバック。 |
 | `recent-unwrapped` | ソフト折り返しなしの直近のスクロールバック。ログに最適。 |
 | `detection` | エージェントのスクリーン検出が使う下部バッファのスナップショット。 |
+
+## ワークスペースプロセスのライフサイクル
+
+```bash
+axis workspace resources <workspace_id>
+axis workspace pin <workspace_id>
+axis workspace unpin <workspace_id>
+axis workspace extend <workspace_id> --for <seconds>
+axis workspace collect <workspace_id>
+axis workspace stop <workspace_id>
+```
+
+Axis は期限切れで未固定のワークスペースを自動収集する前に警告します。アクティビティと権威ある working エージェントは絶対期限を更新します。収集は Axis 所有 cgroup だけを使い、プロセス名を検索せず、ソース、worktree、イメージ、ボリュームを削除しません。新しい Git チェックは dirty、未追跡、ahead、不明の状態を保持して Attention に表示します。`pin` と `extend` は回避手段です。明示的な `stop` は別操作で、pin を上書きして所有プロセスグループだけを停止します。
 
 ## 環境変数
 

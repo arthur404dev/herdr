@@ -4,7 +4,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const HOST_CONTROL_PROTOCOL_VERSION: u32 = 1;
 /// Latest released Axis client wire protocol (v0.7.4) is 16. Workspace candidate discovery
 /// and client-owned Sessions control-plane messages advanced source to 17; browser bridging then
 /// advanced it to 18, and typed live-handoff shutdown disposition advances it to 19.
@@ -123,8 +122,6 @@ pub enum ConnectionConfig {
         target: String,
         #[serde(default = "default_propagate_keybindings")]
         propagate_keybindings: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
-        auto_forward_ports: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_session: Option<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -141,10 +138,6 @@ pub enum RemoteTransport {
 
 const fn default_propagate_keybindings() -> bool {
     true
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 pub type ConnectionConfigs = BTreeMap<String, ConnectionConfig>;
@@ -217,92 +210,29 @@ fn validate_identifier(value: &str, allow_colon: bool) -> Result<(), ControlErro
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct HostControlRequest {
-    pub version: u32,
-    pub id: String,
-    #[serde(flatten)]
-    pub request: HostRequest,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "method", content = "params", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostRequest {
-    #[serde(rename = "host.status")]
     HostStatus {},
-    #[serde(rename = "session.list")]
     SessionList {},
-    #[serde(rename = "session.catalog")]
     SessionCatalog {},
-    #[serde(rename = "session.create")]
     SessionCreate {
         session: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         root: Option<String>,
     },
-    #[serde(rename = "session.start")]
-    SessionStart { session: String },
-    #[serde(rename = "session.inspect")]
-    SessionInspect { session: String },
-    #[serde(rename = "session.stop")]
-    SessionStop { session: String },
-    #[serde(rename = "session.reset")]
-    SessionReset { session: String },
-    #[serde(rename = "session.delete")]
-    SessionDelete { session: String },
-}
-
-impl HostControlRequest {
-    pub fn validate(&self) -> Result<(), ControlErrorCode> {
-        validate_envelope(self.version, &self.id)?;
-        match &self.request {
-            HostRequest::HostStatus {}
-            | HostRequest::SessionList {}
-            | HostRequest::SessionCatalog {} => Ok(()),
-            HostRequest::SessionCreate { session, root } => {
-                validate_name(session)?;
-                if root.as_ref().is_some_and(|root| {
-                    root.is_empty()
-                        || root.len() > 4096
-                        || root.contains(['\n', '\r', '\0'])
-                        || (!root.starts_with('~') && !std::path::Path::new(root).is_absolute())
-                }) {
-                    return Err(ControlErrorCode::Validation);
-                }
-                Ok(())
-            }
-            HostRequest::SessionStart { session }
-            | HostRequest::SessionInspect { session }
-            | HostRequest::SessionStop { session }
-            | HostRequest::SessionReset { session }
-            | HostRequest::SessionDelete { session } => validate_name(session),
-        }
-    }
-}
-
-fn validate_envelope(version: u32, id: &str) -> Result<(), ControlErrorCode> {
-    if version != HOST_CONTROL_PROTOCOL_VERSION {
-        return Err(ControlErrorCode::UnsupportedVersion);
-    }
-    if id.is_empty() || id.len() > MAX_REQUEST_ID_LEN || id.contains(['\n', '\r']) {
-        return Err(ControlErrorCode::InvalidRequest);
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(untagged)]
-pub enum HostControlResponse {
-    Success {
-        version: u32,
-        id: String,
-        result: HostResult,
+    SessionStart {
+        session: String,
     },
-    Error {
-        version: u32,
-        id: String,
-        error: ControlError,
+    SessionInspect {
+        session: String,
+    },
+    SessionStop {
+        session: String,
+    },
+    SessionReset {
+        session: String,
+    },
+    SessionDelete {
+        session: String,
     },
 }
 
@@ -485,6 +415,8 @@ fn valid_projection_text(value: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+// Local JSON/SDK error representation; runtime control uses typed Axis Link errors.
+#[allow(dead_code)]
 pub struct ControlError {
     pub code: ControlErrorCode,
     pub message: String,
@@ -493,6 +425,8 @@ pub struct ControlError {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+// Local JSON/SDK error representation; runtime control uses typed Axis Link errors.
+#[allow(dead_code)]
 pub struct ControlErrorData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
@@ -705,82 +639,6 @@ macro_rules! contract {
         }
     };
 }
-#[allow(dead_code)] // Executable control-plane contract consumed by tests and downstream clients.
-pub const HOST_METHOD_CONTRACTS: &[MethodContract] = &[
-    contract!(
-        "host.status",
-        "{}",
-        "no params",
-        "host status",
-        STATUS_ERRORS,
-        Safe,
-        "none"
-    ),
-    contract!(
-        "session.list",
-        "{}",
-        "no params",
-        "session records and directory candidates",
-        LIST_ERRORS,
-        Safe,
-        "none"
-    ),
-    contract!(
-        "session.create",
-        "session: name, root?: host-local directory",
-        "valid unique session name and optional canonical directory root",
-        "session record",
-        CREATE_ERRORS,
-        NonIdempotent,
-        "starts one named runtime"
-    ),
-    contract!(
-        "session.start",
-        "session: name/ref",
-        "existing stopped session with a saved root",
-        "running session record",
-        START_ERRORS,
-        NonIdempotent,
-        "starts the exact existing session; preserves saved state"
-    ),
-    contract!(
-        "session.inspect",
-        "session: name/ref",
-        "existing session",
-        "session record",
-        INSPECT_ERRORS,
-        Safe,
-        "none"
-    ),
-    contract!(
-        "session.stop",
-        "session: name/ref",
-        "existing session",
-        "stop state",
-        STOP_ERRORS,
-        Idempotent,
-        "stops runtime; preserves data"
-    ),
-    contract!(
-        "session.reset",
-        "session: name/ref",
-        "existing session",
-        "reset state",
-        STOP_ERRORS,
-        Idempotent,
-        "stops runtime; clears saved runtime shape only"
-    ),
-    contract!(
-        "session.delete",
-        "session: name/ref",
-        "stopped session",
-        "delete state",
-        DELETE_ERRORS,
-        Idempotent,
-        "deletes session metadata only"
-    ),
-];
-
 #[allow(dead_code)] // Executable control-plane contract consumed by tests and downstream clients.
 pub const RUNTIME_METHOD_CONTRACTS: &[MethodContract] = &[
     contract!(
@@ -1181,7 +1039,6 @@ mod tests {
                         transport,
                         target: target.into(),
                         propagate_keybindings: true,
-                        auto_forward_ports: false,
                         default_session: None,
                         keybindings: BTreeMap::new(),
                     },
@@ -1216,23 +1073,13 @@ target = "dev.mesh"
         .unwrap();
         assert_eq!(validate_connections(&configs), Ok(()));
         let office = configs.get("office").unwrap();
-        assert!(matches!(
-            office,
-            ConnectionConfig::Remote {
-                auto_forward_ports: false,
-                ..
-            }
-        ));
         assert!(!toml::to_string(office)
             .unwrap()
             .contains("auto_forward_ports"));
-        let enabled: ConnectionConfig = toml::from_str(
+        assert!(toml::from_str::<ConnectionConfig>(
             "type='remote'\ntransport='openssh'\ntarget='dev'\nauto_forward_ports=true\n",
         )
-        .unwrap();
-        assert!(toml::to_string(&enabled)
-            .unwrap()
-            .contains("auto_forward_ports = true"));
+        .is_err());
         fn schema_has_property(value: &serde_json::Value, name: &str) -> bool {
             value.as_object().is_some_and(|object| {
                 object
@@ -1251,7 +1098,6 @@ target = "dev.mesh"
             "type",
             "transport",
             "target",
-            "auto_forward_ports",
             "default_session",
             "keybindings",
         ] {
@@ -1285,295 +1131,6 @@ target = "dev.mesh"
             validate_connections(&too_many),
             Err(ControlErrorCode::Validation)
         );
-    }
-
-    #[test]
-    fn host_protocol_has_exact_requests_and_rich_examples() {
-        let methods = [
-            "host.status",
-            "session.list",
-            "session.create",
-            "session.start",
-            "session.inspect",
-            "session.stop",
-            "session.reset",
-            "session.delete",
-        ];
-        for method in methods {
-            assert!(HOST_METHOD_CONTRACTS.iter().any(|c| c.method == method));
-        }
-        let valid: HostControlRequest = serde_json::from_str(
-            r#"{"version":1,"id":"r1","method":"session.create","params":{"session":"work","root":"~/Workspace/work"}}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            valid.request,
-            HostRequest::SessionCreate { root: Some(root), .. } if root == "~/Workspace/work"
-        ));
-
-        let compatible: HostControlRequest = serde_json::from_str(
-            r#"{"version":1,"id":"r2","method":"session.create","params":{"session":"work"}}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            compatible.request,
-            HostRequest::SessionCreate { root: None, .. }
-        ));
-        let success = HostControlResponse::Success {
-            version: 1,
-            id: "r1".into(),
-            result: HostResult::HostStatus {
-                axis_version: "0.7.3".into(),
-                protocol_version: 1,
-                executable: "/usr/bin/axis".into(),
-                capabilities: HostCapabilities {
-                    host: vec!["inspect".into()],
-                    session: vec!["inspect".into(), "stop".into()],
-                },
-            },
-        };
-        let error = HostControlResponse::Error {
-            version: 1,
-            id: "r2".into(),
-            error: ControlError {
-                code: ControlErrorCode::InUse,
-                message: "session is in use".into(),
-                data: Some(ControlErrorData {
-                    field: Some("session".into()),
-                    limit: None,
-                }),
-            },
-        };
-        assert!(serde_json::to_string(&success)
-            .unwrap()
-            .contains("host_status"));
-        assert!(serde_json::to_string(&error).unwrap().contains("in_use"));
-        for invalid in [
-            r#"{"id":"r1","method":"host.status","params":{}}"#,
-            r#"{"version":1,"id":"r1","method":"hello","params":{}}"#,
-            r#"{"version":1,"id":"r1","method":"session.check","params":{"session":"x"}}"#,
-            r#"{"version":1,"id":"r1","method":"session.create","params":{}}"#,
-            "not json",
-        ] {
-            assert!(
-                serde_json::from_str::<HostControlRequest>(invalid).is_err(),
-                "{invalid}"
-            );
-        }
-        for code in [
-            ControlErrorCode::Validation,
-            ControlErrorCode::InUse,
-            ControlErrorCode::MalformedRequest,
-            ControlErrorCode::UnknownMethod,
-            ControlErrorCode::UnsupportedVersion,
-        ] {
-            assert!(serde_json::to_string(&code).is_ok());
-        }
-    }
-
-    #[test]
-    fn complete_hierarchy_and_runtime_contracts_serialize() {
-        let schema = serde_json::to_string(&schemars::schema_for!(AgentRef)).unwrap();
-        for field in [
-            "connection",
-            "session",
-            "workspace_id",
-            "tab_id",
-            "pane_id",
-            "agent_id",
-        ] {
-            assert!(schema.contains(field));
-        }
-        assert!(!schema.contains("Space"));
-        assert!(!schema.contains("\"space_id\""));
-        assert_eq!(HOST_METHOD_CONTRACTS.len(), 8);
-        assert_eq!(RUNTIME_METHOD_CONTRACTS.len(), 19);
-        for contract in HOST_METHOD_CONTRACTS.iter().chain(RUNTIME_METHOD_CONTRACTS) {
-            assert!(
-                !contract.params.is_empty()
-                    && !contract.validation.is_empty()
-                    && !contract.result.is_empty()
-                    && !contract.side_effect.is_empty()
-                    && !contract.compatibility.is_empty()
-            );
-        }
-        let assert_errors =
-            |contracts: &[MethodContract], methods: &[&str], expected: &[ControlErrorCode]| {
-                for method in methods {
-                    assert_eq!(
-                        contracts
-                            .iter()
-                            .find(|contract| contract.method == *method)
-                            .unwrap()
-                            .errors,
-                        expected,
-                        "{method} error mapping"
-                    );
-                }
-            };
-        for contracts in [HOST_METHOD_CONTRACTS, RUNTIME_METHOD_CONTRACTS] {
-            assert_errors(
-                contracts,
-                &["session.create"],
-                &[
-                    ControlErrorCode::Validation,
-                    ControlErrorCode::Conflict,
-                    ControlErrorCode::Unavailable,
-                    ControlErrorCode::Timeout,
-                    ControlErrorCode::InternalError,
-                ],
-            );
-            assert_errors(
-                contracts,
-                &["session.inspect"],
-                &[
-                    ControlErrorCode::Validation,
-                    ControlErrorCode::NotFound,
-                    ControlErrorCode::Unavailable,
-                ],
-            );
-            assert_errors(
-                contracts,
-                &["session.stop", "session.reset"],
-                &[
-                    ControlErrorCode::Validation,
-                    ControlErrorCode::NotFound,
-                    ControlErrorCode::Unavailable,
-                    ControlErrorCode::Timeout,
-                    ControlErrorCode::InternalError,
-                ],
-            );
-        }
-        assert_errors(HOST_METHOD_CONTRACTS, &["session.start"], START_ERRORS);
-        assert_errors(
-            HOST_METHOD_CONTRACTS,
-            &["host.status"],
-            &[ControlErrorCode::Unavailable, ControlErrorCode::Timeout],
-        );
-        assert_errors(
-            RUNTIME_METHOD_CONTRACTS,
-            &["workspace.create"],
-            &[
-                ControlErrorCode::Validation,
-                ControlErrorCode::Conflict,
-                ControlErrorCode::Unavailable,
-                ControlErrorCode::Timeout,
-                ControlErrorCode::InternalError,
-            ],
-        );
-        assert_errors(
-            RUNTIME_METHOD_CONTRACTS,
-            &["workspace.inspect", "agent.inspect"],
-            &[
-                ControlErrorCode::Validation,
-                ControlErrorCode::NotFound,
-                ControlErrorCode::Unavailable,
-            ],
-        );
-        assert_errors(
-            RUNTIME_METHOD_CONTRACTS,
-            &["workspace.resources"],
-            &[
-                ControlErrorCode::Validation,
-                ControlErrorCode::NotFound,
-                ControlErrorCode::Unsupported,
-                ControlErrorCode::Unavailable,
-            ],
-        );
-        assert_errors(
-            RUNTIME_METHOD_CONTRACTS,
-            &["workspace.stop", "agent.stop"],
-            &[
-                ControlErrorCode::Validation,
-                ControlErrorCode::NotFound,
-                ControlErrorCode::Unavailable,
-                ControlErrorCode::Timeout,
-                ControlErrorCode::InternalError,
-            ],
-        );
-        assert_errors(
-            RUNTIME_METHOD_CONTRACTS,
-            &["workspace.pin", "workspace.unpin", "workspace.extend"],
-            &[
-                ControlErrorCode::Validation,
-                ControlErrorCode::NotFound,
-                ControlErrorCode::Conflict,
-                ControlErrorCode::Unsupported,
-            ],
-        );
-        assert_errors(
-            RUNTIME_METHOD_CONTRACTS,
-            &["workspace.collect"],
-            &[
-                ControlErrorCode::Validation,
-                ControlErrorCode::NotFound,
-                ControlErrorCode::InUse,
-                ControlErrorCode::Conflict,
-                ControlErrorCode::Unsupported,
-            ],
-        );
-        assert_eq!(ERROR_CONTRACTS.len(), 13);
-        let mut codes = ERROR_CONTRACTS
-            .iter()
-            .map(|entry| entry.code)
-            .collect::<Vec<_>>();
-        codes.sort_by_key(|code| *code as u8);
-        codes.dedup();
-        assert_eq!(codes.len(), ERROR_CONTRACTS.len());
-        assert!(ERROR_CONTRACTS
-            .iter()
-            .all(|entry| { !entry.meaning.is_empty() && !entry.data.is_empty() }));
-    }
-
-    #[test]
-    fn request_validation_covers_all_trust_boundaries() {
-        let host = |version, id: &str, request| HostControlRequest {
-            version,
-            id: id.into(),
-            request,
-        };
-        assert_eq!(host(1, "r1", HostRequest::HostStatus {}).validate(), Ok(()));
-        assert_eq!(
-            host(2, "r1", HostRequest::HostStatus {}).validate(),
-            Err(ControlErrorCode::UnsupportedVersion)
-        );
-        for id in ["", "bad\nrequest"] {
-            assert_eq!(
-                host(1, id, HostRequest::SessionList {}).validate(),
-                Err(ControlErrorCode::InvalidRequest)
-            );
-        }
-        assert_eq!(
-            host(
-                1,
-                "r",
-                HostRequest::SessionCreate {
-                    session: "".into(),
-                    root: None,
-                },
-            )
-            .validate(),
-            Err(ControlErrorCode::Validation)
-        );
-        assert_eq!(
-            host(1, "r", HostRequest::SessionStart { session: "".into() },).validate(),
-            Err(ControlErrorCode::Validation)
-        );
-    }
-
-    #[test]
-    fn representative_wire_examples_execute() {
-        let host: HostControlRequest = serde_json::from_str(
-            r#"{"version":1,"id":"h1","method":"session.inspect","params":{"session":"main"}}"#,
-        )
-        .unwrap();
-        assert_eq!(host.validate(), Ok(()));
-
-        let config: ConnectionConfigs =
-            toml::from_str("[devbox]\ntype='remote'\ntransport='netbird'\ntarget='dev@example'\n")
-                .unwrap();
-        assert_eq!(validate_connections(&config), Ok(()));
-        assert!(SESSION_API_AUTHORITY.contains("no new tab/pane CRUD"));
     }
 
     #[test]

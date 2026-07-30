@@ -3043,7 +3043,6 @@ mod tests {
                         transport,
                         target,
                         propagate_keybindings,
-                        auto_forward_ports,
                         default_session,
                         keybindings,
                     } => {
@@ -3064,12 +3063,6 @@ mod tests {
                             "connections.*.propagate_keybindings",
                             "connection record editor",
                             propagate_keybindings,
-                        );
-                        record(
-                            records,
-                            "connections.*.auto_forward_ports",
-                            "connection record editor",
-                            auto_forward_ports,
                         );
                         record(
                             records,
@@ -3098,7 +3091,6 @@ mod tests {
                     transport: RemoteTransport::Openssh,
                     target: String::new(),
                     propagate_keybindings: true,
-                    auto_forward_ports: Default::default(),
                     default_session: None,
                     keybindings: Default::default(),
                 },
@@ -3279,10 +3271,6 @@ mod tests {
                 ("connections.*.target", "connection record editor"),
                 (
                     "connections.*.propagate_keybindings",
-                    "connection record editor"
-                ),
-                (
-                    "connections.*.auto_forward_ports",
                     "connection record editor"
                 ),
                 ("connections.*.default_session", "connection record editor"),

@@ -1,0 +1,2511 @@
+syntax = "proto3";
+
+package axis.link.v1;
+
+// Generated from docs/next/api/axis-api.schema.json. Do not edit by hand.
+
+message ApiOperationArguments {
+  oneof value {
+    ApiRequestPingParams ping = 1;
+    ApiRequestEmptyParams server_stop = 2;
+    ApiRequestServerLiveHandoffParams server_live_handoff = 3;
+    ApiRequestEmptyParams server_reload_config = 4;
+    ApiRequestEmptyParams server_agent_manifests = 5;
+    ApiRequestEmptyParams server_reload_agent_manifests = 6;
+    ApiRequestNotificationShowParams notification_show = 7;
+    ApiRequestAttentionRaiseParams attention_raise = 8;
+    ApiRequestAttentionClearParams attention_clear = 9;
+    ApiRequestEmptyParams attention_list = 10;
+    ApiRequestClientWindowTitleSetParams client_window_title_set = 11;
+    ApiRequestEmptyParams client_window_title_clear = 12;
+    ApiRequestBrowserOpenParams browser_open = 13;
+    ApiRequestEmptyParams session_snapshot = 14;
+    ApiRequestWorkspaceCreateParams workspace_create = 15;
+    ApiRequestEmptyParams workspace_list = 16;
+    ApiRequestWorkspaceTarget workspace_get = 18;
+    ApiRequestWorkspaceTarget workspace_focus = 19;
+    ApiRequestWorkspaceRenameParams workspace_rename = 20;
+    ApiRequestWorkspaceMoveParams workspace_move = 21;
+    ApiRequestWorkspaceTarget workspace_close = 22;
+    ApiRequestWorkspaceTarget workspace_stop = 24;
+    ApiRequestWorkspaceTarget workspace_pin = 25;
+    ApiRequestWorkspaceTarget workspace_unpin = 26;
+    ApiRequestWorkspaceExtendParams workspace_extend = 27;
+    ApiRequestWorkspaceTarget workspace_collect = 28;
+    ApiRequestWorktreeCreateParams worktree_create = 30;
+    ApiRequestWorktreeOpenParams worktree_open = 31;
+    ApiRequestWorktreeRemoveParams worktree_remove = 32;
+    ApiRequestTabCreateParams tab_create = 33;
+    ApiRequestTabListParams tab_list = 34;
+    ApiRequestTabTarget tab_get = 35;
+    ApiRequestTabTarget tab_focus = 36;
+    ApiRequestTabRenameParams tab_rename = 37;
+    ApiRequestTabMoveParams tab_move = 38;
+    ApiRequestTabTarget tab_close = 39;
+    ApiRequestEmptyParams agent_list = 40;
+    ApiRequestAgentTarget agent_get = 41;
+    ApiRequestAgentReadParams agent_read = 42;
+    ApiRequestAgentSendParams agent_send = 44;
+    ApiRequestAgentRenameParams agent_rename = 45;
+    ApiRequestAgentTarget agent_focus = 46;
+    ApiRequestAgentStartParams agent_start = 47;
+    ApiRequestPaneSplitParams pane_split = 48;
+    ApiRequestPaneSwapParams pane_swap = 49;
+    ApiRequestPaneMoveParams pane_move = 50;
+    ApiRequestPaneZoomParams pane_zoom = 51;
+    ApiRequestPaneProcessInfoParams pane_process_info = 53;
+    ApiRequestPaneTcpListenersParams pane_tcp_listeners = 54;
+    ApiRequestPaneTcpListenerResolveParams pane_tcp_listener_resolve = 55;
+    ApiRequestLayoutExportParams layout_export = 56;
+    ApiRequestLayoutApplyParams layout_apply = 57;
+    ApiRequestLayoutSetSplitRatioParams layout_set_split_ratio = 58;
+    ApiRequestPaneListParams pane_list = 63;
+    ApiRequestPaneCurrentParams pane_current = 64;
+    ApiRequestPaneTarget pane_get = 65;
+    ApiRequestPaneTarget pane_focus = 66;
+    ApiRequestPaneRenameParams pane_rename = 67;
+    ApiRequestPaneSendTextParams pane_send_text = 68;
+    ApiRequestPaneSendKeysParams pane_send_keys = 69;
+    ApiRequestPaneSendInputParams pane_send_input = 70;
+    ApiRequestPaneReadParams pane_read = 71;
+    ApiRequestPaneReportAgentParams pane_report_agent = 72;
+    ApiRequestPaneReportAgentSessionParams pane_report_agent_session = 73;
+    ApiRequestPaneReportMetadataParams pane_report_metadata = 74;
+    ApiRequestPaneClearAgentAuthorityParams pane_clear_agent_authority = 75;
+    ApiRequestPaneReleaseAgentParams pane_release_agent = 76;
+    ApiRequestPaneTarget pane_close = 77;
+    ApiRequestEventsSubscribeParams events_subscribe = 78;
+    ApiRequestEventsWaitParams events_wait = 79;
+    ApiRequestPaneWaitForOutputParams pane_wait_for_output = 80;
+    ApiRequestIntegrationInstallParams integration_install = 81;
+    ApiRequestIntegrationUninstallParams integration_uninstall = 82;
+    ApiRequestPluginLinkParams plugin_link = 83;
+    ApiRequestPluginListParams plugin_list = 84;
+    ApiRequestPluginUnlinkParams plugin_unlink = 85;
+    ApiRequestPluginSetEnabledParams plugin_enable = 86;
+    ApiRequestPluginSetEnabledParams plugin_disable = 87;
+    ApiRequestPluginActionListParams plugin_action_list = 88;
+    ApiRequestPluginActionInvokeParams plugin_action_invoke = 89;
+    ApiRequestPluginLogListParams plugin_log_list = 90;
+    ApiRequestPluginPaneOpenParams plugin_pane_open = 91;
+    ApiRequestPluginPaneFocusParams plugin_pane_focus = 92;
+    ApiRequestPluginPaneCloseParams plugin_pane_close = 93;
+  }
+  optional ApiOperationAuthority authority = 200;
+  reserved 17;
+  reserved 23;
+  reserved 29;
+  reserved 43;
+  reserved 52;
+  reserved 59 to 62;
+  reserved 94 to 199;
+  reserved 201 to 255;
+}
+
+message ApiOperationAuthority {
+  optional string workspace_id = 1;
+  optional string tab_id = 2;
+  optional string pane_id = 3;
+  optional uint64 ownership_generation = 4;
+  optional bytes target_attachment_id = 5;
+  reserved 6 to 15;
+}
+
+message ApiOperationResult {
+  oneof value {
+    ApiResultResponsePong pong = 1;
+    ApiResultResponseSessionSnapshot session_snapshot = 2;
+    ApiResultResponseWorkspaceInfo workspace_info = 3;
+    ApiResultResponseWorkspaceCreated workspace_created = 4;
+    ApiResultResponseWorkspaceList workspace_list = 5;
+    ApiResultResponseWorkspaceResources workspace_resources = 7;
+    ApiResultResponseWorktreeCreated worktree_created = 9;
+    ApiResultResponseWorktreeOpened worktree_opened = 10;
+    ApiResultResponseWorktreeRemoved worktree_removed = 11;
+    ApiResultResponseTabInfo tab_info = 12;
+    ApiResultResponseTabCreated tab_created = 13;
+    ApiResultResponseTabList tab_list = 14;
+    ApiResultResponseAgentInfo agent_info = 15;
+    ApiResultResponseAgentStarted agent_started = 16;
+    ApiResultResponseAgentList agent_list = 17;
+    ApiResultResponsePaneInfo pane_info = 18;
+    ApiResultResponsePaneList pane_list = 19;
+    ApiResultResponsePaneCurrent pane_current = 20;
+    ApiResultResponsePaneSwap pane_swap = 21;
+    ApiResultResponsePaneMove pane_move = 22;
+    ApiResultResponsePaneZoom pane_zoom = 23;
+    ApiResultResponsePaneProcessInfo pane_process_info = 25;
+    ApiResultResponsePaneTcpListeners pane_tcp_listeners = 26;
+    ApiResultResponsePaneTcpListenerResolved pane_tcp_listener_resolved = 27;
+    ApiResultResponseLayoutExport layout_export = 28;
+    ApiResultResponseLayoutApply layout_apply = 29;
+    ApiResultResponseLayoutSplitRatioSet layout_split_ratio_set = 30;
+    ApiResultResponsePaneRead pane_read = 35;
+    ApiResultResponseSubscriptionStarted subscription_started = 37;
+    ApiResultResponseWaitMatched wait_matched = 38;
+    ApiResultResponseOutputMatched output_matched = 39;
+    ApiResultResponseNotificationShow notification_show = 40;
+    ApiResultResponseAttentionRaised attention_raised = 41;
+    ApiResultResponseAttentionCleared attention_cleared = 42;
+    ApiResultResponseAttentionList attention_list = 43;
+    ApiResultResponseClientWindowTitle client_window_title = 44;
+    ApiResultResponseIntegrationInstall integration_install = 45;
+    ApiResultResponseIntegrationUninstall integration_uninstall = 46;
+    ApiResultResponseAgentManifestReload agent_manifest_reload = 47;
+    ApiResultResponseAgentManifestStatus agent_manifest_status = 48;
+    ApiResultResponsePluginLinked plugin_linked = 49;
+    ApiResultResponsePluginList plugin_list = 50;
+    ApiResultResponsePluginUnlinked plugin_unlinked = 51;
+    ApiResultResponsePluginEnabled plugin_enabled = 52;
+    ApiResultResponsePluginDisabled plugin_disabled = 53;
+    ApiResultResponsePluginActionList plugin_action_list = 54;
+    ApiResultResponsePluginActionInvoked plugin_action_invoked = 55;
+    ApiResultResponsePluginLogList plugin_log_list = 56;
+    ApiResultResponsePluginPaneOpened plugin_pane_opened = 57;
+    ApiResultResponsePluginPaneFocused plugin_pane_focused = 58;
+    ApiResultResponsePluginPaneClosed plugin_pane_closed = 59;
+    ApiResultResponseConfigReload config_reload = 60;
+    ApiResultResponseOk ok = 61;
+  }
+  reserved 6;
+  reserved 8;
+  reserved 24;
+  reserved 31 to 34;
+  reserved 36;
+  reserved 62 to 255;
+}
+
+message ApiResultResponsePong {
+  optional ApiResultServerCapabilities capabilities = 1;
+  optional uint32 protocol = 2;
+  optional string version = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultResponseSessionSnapshot {
+  optional ApiResultSessionSnapshot snapshot = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponseWorkspaceInfo {
+  optional ApiResultWorkspaceInfo workspace = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponseWorkspaceCreated {
+  optional ApiResultPaneInfo root_pane = 1;
+  optional ApiResultTabInfo tab = 2;
+  optional ApiResultWorkspaceInfo workspace = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultResponseWorkspaceList {
+  repeated ApiResultWorkspaceInfo workspaces = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponseWorkspaceResources {
+  optional ApiResultWorkspaceResources resources = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponseWorktreeCreated {
+  optional ApiResultPaneInfo root_pane = 1;
+  optional ApiResultTabInfo tab = 2;
+  optional ApiResultWorkspaceInfo workspace = 3;
+  optional ApiResultWorktreeInfo worktree = 4;
+  reserved 5 to 255;
+}
+
+message ApiResultResponseWorktreeOpened {
+  optional bool already_open = 1;
+  optional ApiResultPaneInfo root_pane = 2;
+  optional ApiResultTabInfo tab = 3;
+  optional ApiResultWorkspaceInfo workspace = 4;
+  optional ApiResultWorktreeInfo worktree = 5;
+  reserved 6 to 255;
+}
+
+message ApiResultResponseWorktreeRemoved {
+  optional bool forced = 1;
+  optional string path = 2;
+  optional string workspace_id = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultResponseTabInfo {
+  optional ApiResultTabInfo tab = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponseTabCreated {
+  optional ApiResultPaneInfo root_pane = 1;
+  optional ApiResultTabInfo tab = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultResponseTabList {
+  repeated ApiResultTabInfo tabs = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponseAgentInfo {
+  optional ApiResultAgentInfo agent = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponseAgentStarted {
+  optional ApiResultAgentInfo agent = 1;
+  repeated string argv = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultResponseAgentList {
+  repeated ApiResultAgentInfo agents = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePaneInfo {
+  optional ApiResultPaneInfo pane = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePaneList {
+  repeated ApiResultPaneInfo panes = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePaneCurrent {
+  optional ApiResultPaneInfo pane = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePaneSwap {
+  optional ApiResultPaneSwapResult swap = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePaneMove {
+  optional ApiResultPaneMoveResult move_result = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePaneZoom {
+  optional ApiResultPaneZoomResult zoom = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePaneProcessInfo {
+  optional ApiResultPaneProcessInfo process_info = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePaneTcpListeners {
+  optional ApiResultPaneTcpListenerSnapshot snapshot = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePaneTcpListenerResolved {
+  optional ApiResultPaneTcpDialEndpoint endpoint = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponseLayoutExport {
+  optional ApiResultLayoutDescription layout = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponseLayoutApply {
+  optional ApiResultLayoutDescription layout = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponseLayoutSplitRatioSet {
+  optional ApiResultLayoutDescription layout = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePaneRead {
+  optional ApiResultPaneReadResult read = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponseSubscriptionStarted {
+  reserved 1 to 255;
+}
+
+message ApiResultResponseWaitMatched {
+  optional ApiResultEventEnvelope event = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponseOutputMatched {
+  optional string matched_line = 1;
+  optional string pane_id = 2;
+  optional ApiResultPaneReadResult read = 3;
+  optional uint64 revision = 4;
+  reserved 5 to 255;
+}
+
+message ApiResultResponseNotificationShow {
+  optional ApiResultNotificationShowReason reason = 1;
+  optional bool shown = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultResponseAttentionRaised {
+  optional bool created = 1;
+  optional ApiResultAttentionItem item = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultResponseAttentionCleared {
+  optional bool cleared = 1;
+  optional ApiResultAttentionItem item = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultResponseAttentionList {
+  repeated ApiResultAttentionItem items = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponseClientWindowTitle {
+  optional bool changed = 1;
+  optional ApiResultClientWindowTitleReason reason = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultResponseIntegrationInstall {
+  optional ApiResultIntegrationInstallResult details = 1;
+  optional ApiResultIntegrationTarget target = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultResponseIntegrationUninstall {
+  optional ApiResultIntegrationUninstallResult details = 1;
+  optional ApiResultIntegrationTarget target = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultResponseAgentManifestReload {
+  repeated ApiResultAgentManifestInfo manifests = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponseAgentManifestStatus {
+  optional uint64 last_check_unix = 1;
+  optional string last_result = 2;
+  repeated ApiResultAgentManifestInfo manifests = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultResponsePluginLinked {
+  optional ApiResultInstalledPluginInfo plugin = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePluginList {
+  repeated ApiResultInstalledPluginInfo plugins = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePluginUnlinked {
+  optional string plugin_id = 1;
+  optional bool removed = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultResponsePluginEnabled {
+  optional ApiResultInstalledPluginInfo plugin = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePluginDisabled {
+  optional ApiResultInstalledPluginInfo plugin = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePluginActionList {
+  repeated ApiResultPluginActionInfo actions = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePluginActionInvoked {
+  optional ApiResultPluginActionInfo action = 1;
+  optional ApiResultPluginInvocationContext context = 2;
+  optional ApiResultPluginCommandLogInfo log = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultResponsePluginLogList {
+  repeated ApiResultPluginCommandLogInfo logs = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePluginPaneOpened {
+  optional ApiResultPluginPaneInfo plugin_pane = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePluginPaneFocused {
+  optional ApiResultPluginPaneInfo plugin_pane = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponsePluginPaneClosed {
+  optional string pane_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultResponseConfigReload {
+  repeated string diagnostics = 1;
+  optional ApiResultConfigReloadStatus status = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultResponseOk {
+  reserved 1 to 255;
+}
+
+message ApiRequestAgentReadParams {
+  optional ApiRequestReadFormat format = 1;
+  optional uint32 lines = 2;
+  optional ApiRequestReadSource source = 3;
+  optional bool strip_ansi = 4;
+  optional string target = 5;
+  reserved 6 to 255;
+}
+
+message ApiRequestAgentRenameParams {
+  optional string name = 1;
+  optional string target = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestAgentSendParams {
+  optional string target = 1;
+  optional string text = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestAgentStartParams {
+  repeated string argv = 1;
+  optional string cwd = 2;
+  map<string, string> env = 3;
+  optional bool focus = 4;
+  optional string name = 5;
+  optional ApiRequestSplitDirection split = 6;
+  optional string tab_id = 7;
+  optional string workspace_id = 8;
+  reserved 9 to 255;
+}
+
+enum ApiRequestAgentStatus {
+  API_REQUEST_AGENT_STATUS_UNSPECIFIED = 0;
+  API_REQUEST_AGENT_STATUS_IDLE = 1;
+  API_REQUEST_AGENT_STATUS_WORKING = 2;
+  API_REQUEST_AGENT_STATUS_BLOCKED = 3;
+  API_REQUEST_AGENT_STATUS_DONE = 4;
+  API_REQUEST_AGENT_STATUS_UNKNOWN = 5;
+  reserved 6 to 255;
+}
+
+message ApiRequestAgentTarget {
+  optional string target = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestAttentionClearParams {
+  optional string key = 1;
+  optional string source = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestAttentionRaiseParams {
+  optional string body = 1;
+  optional string key = 2;
+  optional string pane_id = 3;
+  optional ApiRequestAttentionSeverity severity = 4;
+  optional string source = 5;
+  optional string tab_id = 6;
+  optional string title = 7;
+  optional string workspace_id = 8;
+  reserved 9 to 255;
+}
+
+enum ApiRequestAttentionSeverity {
+  API_REQUEST_ATTENTION_SEVERITY_UNSPECIFIED = 0;
+  API_REQUEST_ATTENTION_SEVERITY_INFO = 1;
+  API_REQUEST_ATTENTION_SEVERITY_WARNING = 2;
+  API_REQUEST_ATTENTION_SEVERITY_CRITICAL = 3;
+  reserved 4 to 255;
+}
+
+message ApiRequestBrowserOpenParams {
+  optional string pane_id = 2;
+  optional string url = 3;
+  reserved 1;
+  reserved 4 to 255;
+}
+
+message ApiRequestClientWindowTitleSetParams {
+  optional string title = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestEmptyParams {
+  reserved 1 to 255;
+}
+
+message ApiRequestEventMatch {
+  oneof value {
+    ApiRequestEventMatchWorkspaceCreated workspace_created = 1;
+    ApiRequestEventMatchWorkspaceUpdated workspace_updated = 2;
+    ApiRequestEventMatchWorkspaceClosed workspace_closed = 3;
+    ApiRequestEventMatchWorkspaceRenamed workspace_renamed = 4;
+    ApiRequestEventMatchWorkspaceMoved workspace_moved = 5;
+    ApiRequestEventMatchWorkspaceFocused workspace_focused = 6;
+    ApiRequestEventMatchTabCreated tab_created = 7;
+    ApiRequestEventMatchTabClosed tab_closed = 8;
+    ApiRequestEventMatchTabRenamed tab_renamed = 9;
+    ApiRequestEventMatchTabMoved tab_moved = 10;
+    ApiRequestEventMatchTabFocused tab_focused = 11;
+    ApiRequestEventMatchPaneCreated pane_created = 12;
+    ApiRequestEventMatchPaneClosed pane_closed = 13;
+    ApiRequestEventMatchPaneFocused pane_focused = 14;
+    ApiRequestEventMatchPaneMoved pane_moved = 15;
+    ApiRequestEventMatchPaneOutputChanged pane_output_changed = 16;
+    ApiRequestEventMatchPaneExited pane_exited = 17;
+    ApiRequestEventMatchPaneAgentDetected pane_agent_detected = 18;
+    ApiRequestEventMatchPaneAgentStatusChanged pane_agent_status_changed = 19;
+  }
+  reserved 20 to 255;
+}
+
+message ApiRequestEventMatchWorkspaceCreated {
+  optional string workspace_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestEventMatchWorkspaceUpdated {
+  optional string workspace_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestEventMatchWorkspaceClosed {
+  optional string workspace_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestEventMatchWorkspaceRenamed {
+  optional string label = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestEventMatchWorkspaceMoved {
+  optional string workspace_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestEventMatchWorkspaceFocused {
+  optional string workspace_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestEventMatchTabCreated {
+  optional string tab_id = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestEventMatchTabClosed {
+  optional string tab_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestEventMatchTabRenamed {
+  optional string label = 1;
+  optional string tab_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestEventMatchTabMoved {
+  optional string tab_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestEventMatchTabFocused {
+  optional string tab_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestEventMatchPaneCreated {
+  optional string pane_id = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestEventMatchPaneClosed {
+  optional string pane_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestEventMatchPaneFocused {
+  optional string pane_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestEventMatchPaneMoved {
+  optional string pane_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestEventMatchPaneOutputChanged {
+  optional uint64 min_revision = 1;
+  optional string pane_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestEventMatchPaneExited {
+  optional string pane_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestEventMatchPaneAgentDetected {
+  optional string agent = 1;
+  optional string pane_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestEventMatchPaneAgentStatusChanged {
+  optional ApiRequestAgentStatus agent_status = 1;
+  optional string pane_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestEventsSubscribeParams {
+  repeated ApiRequestSubscription subscriptions = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestEventsWaitParams {
+  optional ApiRequestEventMatch match_event = 1;
+  optional uint64 timeout_ms = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestIntegrationInstallParams {
+  optional ApiRequestIntegrationTarget target = 1;
+  reserved 2 to 255;
+}
+
+enum ApiRequestIntegrationTarget {
+  API_REQUEST_INTEGRATION_TARGET_UNSPECIFIED = 0;
+  API_REQUEST_INTEGRATION_TARGET_PI = 1;
+  API_REQUEST_INTEGRATION_TARGET_OMP = 2;
+  API_REQUEST_INTEGRATION_TARGET_CLAUDE = 3;
+  API_REQUEST_INTEGRATION_TARGET_CODEX = 4;
+  API_REQUEST_INTEGRATION_TARGET_COPILOT = 5;
+  API_REQUEST_INTEGRATION_TARGET_DEVIN = 6;
+  API_REQUEST_INTEGRATION_TARGET_DROID = 7;
+  API_REQUEST_INTEGRATION_TARGET_KIMI = 8;
+  API_REQUEST_INTEGRATION_TARGET_OPENCODE = 9;
+  API_REQUEST_INTEGRATION_TARGET_KILO = 10;
+  API_REQUEST_INTEGRATION_TARGET_HERMES = 11;
+  API_REQUEST_INTEGRATION_TARGET_QODERCLI = 12;
+  API_REQUEST_INTEGRATION_TARGET_CURSOR = 13;
+  API_REQUEST_INTEGRATION_TARGET_MASTRACODE = 14;
+  reserved 15 to 255;
+}
+
+message ApiRequestIntegrationUninstallParams {
+  optional ApiRequestIntegrationTarget target = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestLayoutApplyParams {
+  optional bool focus = 1;
+  optional ApiRequestLayoutNode root = 2;
+  optional string tab_id = 3;
+  optional string tab_label = 4;
+  optional string workspace_id = 5;
+  reserved 6 to 255;
+}
+
+message ApiRequestLayoutExportParams {
+  optional string pane_id = 1;
+  optional string tab_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestLayoutNode {
+  oneof value {
+    ApiRequestLayoutNodePane pane = 1;
+    ApiRequestLayoutNodeSplit split = 2;
+  }
+  reserved 3 to 255;
+}
+
+message ApiRequestLayoutNodePane {
+  repeated string command = 1;
+  optional string cwd = 2;
+  map<string, string> env = 3;
+  optional string label = 4;
+  optional string pane_id = 5;
+  reserved 6 to 255;
+}
+
+message ApiRequestLayoutNodeSplit {
+  optional ApiRequestSplitDirection direction = 1;
+  optional ApiRequestLayoutNode first = 2;
+  optional double ratio = 3;
+  optional ApiRequestLayoutNode second = 4;
+  reserved 5 to 255;
+}
+
+message ApiRequestLayoutSetSplitRatioParams {
+  optional string pane_id = 1;
+  repeated bool path = 2;
+  optional double ratio = 3;
+  optional string tab_id = 4;
+  reserved 5 to 255;
+}
+
+message ApiRequestNotificationShowParams {
+  optional string body = 1;
+  optional ApiRequestToastAxisPosition position = 2;
+  optional ApiRequestNotificationShowSound sound = 3;
+  optional string title = 4;
+  reserved 5 to 255;
+}
+
+enum ApiRequestNotificationShowSound {
+  API_REQUEST_NOTIFICATION_SHOW_SOUND_UNSPECIFIED = 0;
+  API_REQUEST_NOTIFICATION_SHOW_SOUND_NONE = 1;
+  API_REQUEST_NOTIFICATION_SHOW_SOUND_DONE = 2;
+  API_REQUEST_NOTIFICATION_SHOW_SOUND_REQUEST = 3;
+  reserved 4 to 255;
+}
+
+message ApiRequestOutputMatch {
+  oneof value {
+    ApiRequestOutputMatchSubstring substring = 1;
+    ApiRequestOutputMatchRegex regex = 2;
+  }
+  reserved 3 to 255;
+}
+
+message ApiRequestOutputMatchSubstring {
+  optional string value = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestOutputMatchRegex {
+  optional string value = 1;
+  reserved 2 to 255;
+}
+
+enum ApiRequestPaneAgentState {
+  API_REQUEST_PANE_AGENT_STATE_UNSPECIFIED = 0;
+  API_REQUEST_PANE_AGENT_STATE_IDLE = 1;
+  API_REQUEST_PANE_AGENT_STATE_WORKING = 2;
+  API_REQUEST_PANE_AGENT_STATE_BLOCKED = 3;
+  API_REQUEST_PANE_AGENT_STATE_UNKNOWN = 4;
+  reserved 5 to 255;
+}
+
+message ApiRequestPaneClearAgentAuthorityParams {
+  optional string pane_id = 1;
+  optional uint64 seq = 2;
+  optional string source = 3;
+  reserved 4 to 255;
+}
+
+message ApiRequestPaneCurrentParams {
+  optional string caller_pane_id = 1;
+  reserved 2 to 255;
+}
+
+enum ApiRequestPaneDirection {
+  API_REQUEST_PANE_DIRECTION_UNSPECIFIED = 0;
+  API_REQUEST_PANE_DIRECTION_LEFT = 1;
+  API_REQUEST_PANE_DIRECTION_RIGHT = 2;
+  API_REQUEST_PANE_DIRECTION_UP = 3;
+  API_REQUEST_PANE_DIRECTION_DOWN = 4;
+  reserved 5 to 255;
+}
+
+message ApiRequestPaneEdgesParams {
+  optional string pane_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestPaneFocusDirectionParams {
+  optional ApiRequestPaneDirection direction = 1;
+  optional string pane_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestPaneLayoutParams {
+  optional string pane_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestPaneListParams {
+  optional string workspace_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestPaneMoveDestination {
+  oneof value {
+    ApiRequestPaneMoveDestinationTab tab = 1;
+    ApiRequestPaneMoveDestinationNewTab new_tab = 2;
+    ApiRequestPaneMoveDestinationNewWorkspace new_workspace = 3;
+  }
+  reserved 4 to 255;
+}
+
+message ApiRequestPaneMoveDestinationTab {
+  optional double ratio = 1;
+  optional ApiRequestSplitDirection split = 2;
+  optional string tab_id = 3;
+  optional string target_pane_id = 4;
+  reserved 5 to 255;
+}
+
+message ApiRequestPaneMoveDestinationNewTab {
+  optional string label = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestPaneMoveDestinationNewWorkspace {
+  optional string label = 1;
+  optional string tab_label = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestPaneMoveParams {
+  optional ApiRequestPaneMoveDestination destination = 1;
+  optional bool focus = 2;
+  optional string pane_id = 3;
+  reserved 4 to 255;
+}
+
+message ApiRequestPaneNeighborParams {
+  optional ApiRequestPaneDirection direction = 1;
+  optional string pane_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestPaneProcessInfoParams {
+  optional string pane_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestPaneReadParams {
+  optional ApiRequestReadFormat format = 1;
+  optional uint32 lines = 2;
+  optional string pane_id = 3;
+  optional ApiRequestReadSource source = 4;
+  optional bool strip_ansi = 5;
+  reserved 6 to 255;
+}
+
+message ApiRequestPaneReleaseAgentParams {
+  optional string agent = 1;
+  optional string pane_id = 2;
+  optional uint64 seq = 3;
+  optional string source = 4;
+  reserved 5 to 255;
+}
+
+message ApiRequestPaneRenameParams {
+  optional string label = 1;
+  optional string pane_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestPaneReportAgentParams {
+  optional string agent = 1;
+  optional string agent_session_id = 2;
+  optional string agent_session_path = 3;
+  optional string custom_status = 4;
+  optional string message = 5;
+  optional string pane_id = 6;
+  optional uint64 seq = 7;
+  optional string source = 8;
+  optional ApiRequestPaneAgentState state = 9;
+  reserved 10 to 255;
+}
+
+message ApiRequestPaneReportAgentSessionParams {
+  optional string agent = 1;
+  optional string agent_session_id = 2;
+  optional string agent_session_path = 3;
+  optional string pane_id = 4;
+  optional uint64 seq = 5;
+  optional string session_start_source = 6;
+  optional string source = 7;
+  reserved 8 to 255;
+}
+
+message ApiRequestPaneReportMetadataParams {
+  optional string agent = 1;
+  optional string applies_to_source = 2;
+  optional bool clear_custom_status = 3;
+  optional bool clear_display_agent = 4;
+  optional bool clear_state_labels = 5;
+  optional bool clear_title = 6;
+  optional string custom_status = 7;
+  optional string display_agent = 8;
+  optional string pane_id = 9;
+  optional uint64 seq = 10;
+  optional string source = 11;
+  map<string, string> state_labels = 12;
+  optional string title = 13;
+  optional uint64 ttl_ms = 14;
+  reserved 15 to 255;
+}
+
+message ApiRequestPaneResizeParams {
+  optional double amount = 1;
+  optional ApiRequestPaneDirection direction = 2;
+  optional string pane_id = 3;
+  reserved 4 to 255;
+}
+
+message ApiRequestPaneSendInputParams {
+  repeated string keys = 1;
+  optional string pane_id = 2;
+  optional string text = 3;
+  reserved 4 to 255;
+}
+
+message ApiRequestPaneSendKeysParams {
+  repeated string keys = 1;
+  optional string pane_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestPaneSendTextParams {
+  optional string pane_id = 1;
+  optional string text = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestPaneSplitParams {
+  optional string cwd = 1;
+  optional ApiRequestSplitDirection direction = 2;
+  map<string, string> env = 3;
+  optional bool focus = 4;
+  optional double ratio = 5;
+  optional string target_pane_id = 6;
+  optional string workspace_id = 7;
+  reserved 8 to 255;
+}
+
+message ApiRequestPaneSwapParams {
+  optional ApiRequestPaneDirection direction = 1;
+  optional string pane_id = 2;
+  optional string source_pane_id = 3;
+  optional string target_pane_id = 4;
+  reserved 5 to 255;
+}
+
+message ApiRequestPaneTarget {
+  optional string pane_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestPaneTcpListenerResolveParams {
+  optional string listener_id = 1;
+  optional string pane_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestPaneTcpListenersParams {
+  optional string pane_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestPaneWaitForOutputParams {
+  optional uint32 lines = 1;
+  optional ApiRequestOutputMatch match = 2;
+  optional string pane_id = 3;
+  optional ApiRequestReadSource source = 4;
+  optional bool strip_ansi = 5;
+  optional uint64 timeout_ms = 6;
+  reserved 7 to 255;
+}
+
+enum ApiRequestPaneZoomMode {
+  API_REQUEST_PANE_ZOOM_MODE_UNSPECIFIED = 0;
+  API_REQUEST_PANE_ZOOM_MODE_TOGGLE = 1;
+  API_REQUEST_PANE_ZOOM_MODE_ON = 2;
+  API_REQUEST_PANE_ZOOM_MODE_OFF = 3;
+  reserved 4 to 255;
+}
+
+message ApiRequestPaneZoomParams {
+  optional ApiRequestPaneZoomMode mode = 1;
+  optional string pane_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestPingParams {
+  reserved 1 to 255;
+}
+
+message ApiRequestPluginActionInvokeParams {
+  optional string action_id = 1;
+  optional ApiRequestPluginInvocationContext context = 2;
+  optional string plugin_id = 3;
+  reserved 4 to 255;
+}
+
+message ApiRequestPluginActionListParams {
+  optional string plugin_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestPluginInvocationContext {
+  optional string clicked_url = 1;
+  optional string correlation_id = 2;
+  optional string focused_pane_agent = 3;
+  optional string focused_pane_cwd = 4;
+  optional string focused_pane_id = 5;
+  optional ApiRequestAgentStatus focused_pane_status = 6;
+  optional string invocation_source = 7;
+  optional string link_handler_id = 8;
+  optional string selected_text = 9;
+  optional string tab_id = 10;
+  optional string tab_label = 11;
+  optional string workspace_cwd = 12;
+  optional string workspace_id = 13;
+  optional string workspace_label = 14;
+  optional ApiRequestWorkspaceWorktreeInfo worktree = 15;
+  reserved 16 to 255;
+}
+
+message ApiRequestPluginLinkParams {
+  optional bool enabled = 1;
+  optional string path = 2;
+  optional ApiRequestPluginSourceInfo source = 3;
+  reserved 4 to 255;
+}
+
+message ApiRequestPluginListParams {
+  optional string plugin_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestPluginLogListParams {
+  optional uint32 limit = 1;
+  optional string plugin_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestPluginPaneCloseParams {
+  optional string pane_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestPluginPaneFocusParams {
+  optional string pane_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestPluginPaneOpenParams {
+  optional string cwd = 1;
+  optional ApiRequestSplitDirection direction = 2;
+  optional string entrypoint = 3;
+  map<string, string> env = 4;
+  optional bool focus = 5;
+  optional ApiRequestPluginPanePlacement placement = 6;
+  optional string plugin_id = 7;
+  optional string target_pane_id = 8;
+  optional string workspace_id = 9;
+  reserved 10 to 255;
+}
+
+enum ApiRequestPluginPanePlacement {
+  API_REQUEST_PLUGIN_PANE_PLACEMENT_UNSPECIFIED = 0;
+  API_REQUEST_PLUGIN_PANE_PLACEMENT_OVERLAY = 1;
+  API_REQUEST_PLUGIN_PANE_PLACEMENT_SPLIT = 2;
+  API_REQUEST_PLUGIN_PANE_PLACEMENT_TAB = 3;
+  API_REQUEST_PLUGIN_PANE_PLACEMENT_ZOOMED = 4;
+  reserved 5 to 255;
+}
+
+message ApiRequestPluginSetEnabledParams {
+  optional string plugin_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestPluginSourceInfo {
+  optional uint64 installed_unix_ms = 1;
+  optional ApiRequestPluginSourceKind kind = 2;
+  optional string managed_path = 3;
+  optional string owner = 4;
+  optional string repo = 5;
+  optional string requested_ref = 6;
+  optional string resolved_commit = 7;
+  optional string subdir = 8;
+  reserved 9 to 255;
+}
+
+enum ApiRequestPluginSourceKind {
+  API_REQUEST_PLUGIN_SOURCE_KIND_UNSPECIFIED = 0;
+  API_REQUEST_PLUGIN_SOURCE_KIND_LOCAL = 1;
+  API_REQUEST_PLUGIN_SOURCE_KIND_GITHUB = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestPluginUnlinkParams {
+  optional string plugin_id = 1;
+  reserved 2 to 255;
+}
+
+enum ApiRequestReadFormat {
+  API_REQUEST_READ_FORMAT_UNSPECIFIED = 0;
+  API_REQUEST_READ_FORMAT_TEXT = 1;
+  API_REQUEST_READ_FORMAT_ANSI = 2;
+  reserved 3 to 255;
+}
+
+enum ApiRequestReadSource {
+  API_REQUEST_READ_SOURCE_UNSPECIFIED = 0;
+  API_REQUEST_READ_SOURCE_VISIBLE = 1;
+  API_REQUEST_READ_SOURCE_RECENT = 2;
+  API_REQUEST_READ_SOURCE_RECENT_UNWRAPPED = 3;
+  API_REQUEST_READ_SOURCE_DETECTION = 4;
+  reserved 5 to 255;
+}
+
+message ApiRequestServerLiveHandoffParams {
+  optional uint32 expected_protocol = 1;
+  optional string expected_version = 2;
+  reserved 3 to 255;
+}
+
+enum ApiRequestSplitDirection {
+  API_REQUEST_SPLIT_DIRECTION_UNSPECIFIED = 0;
+  API_REQUEST_SPLIT_DIRECTION_RIGHT = 1;
+  API_REQUEST_SPLIT_DIRECTION_DOWN = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestSubscription {
+  oneof value {
+    ApiRequestSubscriptionWorkspaceCreated workspace_created = 1;
+    ApiRequestSubscriptionWorkspaceUpdated workspace_updated = 2;
+    ApiRequestSubscriptionWorkspaceRenamed workspace_renamed = 3;
+    ApiRequestSubscriptionWorkspaceMoved workspace_moved = 4;
+    ApiRequestSubscriptionWorkspaceClosed workspace_closed = 5;
+    ApiRequestSubscriptionWorkspaceFocused workspace_focused = 6;
+    ApiRequestSubscriptionWorkspaceResourcesChanged workspace_resources_changed = 7;
+    ApiRequestSubscriptionWorkspacePinChanged workspace_pin_changed = 8;
+    ApiRequestSubscriptionWorkspaceLifecycleChanged workspace_lifecycle_changed = 9;
+    ApiRequestSubscriptionWorktreeCreated worktree_created = 10;
+    ApiRequestSubscriptionWorktreeOpened worktree_opened = 11;
+    ApiRequestSubscriptionWorktreeRemoved worktree_removed = 12;
+    ApiRequestSubscriptionTabCreated tab_created = 13;
+    ApiRequestSubscriptionTabClosed tab_closed = 14;
+    ApiRequestSubscriptionTabFocused tab_focused = 15;
+    ApiRequestSubscriptionTabRenamed tab_renamed = 16;
+    ApiRequestSubscriptionTabMoved tab_moved = 17;
+    ApiRequestSubscriptionPaneCreated pane_created = 18;
+    ApiRequestSubscriptionPaneClosed pane_closed = 19;
+    ApiRequestSubscriptionPaneFocused pane_focused = 20;
+    ApiRequestSubscriptionPaneMoved pane_moved = 21;
+    ApiRequestSubscriptionPaneExited pane_exited = 22;
+    ApiRequestSubscriptionPaneAgentDetected pane_agent_detected = 23;
+    ApiRequestSubscriptionPaneOutputMatched pane_output_matched = 24;
+    ApiRequestSubscriptionPaneAgentStatusChanged pane_agent_status_changed = 25;
+    ApiRequestSubscriptionPaneScrollChanged pane_scroll_changed = 26;
+    ApiRequestSubscriptionPaneTcpListenersChanged pane_tcp_listeners_changed = 27;
+    ApiRequestSubscriptionLayoutUpdated layout_updated = 28;
+    ApiRequestSubscriptionAttentionRaised attention_raised = 29;
+    ApiRequestSubscriptionAttentionUpdated attention_updated = 30;
+    ApiRequestSubscriptionAttentionCleared attention_cleared = 31;
+  }
+  reserved 32 to 255;
+}
+
+message ApiRequestSubscriptionWorkspaceCreated {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionWorkspaceUpdated {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionWorkspaceRenamed {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionWorkspaceMoved {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionWorkspaceClosed {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionWorkspaceFocused {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionWorkspaceResourcesChanged {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionWorkspacePinChanged {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionWorkspaceLifecycleChanged {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionWorktreeCreated {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionWorktreeOpened {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionWorktreeRemoved {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionTabCreated {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionTabClosed {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionTabFocused {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionTabRenamed {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionTabMoved {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionPaneCreated {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionPaneClosed {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionPaneFocused {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionPaneMoved {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionPaneExited {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionPaneAgentDetected {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionPaneOutputMatched {
+  optional uint32 lines = 1;
+  optional ApiRequestOutputMatch match = 2;
+  optional string pane_id = 3;
+  optional ApiRequestReadSource source = 4;
+  optional bool strip_ansi = 5;
+  reserved 6 to 255;
+}
+
+message ApiRequestSubscriptionPaneAgentStatusChanged {
+  optional ApiRequestAgentStatus agent_status = 1;
+  optional string pane_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestSubscriptionPaneScrollChanged {
+  optional string pane_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestSubscriptionPaneTcpListenersChanged {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionLayoutUpdated {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionAttentionRaised {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionAttentionUpdated {
+  reserved 1 to 255;
+}
+
+message ApiRequestSubscriptionAttentionCleared {
+  reserved 1 to 255;
+}
+
+message ApiRequestTabCreateParams {
+  optional string cwd = 1;
+  map<string, string> env = 2;
+  optional bool focus = 3;
+  optional string label = 4;
+  optional string workspace_id = 5;
+  reserved 6 to 255;
+}
+
+message ApiRequestTabListParams {
+  optional string workspace_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestTabMoveParams {
+  optional uint32 insert_index = 1;
+  optional string tab_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestTabRenameParams {
+  optional string label = 1;
+  optional string tab_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestTabTarget {
+  optional string tab_id = 1;
+  reserved 2 to 255;
+}
+
+enum ApiRequestToastAxisPosition {
+  API_REQUEST_TOAST_AXIS_POSITION_UNSPECIFIED = 0;
+  API_REQUEST_TOAST_AXIS_POSITION_TOP_LEFT = 1;
+  API_REQUEST_TOAST_AXIS_POSITION_TOP_RIGHT = 2;
+  API_REQUEST_TOAST_AXIS_POSITION_BOTTOM_LEFT = 3;
+  API_REQUEST_TOAST_AXIS_POSITION_BOTTOM_RIGHT = 4;
+  reserved 5 to 255;
+}
+
+message ApiRequestWorkspaceCandidatesParams {
+  optional uint32 limit = 1;
+  optional uint32 max_depth = 2;
+  repeated string roots = 3;
+  reserved 4 to 255;
+}
+
+message ApiRequestWorkspaceCreateParams {
+  optional string cwd = 1;
+  map<string, string> env = 2;
+  optional bool focus = 3;
+  optional string label = 4;
+  reserved 5 to 255;
+}
+
+message ApiRequestWorkspaceExtendParams {
+  optional uint64 seconds = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestWorkspaceMoveParams {
+  optional uint32 insert_index = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestWorkspaceRenameParams {
+  optional string label = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestWorkspaceTarget {
+  optional string workspace_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiRequestWorkspaceWorktreeInfo {
+  optional string checkout_path = 1;
+  optional bool is_linked_worktree = 2;
+  optional string repo_key = 3;
+  optional string repo_name = 4;
+  optional string repo_root = 5;
+  reserved 6 to 255;
+}
+
+message ApiRequestWorktreeCreateParams {
+  optional string base = 1;
+  optional string branch = 2;
+  optional string cwd = 3;
+  optional bool focus = 4;
+  optional string label = 5;
+  optional string path = 6;
+  optional string workspace_id = 7;
+  reserved 8 to 255;
+}
+
+message ApiRequestWorktreeListParams {
+  optional string cwd = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiRequestWorktreeOpenParams {
+  optional string branch = 1;
+  optional string cwd = 2;
+  optional bool focus = 3;
+  optional string label = 4;
+  optional string path = 5;
+  optional string workspace_id = 6;
+  reserved 7 to 255;
+}
+
+message ApiRequestWorktreeRemoveParams {
+  optional bool force = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultAgentInfo {
+  optional string agent = 1;
+  optional ApiResultAgentSessionInfo agent_session = 2;
+  optional ApiResultAgentStatus agent_status = 3;
+  optional string custom_status = 4;
+  optional string cwd = 5;
+  optional string display_agent = 6;
+  optional bool focused = 7;
+  optional string foreground_cwd = 8;
+  optional string name = 9;
+  optional string pane_id = 10;
+  optional uint64 revision = 11;
+  optional bool screen_detection_skipped = 12;
+  map<string, string> state_labels = 13;
+  optional string tab_id = 14;
+  optional string terminal_id = 15;
+  optional string title = 16;
+  optional string workspace_id = 17;
+  reserved 18 to 255;
+}
+
+message ApiResultAgentManifestInfo {
+  optional string active_version = 1;
+  optional string agent = 2;
+  optional string cached_remote_version = 3;
+  optional bool local_override_shadowing_remote = 4;
+  optional uint64 remote_last_checked_unix = 5;
+  optional string remote_update_error = 6;
+  optional string remote_update_result = 7;
+  optional string source = 8;
+  optional string source_kind = 9;
+  optional string warning = 10;
+  reserved 11 to 255;
+}
+
+message ApiResultAgentSessionInfo {
+  optional string agent = 1;
+  optional ApiResultAgentSessionRefKind kind = 2;
+  optional string source = 3;
+  optional string value = 4;
+  reserved 5 to 255;
+}
+
+enum ApiResultAgentSessionRefKind {
+  API_RESULT_AGENT_SESSION_REF_KIND_UNSPECIFIED = 0;
+  API_RESULT_AGENT_SESSION_REF_KIND_ID = 1;
+  API_RESULT_AGENT_SESSION_REF_KIND_PATH = 2;
+  reserved 3 to 255;
+}
+
+enum ApiResultAgentStatus {
+  API_RESULT_AGENT_STATUS_UNSPECIFIED = 0;
+  API_RESULT_AGENT_STATUS_IDLE = 1;
+  API_RESULT_AGENT_STATUS_WORKING = 2;
+  API_RESULT_AGENT_STATUS_BLOCKED = 3;
+  API_RESULT_AGENT_STATUS_DONE = 4;
+  API_RESULT_AGENT_STATUS_UNKNOWN = 5;
+  reserved 6 to 255;
+}
+
+message ApiResultAttentionItem {
+  optional string body = 1;
+  optional uint64 created_at_unix_ms = 2;
+  optional string key = 3;
+  optional string pane_id = 4;
+  optional ApiResultAttentionSeverity severity = 5;
+  optional string source = 6;
+  optional string tab_id = 7;
+  optional string title = 8;
+  optional uint64 updated_at_unix_ms = 9;
+  optional string workspace_id = 10;
+  reserved 11 to 255;
+}
+
+enum ApiResultAttentionSeverity {
+  API_RESULT_ATTENTION_SEVERITY_UNSPECIFIED = 0;
+  API_RESULT_ATTENTION_SEVERITY_INFO = 1;
+  API_RESULT_ATTENTION_SEVERITY_WARNING = 2;
+  API_RESULT_ATTENTION_SEVERITY_CRITICAL = 3;
+  reserved 4 to 255;
+}
+
+enum ApiResultClientWindowTitleReason {
+  API_RESULT_CLIENT_WINDOW_TITLE_REASON_UNSPECIFIED = 0;
+  API_RESULT_CLIENT_WINDOW_TITLE_REASON_SET = 1;
+  API_RESULT_CLIENT_WINDOW_TITLE_REASON_CLEARED = 2;
+  API_RESULT_CLIENT_WINDOW_TITLE_REASON_NO_FOREGROUND_CLIENT = 3;
+  reserved 4 to 255;
+}
+
+enum ApiResultConfigReloadStatus {
+  API_RESULT_CONFIG_RELOAD_STATUS_UNSPECIFIED = 0;
+  API_RESULT_CONFIG_RELOAD_STATUS_APPLIED = 1;
+  API_RESULT_CONFIG_RELOAD_STATUS_PARTIAL = 2;
+  API_RESULT_CONFIG_RELOAD_STATUS_FAILED = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultEventData {
+  oneof value {
+    ApiResultEventDataWorkspaceCreated workspace_created = 1;
+    ApiResultEventDataWorkspaceUpdated workspace_updated = 2;
+    ApiResultEventDataWorkspaceClosed workspace_closed = 3;
+    ApiResultEventDataWorkspaceRenamed workspace_renamed = 4;
+    ApiResultEventDataWorkspaceMoved workspace_moved = 5;
+    ApiResultEventDataWorkspaceFocused workspace_focused = 6;
+    ApiResultEventDataWorkspaceResourcesChanged workspace_resources_changed = 7;
+    ApiResultEventDataWorkspacePinChanged workspace_pin_changed = 8;
+    ApiResultEventDataWorkspaceLifecycleChanged workspace_lifecycle_changed = 9;
+    ApiResultEventDataWorktreeCreated worktree_created = 10;
+    ApiResultEventDataWorktreeOpened worktree_opened = 11;
+    ApiResultEventDataWorktreeRemoved worktree_removed = 12;
+    ApiResultEventDataTabCreated tab_created = 13;
+    ApiResultEventDataTabClosed tab_closed = 14;
+    ApiResultEventDataTabRenamed tab_renamed = 15;
+    ApiResultEventDataTabMoved tab_moved = 16;
+    ApiResultEventDataTabFocused tab_focused = 17;
+    ApiResultEventDataPaneCreated pane_created = 18;
+    ApiResultEventDataPaneClosed pane_closed = 19;
+    ApiResultEventDataPaneFocused pane_focused = 20;
+    ApiResultEventDataPaneMoved pane_moved = 21;
+    ApiResultEventDataPaneOutputChanged pane_output_changed = 22;
+    ApiResultEventDataPaneExited pane_exited = 23;
+    ApiResultEventDataPaneAgentDetected pane_agent_detected = 24;
+    ApiResultEventDataPaneAgentStatusChanged pane_agent_status_changed = 25;
+    ApiResultEventDataPaneTcpListenersChanged pane_tcp_listeners_changed = 26;
+    ApiResultEventDataLayoutUpdated layout_updated = 27;
+    ApiResultEventDataAttentionRaised attention_raised = 28;
+    ApiResultEventDataAttentionUpdated attention_updated = 29;
+    ApiResultEventDataAttentionCleared attention_cleared = 30;
+  }
+  reserved 31 to 255;
+}
+
+message ApiResultEventDataWorkspaceCreated {
+  optional ApiResultWorkspaceInfo workspace = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultEventDataWorkspaceUpdated {
+  optional ApiResultWorkspaceInfo workspace = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultEventDataWorkspaceClosed {
+  optional ApiResultWorkspaceInfo workspace = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultEventDataWorkspaceRenamed {
+  optional string label = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultEventDataWorkspaceMoved {
+  optional uint32 insert_index = 1;
+  optional string workspace_id = 2;
+  repeated ApiResultWorkspaceInfo workspaces = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultEventDataWorkspaceFocused {
+  optional string workspace_id = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultEventDataWorkspaceResourcesChanged {
+  optional string action = 1;
+  optional ApiResultWorkspaceResources resources = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultEventDataWorkspacePinChanged {
+  optional bool pinned = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultEventDataWorkspaceLifecycleChanged {
+  optional ApiResultLifecyclePhase from = 1;
+  optional ApiResultWorkspaceLifecycle lifecycle = 2;
+  optional string reason = 3;
+  optional string workspace_id = 4;
+  reserved 5 to 255;
+}
+
+message ApiResultEventDataWorktreeCreated {
+  optional ApiResultWorkspaceInfo workspace = 1;
+  optional ApiResultWorktreeInfo worktree = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultEventDataWorktreeOpened {
+  optional bool already_open = 1;
+  optional ApiResultWorkspaceInfo workspace = 2;
+  optional ApiResultWorktreeInfo worktree = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultEventDataWorktreeRemoved {
+  optional bool forced = 1;
+  optional ApiResultWorkspaceInfo workspace = 2;
+  optional string workspace_id = 3;
+  optional ApiResultWorktreeInfo worktree = 4;
+  reserved 5 to 255;
+}
+
+message ApiResultEventDataTabCreated {
+  optional ApiResultTabInfo tab = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultEventDataTabClosed {
+  optional string tab_id = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultEventDataTabRenamed {
+  optional string label = 1;
+  optional string tab_id = 2;
+  optional string workspace_id = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultEventDataTabMoved {
+  optional uint32 insert_index = 1;
+  optional string tab_id = 2;
+  repeated ApiResultTabInfo tabs = 3;
+  optional string workspace_id = 4;
+  reserved 5 to 255;
+}
+
+message ApiResultEventDataTabFocused {
+  optional string tab_id = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultEventDataPaneCreated {
+  optional ApiResultPaneInfo pane = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultEventDataPaneClosed {
+  optional string pane_id = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultEventDataPaneFocused {
+  optional string pane_id = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultEventDataPaneMoved {
+  optional string closed_tab_id = 1;
+  optional string closed_workspace_id = 2;
+  optional ApiResultTabInfo created_tab = 3;
+  optional ApiResultWorkspaceInfo created_workspace = 4;
+  optional ApiResultPaneInfo pane = 5;
+  optional string previous_pane_id = 6;
+  optional string previous_tab_id = 7;
+  optional string previous_workspace_id = 8;
+  reserved 9 to 255;
+}
+
+message ApiResultEventDataPaneOutputChanged {
+  optional string pane_id = 1;
+  optional uint64 revision = 2;
+  optional string workspace_id = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultEventDataPaneExited {
+  optional string pane_id = 1;
+  optional string workspace_id = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultEventDataPaneAgentDetected {
+  optional string agent = 1;
+  optional string pane_id = 2;
+  optional string workspace_id = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultEventDataPaneAgentStatusChanged {
+  optional string agent = 1;
+  optional ApiResultAgentStatus agent_status = 2;
+  optional string custom_status = 3;
+  optional string display_agent = 4;
+  optional string pane_id = 5;
+  map<string, string> state_labels = 6;
+  optional string title = 7;
+  optional string workspace_id = 8;
+  reserved 9 to 255;
+}
+
+message ApiResultEventDataPaneTcpListenersChanged {
+  optional uint64 generation = 1;
+  optional string pane_id = 2;
+  optional string workspace_id = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultEventDataLayoutUpdated {
+  optional ApiResultPaneLayoutSnapshot layout = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultEventDataAttentionRaised {
+  optional ApiResultAttentionItem item = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultEventDataAttentionUpdated {
+  optional ApiResultAttentionItem item = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultEventDataAttentionCleared {
+  optional ApiResultAttentionItem item = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultEventEnvelope {
+  optional ApiResultEventData data = 1;
+  optional ApiResultEventKind event = 2;
+  reserved 3 to 255;
+}
+
+enum ApiResultEventKind {
+  API_RESULT_EVENT_KIND_UNSPECIFIED = 0;
+  API_RESULT_EVENT_KIND_WORKSPACE_CREATED = 1;
+  API_RESULT_EVENT_KIND_WORKSPACE_UPDATED = 2;
+  API_RESULT_EVENT_KIND_WORKSPACE_CLOSED = 3;
+  API_RESULT_EVENT_KIND_WORKSPACE_RENAMED = 4;
+  API_RESULT_EVENT_KIND_WORKSPACE_MOVED = 5;
+  API_RESULT_EVENT_KIND_WORKSPACE_FOCUSED = 6;
+  API_RESULT_EVENT_KIND_WORKSPACE_RESOURCES_CHANGED = 7;
+  API_RESULT_EVENT_KIND_WORKSPACE_PIN_CHANGED = 8;
+  API_RESULT_EVENT_KIND_WORKSPACE_LIFECYCLE_CHANGED = 9;
+  API_RESULT_EVENT_KIND_WORKTREE_CREATED = 10;
+  API_RESULT_EVENT_KIND_WORKTREE_OPENED = 11;
+  API_RESULT_EVENT_KIND_WORKTREE_REMOVED = 12;
+  API_RESULT_EVENT_KIND_TAB_CREATED = 13;
+  API_RESULT_EVENT_KIND_TAB_CLOSED = 14;
+  API_RESULT_EVENT_KIND_TAB_RENAMED = 15;
+  API_RESULT_EVENT_KIND_TAB_MOVED = 16;
+  API_RESULT_EVENT_KIND_TAB_FOCUSED = 17;
+  API_RESULT_EVENT_KIND_PANE_CREATED = 18;
+  API_RESULT_EVENT_KIND_PANE_CLOSED = 19;
+  API_RESULT_EVENT_KIND_PANE_FOCUSED = 20;
+  API_RESULT_EVENT_KIND_PANE_MOVED = 21;
+  API_RESULT_EVENT_KIND_PANE_OUTPUT_CHANGED = 22;
+  API_RESULT_EVENT_KIND_PANE_EXITED = 23;
+  API_RESULT_EVENT_KIND_PANE_AGENT_DETECTED = 24;
+  API_RESULT_EVENT_KIND_PANE_AGENT_STATUS_CHANGED = 25;
+  API_RESULT_EVENT_KIND_PANE_TCP_LISTENERS_CHANGED = 26;
+  API_RESULT_EVENT_KIND_LAYOUT_UPDATED = 27;
+  API_RESULT_EVENT_KIND_ATTENTION_RAISED = 28;
+  API_RESULT_EVENT_KIND_ATTENTION_UPDATED = 29;
+  API_RESULT_EVENT_KIND_ATTENTION_CLEARED = 30;
+  reserved 31 to 255;
+}
+
+message ApiResultInstalledPluginInfo {
+  repeated ApiResultPluginManifestAction actions = 1;
+  repeated ApiResultPluginManifestBuild build = 2;
+  optional string description = 3;
+  optional bool enabled = 4;
+  repeated ApiResultPluginManifestEventHook events = 5;
+  repeated ApiResultPluginManifestLinkHandler link_handlers = 6;
+  optional string manifest_path = 7;
+  optional string min_axis_version = 8;
+  optional string name = 9;
+  repeated ApiResultPluginManifestPane panes = 10;
+  repeated ApiResultPluginPlatform platforms = 11;
+  optional string plugin_id = 12;
+  optional string plugin_root = 13;
+  optional ApiResultPluginSourceInfo source = 14;
+  optional string version = 15;
+  repeated string warnings = 16;
+  reserved 17 to 255;
+}
+
+message ApiResultIntegrationInstallResult {
+  repeated string messages = 1;
+  reserved 2 to 255;
+}
+
+enum ApiResultIntegrationTarget {
+  API_RESULT_INTEGRATION_TARGET_UNSPECIFIED = 0;
+  API_RESULT_INTEGRATION_TARGET_PI = 1;
+  API_RESULT_INTEGRATION_TARGET_OMP = 2;
+  API_RESULT_INTEGRATION_TARGET_CLAUDE = 3;
+  API_RESULT_INTEGRATION_TARGET_CODEX = 4;
+  API_RESULT_INTEGRATION_TARGET_COPILOT = 5;
+  API_RESULT_INTEGRATION_TARGET_DEVIN = 6;
+  API_RESULT_INTEGRATION_TARGET_DROID = 7;
+  API_RESULT_INTEGRATION_TARGET_KIMI = 8;
+  API_RESULT_INTEGRATION_TARGET_OPENCODE = 9;
+  API_RESULT_INTEGRATION_TARGET_KILO = 10;
+  API_RESULT_INTEGRATION_TARGET_HERMES = 11;
+  API_RESULT_INTEGRATION_TARGET_QODERCLI = 12;
+  API_RESULT_INTEGRATION_TARGET_CURSOR = 13;
+  API_RESULT_INTEGRATION_TARGET_MASTRACODE = 14;
+  reserved 15 to 255;
+}
+
+message ApiResultIntegrationUninstallResult {
+  repeated string messages = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultLayoutDescription {
+  optional string focused_pane_id = 1;
+  optional ApiResultLayoutNode root = 2;
+  optional string tab_id = 3;
+  optional string workspace_id = 4;
+  optional bool zoomed = 5;
+  reserved 6 to 255;
+}
+
+message ApiResultLayoutNode {
+  oneof value {
+    ApiResultLayoutNodePane pane = 1;
+    ApiResultLayoutNodeSplit split = 2;
+  }
+  reserved 3 to 255;
+}
+
+message ApiResultLayoutNodePane {
+  repeated string command = 1;
+  optional string cwd = 2;
+  map<string, string> env = 3;
+  optional string label = 4;
+  optional string pane_id = 5;
+  reserved 6 to 255;
+}
+
+message ApiResultLayoutNodeSplit {
+  optional ApiResultSplitDirection direction = 1;
+  optional ApiResultLayoutNode first = 2;
+  optional double ratio = 3;
+  optional ApiResultLayoutNode second = 4;
+  reserved 5 to 255;
+}
+
+enum ApiResultLifecyclePhase {
+  API_RESULT_LIFECYCLE_PHASE_UNSPECIFIED = 0;
+  API_RESULT_LIFECYCLE_PHASE_ACTIVE = 1;
+  API_RESULT_LIFECYCLE_PHASE_IDLE = 2;
+  API_RESULT_LIFECYCLE_PHASE_WARNING = 3;
+  API_RESULT_LIFECYCLE_PHASE_ELIGIBLE = 4;
+  API_RESULT_LIFECYCLE_PHASE_COLLECTING = 5;
+  API_RESULT_LIFECYCLE_PHASE_STOPPED = 6;
+  API_RESULT_LIFECYCLE_PHASE_PRESERVED_ORPHAN = 7;
+  reserved 8 to 255;
+}
+
+enum ApiResultNotificationShowReason {
+  API_RESULT_NOTIFICATION_SHOW_REASON_UNSPECIFIED = 0;
+  API_RESULT_NOTIFICATION_SHOW_REASON_SHOWN = 1;
+  API_RESULT_NOTIFICATION_SHOW_REASON_DISABLED = 2;
+  API_RESULT_NOTIFICATION_SHOW_REASON_RATE_LIMITED = 3;
+  API_RESULT_NOTIFICATION_SHOW_REASON_NO_FOREGROUND_CLIENT = 4;
+  API_RESULT_NOTIFICATION_SHOW_REASON_BUSY = 5;
+  reserved 6 to 255;
+}
+
+enum ApiResultPaneDirection {
+  API_RESULT_PANE_DIRECTION_UNSPECIFIED = 0;
+  API_RESULT_PANE_DIRECTION_LEFT = 1;
+  API_RESULT_PANE_DIRECTION_RIGHT = 2;
+  API_RESULT_PANE_DIRECTION_UP = 3;
+  API_RESULT_PANE_DIRECTION_DOWN = 4;
+  reserved 5 to 255;
+}
+
+message ApiResultPaneEdgesResult {
+  optional bool down = 1;
+  optional ApiResultPaneLayoutSnapshot layout = 2;
+  optional bool left = 3;
+  optional string pane_id = 4;
+  optional bool right = 5;
+  optional bool up = 6;
+  reserved 7 to 255;
+}
+
+enum ApiResultPaneFocusDirectionReason {
+  API_RESULT_PANE_FOCUS_DIRECTION_REASON_UNSPECIFIED = 0;
+  API_RESULT_PANE_FOCUS_DIRECTION_REASON_NO_NEIGHBOR = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultPaneFocusDirectionResult {
+  optional bool changed = 1;
+  optional string focused_pane_id = 2;
+  optional ApiResultPaneLayoutSnapshot layout = 3;
+  optional ApiResultPaneFocusDirectionReason reason = 4;
+  optional string source_pane_id = 5;
+  reserved 6 to 255;
+}
+
+message ApiResultPaneInfo {
+  optional string agent = 1;
+  optional ApiResultAgentSessionInfo agent_session = 2;
+  optional ApiResultAgentStatus agent_status = 3;
+  optional string custom_status = 4;
+  optional string cwd = 5;
+  optional string display_agent = 6;
+  optional bool focused = 7;
+  optional string foreground_cwd = 8;
+  optional string label = 9;
+  optional string pane_id = 10;
+  optional uint64 revision = 11;
+  optional ApiResultPaneScrollInfo scroll = 12;
+  map<string, string> state_labels = 13;
+  optional string tab_id = 14;
+  optional string terminal_id = 15;
+  optional string title = 16;
+  optional string workspace_id = 17;
+  reserved 18 to 255;
+}
+
+message ApiResultPaneLayoutPane {
+  optional bool focused = 1;
+  optional string pane_id = 2;
+  optional ApiResultPaneLayoutRect rect = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultPaneLayoutRect {
+  optional uint32 height = 1;
+  optional uint32 width = 2;
+  optional uint32 x = 3;
+  optional uint32 y = 4;
+  reserved 5 to 255;
+}
+
+message ApiResultPaneLayoutSnapshot {
+  optional ApiResultPaneLayoutRect area = 1;
+  optional string focused_pane_id = 2;
+  repeated ApiResultPaneLayoutPane panes = 3;
+  repeated ApiResultPaneLayoutSplit splits = 4;
+  optional string tab_id = 5;
+  optional string workspace_id = 6;
+  optional bool zoomed = 7;
+  reserved 8 to 255;
+}
+
+message ApiResultPaneLayoutSplit {
+  optional ApiResultSplitDirection direction = 1;
+  optional string id = 2;
+  optional double ratio = 3;
+  optional ApiResultPaneLayoutRect rect = 4;
+  reserved 5 to 255;
+}
+
+enum ApiResultPaneMoveReason {
+  API_RESULT_PANE_MOVE_REASON_UNSPECIFIED = 0;
+  API_RESULT_PANE_MOVE_REASON_SAME_TAB = 1;
+  API_RESULT_PANE_MOVE_REASON_ZOOMED_TAB = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultPaneMoveResult {
+  optional bool changed = 1;
+  optional string closed_tab_id = 2;
+  optional string closed_workspace_id = 3;
+  optional ApiResultTabInfo created_tab = 4;
+  optional ApiResultWorkspaceInfo created_workspace = 5;
+  optional string focused_pane_id = 6;
+  optional ApiResultPaneInfo pane = 7;
+  optional string previous_pane_id = 8;
+  optional string previous_tab_id = 9;
+  optional string previous_workspace_id = 10;
+  optional ApiResultPaneMoveReason reason = 11;
+  optional ApiResultPaneLayoutSnapshot source_layout = 12;
+  optional ApiResultPaneLayoutSnapshot target_layout = 13;
+  reserved 14 to 255;
+}
+
+message ApiResultPaneNeighborResult {
+  optional ApiResultPaneDirection direction = 1;
+  optional ApiResultPaneLayoutSnapshot layout = 2;
+  optional string neighbor_pane_id = 3;
+  optional string pane_id = 4;
+  reserved 5 to 255;
+}
+
+message ApiResultPaneProcess {
+  optional uint32 depth = 1;
+  optional string executable = 2;
+  optional uint32 parent_pid = 3;
+  optional uint32 pid = 4;
+  reserved 5 to 255;
+}
+
+message ApiResultPaneProcessInfo {
+  optional uint32 foreground_process_group_id = 1;
+  repeated ApiResultPaneProcessInfoProcess foreground_processes = 2;
+  optional string pane_id = 3;
+  optional bool process_snapshot_authoritative = 4;
+  optional bool process_snapshot_complete = 5;
+  optional bool process_snapshot_supported = 6;
+  repeated ApiResultPaneProcess processes = 7;
+  optional uint32 shell_pid = 8;
+  optional string tty = 9;
+  reserved 10 to 255;
+}
+
+message ApiResultPaneProcessInfoProcess {
+  repeated string argv = 1;
+  optional string argv0 = 2;
+  optional string cmdline = 3;
+  optional string cwd = 4;
+  optional string name = 5;
+  optional uint32 pid = 6;
+  reserved 7 to 255;
+}
+
+message ApiResultPaneReadResult {
+  optional ApiResultReadFormat format = 1;
+  optional string pane_id = 2;
+  optional uint64 revision = 3;
+  optional ApiResultReadSource source = 4;
+  optional string tab_id = 5;
+  optional string text = 6;
+  optional bool truncated = 7;
+  optional string workspace_id = 8;
+  reserved 9 to 255;
+}
+
+enum ApiResultPaneResizeReason {
+  API_RESULT_PANE_RESIZE_REASON_UNSPECIFIED = 0;
+  API_RESULT_PANE_RESIZE_REASON_UNCHANGED = 1;
+  reserved 2 to 255;
+}
+
+message ApiResultPaneResizeResult {
+  optional bool changed = 1;
+  optional string focused_pane_id = 2;
+  optional ApiResultPaneLayoutSnapshot layout = 3;
+  optional string pane_id = 4;
+  optional ApiResultPaneResizeReason reason = 5;
+  reserved 6 to 255;
+}
+
+message ApiResultPaneScrollInfo {
+  optional uint64 max_offset_from_bottom = 1;
+  optional uint64 offset_from_bottom = 2;
+  optional uint64 viewport_rows = 3;
+  reserved 4 to 255;
+}
+
+enum ApiResultPaneSwapReason {
+  API_RESULT_PANE_SWAP_REASON_UNSPECIFIED = 0;
+  API_RESULT_PANE_SWAP_REASON_NO_NEIGHBOR = 1;
+  API_RESULT_PANE_SWAP_REASON_SAME_PANE = 2;
+  API_RESULT_PANE_SWAP_REASON_NOT_FOUND = 3;
+  API_RESULT_PANE_SWAP_REASON_CROSS_TAB = 4;
+  reserved 5 to 255;
+}
+
+message ApiResultPaneSwapResult {
+  optional bool changed = 1;
+  optional string focused_pane_id = 2;
+  optional ApiResultPaneLayoutSnapshot layout = 3;
+  optional ApiResultPaneSwapReason reason = 4;
+  optional string source_pane_id = 5;
+  optional string target_pane_id = 6;
+  reserved 7 to 255;
+}
+
+message ApiResultPaneTcpDialEndpoint {
+  optional string address = 1;
+  optional uint32 port = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultPaneTcpListener {
+  optional ApiResultTcpListenerBind bind = 1;
+  optional ApiResultTcpListenerFamily family = 2;
+  optional string id = 3;
+  optional uint32 pid = 4;
+  optional uint32 port = 5;
+  reserved 6 to 255;
+}
+
+message ApiResultPaneTcpListenerSnapshot {
+  optional bool authoritative = 1;
+  optional bool complete = 2;
+  optional uint64 generation = 3;
+  repeated ApiResultPaneTcpListener listeners = 4;
+  optional string pane_id = 5;
+  optional bool supported = 6;
+  reserved 7 to 255;
+}
+
+enum ApiResultPaneZoomReason {
+  API_RESULT_PANE_ZOOM_REASON_UNSPECIFIED = 0;
+  API_RESULT_PANE_ZOOM_REASON_SINGLE_PANE = 1;
+  API_RESULT_PANE_ZOOM_REASON_ALREADY_ZOOMED = 2;
+  API_RESULT_PANE_ZOOM_REASON_ALREADY_UNZOOMED = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultPaneZoomResult {
+  optional bool changed = 1;
+  optional bool focus_changed = 2;
+  optional string focused_pane_id = 3;
+  optional ApiResultPaneLayoutSnapshot layout = 4;
+  optional string pane_id = 5;
+  optional ApiResultPaneZoomReason reason = 6;
+  optional bool zoom_changed = 7;
+  optional bool zoomed = 8;
+  reserved 9 to 255;
+}
+
+enum ApiResultPluginActionContext {
+  API_RESULT_PLUGIN_ACTION_CONTEXT_UNSPECIFIED = 0;
+  API_RESULT_PLUGIN_ACTION_CONTEXT_GLOBAL = 1;
+  API_RESULT_PLUGIN_ACTION_CONTEXT_WORKSPACE = 2;
+  API_RESULT_PLUGIN_ACTION_CONTEXT_TAB = 3;
+  API_RESULT_PLUGIN_ACTION_CONTEXT_PANE = 4;
+  API_RESULT_PLUGIN_ACTION_CONTEXT_SELECTION = 5;
+  reserved 6 to 255;
+}
+
+message ApiResultPluginActionInfo {
+  optional string action_id = 1;
+  repeated string command = 2;
+  repeated ApiResultPluginActionContext contexts = 3;
+  optional string description = 4;
+  repeated ApiResultPluginPlatform platforms = 5;
+  optional string plugin_id = 6;
+  optional string title = 7;
+  reserved 8 to 255;
+}
+
+message ApiResultPluginCommandLogInfo {
+  optional string action_id = 1;
+  repeated string command = 2;
+  optional string error = 3;
+  optional string event = 4;
+  optional int32 exit_code = 5;
+  optional uint64 finished_unix_ms = 6;
+  optional string log_id = 7;
+  optional string plugin_id = 8;
+  optional uint64 started_unix_ms = 9;
+  optional ApiResultPluginCommandStatus status = 10;
+  optional string stderr = 11;
+  optional string stdout = 12;
+  reserved 13 to 255;
+}
+
+enum ApiResultPluginCommandStatus {
+  API_RESULT_PLUGIN_COMMAND_STATUS_UNSPECIFIED = 0;
+  API_RESULT_PLUGIN_COMMAND_STATUS_RUNNING = 1;
+  API_RESULT_PLUGIN_COMMAND_STATUS_SUCCEEDED = 2;
+  API_RESULT_PLUGIN_COMMAND_STATUS_FAILED = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultPluginInvocationContext {
+  optional string clicked_url = 1;
+  optional string correlation_id = 2;
+  optional string focused_pane_agent = 3;
+  optional string focused_pane_cwd = 4;
+  optional string focused_pane_id = 5;
+  optional ApiResultAgentStatus focused_pane_status = 6;
+  optional string invocation_source = 7;
+  optional string link_handler_id = 8;
+  optional string selected_text = 9;
+  optional string tab_id = 10;
+  optional string tab_label = 11;
+  optional string workspace_cwd = 12;
+  optional string workspace_id = 13;
+  optional string workspace_label = 14;
+  optional ApiResultWorkspaceWorktreeInfo worktree = 15;
+  reserved 16 to 255;
+}
+
+message ApiResultPluginManifestAction {
+  repeated string command = 1;
+  repeated ApiResultPluginActionContext contexts = 2;
+  optional string description = 3;
+  optional string id = 4;
+  repeated ApiResultPluginPlatform platforms = 5;
+  optional string title = 6;
+  reserved 7 to 255;
+}
+
+message ApiResultPluginManifestBuild {
+  repeated string command = 1;
+  repeated ApiResultPluginPlatform platforms = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultPluginManifestEventHook {
+  repeated string command = 1;
+  optional string on = 2;
+  repeated ApiResultPluginPlatform platforms = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultPluginManifestLinkHandler {
+  optional string action = 1;
+  optional string id = 2;
+  optional string pattern = 3;
+  repeated ApiResultPluginPlatform platforms = 4;
+  optional string title = 5;
+  reserved 6 to 255;
+}
+
+message ApiResultPluginManifestPane {
+  repeated string command = 1;
+  optional string description = 2;
+  optional string id = 3;
+  optional ApiResultPluginPanePlacement placement = 4;
+  repeated ApiResultPluginPlatform platforms = 5;
+  optional string title = 6;
+  reserved 7 to 255;
+}
+
+message ApiResultPluginPaneInfo {
+  optional string entrypoint = 1;
+  optional ApiResultPaneInfo pane = 2;
+  optional string plugin_id = 3;
+  reserved 4 to 255;
+}
+
+enum ApiResultPluginPanePlacement {
+  API_RESULT_PLUGIN_PANE_PLACEMENT_UNSPECIFIED = 0;
+  API_RESULT_PLUGIN_PANE_PLACEMENT_OVERLAY = 1;
+  API_RESULT_PLUGIN_PANE_PLACEMENT_SPLIT = 2;
+  API_RESULT_PLUGIN_PANE_PLACEMENT_TAB = 3;
+  API_RESULT_PLUGIN_PANE_PLACEMENT_ZOOMED = 4;
+  reserved 5 to 255;
+}
+
+enum ApiResultPluginPlatform {
+  API_RESULT_PLUGIN_PLATFORM_UNSPECIFIED = 0;
+  API_RESULT_PLUGIN_PLATFORM_LINUX = 1;
+  API_RESULT_PLUGIN_PLATFORM_MACOS = 2;
+  API_RESULT_PLUGIN_PLATFORM_WINDOWS = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultPluginSourceInfo {
+  optional uint64 installed_unix_ms = 1;
+  optional ApiResultPluginSourceKind kind = 2;
+  optional string managed_path = 3;
+  optional string owner = 4;
+  optional string repo = 5;
+  optional string requested_ref = 6;
+  optional string resolved_commit = 7;
+  optional string subdir = 8;
+  reserved 9 to 255;
+}
+
+enum ApiResultPluginSourceKind {
+  API_RESULT_PLUGIN_SOURCE_KIND_UNSPECIFIED = 0;
+  API_RESULT_PLUGIN_SOURCE_KIND_LOCAL = 1;
+  API_RESULT_PLUGIN_SOURCE_KIND_GITHUB = 2;
+  reserved 3 to 255;
+}
+
+enum ApiResultReadFormat {
+  API_RESULT_READ_FORMAT_UNSPECIFIED = 0;
+  API_RESULT_READ_FORMAT_TEXT = 1;
+  API_RESULT_READ_FORMAT_ANSI = 2;
+  reserved 3 to 255;
+}
+
+enum ApiResultReadSource {
+  API_RESULT_READ_SOURCE_UNSPECIFIED = 0;
+  API_RESULT_READ_SOURCE_VISIBLE = 1;
+  API_RESULT_READ_SOURCE_RECENT = 2;
+  API_RESULT_READ_SOURCE_RECENT_UNWRAPPED = 3;
+  API_RESULT_READ_SOURCE_DETECTION = 4;
+  reserved 5 to 255;
+}
+
+message ApiResultServerCapabilities {
+  optional bool detached_server_daemon = 1;
+  optional bool live_handoff = 2;
+  repeated string methods = 3;
+  reserved 4 to 255;
+}
+
+message ApiResultSessionSnapshot {
+  repeated ApiResultAgentInfo agents = 1;
+  optional string focused_pane_id = 2;
+  optional string focused_tab_id = 3;
+  optional string focused_workspace_id = 4;
+  repeated ApiResultPaneLayoutSnapshot layouts = 5;
+  repeated ApiResultPaneInfo panes = 6;
+  optional uint32 protocol = 7;
+  repeated ApiResultTabInfo tabs = 8;
+  optional string version = 9;
+  repeated ApiResultWorkspaceInfo workspaces = 10;
+  reserved 11 to 255;
+}
+
+enum ApiResultSplitDirection {
+  API_RESULT_SPLIT_DIRECTION_UNSPECIFIED = 0;
+  API_RESULT_SPLIT_DIRECTION_RIGHT = 1;
+  API_RESULT_SPLIT_DIRECTION_DOWN = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultTabInfo {
+  optional ApiResultAgentStatus agent_status = 1;
+  optional bool focused = 2;
+  optional string label = 3;
+  optional uint32 number = 4;
+  optional uint32 pane_count = 5;
+  optional string tab_id = 6;
+  optional string workspace_id = 7;
+  reserved 8 to 255;
+}
+
+enum ApiResultTcpListenerBind {
+  API_RESULT_TCP_LISTENER_BIND_UNSPECIFIED = 0;
+  API_RESULT_TCP_LISTENER_BIND_LOOPBACK = 1;
+  API_RESULT_TCP_LISTENER_BIND_WILDCARD = 2;
+  API_RESULT_TCP_LISTENER_BIND_OTHER = 3;
+  reserved 4 to 255;
+}
+
+enum ApiResultTcpListenerFamily {
+  API_RESULT_TCP_LISTENER_FAMILY_UNSPECIFIED = 0;
+  API_RESULT_TCP_LISTENER_FAMILY_IPV4 = 1;
+  API_RESULT_TCP_LISTENER_FAMILY_IPV6 = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultWorkspaceCandidate {
+  optional string path = 1;
+  optional string suggested_name = 2;
+  reserved 3 to 255;
+}
+
+message ApiResultWorkspaceInfo {
+  optional string active_tab_id = 1;
+  optional ApiResultAgentStatus agent_status = 2;
+  optional bool focused = 3;
+  optional string label = 4;
+  optional uint32 number = 5;
+  optional uint32 pane_count = 6;
+  optional uint32 tab_count = 7;
+  optional string workspace_id = 8;
+  optional ApiResultWorkspaceWorktreeInfo worktree = 9;
+  reserved 10 to 255;
+}
+
+message ApiResultWorkspaceLifecycle {
+  optional uint64 deadline_unix = 1;
+  optional bool explicit_pin = 2;
+  optional uint64 last_activity_unix = 3;
+  optional ApiResultLifecyclePhase phase = 4;
+  optional bool pinned = 5;
+  optional string preservation_reason = 6;
+  optional uint32 retry_count = 7;
+  reserved 8 to 255;
+}
+
+message ApiResultWorkspaceResources {
+  optional string cgroup = 1;
+  optional uint64 cpu_usec = 2;
+  optional bool enforcement = 3;
+  optional ApiResultWorkspaceLifecycle lifecycle = 4;
+  optional bool measurement = 5;
+  optional uint64 memory_bytes = 6;
+  optional uint32 pane_count = 7;
+  optional bool pinned = 8;
+  optional string placement_error = 9;
+  optional uint64 process_count = 10;
+  optional string reason = 11;
+  optional bool sample_truncated = 12;
+  optional bool stop = 13;
+  optional bool supported = 14;
+  optional string workspace_id = 15;
+  reserved 16 to 255;
+}
+
+message ApiResultWorkspaceWorktreeInfo {
+  optional string checkout_path = 1;
+  optional bool is_linked_worktree = 2;
+  optional string repo_key = 3;
+  optional string repo_name = 4;
+  optional string repo_root = 5;
+  reserved 6 to 255;
+}
+
+message ApiResultWorktreeInfo {
+  optional string branch = 1;
+  optional bool is_bare = 2;
+  optional bool is_detached = 3;
+  optional bool is_linked_worktree = 4;
+  optional bool is_prunable = 5;
+  optional string label = 6;
+  optional string open_workspace_id = 7;
+  optional string path = 8;
+  reserved 9 to 255;
+}
+
+message ApiResultWorktreeSourceInfo {
+  optional string repo_key = 1;
+  optional string repo_name = 2;
+  optional string repo_root = 3;
+  optional string source_checkout_path = 4;
+  optional string source_workspace_id = 5;
+  reserved 6 to 255;
+}

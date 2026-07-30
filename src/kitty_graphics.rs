@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 
 use base64::Engine;
 use ratatui::layout::Rect;
+use sha2::{Digest, Sha256};
 
 use crate::app::state::AppState;
 use crate::app::Mode;
@@ -125,6 +126,19 @@ pub(crate) struct HostGraphicsCache {
     view: Option<HostViewKey>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LinkGraphicsBlob {
+    pub purpose: crate::protocol::axis_link_v1::generated::GraphicsBlobPurpose,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LinkGraphicsCollection {
+    pub placements: Vec<crate::protocol::axis_link_v1::generated::GraphicPlacement>,
+    pub blobs: Vec<LinkGraphicsBlob>,
+    pub next_cache: HostGraphicsCache,
+}
+
 static KITTY_GRAPHICS_ENABLED: AtomicBool = AtomicBool::new(false);
 static LOCAL_HOST_GRAPHICS: OnceLock<Mutex<HostGraphicsCache>> = OnceLock::new();
 
@@ -216,6 +230,157 @@ pub(crate) fn encode_local_pane_graphics(
         "painting kitty graphics placements"
     );
     bytes
+}
+
+/// Collects Link metadata and opaque objects without mixing Kitty commands into ANSI.
+/// Each object is a self-contained upload-and-place command because GraphicPlacement
+/// intentionally does not carry enough raw-image metadata to reconstruct one.
+pub(crate) fn collect_link_graphics_cleanup(cache: &HostGraphicsCache) -> LinkGraphicsCollection {
+    collect_link_graphics_update(&[], None, cache)
+}
+
+pub(crate) fn collect_link_pane_graphics(
+    app: &AppState,
+    terminal_runtimes: &TerminalRuntimeRegistry,
+    cell_size: HostCellSize,
+    cache: &HostGraphicsCache,
+) -> LinkGraphicsCollection {
+    if app.mode != Mode::Terminal || !cell_size.is_known() {
+        return collect_link_graphics_update(&[], None, cache);
+    }
+    // Link objects are self-contained, so collection always requests image bytes.
+    let placements = collect_visible_placements(app, terminal_runtimes, cell_size, &HashMap::new());
+    collect_link_graphics_update(&placements, active_view_key(app), cache)
+}
+
+fn collect_link_graphics_update(
+    placements: &[HostPlacement],
+    view: Option<HostViewKey>,
+    cache: &HostGraphicsCache,
+) -> LinkGraphicsCollection {
+    use crate::protocol::axis_link_v1::generated::GraphicPlacement;
+    use crate::protocol::axis_link_v1::presentation::MAX_GRAPHICS_BLOB_BYTES;
+
+    let mut result = LinkGraphicsCollection::default();
+    result.next_cache.view = view.clone();
+    if cache.view.is_some() && view.is_none() {
+        for &host_id in cache.images.keys() {
+            let mut bytes = Vec::new();
+            encode_delete_image(&mut bytes, host_id);
+            result.blobs.push(link_graphics_blob(
+                format!("kitty-reset-{host_id:08x}"),
+                bytes,
+            ));
+        }
+        return result;
+    }
+    let mut live = HashSet::new();
+
+    for placement in placements {
+        let Some((clipped, format_code)) = clipped_placement(placement) else {
+            continue;
+        };
+        let host_id = host_image_id(placement.pane_id, &placement.placement);
+        let placement_id = host_placement_id(placement.pane_id, &placement.placement);
+        let image = image_signature(placement, format_code);
+        let geometry =
+            placement_signature(clipped, placement.placement.z, placement.scrollback_offset);
+        let object_id = link_graphics_object_id(host_id, placement_id, image, geometry);
+        let mut bytes = Vec::new();
+        if !encode_upload_image(&mut bytes, placement, format_code, host_id) {
+            continue;
+        }
+        encode_display_placement(
+            &mut bytes,
+            clipped,
+            host_id,
+            placement_id,
+            placement.placement.z,
+        );
+        if bytes.len() as u64 > MAX_GRAPHICS_BLOB_BYTES {
+            continue;
+        }
+
+        live.insert((host_id, placement_id));
+        result.next_cache.images.insert(host_id, image);
+        result
+            .next_cache
+            .placements
+            .insert((host_id, placement_id), geometry);
+        result
+            .next_cache
+            .sources
+            .insert((placement.pane_id, placement.placement.image_id), host_id);
+        result.placements.push(GraphicPlacement {
+            object_id: object_id.clone(),
+            column: clipped.x as u32,
+            row: clipped.y as u32,
+            width_cells: clipped.cols,
+            height_cells: clipped.rows,
+            z_index: placement.placement.z,
+        });
+        result.blobs.push(link_graphics_blob(object_id, bytes));
+    }
+
+    let live_images: HashSet<u32> = live.iter().map(|(host_id, _)| *host_id).collect();
+    let mut deleted_images = HashSet::new();
+    for &(host_id, placement_id) in cache.placements.keys() {
+        if live.contains(&(host_id, placement_id)) {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        let object_id = if live_images.contains(&host_id) {
+            encode_delete_placement(&mut bytes, host_id, placement_id);
+            format!("kitty-delete-{host_id:08x}-{placement_id:08x}")
+        } else {
+            if !deleted_images.insert(host_id) {
+                continue;
+            }
+            encode_delete_image(&mut bytes, host_id);
+            format!("kitty-delete-{host_id:08x}")
+        };
+        result.blobs.push(link_graphics_blob(object_id, bytes));
+    }
+    for &host_id in cache.images.keys() {
+        if live_images.contains(&host_id) || !deleted_images.insert(host_id) {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        encode_delete_image(&mut bytes, host_id);
+        result.blobs.push(link_graphics_blob(
+            format!("kitty-delete-{host_id:08x}"),
+            bytes,
+        ));
+    }
+    result
+}
+
+fn link_graphics_blob(object_id: String, bytes: Vec<u8>) -> LinkGraphicsBlob {
+    use crate::protocol::axis_link_v1::generated::GraphicsBlobPurpose;
+
+    LinkGraphicsBlob {
+        purpose: GraphicsBlobPurpose {
+            object_id,
+            declared_size: bytes.len() as u64,
+            sha256: Sha256::digest(&bytes).to_vec(),
+        },
+        bytes,
+    }
+}
+
+fn link_graphics_object_id(
+    host_id: u32,
+    placement_id: u32,
+    image: ImageSignature,
+    placement: PlacementSignature,
+) -> String {
+    let mut hasher = DefaultHasher::new();
+    image.hash(&mut hasher);
+    placement.hash(&mut hasher);
+    format!(
+        "kitty-{host_id:08x}-{placement_id:08x}-{:016x}",
+        hasher.finish()
+    )
 }
 
 pub(crate) fn has_visible_pane_graphics(
@@ -1309,6 +1474,131 @@ mod tests {
         assert!(!delete.contains("d=I"));
         assert!(placements.is_empty());
         assert_eq!(images.len(), 1);
+    }
+
+    #[test]
+    fn link_collection_correlates_stable_metadata_and_blob() {
+        let placement = test_placement(0, 0);
+        let first = collect_link_graphics_update(&[placement], None, &HostGraphicsCache::default());
+        let second = collect_link_graphics_update(
+            &[test_placement(0, 0)],
+            None,
+            &HostGraphicsCache::default(),
+        );
+
+        assert_eq!(first.placements.len(), 1);
+        assert_eq!(first.blobs.len(), 1);
+        assert_eq!(
+            first.placements[0].object_id,
+            first.blobs[0].purpose.object_id
+        );
+        assert_eq!(
+            first.placements[0].object_id,
+            second.placements[0].object_id
+        );
+        assert_eq!(first.blobs[0].purpose, second.blobs[0].purpose);
+        assert_eq!(
+            first.blobs[0].purpose.declared_size,
+            first.blobs[0].bytes.len() as u64
+        );
+        assert_eq!(
+            first.blobs[0].purpose.sha256,
+            Sha256::digest(&first.blobs[0].bytes).to_vec()
+        );
+        assert!(!first.next_cache.is_empty());
+    }
+
+    #[test]
+    fn link_collection_drops_blob_above_limit_before_cache_commit() {
+        let mut placement = test_placement(0, 0);
+        placement.placement.data = vec![0; 13 * 1024 * 1024];
+        placement.placement.data_len = placement.placement.data.len();
+
+        let collected =
+            collect_link_graphics_update(&[placement], None, &HostGraphicsCache::default());
+
+        assert!(collected.placements.is_empty());
+        assert!(collected.blobs.is_empty());
+        assert!(collected.next_cache.is_empty());
+    }
+
+    #[test]
+    fn link_collection_deletes_image_when_last_placement_disappears() {
+        let view = Some(HostViewKey {
+            workspace_index: 0,
+            tab_index: 0,
+        });
+        let populated = collect_link_graphics_update(
+            &[test_placement(0, 0)],
+            view.clone(),
+            &HostGraphicsCache::default(),
+        );
+        let cleared = collect_link_graphics_update(&[], view, &populated.next_cache);
+
+        assert!(cleared.placements.is_empty());
+        assert_eq!(cleared.blobs.len(), 1);
+        assert!(String::from_utf8_lossy(&cleared.blobs[0].bytes).contains("a=d,d=I"));
+        assert!(cleared.next_cache.is_empty());
+
+        let reset = collect_link_graphics_update(&[], None, &cleared.next_cache);
+        assert!(
+            reset.blobs.is_empty(),
+            "image cleanup authority was not lost"
+        );
+    }
+
+    #[test]
+    fn link_collection_reset_deletes_cached_image() {
+        let populated = collect_link_graphics_update(
+            &[test_placement(0, 0)],
+            Some(HostViewKey {
+                workspace_index: 0,
+                tab_index: 0,
+            }),
+            &HostGraphicsCache::default(),
+        );
+        let reset = collect_link_graphics_update(&[], None, &populated.next_cache);
+
+        assert_eq!(reset.blobs.len(), 1);
+        assert!(String::from_utf8_lossy(&reset.blobs[0].bytes).contains("a=d,d=I"));
+        assert!(reset.next_cache.is_empty());
+    }
+
+    #[test]
+    fn link_collection_does_not_change_local_encoder_behavior() {
+        let mut before = HostGraphicsCache::default();
+        let mut after = HostGraphicsCache::default();
+        let expected = {
+            let mut bytes = Vec::new();
+            encode_graphics_update(
+                &mut bytes,
+                &[test_placement(0, 0)],
+                false,
+                &mut before.images,
+                &mut before.placements,
+                &mut before.sources,
+            );
+            bytes
+        };
+        let _ = collect_link_graphics_update(
+            &[test_placement(0, 0)],
+            None,
+            &HostGraphicsCache::default(),
+        );
+        let actual = {
+            let mut bytes = Vec::new();
+            encode_graphics_update(
+                &mut bytes,
+                &[test_placement(0, 0)],
+                false,
+                &mut after.images,
+                &mut after.placements,
+                &mut after.sources,
+            );
+            bytes
+        };
+
+        assert_eq!(actual, expected);
     }
 
     #[test]

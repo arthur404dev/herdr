@@ -68,7 +68,7 @@ jobs:
           build_id="$day-$short_sha"
           tag="preview-$build_id"
           base_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          protocol="$(python3 -c 'import re; print(re.search(r"pub const PROTOCOL_VERSION: u32 = (\d+);", open("src/protocol/wire.rs").read()).group(1))')"
+          protocol="$(python3 -c 'import re; print(re.search(r"pub const PROTOCOL_MAJOR: u32 = (\d+);", open("src/protocol/axis_link_v1.rs").read()).group(1))')"
           {
             echo "should_publish=true"
             echo "commit=$commit"
@@ -112,8 +112,27 @@ jobs:
         if: steps.plan.outputs.should_publish == 'true'
         run: just check
 
-  build:
+  cutover-guard:
     needs: preflight
+    if: needs.preflight.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: taiki-e/install-action@fd2f5e3d644b484055ebf4268f474c565f148f25 # v2.81.9
+        with:
+          tool: just
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.15.2
+      - name: Enforce Axis Link cutover
+        run: just axis-link-cutover-release-guard
+
+  build:
+    needs: [preflight, cutover-guard]
     if: needs.preflight.outputs.should_publish == 'true'
     permissions:
       contents: read
@@ -273,7 +292,8 @@ jobs:
   publish:
     needs: [preflight, build]
     if: needs.preflight.outputs.should_publish == 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, axis-release-signer]
+    environment: preview-release-signing
     permissions:
       contents: write
       issues: write
@@ -324,6 +344,50 @@ jobs:
           pathlib.Path('preview-sha256.json').write_text(json.dumps(result, indent=2) + '\n')
           PY
 
+      - name: Sign preview update manifests
+        shell: bash
+        env:
+          SIGNING_KEY_FD: ${{ vars.PREVIEW_UPDATE_SIGNING_KEY_FD }}
+          SIGNING_PUBLIC_KEY: ${{ vars.PREVIEW_UPDATE_SIGNING_PUBLIC_KEY_PATH }}
+          SIGNING_KEY_ID: ${{ vars.PREVIEW_UPDATE_SIGNING_KEY_ID }}
+        run: |
+          set -euo pipefail
+          cleanup() {
+            rm -f "$RUNNER_TEMP/signed-assets.json.tmp"
+            if [[ "${SIGNING_KEY_FD:-}" =~ ^[0-9]+$ ]]; then fd=$SIGNING_KEY_FD; exec {fd}<&-; fi
+          }
+          trap cleanup EXIT
+          : "${SIGNING_KEY_FD:?preview protected signing key FD is unavailable}"
+          [[ "$SIGNING_KEY_FD" =~ ^[0-9]+$ ]] || { echo "error: invalid signing key FD" >&2; exit 1; }
+          : "${SIGNING_PUBLIC_KEY:?preview pinned public key path is unavailable}"
+          : "${SIGNING_KEY_ID:?preview key ID is unavailable}"
+          [ -r "/proc/self/fd/$SIGNING_KEY_FD" ] || { echo "error: protected signing key FD is not inherited" >&2; exit 1; }
+          sequence='${{ github.run_number }}'
+          (( sequence > 0 )) || { echo "error: preview sequence must be positive" >&2; exit 1; }
+          protocol=$(python3 -c 'import re; print(re.search(r"pub const PROTOCOL_MAJOR: u32 = (\d+);", open("src/protocol/axis_link_v1.rs").read()).group(1))')
+          created=$(date -u +%s); expires=$((created + 1209600))
+          printf '{}\n' > "$RUNNER_TEMP/signed-assets.json.tmp"
+          for spec in \
+            linux-x86_64:x86_64-unknown-linux-musl:axis-linux-x86_64/axis-linux-x86_64 \
+            linux-aarch64:aarch64-unknown-linux-musl:axis-linux-aarch64/axis-linux-aarch64 \
+            macos-x86_64:x86_64-apple-darwin:axis-macos-x86_64/axis-macos-x86_64 \
+            macos-aarch64:aarch64-apple-darwin:axis-macos-aarch64/axis-macos-aarch64 \
+            windows-x86_64:x86_64-pc-windows-msvc:axis-windows-x86_64.exe/axis-windows-x86_64.exe; do
+            IFS=: read -r target triple path <<<"$spec"
+            size=$(stat -c%s "artifacts/$path")
+            digest=$(sha256sum "artifacts/$path" | cut -d' ' -f1)
+            signed=$(python3 scripts/sign_update_manifest.py --key-id "$SIGNING_KEY_ID" --channel preview \
+              --version '${{ needs.preflight.outputs.base_version }}-preview.${{ needs.preflight.outputs.build_id }}' --build-id '${{ needs.preflight.outputs.build_id }}' \
+              --protocol-major-min "$protocol" --protocol-major-max "$protocol" \
+              --protocol-minor-max 0 --target-triple "$triple" --size "$size" --sha256 "$digest" \
+              --created "$created" --expires "$expires" --sequence "$sequence" \
+              --public-key "$SIGNING_PUBLIC_KEY" --private-key-fd "$SIGNING_KEY_FD")
+            name="axis-$target"; [ "$target" != windows-x86_64 ] || name="$name.exe"
+            SIGNED="$signed" TARGET="$target" URL="https://github.com/$GITHUB_REPOSITORY/releases/download/${{ needs.preflight.outputs.tag }}/$name" \
+              python3 -c 'import json,os,pathlib; p=pathlib.Path(os.environ["RUNNER_TEMP"]+"/signed-assets.json.tmp"); a=json.loads(p.read_text()); s=json.loads(os.environ["SIGNED"]); a[os.environ["TARGET"]]={"url":os.environ["URL"],"size":s["size"],"sha256":s["sha256"],"signed_manifest":s["signed_manifest"]}; p.write_text(json.dumps(a,indent=2)+"\\n")'
+          done
+          mv "$RUNNER_TEMP/signed-assets.json.tmp" signed-assets.json
+
       - name: Create preview prerelease
         uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v3
         with:
@@ -340,6 +404,7 @@ jobs:
             artifacts/axis-macos-x86_64/axis-macos-x86_64
             artifacts/axis-macos-aarch64/axis-macos-aarch64
             artifacts/axis-windows-x86_64.exe/axis-windows-x86_64.exe
+            signed-assets.json
 
       - name: Update preview manifest
         run: |
@@ -352,7 +417,7 @@ jobs:
             --base-version '${{ needs.preflight.outputs.base_version }}' \
             --protocol '${{ needs.preflight.outputs.protocol }}' \
             --notes PREVIEW_NOTES.md \
-            --sha-file preview-sha256.json \
+            --asset-file signed-assets.json \
             --retain 30
 
       - name: Commit preview manifest

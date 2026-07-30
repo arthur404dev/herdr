@@ -8,43 +8,99 @@ use crate::app::{App, Mode};
 
 use super::responses::{encode_error, encode_success};
 
+pub(crate) struct LinkTabCreated {
+    pub tab: crate::api::schema::TabInfo,
+    pub root_pane: crate::api::schema::PaneInfo,
+}
+
 impl App {
     pub(super) fn handle_tab_list(&mut self, id: String, params: TabListParams) -> String {
-        let tabs = if let Some(workspace_id) = params.workspace_id {
-            let Some(ws_idx) = self.parse_workspace_id(&workspace_id) else {
-                return workspace_not_found(id, &workspace_id);
-            };
-            let Some(_) = self.state.workspaces.get(ws_idx) else {
-                return workspace_not_found(id, &workspace_id);
-            };
-            self.tab_list_info(ws_idx)
-        } else {
-            let mut tabs = Vec::new();
-            for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
-                for tab_idx in 0..ws.tabs.len() {
-                    if let Some(tab) = self.tab_info(ws_idx, tab_idx) {
-                        tabs.push(tab);
-                    }
-                }
-            }
-            tabs
-        };
-
-        encode_success(id, ResponseResult::TabList { tabs })
+        match self.link_tab_list(params.workspace_id.as_deref()) {
+            Ok(tabs) => encode_success(id, ResponseResult::TabList { tabs }),
+            Err(error) => encode_error(id, &error.code, error.message),
+        }
     }
 
     pub(super) fn handle_tab_get(&mut self, id: String, target: TabTarget) -> String {
-        let Some((ws_idx, tab_idx)) = self.parse_tab_id(&target.tab_id) else {
-            return tab_not_found(id, &target.tab_id);
-        };
-        let Some(tab) = self.tab_info(ws_idx, tab_idx) else {
-            return tab_not_found(id, &target.tab_id);
-        };
-
-        encode_success(id, ResponseResult::TabInfo { tab })
+        match self.link_tab_get(&target.tab_id) {
+            Ok(tab) => encode_success(id, ResponseResult::TabInfo { tab }),
+            Err(error) => encode_error(id, &error.code, error.message),
+        }
     }
 
     pub(super) fn handle_tab_create(&mut self, id: String, params: TabCreateParams) -> String {
+        match self.link_tab_create(params) {
+            Ok(created) => encode_success(
+                id,
+                ResponseResult::TabCreated {
+                    tab: created.tab,
+                    root_pane: created.root_pane,
+                },
+            ),
+            Err(error) => encode_error(id, &error.code, error.message),
+        }
+    }
+
+    pub(super) fn handle_tab_focus(&mut self, id: String, target: TabTarget) -> String {
+        match self.link_tab_focus(&target.tab_id) {
+            Ok(tab) => encode_success(id, ResponseResult::TabInfo { tab }),
+            Err(error) => encode_error(id, &error.code, error.message),
+        }
+    }
+
+    pub(super) fn handle_tab_rename(&mut self, id: String, params: TabRenameParams) -> String {
+        match self.link_tab_rename(&params.tab_id, params.label) {
+            Ok(tab) => encode_success(id, ResponseResult::TabInfo { tab }),
+            Err(error) => encode_error(id, &error.code, error.message),
+        }
+    }
+
+    pub(super) fn handle_tab_move(&mut self, id: String, params: TabMoveParams) -> String {
+        match self.link_tab_move(&params.tab_id, params.insert_index) {
+            Ok(tabs) => encode_success(id, ResponseResult::TabList { tabs }),
+            Err(error) => encode_error(id, &error.code, error.message),
+        }
+    }
+
+    pub(super) fn handle_tab_close(&mut self, id: String, target: TabTarget) -> String {
+        match self.link_tab_close(&target.tab_id) {
+            Ok(()) => encode_success(id, ResponseResult::Ok {}),
+            Err(error) => encode_error(id, &error.code, error.message),
+        }
+    }
+
+    pub(crate) fn link_tab_list(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> Result<Vec<crate::api::schema::TabInfo>, crate::api::schema::ErrorBody> {
+        if let Some(workspace_id) = workspace_id {
+            let ws_idx = self.link_tab_workspace_index(workspace_id)?;
+            return Ok(self.tab_list_info(ws_idx));
+        }
+        Ok(self
+            .state
+            .workspaces
+            .iter()
+            .enumerate()
+            .flat_map(|(ws_idx, ws)| {
+                (0..ws.tabs.len()).filter_map(move |tab_idx| self.tab_info(ws_idx, tab_idx))
+            })
+            .collect())
+    }
+
+    pub(crate) fn link_tab_get(
+        &self,
+        tab_id: &str,
+    ) -> Result<crate::api::schema::TabInfo, crate::api::schema::ErrorBody> {
+        let (ws_idx, tab_idx) = self.link_tab_index(tab_id)?;
+        self.tab_info(ws_idx, tab_idx)
+            .ok_or_else(|| tab_missing(tab_id))
+    }
+
+    pub(crate) fn link_tab_create(
+        &mut self,
+        params: TabCreateParams,
+    ) -> Result<LinkTabCreated, crate::api::schema::ErrorBody> {
         let TabCreateParams {
             workspace_id,
             cwd,
@@ -53,14 +109,11 @@ impl App {
             env,
         } = params;
         let ws_idx = if let Some(workspace_id) = workspace_id {
-            let Some(ws_idx) = self.parse_workspace_id(&workspace_id) else {
-                return workspace_not_found(id, &workspace_id);
-            };
-            ws_idx
-        } else if let Some(active) = self.state.active {
-            active
+            self.link_tab_workspace_index(&workspace_id)?
         } else {
-            return encode_error(id, "workspace_not_found", "no active workspace");
+            self.state
+                .active
+                .ok_or_else(|| link_error("workspace_not_found", "no active workspace"))?
         };
         let cwd = cwd.map(PathBuf::from).unwrap_or_else(|| {
             self.resolve_new_terminal_cwd(self.focused_pane_cwd_in_workspace(ws_idx))
@@ -69,133 +122,119 @@ impl App {
         let default_shell = self.state.default_shell.clone();
         let scrollback_limit_bytes = self.state.pane_scrollback_limit_bytes;
         let host_terminal_theme = self.state.host_terminal_theme;
-        let extra_env = match super::env::normalize_launch_env(env) {
-            Ok(env) => env,
-            Err((code, message)) => return encode_error(id, &code, message),
-        };
-        let result = self
+        let extra_env = super::env::normalize_launch_env(env)
+            .map_err(|(code, message)| link_error(&code, message))?;
+        let (tab_idx, terminal, runtime) = self
             .state
             .workspaces
             .get_mut(ws_idx)
-            .ok_or_else(|| std::io::Error::other("workspace disappeared"))
-            .and_then(|ws| {
-                ws.create_tab(
-                    rows,
-                    cols,
-                    cwd,
-                    scrollback_limit_bytes,
-                    host_terminal_theme,
-                    crate::pane::PaneShellConfig::new(&default_shell, self.state.shell_mode),
-                    extra_env,
-                )
+            .ok_or_else(|| link_error("workspace_not_found", "workspace disappeared"))?
+            .create_tab(
+                rows,
+                cols,
+                cwd,
+                scrollback_limit_bytes,
+                host_terminal_theme,
+                crate::pane::PaneShellConfig::new(&default_shell, self.state.shell_mode),
+                extra_env,
+            )
+            .map_err(|error| link_error("tab_create_failed", error.to_string()))?;
+        self.terminal_runtimes.insert(terminal.id.clone(), runtime);
+        self.state.terminals.insert(terminal.id.clone(), terminal);
+        self.state.remove_alias_shadowed_by_new_pane(
+            self.state.workspaces[ws_idx].tabs[tab_idx].root_pane,
+        );
+        if let Some(label) = label {
+            let workspace_id = self.state.workspaces[ws_idx].id.clone();
+            let tab_id = self.public_tab_id(ws_idx, tab_idx).unwrap_or_else(|| {
+                crate::workspace::public_tab_id_for_number(&workspace_id, tab_idx + 1)
             });
-        match result {
-            Ok((tab_idx, terminal, runtime)) => {
-                self.terminal_runtimes.insert(terminal.id.clone(), runtime);
-                self.state.terminals.insert(terminal.id.clone(), terminal);
-                self.state.remove_alias_shadowed_by_new_pane(
-                    self.state.workspaces[ws_idx].tabs[tab_idx].root_pane,
-                );
-                if let Some(label) = label {
-                    let workspace_id = self.state.workspaces[ws_idx].id.clone();
-                    let tab_id = self.public_tab_id(ws_idx, tab_idx).unwrap_or_else(|| {
-                        crate::workspace::public_tab_id_for_number(&workspace_id, tab_idx + 1)
-                    });
-                    if let Some(tab) = self
-                        .state
-                        .workspaces
-                        .get_mut(ws_idx)
-                        .and_then(|ws| ws.tabs.get_mut(tab_idx))
-                    {
-                        tab.set_custom_name(label);
-                        crate::logging::tab_renamed(&workspace_id, &tab_id);
-                    }
-                }
-                if focus {
-                    self.state.switch_workspace_tab(ws_idx, tab_idx);
-                    self.state.mode = Mode::Terminal;
-                }
-                self.schedule_session_save();
-                self.emit_tab_created_events(ws_idx, tab_idx);
-                encode_success(
-                    id,
-                    self.tab_created_result(ws_idx, tab_idx)
-                        .expect("new tab should produce a complete create response"),
-                )
+            if let Some(tab) = self
+                .state
+                .workspaces
+                .get_mut(ws_idx)
+                .and_then(|ws| ws.tabs.get_mut(tab_idx))
+            {
+                tab.set_custom_name(label);
+                crate::logging::tab_renamed(&workspace_id, &tab_id);
             }
-            Err(err) => encode_error(id, "tab_create_failed", err.to_string()),
         }
+        if focus {
+            self.state.switch_workspace_tab(ws_idx, tab_idx);
+            self.state.mode = Mode::Terminal;
+        }
+        self.schedule_session_save();
+        self.emit_tab_created_events(ws_idx, tab_idx);
+        Ok(LinkTabCreated {
+            tab: self
+                .tab_info(ws_idx, tab_idx)
+                .ok_or_else(|| link_error("tab_create_failed", "new tab disappeared"))?,
+            root_pane: self
+                .root_pane_info(ws_idx, tab_idx)
+                .ok_or_else(|| link_error("tab_create_failed", "new tab root pane disappeared"))?,
+        })
     }
 
-    pub(super) fn handle_tab_focus(&mut self, id: String, target: TabTarget) -> String {
-        let Some((ws_idx, tab_idx)) = self.parse_tab_id(&target.tab_id) else {
-            return tab_not_found(id, &target.tab_id);
-        };
+    pub(crate) fn link_tab_focus(
+        &mut self,
+        tab_id: &str,
+    ) -> Result<crate::api::schema::TabInfo, crate::api::schema::ErrorBody> {
+        let (ws_idx, tab_idx) = self.link_tab_index(tab_id)?;
         self.state.switch_workspace_tab(ws_idx, tab_idx);
-        let tab = self.tab_info(ws_idx, tab_idx).unwrap();
-
-        encode_success(id, ResponseResult::TabInfo { tab })
+        self.tab_info(ws_idx, tab_idx)
+            .ok_or_else(|| tab_missing(tab_id))
     }
 
-    pub(super) fn handle_tab_rename(&mut self, id: String, params: TabRenameParams) -> String {
-        let Some((ws_idx, tab_idx)) = self.parse_tab_id(&params.tab_id) else {
-            return tab_not_found(id, &params.tab_id);
-        };
+    pub(crate) fn link_tab_rename(
+        &mut self,
+        tab_id: &str,
+        label: String,
+    ) -> Result<crate::api::schema::TabInfo, crate::api::schema::ErrorBody> {
+        let (ws_idx, tab_idx) = self.link_tab_index(tab_id)?;
         let workspace_id = self.state.workspaces[ws_idx].id.clone();
-        let tab_id = self.public_tab_id(ws_idx, tab_idx).unwrap_or_else(|| {
+        let public_tab_id = self.public_tab_id(ws_idx, tab_idx).unwrap_or_else(|| {
             crate::workspace::public_tab_id_for_number(&workspace_id, tab_idx + 1)
         });
-        let Some(tab) = self
-            .state
+        self.state
             .workspaces
             .get_mut(ws_idx)
             .and_then(|ws| ws.tabs.get_mut(tab_idx))
-        else {
-            return tab_not_found(id, &params.tab_id);
-        };
-        tab.set_custom_name(params.label.clone());
-        crate::logging::tab_renamed(&workspace_id, &tab_id);
+            .ok_or_else(|| tab_missing(tab_id))?
+            .set_custom_name(label.clone());
+        crate::logging::tab_renamed(&workspace_id, &public_tab_id);
         if self.state.active == Some(ws_idx) {
-            // Reflow the tab bar so the new label width takes effect immediately.
-            // The tab bar renders into cached hit areas; without this refresh the
-            // old geometry lingers until the next refresh (e.g. a tab switch),
-            // leaving the visible label stale. Mirrors handle_tab_move.
             self.state.refresh_tab_bar_view();
         }
         self.schedule_session_save();
         self.emit_event(EventEnvelope {
             event: EventKind::TabRenamed,
             data: EventData::TabRenamed {
-                tab_id: self.public_tab_id(ws_idx, tab_idx).unwrap(),
+                tab_id: public_tab_id,
                 workspace_id: self.public_workspace_id(ws_idx),
-                label: params.label,
+                label,
             },
         });
-        let tab = self.tab_info(ws_idx, tab_idx).unwrap();
-
-        encode_success(id, ResponseResult::TabInfo { tab })
+        self.tab_info(ws_idx, tab_idx)
+            .ok_or_else(|| tab_missing(tab_id))
     }
 
-    pub(super) fn handle_tab_move(&mut self, id: String, params: TabMoveParams) -> String {
-        let Some((ws_idx, tab_idx)) = self.parse_tab_id(&params.tab_id) else {
-            return tab_not_found(id, &params.tab_id);
-        };
-        let Some(ws) = self.state.workspaces.get(ws_idx) else {
-            return tab_not_found(id, &params.tab_id);
-        };
-        if params.insert_index > ws.tabs.len() {
-            return encode_error(
-                id,
+    pub(crate) fn link_tab_move(
+        &mut self,
+        tab_id: &str,
+        insert_index: usize,
+    ) -> Result<Vec<crate::api::schema::TabInfo>, crate::api::schema::ErrorBody> {
+        let (ws_idx, tab_idx) = self.link_tab_index(tab_id)?;
+        let ws = &self.state.workspaces[ws_idx];
+        if insert_index > ws.tabs.len() {
+            return Err(link_error(
                 "tab_move_failed",
-                format!("insert_index {} is out of bounds", params.insert_index),
-            );
+                format!("insert_index {insert_index} is out of bounds"),
+            ));
         }
-
-        let tab_id = self
+        let public_tab_id = self
             .public_tab_id(ws_idx, tab_idx)
             .unwrap_or_else(|| crate::workspace::public_tab_id_for_number(&ws.id, tab_idx + 1));
         let workspace_id = self.public_workspace_id(ws_idx);
-        let insert_index = params.insert_index;
         let moved = self
             .state
             .workspaces
@@ -211,24 +250,24 @@ impl App {
             self.emit_event(EventEnvelope {
                 event: EventKind::TabMoved,
                 data: EventData::TabMoved {
-                    tab_id,
+                    tab_id: public_tab_id,
                     workspace_id,
                     insert_index,
                     tabs: tabs.clone(),
                 },
             });
         }
-
-        encode_success(id, ResponseResult::TabList { tabs })
+        Ok(tabs)
     }
 
-    pub(super) fn handle_tab_close(&mut self, id: String, target: TabTarget) -> String {
-        let Some((ws_idx, tab_idx)) = self.parse_tab_id(&target.tab_id) else {
-            return tab_not_found(id, &target.tab_id);
-        };
-        let Some(tab_id) = self.public_tab_id(ws_idx, tab_idx) else {
-            return tab_not_found(id, &target.tab_id);
-        };
+    pub(crate) fn link_tab_close(
+        &mut self,
+        tab_id: &str,
+    ) -> Result<(), crate::api::schema::ErrorBody> {
+        let (ws_idx, tab_idx) = self.link_tab_index(tab_id)?;
+        let public_tab_id = self
+            .public_tab_id(ws_idx, tab_idx)
+            .ok_or_else(|| tab_missing(tab_id))?;
         let workspace_id = self.public_workspace_id(ws_idx);
         let terminal_ids = self.state.terminal_ids_for_tab(ws_idx, tab_idx);
         let pane_ids = self
@@ -238,22 +277,22 @@ impl App {
             .and_then(|ws| ws.tabs.get(tab_idx))
             .map(|tab| tab.layout.pane_ids())
             .unwrap_or_default();
-        let Some(ws) = self.state.workspaces.get_mut(ws_idx) else {
-            return tab_not_found(id, &target.tab_id);
-        };
+        let ws = self
+            .state
+            .workspaces
+            .get_mut(ws_idx)
+            .ok_or_else(|| tab_missing(tab_id))?;
         if ws.tabs.len() <= 1 {
-            return encode_error(
-                id,
+            return Err(link_error(
                 "tab_close_failed",
                 "cannot close the last tab in a workspace",
-            );
+            ));
         }
         if !ws.close_tab(tab_idx) {
-            return encode_error(
-                id,
+            return Err(link_error(
                 "tab_close_failed",
-                format!("tab {} could not be closed", target.tab_id),
-            );
+                format!("tab {tab_id} could not be closed"),
+            ));
         }
         self.state.remove_plugin_pane_records(pane_ids);
         self.state.remove_unattached_terminal_ids(terminal_ids);
@@ -262,12 +301,32 @@ impl App {
         self.emit_event(EventEnvelope {
             event: EventKind::TabClosed,
             data: EventData::TabClosed {
-                tab_id,
+                tab_id: public_tab_id,
                 workspace_id,
             },
         });
+        Ok(())
+    }
 
-        encode_success(id, ResponseResult::Ok {})
+    fn link_tab_workspace_index(
+        &self,
+        workspace_id: &str,
+    ) -> Result<usize, crate::api::schema::ErrorBody> {
+        let index = self
+            .parse_workspace_id(workspace_id)
+            .ok_or_else(|| workspace_missing(workspace_id))?;
+        self.state
+            .workspaces
+            .get(index)
+            .map(|_| index)
+            .ok_or_else(|| workspace_missing(workspace_id))
+    }
+
+    fn link_tab_index(
+        &self,
+        tab_id: &str,
+    ) -> Result<(usize, usize), crate::api::schema::ErrorBody> {
+        self.parse_tab_id(tab_id).ok_or_else(|| tab_missing(tab_id))
     }
 
     fn tab_list_info(&self, ws_idx: usize) -> Vec<crate::api::schema::TabInfo> {
@@ -283,16 +342,20 @@ impl App {
     }
 }
 
-fn workspace_not_found(id: String, workspace_id: &str) -> String {
-    encode_error(
-        id,
+fn link_error(code: &str, message: impl Into<String>) -> crate::api::schema::ErrorBody {
+    crate::api::schema::ErrorBody {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+fn workspace_missing(workspace_id: &str) -> crate::api::schema::ErrorBody {
+    link_error(
         "workspace_not_found",
         format!("workspace {workspace_id} not found"),
     )
 }
-
-fn tab_not_found(id: String, tab_id: &str) -> String {
-    encode_error(id, "tab_not_found", format!("tab {tab_id} not found"))
+fn tab_missing(tab_id: &str) -> crate::api::schema::ErrorBody {
+    link_error("tab_not_found", format!("tab {tab_id} not found"))
 }
 
 #[cfg(test)]
@@ -347,6 +410,26 @@ mod tests {
                     && tabs[2].tab_id == moved_id
             )
         }));
+    }
+
+    #[test]
+    fn link_tab_focus_switches_workspace_and_tab() {
+        let event_hub = crate::api::EventHub::default();
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(&Config::default(), true, None, api_rx, event_hub);
+        let mut first = Workspace::test_new("first");
+        first.test_add_tab(Some("second"));
+        app.state.workspaces = vec![first, Workspace::test_new("other")];
+        app.state.active = Some(1);
+        app.state.selected = 1;
+        let tab_id = app.public_tab_id(0, 1).unwrap();
+
+        let focused = app.link_tab_focus(&tab_id).unwrap();
+
+        assert_eq!(app.state.active, Some(0));
+        assert_eq!(app.state.workspaces[0].active_tab, 1);
+        assert_eq!(focused.tab_id, tab_id);
+        assert!(focused.focused);
     }
 
     #[test]

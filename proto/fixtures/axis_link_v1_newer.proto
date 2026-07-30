@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package axis.link.v1.newer;
+
+// Genuinely newer generated fixture. Shared field numbers intentionally match
+// axis.link.v1; additions exercise current-reader unknown oneof/enum behavior.
+message Envelope {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+  bytes server_instance_id = 3;
+  bytes attachment_id = 4;
+  uint64 message_id = 5;
+  Priority priority = 6;
+  oneof body {
+    Request request = 40;
+    FutureControl future_control = 200;
+  }
+}
+
+enum Priority {
+  PRIORITY_UNSPECIFIED = 0;
+  PRIORITY_CONTROL = 1;
+  PRIORITY_RESPONSE_STATE = 2;
+  PRIORITY_STREAM = 3;
+  PRIORITY_PRESENTATION = 4;
+  PRIORITY_FUTURE = 32;
+}
+
+message Request {
+  uint64 request_id = 1;
+  OperationCode operation = 2;
+  uint32 deadline_ms = 3;
+  OperationArguments arguments = 5;
+}
+
+message OperationArguments {
+  oneof value {
+    FutureArguments future = 65;
+  }
+}
+
+message FutureArguments {
+  string value = 1;
+}
+
+enum OperationCode {
+  OPERATION_UNSPECIFIED = 0;
+  OPERATION_PANE_NEIGHBOR = 33;
+  OPERATION_PING = 51;
+  OPERATION_FUTURE = 256;
+}
+
+message FutureControl {
+  string value = 1;
+}

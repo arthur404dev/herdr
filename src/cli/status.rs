@@ -1,7 +1,7 @@
 use serde::Serialize;
 
 use crate::api;
-use crate::api::client::{ApiClient, ApiClientError};
+use crate::protocol::axis_link_v1::generated::Capability;
 
 pub(super) fn run_status_command(args: &[String]) -> std::io::Result<i32> {
     let Some((scope, json)) = parse_status_args(args) else {
@@ -69,13 +69,9 @@ fn parse_status_scope_args(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum ServerRuntimeStatus {
-    Running {
-        version: Option<String>,
-        protocol: Option<u32>,
-        capabilities: Option<crate::api::schema::ServerCapabilities>,
-    },
+    Running(crate::api::RuntimeStatus),
     NotRunning,
 }
 
@@ -97,7 +93,10 @@ fn print_full_status(json: bool) -> std::io::Result<i32> {
         "  channel: {}",
         crate::config::Config::load().config.update.channel.as_str()
     );
-    println!("  protocol: {}", crate::protocol::PROTOCOL_VERSION);
+    println!(
+        "  protocol: {}",
+        crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR
+    );
     println!();
     println!("server:");
     print_server_status_body(&server, "  ");
@@ -129,82 +128,68 @@ fn print_client_status(json: bool) -> std::io::Result<()> {
         "channel: {}",
         crate::config::Config::load().config.update.channel.as_str()
     );
-    println!("protocol: {}", crate::protocol::PROTOCOL_VERSION);
+    println!(
+        "protocol: {}",
+        crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR
+    );
     println!("binary: {}", current_exe_label());
     Ok(())
 }
 
 fn print_server_status_body(server: &ServerRuntimeStatus, indent: &str) {
     match server {
-        ServerRuntimeStatus::Running {
-            version, protocol, ..
-        } => {
+        ServerRuntimeStatus::Running(status) => {
             println!("{indent}status: running");
-            println!("{indent}version: {}", option_label(version.as_deref()));
-            println!("{indent}protocol: {}", protocol_label(*protocol));
-            println!("{indent}compatible: {}", compatibility_label(*protocol));
-            println!("{indent}socket: {}", api::socket_path().display());
+            println!("{indent}version: {}", status.product.version);
+            println!("{indent}protocol: {}", protocol_label(status));
+            println!("{indent}compatible: {}", compatibility_label(status));
+            println!("{indent}socket: {}", api::link_socket_path().display());
         }
         ServerRuntimeStatus::NotRunning => {
             println!("{indent}status: not running");
-            println!("{indent}socket: {}", api::socket_path().display());
+            println!("{indent}socket: {}", api::link_socket_path().display());
         }
     }
 }
 
 fn read_server_runtime_status() -> std::io::Result<ServerRuntimeStatus> {
-    match ApiClient::local().status() {
-        Ok(status) => Ok(ServerRuntimeStatus::Running {
-            version: status.version,
-            protocol: status.protocol,
-            capabilities: status.capabilities,
-        }),
-        Err(ApiClientError::Io(err)) if server_not_running_error(&err) => {
-            Ok(ServerRuntimeStatus::NotRunning)
-        }
-        Err(err) => Err(api_client_error_to_io(err)),
-    }
-}
-
-fn server_not_running_error(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    Ok(
+        match api::read_runtime_status_at(
+            &api::link_socket_path(),
+            crate::api::client::DEFAULT_API_IO_TIMEOUT,
+        )? {
+            Some(status) => ServerRuntimeStatus::Running(status),
+            None => ServerRuntimeStatus::NotRunning,
+        },
     )
 }
 
-fn api_client_error_to_io(err: ApiClientError) -> std::io::Error {
-    match err {
-        ApiClientError::Io(err) => err,
-        err => std::io::Error::other(err),
-    }
+fn protocol(status: &crate::api::RuntimeStatus) -> u32 {
+    status.product.protocol_major_max
 }
 
-fn option_label(value: Option<&str>) -> &str {
-    value.unwrap_or("unknown")
+fn protocol_label(status: &crate::api::RuntimeStatus) -> String {
+    protocol(status).to_string()
 }
 
-fn protocol_label(protocol: Option<u32>) -> String {
-    protocol
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-fn compatibility_label(protocol: Option<u32>) -> &'static str {
-    match protocol {
-        Some(protocol) if protocol == crate::protocol::PROTOCOL_VERSION => "yes",
-        Some(_) => "no",
-        None => "unknown",
+fn compatibility_label(status: &crate::api::RuntimeStatus) -> &'static str {
+    let current = crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR;
+    if (status.product.protocol_major_min..=status.product.protocol_major_max).contains(&current) {
+        "yes"
+    } else {
+        "no"
     }
 }
 
 fn restart_needed_label(server: &ServerRuntimeStatus) -> &'static str {
     match server {
-        ServerRuntimeStatus::Running { version, .. } => match version.as_deref() {
-            Some(version) if version == crate::build_info::version() => "no",
-            Some(_) => "yes",
-            None => "unknown",
-        },
+        ServerRuntimeStatus::Running(status) => {
+            if status.product.version == crate::build_info::version() {
+                "no"
+            } else {
+                "yes"
+            }
+        }
         ServerRuntimeStatus::NotRunning => "no",
     }
 }
@@ -253,7 +238,7 @@ fn client_status_json() -> ClientStatusJson {
     ClientStatusJson {
         version: crate::build_info::version(),
         channel: crate::config::Config::load().config.update.channel.as_str(),
-        protocol: crate::protocol::PROTOCOL_VERSION,
+        protocol: crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR,
         binary: current_exe_label(),
         session: crate::session::active_name(),
     }
@@ -261,23 +246,17 @@ fn client_status_json() -> ClientStatusJson {
 
 fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
     match server {
-        ServerRuntimeStatus::Running {
-            version,
-            protocol,
-            capabilities,
-        } => ServerStatusJson {
+        ServerRuntimeStatus::Running(runtime) => ServerStatusJson {
             status: "running",
             running: true,
-            version: version.clone(),
-            protocol: *protocol,
-            capabilities: capabilities
-                .as_ref()
-                .map(|capabilities| ServerCapabilitiesJson {
-                    live_handoff: capabilities.live_handoff,
-                    detached_server_daemon: capabilities.detached_server_daemon,
-                }),
-            compatible: protocol.map(|value| value == crate::protocol::PROTOCOL_VERSION),
-            socket: api::socket_path().display().to_string(),
+            version: Some(runtime.product.version.clone()),
+            protocol: Some(protocol(runtime)),
+            capabilities: Some(ServerCapabilitiesJson {
+                live_handoff: runtime.capabilities.contains(&Capability::SessionManage),
+                detached_server_daemon: true,
+            }),
+            compatible: Some(compatibility_label(runtime) == "yes"),
+            socket: api::link_socket_path().display().to_string(),
             session: crate::session::active_name(),
             restart_needed: restart_needed_bool(server),
         },
@@ -288,7 +267,7 @@ fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
             protocol: None,
             capabilities: None,
             compatible: None,
-            socket: api::socket_path().display().to_string(),
+            socket: api::link_socket_path().display().to_string(),
             session: crate::session::active_name(),
             restart_needed: Some(false),
         },
@@ -303,11 +282,9 @@ fn update_status_json(server: &ServerRuntimeStatus) -> UpdateStatusJson {
 
 fn restart_needed_bool(server: &ServerRuntimeStatus) -> Option<bool> {
     match server {
-        ServerRuntimeStatus::Running { version, .. } => match version.as_deref() {
-            Some(version) if version == crate::build_info::version() => Some(false),
-            Some(_) => Some(true),
-            None => None,
-        },
+        ServerRuntimeStatus::Running(status) => {
+            Some(status.product.version != crate::build_info::version())
+        }
         ServerRuntimeStatus::NotRunning => Some(false),
     }
 }

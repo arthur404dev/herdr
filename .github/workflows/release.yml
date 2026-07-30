@@ -12,6 +12,22 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  cutover-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: taiki-e/install-action@fd2f5e3d644b484055ebf4268f474c565f148f25 # v2.81.9
+        with:
+          tool: just
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.15.2
+      - name: Enforce Axis Link cutover
+        run: just axis-link-cutover-release-guard
+
   flake-check:
     runs-on: ubuntu-latest
     permissions:
@@ -35,6 +51,7 @@ jobs:
           nix flake check --all-systems --no-build --print-build-logs
 
   build:
+    needs: cutover-guard
     permissions:
       contents: read
     strategy:
@@ -65,6 +82,7 @@ jobs:
     env:
       LIBGHOSTTY_VT_OPTIMIZE: ${{ matrix.libghostty_vt_optimize }}
       LIBGHOSTTY_VT_SIMD: ${{ matrix.libghostty_vt_simd }}
+      AXIS_BUILD_ID: ${{ github.ref_name }}
 
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
@@ -166,7 +184,8 @@ jobs:
 
   release:
     needs: [build, flake-check, validate-release-inputs]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, axis-release-signer]
+    environment: stable-release-signing
     permissions:
       contents: write
 
@@ -177,6 +196,49 @@ jobs:
 
       - name: Download all artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+
+      - name: Sign update manifests
+        shell: bash
+        env:
+          SIGNING_KEY_FD: ${{ vars.STABLE_UPDATE_SIGNING_KEY_FD }}
+          SIGNING_PUBLIC_KEY: ${{ vars.STABLE_UPDATE_SIGNING_PUBLIC_KEY_PATH }}
+          SIGNING_KEY_ID: ${{ vars.STABLE_UPDATE_SIGNING_KEY_ID }}
+        run: |
+          set -euo pipefail
+          cleanup() {
+            rm -f "$RUNNER_TEMP/signed-assets.json.tmp"
+            if [[ "${SIGNING_KEY_FD:-}" =~ ^[0-9]+$ ]]; then fd=$SIGNING_KEY_FD; exec {fd}<&-; fi
+          }
+          trap cleanup EXIT
+          : "${SIGNING_KEY_FD:?stable protected signing key FD is unavailable}"
+          [[ "$SIGNING_KEY_FD" =~ ^[0-9]+$ ]] || { echo "error: invalid signing key FD" >&2; exit 1; }
+          : "${SIGNING_PUBLIC_KEY:?stable pinned public key path is unavailable}"
+          : "${SIGNING_KEY_ID:?stable key ID is unavailable}"
+          [ -r "/proc/self/fd/$SIGNING_KEY_FD" ] || { echo "error: protected signing key FD is not inherited" >&2; exit 1; }
+          VERSION="${GITHUB_REF_NAME#v}"
+          sequence=$(VERSION="$VERSION" python3 -c 'import os,re; m=re.fullmatch(r"(\d+)\.(\d+)\.(\d+)",os.environ["VERSION"]); m or (_ for _ in ()).throw(SystemExit("invalid stable semver")); a,b,c=map(int,m.groups()); n=a*10**12+b*10**6+c; (a<=18446743 and b<=999999 and c<=999999 and 0<n<2**64) or (_ for _ in ()).throw(SystemExit("stable semver exceeds sequence mapping")); print(n)')
+          created=$(date -u +%s); expires=$((created + 2592000))
+          protocol=$(python3 -c 'import re; print(re.search(r"pub const PROTOCOL_MAJOR: u32 = (\d+);", open("src/protocol/axis_link_v1.rs").read()).group(1))')
+          python3 - <<'PY' > "$RUNNER_TEMP/signed-assets.json.tmp"
+          print('{}')
+          PY
+          for spec in \
+            linux-x86_64:x86_64-unknown-linux-musl:axis-linux-x86_64/axis-linux-x86_64 \
+            linux-aarch64:aarch64-unknown-linux-musl:axis-linux-aarch64/axis-linux-aarch64 \
+            macos-x86_64:x86_64-apple-darwin:axis-macos-x86_64/axis-macos-x86_64 \
+            macos-aarch64:aarch64-apple-darwin:axis-macos-aarch64/axis-macos-aarch64; do
+            IFS=: read -r target triple path <<<"$spec"
+            size=$(stat -c%s "$path")
+            digest=$(sha256sum "$path" | cut -d' ' -f1)
+            signed=$(python3 scripts/sign_update_manifest.py --key-id "$SIGNING_KEY_ID" --channel stable \
+              --version "$VERSION" --build-id "$GITHUB_REF_NAME" --protocol-major-min "$protocol" \
+              --protocol-major-max "$protocol" --protocol-minor-max 0 --target-triple "$triple" \
+              --size "$size" --sha256 "$digest" --created "$created" --expires "$expires" \
+              --sequence "$sequence" --public-key "$SIGNING_PUBLIC_KEY" --private-key-fd "$SIGNING_KEY_FD")
+            SIGNED="$signed" TARGET="$target" URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/axis-$target" \
+              python3 -c 'import json,os,pathlib; p=pathlib.Path(os.environ["RUNNER_TEMP"]+"/signed-assets.json.tmp"); a=json.loads(p.read_text()); s=json.loads(os.environ["SIGNED"]); a[os.environ["TARGET"]]={"url":os.environ["URL"],"size":s["size"],"sha256":s["sha256"],"signed_manifest":s["signed_manifest"]}; p.write_text(json.dumps(a,indent=2)+"\\n")'
+          done
+          mv "$RUNNER_TEMP/signed-assets.json.tmp" signed-assets.json
 
       - name: Extract release notes from changelog
         run: python3 scripts/changelog.py extract --version "${GITHUB_REF_NAME#v}" --output RELEASE_NOTES.md
@@ -189,6 +251,7 @@ jobs:
             axis-linux-aarch64/axis-linux-aarch64
             axis-macos-x86_64/axis-macos-x86_64
             axis-macos-aarch64/axis-macos-aarch64
+            signed-assets.json
           body_path: RELEASE_NOTES.md
 
   close-released-issues:
@@ -350,14 +413,15 @@ jobs:
           git show "${GITHUB_REF_NAME}:docs/next/product-announcement.json" > "$ANNOUNCEMENT_PATH"
           cp "$ANNOUNCEMENT_PATH" "$ANNOUNCEMENT_ORIGINAL_PATH"
           python3 scripts/changelog.py validate-product-announcement --path "$ANNOUNCEMENT_PATH"
-          RELEASE_PROTOCOL=$(git show "${GITHUB_REF_NAME}:src/protocol/wire.rs" | python3 -c 'import re, sys; match = re.search(r"pub const PROTOCOL_VERSION: u32 = (\d+);", sys.stdin.read()); sys.exit(1) if match is None else print(match.group(1))')
+          RELEASE_PROTOCOL=$(git show "${GITHUB_REF_NAME}:src/protocol/axis_link_v1.rs" | python3 -c 'import re, sys; match = re.search(r"pub const PROTOCOL_MAJOR: u32 = (\d+);", sys.stdin.read()); sys.exit(1) if match is None else print(match.group(1))')
 
           CURRENT_VERSION=$(python3 -c 'import json; print(json.load(open("website/latest.json")).get("version", ""))')
           if [ "$CURRENT_VERSION" = "$VERSION" ]; then
             echo "website/latest.json is already at v$VERSION"
             exit 0
           fi
-          python3 scripts/changelog.py sync-latest-json --version "$VERSION" --output website/latest.json --announcement "$ANNOUNCEMENT_PATH" --protocol "$RELEASE_PROTOCOL"
+          gh release download "$GITHUB_REF_NAME" --pattern signed-assets.json --dir "$RUNNER_TEMP"
+          python3 scripts/changelog.py sync-latest-json --version "$VERSION" --output website/latest.json --announcement "$ANNOUNCEMENT_PATH" --protocol "$RELEASE_PROTOCOL" --asset-file "$RUNNER_TEMP/signed-assets.json"
           if cmp -s "$ANNOUNCEMENT_ORIGINAL_PATH" docs/next/product-announcement.json; then
             printf 'null\n' > docs/next/product-announcement.json
           else

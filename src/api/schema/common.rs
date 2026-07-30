@@ -32,8 +32,6 @@ pub struct ClientWindowTitleSetParams {
 pub struct BrowserOpenParams {
     pub pane_id: String,
     pub url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub callback_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

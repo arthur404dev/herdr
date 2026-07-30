@@ -108,7 +108,13 @@ worktree 操作在 Git 工作区行上可用。`New worktree` 创建一个检出
 
 删除 worktree 检出是显式操作。在归组的子工作区上使用 `Delete worktree checkout...` 运行 `git worktree remove`。Axis 先请求 Git 安全删除。如果 Git 因为检出有修改或未跟踪文件而拒绝,Axis 会在执行强制删除前再次询问。分支不会被删除。
 
-## 远程连接
+## 连接与工作区资源
+
+命名本地主机、OpenSSH 和 NetBird 主机、会话操作、工作区发现与进程治理，详见[远程控制平面](/zh-cn/docs/remote-control-plane/)。连接记录只包含名称和目标；凭据请保存在 OpenSSH、NetBird 或它们通常使用的凭据存储中。
+
+默认配置没有命名连接，并禁用资源限制。`axis --default-config` 包含相应的 `[connections.*]` 和 `[resources]` 注释示例。
+
+## 远程附加
 
 远程连接默认用带临时保活兜底的方式管理它的 SSH 桥。
 
@@ -117,7 +123,7 @@ worktree 操作在 Git 工作区行上可用。`New worktree` 创建一个检出
 manage_ssh_config = true
 ```
 
-启用时,`axis --remote` 写入一个私有的临时 SSH 配置: 先包含你的 `~/.ssh/config` 和 `/etc/ssh/ssh_config`,再添加兜底的 `ServerAliveInterval` 和 `ServerAliveCountMax` 值。你自己的 SSH 保活设置优先。设置 `manage_ssh_config = false` 用普通 `ssh` 运行桥接,不使用 Axis 生成的配置。
+启用时,`axis --remote` 写入一个私有的临时 SSH 配置: 先包含你的 `~/.ssh/config` 和 `/etc/ssh/ssh_config`,再添加兜底的 `ServerAliveInterval` 和 `ServerAliveCountMax` 值。你自己的 SSH 保活设置优先。Axis 还使用每次附加专用的私有 OpenSSH 控制 socket 来复用首次认证的连接。设置 `manage_ssh_config = false` 会通过普通 `ssh` 运行远程附加，不使用 Axis 生成的配置或控制 socket。
 
 ## 按键绑定
 
@@ -131,6 +137,7 @@ Axis 有类似 tmux 的前缀模式。默认前缀是 `ctrl+b`。按键绑定字
 [keys]
 prefix = "ctrl+b"
 goto = "prefix+g"
+settings = "prefix+shift+s"
 new_tab = "prefix+c"
 next_tab = "prefix+n"
 previous_tab = "prefix+shift+left"
@@ -140,6 +147,8 @@ navigate_pane_down = "ctrl+j"
 split_horizontal = "prefix+minus"
 ```
 
+`[keys.command_palette]` 把一个精确初始查询映射到一个绑定字符串或绑定列表。空查询打开**全部**；`":"` 打开默认的“会话”范围。把查询设为 `""` 可禁用它；在 Axis 内编辑器中删除覆盖则恢复内置默认值。旧的 `finder`、`palette`、`sessions` 和 `control_plane` 动作字段仍作为兼容别名。
+
 默认键位以前缀为先,避免会从 shell、编辑器、tmux 或终端应用抢输入的直接快捷键。常见默认值包括:
 
 ```toml
@@ -147,6 +156,7 @@ split_horizontal = "prefix+minus"
 detach = "prefix+q"
 workspace_picker = "prefix+w"
 goto = "prefix+g"
+settings = "prefix+shift+s"
 new_workspace = "prefix+shift+n"
 new_worktree = "prefix+shift+g"
 rename_workspace = "prefix+shift+w"
@@ -247,6 +257,8 @@ description = "apply layout"
 
 自定义命令在可用时会收到 `AXIS_SOCKET_PATH`、`AXIS_BIN_PATH`、`AXIS_ACTIVE_WORKSPACE_ID`、`AXIS_ACTIVE_TAB_ID`、`AXIS_ACTIVE_PANE_ID` 和 `AXIS_ACTIVE_PANE_CWD`。当 Axis 能检测到时,shell 命令会从聚焦窗格的工作目录运行。
 
+在 Windows 上，自定义命令字符串使用 `cmd.exe /d /c`，所以环境变量使用 `%AXIS_BIN_PATH%` 语法。要运行 PowerShell 语法，请显式调用，例如 `powershell.exe -NoProfile -Command "..."`。
+
 ## 主题
 
 选择内置主题:
@@ -296,11 +308,14 @@ yellow = "#f9e2af"
 
 ```toml
 [ui]
+preset = "workbench"
 sidebar_width = 32
 sidebar_min_width = 18
 sidebar_max_width = 36
+sidebar_collapsed_mode = "compact"
 mobile_width_threshold = 64
 mouse_capture = true
+host_cursor = "auto"
 right_click_passthrough_modifier = ""
 redraw_on_focus_gained = true
 mouse_scroll_lines = 3
@@ -309,19 +324,107 @@ prompt_new_tab_name = true
 pane_borders = true
 pane_gaps = true
 show_agent_labels_on_pane_borders = false
-agent_panel_sort = "spaces"
+hide_tab_bar_when_single_tab = false
 accent = "cyan"
 ```
 
+`workbench` 是默认预设，省略 `ui.preset` 时也一样。显式值会覆盖预设：区域和组件表按字段合并，而 `components` 数组会替换该区域的默认列表。
+
+命令面板查询绑定可以直接打开任意精确搜索：
+
+```toml
+[keys.command_palette]
+"" = "prefix+p"                    # 全部
+":" = "prefix+s"                   # 会话
+":review" = ["prefix+r", "ctrl+alt+r"]
+"@theme" = "prefix+t"              # Axis 设置/工具
+"#axis" = ""                       # 显式禁用
+```
+
+值使用普通按键绑定字符串或列表语法。范围标记是 `>` 连接、`:` 会话、`#` 工作区、`*` 实时活动、`;` 命令、`@` Axis。标记后的文本是初始过滤器。没有范围标记的查询搜索“全部”。启用 `scope_non_default_sessions`（默认）时，非默认会话结果限定在自己的会话内。
+
+可以在 **Axis → 设置 → 输入与按键绑定 → 命令面板绑定**中添加、捕获、禁用、重置、删除或原子应用这些条目。重置会移除内置查询的覆盖；删除会移除自定义查询。
+
+“全部”命令面板搜索使用以下可配置组优先级：
+
+```toml
+[ui.command_palette]
+search_order = ["workspaces", "live_activity", "sessions", "connections", "commands", "axis"]
+scope_non_default_sessions = true
+```
+
+`search_order` 只影响分组的“全部”结果；限定范围的标签页及其顺序不变。六个值都必须恰好出现一次。未知值会产生普通 TOML/serde 诊断。
+
+解析后的工作台形态是：
+
+```toml
+[ui]
+preset = "workbench"
+
+[ui.top_bar]
+enabled = true
+components = ["tabs"]
+
+[ui.bottom_bar]
+enabled = true
+components = ["pane_status"]
+
+[ui.left_sidebar]
+enabled = true
+components = ["workspaces", "attention"]
+sizing = "adaptive"
+primary_max_percent = 50
+
+[ui.right_sidebar]
+enabled = false
+components = []
+
+[ui.components.workspaces]
+title = "workspaces"
+density = "detailed"
+
+[ui.components.attention]
+title = "attention"
+density = "compact"
+sort = "priority"
+
+[ui.components.explorer]
+title = "explorer"
+```
+
+设置 `enabled = false` 禁用区域，或替换其 `components` 列表。左右两个侧边栏组件都启用时，`sizing = "adaptive"` 让“工作区”随行数增长至 `primary_max_percent`；超过后工作区滚动，Attention 使用剩余高度。`sizing = "fixed"` 固定按该百分比分割。只启用一个组件时会使用整个侧边栏高度。
+
+拖动“工作区”和 Attention 之间的分隔线会创建 10% 到 90% 的会话快照覆盖。双击分隔线可清除此覆盖，恢复配置的自动调整。
+
+组件 `title` 修改区域标签。`density` 可为 `compact` 或 `detailed`。详细工作区行会在名称下显示 Git 分支；详细 Attention 行把来源置于顶部并在下方折行标题/正文，紧凑行使用 `source | message`。Attention 组合显式 Attention 项目和投影智能体行。`sort` 可为 `priority` 或 `spaces`；`workspaces` 是 `spaces` 的别名。旧的 `ui.agent_panel_sort`、`[ui.components.agents]` 和组件 id `"agents"` 分别仍作为 Attention 排序、表和 id 的别名。
+
+Explorer 是默认“工作区”和 Attention 组合的可选替代：
+
+```toml
+[ui.left_sidebar]
+components = ["explorer"]
+
+[ui.components.explorer]
+title = "explorer"
+```
+
+默认 `components = ["workspaces", "attention"]` 不变。选中 Explorer 时，只有活动工作区展开，其他工作区显示为紧凑行。有目标的显式 Attention 附在工作区徽章上；未解析或全局 Attention 附在会话根徽章上。Explorer 同时遵循两种折叠模式：`compact` 保留窄栏，`hidden` 将其移除。它仅用于桌面，并在 `mobile_width_threshold` 处让位于现有移动布局。
+
+右侧边栏暂缓实现：即使配置，它仍保持零宽度且不渲染文件树。移动布局行为不变。
+
 `sidebar_min_width` 和 `sidebar_max_width` 以列数控制展开侧边栏的调整范围。默认是 18 和 36。
+
+`sidebar_collapsed_mode` 控制关闭侧边栏后仍显示的内容。默认 `compact` 保留窄状态栏；设为 `hidden` 会让折叠侧边栏变为零宽度，可用 `keys.toggle_sidebar` 重新打开。
 
 `mobile_width_threshold` 控制 Axis 使用移动端单列布局的终端宽度阈值。默认 64 列;折叠屏、平板或宽屏手机终端可以调大。
 
-智能体面板显示所有空间中的所有智能体。`agent_panel_sort` 可以是 `spaces` 或 `priority`;`workspaces` 作为 `spaces` 的别名被接受。默认是 `spaces`,让智能体按空间顺序分组。`priority` 按关注优先级排序: blocked、done、working、idle,然后是 unknown。同一状态内,最近改变状态的智能体排在前面。
+在 Attention 中，`priority` 以确定性方式按严重程度穿插显式项目和智能体状态行。`spaces` 按工作区顺序分组智能体行，之后按确定性的严重程度/更新时间排列显式项目。点击排序标签可切换模式；保存时 Axis 会写入兼容的 `agent_panel_sort` 值。
 
 `confirm_close` 控制关闭工作区时是否需要确认。`prompt_new_tab_name` 控制新标签页是否先询问名称。
 
 如果想让终端处理普通点击,比如 command+点击 URL,设置 `mouse_capture = false`。鼠标捕获启用时,如果终端把带修饰键的点击传给 Axis,Ctrl+点击可以打开窗格链接。macOS 也是如此;Axis 捕获鼠标输入期间,Cmd+点击不会与普通点击区分上报。终端原生的绕过路径: Linux 上用 Shift+Ctrl+点击,macOS 上用 Shift+Cmd+点击。
+
+`host_cursor` 控制 Axis 使用外层终端原生光标还是把自己的光标绘制为终端单元格内容。默认 `auto` 会在原生 Windows 和 WSL 上绘制 Axis 光标，以避免 ConPTY 在主动重绘时闪烁；其他平台使用原生光标。设为 `native` 始终使用外层终端光标，设为 `drawn` 始终使用 Axis 绘制光标。
 
 如果想让 Ctrl+右键点击、按住和拖动手势到达启用鼠标上报的窗格应用,而不是打开 Axis 的窗格菜单,设置 `right_click_passthrough_modifier = "ctrl"`。默认为空,即禁用这种透传。支持的修饰键有 `ctrl`、`alt`、`cmd`、`super`、`meta` 和 `hyper`;`shift` 被拒绝,因为许多终端把 Shift+鼠标保留给它们自己的鼠标绕过。
 
@@ -332,6 +435,8 @@ accent = "cyan"
 设置 `pane_borders = false` 移除分割窗格边框。设置 `pane_gaps = false` 让分割窗格共用紧凑的分隔线。禁用边框时,窗格间距是窗格之间一个空白终端单元格。终端单元格通常高大于宽,所以上下窗格之间一行的间距可能看起来比左右窗格之间一列的间距更大。
 
 如果想在没有手动窗格标签时,把检测到的智能体标签显示在分割窗格边框上,设置 `show_agent_labels_on_pane_borders = true`。
+
+设置 `hide_tab_bar_when_single_tab = true` 可在活动工作区只有一个标签页时隐藏标签行。仍可通过配置的按键绑定创建标签页；第二个标签页出现时，Axis 会恢复标签行并调整窗格大小。
 
 ## 通知
 
@@ -409,6 +514,17 @@ scrollback_limit_bytes = 10485760
 
 只有应用写入主屏幕时,窗格才显示滚动条。切换到备用屏幕的全屏应用 (vim、htop、设置了 `CLAUDE_CODE_NO_FLICKER=1` 的 Claude Code) 不产生回滚内容,因此不出现滚动条,滚轮事件转而路由给应用。请用应用自己的按键或 UI 滚动。
 
+## 启动时恢复会话
+
+默认情况下，启动已停止的 Axis 会话会恢复保存的工作区、标签页、窗格、cwd、布局和焦点。如果服务器停止后总想从全新会话开始，可禁用启动恢复：
+
+```toml
+[session]
+restore_on_start = false
+```
+
+也可以在 Settings > Session > restore previous session after restart 中切换。另一个客户端附加到已运行会话时，此设置绝不会重置该会话。
+
 ## 窗格屏幕历史
 
 默认情况下,完整的会话重启会恢复工作区、标签页、窗格、cwd、布局和焦点,但不保存窗格内容。
@@ -447,6 +563,35 @@ kitty_graphics = false
 ```
 
 除非你在测试终端图像行为,否则保持关闭。
+
+## 会话与工作区发现
+
+持久的主机本地会话定义停止后仍会显示在 `prefix+s` 中。会话发现根目录提供有界目录候选项，无需为每个项目逐一配置：
+
+```toml
+[sessions.tao]
+root = "~/Workspace/work/tao"
+
+[discovery.sessions]
+roots = ["~/Workspace/work"]
+max_depth = 1
+```
+
+选中目录候选项会创建一个以它为根的普通持久化会话。已配置会话在选中时启动，而不是在 Axis 启动时急切启动。会话根目录在目标主机上规范化，并独立于工作区快照持久化。
+
+`prefix+f` 默认打开**全部**，组合已打开工作区、活动会话已解析工作区根目录下的目录和实时活动。相对根目录按会话根解析，且不能逃离它。“工作区”和“实时活动”标签页仍可作为限定过滤器。目录发现有界，并在所有受支持平台工作。
+
+```toml
+[discovery.workspaces]
+roots = ["."]
+max_depth = 4
+
+[sessions.tao.workspaces]
+roots = [".", "./tools"]
+max_depth = 3
+```
+
+每会话工作区配置会替换全局工作区发现设置。配置根目录的顺序具有权威性。每个根目录内先显示 Git 仓库和 worktree，然后是更浅的目录，再按稳定的名称和路径排序。
 
 ## 智能体会话恢复
 
@@ -497,7 +642,7 @@ cjk_ime_cursor_shape = "steady_block"
 switch_ascii_input_source_in_prefix = false
 ```
 
-启用后,Axis 只在进入前缀模式后切换输入法,并在退出前缀模式时恢复之前的输入法。该设置仅限 macOS,在其他平台或系统输入法切换失败时不做任何事。
+启用后，Axis 在进入前缀模式后切换输入法，在导航、菜单、调整大小和复制模式等由前缀启动的模式中保持 ASCII 输入源，并在返回终端或进入重命名对话框等文本字段时恢复此前的输入源。该设置仅限 macOS，在其他平台或系统输入法切换失败时不做任何事。
 
 也可以在 Settings > Experiments > switch to ascii input source in prefix (macOS) 中切换。
 
@@ -513,7 +658,7 @@ switch_ascii_input_source_in_prefix = false
 
 ## 日志
 
-诊断启动警告、集成状态或 socket API 行为时,日志很有用。
+诊断启动警告、集成状态或 Axis Link 行为时,日志很有用。
 
 常见日志文件:
 

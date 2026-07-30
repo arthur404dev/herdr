@@ -1,335 +1,52 @@
-import { afterEach, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
-import { createServer, type Server } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { expect, test } from "bun:test";
+import { readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const originalEnvironment = {
-  AXIS_ENV: process.env.AXIS_ENV,
-  AXIS_PANE_ID: process.env.AXIS_PANE_ID,
-  AXIS_SOCKET_PATH: process.env.AXIS_SOCKET_PATH,
-};
+const root = dirname(fileURLToPath(import.meta.url));
+const assets = [
+  "pi/axis-agent-state.ts",
+  "omp/axis-agent-state.ts",
+  "opencode/axis-agent-state.js",
+  "kilo/axis-agent-state.js",
+  "hermes/__init__.py",
+  "claude/axis-agent-state.sh",
+  "codex/axis-agent-state.sh",
+  "copilot/axis-agent-state.sh",
+  "cursor/axis-agent-state.sh",
+  "devin/axis-agent-state.sh",
+  "droid/axis-agent-state.sh",
+  "kimi/axis-agent-state.sh",
+  "mastracode/axis-agent-state.sh",
+  "qodercli/axis-agent-state.sh",
+];
 
-let server: Server | undefined;
-let socketPath: string | undefined;
-let importCounter = 0;
+const windowsAssets = [
+  "claude/axis-agent-state.ps1",
+  "codex/axis-agent-state.ps1",
+  "copilot/axis-agent-state.ps1",
+  "droid/axis-agent-state.ps1",
+  "kimi/axis-agent-state.ps1",
+  "qodercli/axis-agent-state.ps1",
+];
 
-afterEach(async () => {
-  await new Promise<void>((resolve, reject) => {
-    if (!server) {
-      resolve();
-      return;
-    }
-    server.close((error) => (error ? reject(error) : resolve()));
-  });
-  server = undefined;
-
-  if (socketPath) {
-    await rm(socketPath, { force: true });
-    socketPath = undefined;
-  }
-
-  for (const [name, value] of Object.entries(originalEnvironment)) {
-    if (value === undefined) {
-      delete process.env[name];
-    } else {
-      process.env[name] = value;
-    }
+test("integrations invoke fixed CLI operations without raw socket framing", async () => {
+  for (const asset of assets) {
+    const source = await readFile(join(root, asset), "utf8");
+    expect(source).toContain("AXIS_BIN_PATH");
+    expect(source).toContain("report-agent");
+    expect(source).not.toContain("createConnection");
+    expect(source).not.toContain("AF_UNIX");
+    expect(source).not.toContain("sendall");
+    expect(source).not.toContain("axis api");
   }
 });
 
-const integrations = [
-  { name: "Pi", modulePath: "./pi/axis-agent-state.ts" },
-  { name: "Oh My Pi", modulePath: "./omp/axis-agent-state.ts" },
-] as const;
-
-function importFresh(modulePath: string) {
-  importCounter += 1;
-  return import(`${modulePath}?test=${importCounter}`);
-}
-
-type Handler = (event: unknown, context: unknown) => unknown;
-
-function createExtensionHarness() {
-  const handlers = new Map<string, Handler>();
-  return {
-    handlers,
-    pi: {
-      on(event: string, handler: Handler) {
-        handlers.set(event, handler);
-      },
-      events: {
-        on() {
-          return () => {};
-        },
-      },
-    },
-  };
-}
-
-function configureIntegrationEnvironment(recordingSocketPath: string) {
-  process.env.AXIS_ENV = "1";
-  process.env.AXIS_SOCKET_PATH = recordingSocketPath;
-  process.env.AXIS_PANE_ID = "test:p1";
-}
-
-async function startRecordingServer(name: string): Promise<unknown[]> {
-  const recordingSocketPath = join(tmpdir(), `axis-${name}-${process.pid}.sock`);
-  socketPath = recordingSocketPath;
-  await rm(recordingSocketPath, { force: true });
-
-  const requests: unknown[] = [];
-  const recordingServer = createServer((socket) => {
-    let input = "";
-    socket.setEncoding("utf8");
-    socket.on("data", (chunk) => {
-      input += chunk;
-      const newline = input.indexOf("\n");
-      if (newline === -1) {
-        return;
-      }
-      requests.push(JSON.parse(input.slice(0, newline)));
-      socket.end("{}\n");
-    });
-  });
-  server = recordingServer;
-  await new Promise<void>((resolve, reject) => {
-    recordingServer.once("error", reject);
-    recordingServer.listen(recordingSocketPath, resolve);
-  });
-  configureIntegrationEnvironment(recordingSocketPath);
-  return requests;
-}
-
-for (const integration of integrations) {
-  test(`${integration.name} reload preserves working state when the agent is active`, async () => {
-    const requests = await startRecordingServer(
-      integration.name.toLowerCase().replaceAll(" ", "-"),
-    );
-    const { handlers, pi } = createExtensionHarness();
-
-    const { default: install } = await importFresh(integration.modulePath);
-    install(pi);
-
-    const sessionStart = handlers.get("session_start");
-    expect(sessionStart).toBeDefined();
-    await sessionStart?.(
-      { reason: "reload" },
-      {
-        hasUI: true,
-        isIdle: () => false,
-        sessionManager: {
-          getSessionFile: () => undefined,
-          getSessionId: () => undefined,
-        },
-      },
-    );
-
-    const reportedState = () => {
-      for (const request of requests) {
-        if (!isRecord(request) || request.method !== "pane.report_agent") {
-          continue;
-        }
-        const params = request.params;
-        if (isRecord(params) && typeof params.state === "string") {
-          return params.state;
-        }
-      }
-      return undefined;
-    };
-
-    const deadline = Date.now() + 1_000;
-    while (Date.now() < deadline && reportedState() === undefined) {
-      await Bun.sleep(5);
-    }
-
-    expect(reportedState()).toBe("working");
-  });
-}
-
-test("Pi reports the session replacement source", async () => {
-  const requests = await startRecordingServer("pi-session-source");
-  const { handlers, pi } = createExtensionHarness();
-
-  const { default: install } = await importFresh("./pi/axis-agent-state.ts");
-  install(pi);
-
-  const sessionStart = handlers.get("session_start");
-  expect(sessionStart).toBeDefined();
-  await sessionStart?.(
-    { reason: "new" },
-    {
-      hasUI: true,
-      isIdle: () => true,
-      sessionManager: {
-        getSessionFile: () => "/tmp/pi-new.jsonl",
-        getSessionId: () => "pi-new",
-      },
-    },
-  );
-
-  const reportedSession = () =>
-    requests.find((request) => isRecord(request) && request.method === "pane.report_agent_session");
-  const deadline = Date.now() + 1_000;
-  while (Date.now() < deadline && reportedSession() === undefined) {
-    await Bun.sleep(5);
+test("Windows integrations prefer AXIS_BIN_PATH without probing named pipes", async () => {
+  for (const asset of windowsAssets) {
+    const source = await readFile(join(root, asset), "utf8");
+    expect(source).toContain("AXIS_BIN_PATH");
+    expect(source).not.toContain("Test-Path");
+    expect(source).not.toContain("& axis");
   }
-
-  const request = reportedSession();
-  expect(request).toBeDefined();
-  expect(isRecord(request) && isRecord(request.params) ? request.params.session_start_source : null)
-    .toBe("new");
 });
-
-test("Pi waits for a replacement session report before publishing state", async () => {
-  const recordingSocketPath = join(tmpdir(), `axis-pi-session-order-${process.pid}.sock`);
-  socketPath = recordingSocketPath;
-  await rm(recordingSocketPath, { force: true });
-
-  const requests: unknown[] = [];
-  let acknowledgeSessionReport: (() => void) | undefined;
-  const recordingServer = createServer((socket) => {
-    let input = "";
-    socket.setEncoding("utf8");
-    socket.on("data", (chunk) => {
-      input += chunk;
-      const newline = input.indexOf("\n");
-      if (newline === -1) {
-        return;
-      }
-      const request = JSON.parse(input.slice(0, newline));
-      requests.push(request);
-      if (isRecord(request) && request.method === "pane.report_agent_session") {
-        acknowledgeSessionReport = () => socket.end("{}\n");
-        return;
-      }
-      socket.end("{}\n");
-    });
-  });
-  server = recordingServer;
-  await new Promise<void>((resolve, reject) => {
-    recordingServer.once("error", reject);
-    recordingServer.listen(recordingSocketPath, resolve);
-  });
-
-  configureIntegrationEnvironment(recordingSocketPath);
-  const { handlers, pi } = createExtensionHarness();
-  const { default: install } = await importFresh("./pi/axis-agent-state.ts");
-  install(pi);
-
-  const sessionStart = handlers.get("session_start");
-  expect(sessionStart).toBeDefined();
-  const sessionStartResult = sessionStart?.(
-    { reason: "new" },
-    {
-      hasUI: true,
-      isIdle: () => false,
-      sessionManager: {
-        getSessionFile: () => "/tmp/pi-new.jsonl",
-        getSessionId: () => "pi-new",
-      },
-    },
-  );
-
-  const deadline = Date.now() + 1_000;
-  while (Date.now() < deadline && acknowledgeSessionReport === undefined) {
-    await Bun.sleep(5);
-  }
-  expect(acknowledgeSessionReport).toBeDefined();
-  expect(
-    requests.some((request) => isRecord(request) && request.method === "pane.report_agent"),
-  ).toBe(false);
-
-  acknowledgeSessionReport?.();
-  await sessionStartResult;
-
-  const stateDeadline = Date.now() + 1_000;
-  while (
-    Date.now() < stateDeadline &&
-    !requests.some((request) => isRecord(request) && request.method === "pane.report_agent")
-  ) {
-    await Bun.sleep(5);
-  }
-  expect(requests.map((request) => (isRecord(request) ? request.method : undefined))).toEqual([
-    "pane.report_agent_session",
-    "pane.report_agent",
-  ]);
-});
-
-test("Pi retries working state after an unanswered socket attempt", async () => {
-  const recordingSocketPath = join(tmpdir(), `axis-pi-retry-${process.pid}.sock`);
-  socketPath = recordingSocketPath;
-  await rm(recordingSocketPath, { force: true });
-
-  let connectionCount = 0;
-  const attemptedRequests: unknown[] = [];
-  const deliveredRequests: unknown[] = [];
-  const recordingServer = createServer((socket) => {
-    connectionCount += 1;
-    const connectionNumber = connectionCount;
-    let input = "";
-    socket.setEncoding("utf8");
-    socket.on("data", (chunk) => {
-      input += chunk;
-      const newline = input.indexOf("\n");
-      if (newline === -1) {
-        return;
-      }
-      const request = JSON.parse(input.slice(0, newline));
-      attemptedRequests.push(request);
-      if (connectionNumber === 1) {
-        return;
-      }
-      deliveredRequests.push(request);
-      socket.end("{}\n");
-    });
-  });
-  server = recordingServer;
-  await new Promise<void>((resolve, reject) => {
-    recordingServer.once("error", reject);
-    recordingServer.listen(recordingSocketPath, resolve);
-  });
-
-  configureIntegrationEnvironment(recordingSocketPath);
-  const { handlers, pi } = createExtensionHarness();
-
-  const { default: install } = await importFresh("./pi/axis-agent-state.ts");
-  install(pi);
-
-  const sessionStart = handlers.get("session_start");
-  expect(sessionStart).toBeDefined();
-  await sessionStart?.(
-    { reason: "startup" },
-    {
-      hasUI: true,
-      isIdle: () => false,
-      sessionManager: {
-        getSessionFile: () => undefined,
-        getSessionId: () => undefined,
-      },
-    },
-  );
-
-  const reportedWorking = () =>
-    deliveredRequests.some((request) => {
-      if (!isRecord(request) || request.method !== "pane.report_agent") {
-        return false;
-      }
-      const params = request.params;
-      return isRecord(params) && params.state === "working";
-    });
-
-  const deadline = Date.now() + 2_500;
-  while (Date.now() < deadline && !reportedWorking()) {
-    await Bun.sleep(5);
-  }
-
-  expect(connectionCount).toBeGreaterThanOrEqual(2);
-  expect(attemptedRequests.length).toBeGreaterThanOrEqual(2);
-  expect(attemptedRequests[1]).toEqual(attemptedRequests[0]);
-  expect(reportedWorking()).toBe(true);
-});
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}

@@ -5,49 +5,43 @@
 // AXIS_INTEGRATION_VERSION=7
 // @ts-nocheck
 
-import { createConnection } from "node:net";
+import { spawn } from "node:child_process";
 
 const AXIS_ENV = process.env.AXIS_ENV;
-const socketPath = process.env.AXIS_SOCKET_PATH;
+const axisBin = process.env.AXIS_BIN_PATH;
 const paneId = process.env.AXIS_PANE_ID;
 const source = "axis:pi";
 
 function enabled() {
-  return AXIS_ENV === "1" && !!socketPath && !!paneId;
+  return AXIS_ENV === "1" && !!axisBin && !!paneId;
 }
 
-function sendRequestAttempt(request: unknown, timeoutMs: number): Promise<boolean> {
-  if (!enabled()) {
-    return Promise.resolve(true);
-  }
-
+function sendRequestAttempt(request: any, timeoutMs: number): Promise<boolean> {
+  if (!enabled()) return Promise.resolve(true);
+  const params = request.params ?? {};
+  const operation = request.method === "pane.report_agent_session"
+    ? "report-agent-session"
+    : request.method === "pane.release_agent"
+      ? "release-agent"
+      : "report-agent";
+  const args = ["pane", operation, paneId!, "--source", source, "--agent", "pi"];
+  for (const [flag, value] of [
+    ["--state", params.state], ["--message", params.message], ["--seq", params.seq],
+    ["--agent-session-id", params.agent_session_id],
+    ["--agent-session-path", params.agent_session_path],
+    ["--session-start-source", params.session_start_source],
+  ]) if (value !== undefined) args.push(flag as string, String(value));
   return new Promise((resolve) => {
-    let done = false;
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    const finish = (delivered: boolean) => {
-      if (done) return;
-      done = true;
-      if (timeout) {
-        clearTimeout(timeout);
-      }
-      socket.destroy();
-      resolve(delivered);
-    };
-
-    const socket = createConnection(socketPath!);
-    socket.on("error", () => finish(false));
-    socket.on("connect", () => socket.write(`${JSON.stringify(request)}\n`));
-    socket.on("data", () => finish(true));
-    socket.on("end", () => finish(false));
-    timeout = setTimeout(() => finish(false), timeoutMs);
-    timeout.unref?.();
+    const child = spawn(axisBin!, args, { stdio: "ignore" });
+    const timer = setTimeout(() => { child.kill(); resolve(false); }, timeoutMs);
+    timer.unref?.();
+    child.on("error", () => { clearTimeout(timer); resolve(false); });
+    child.on("exit", (code) => { clearTimeout(timer); resolve(code === 0); });
   });
 }
 
 async function sendRequest(request: unknown): Promise<void> {
-  if (await sendRequestAttempt(request, 500)) {
-    return;
-  }
+  if (await sendRequestAttempt(request, 500)) return;
   await sendRequestAttempt(request, 1500);
 }
 

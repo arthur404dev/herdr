@@ -947,7 +947,7 @@ mod tests {
             clear_display_agent: false,
             clear_custom_status: false,
             clear_state_labels: false,
-            ttl: Some(Duration::from_millis(1)),
+            ttl: Some(Duration::from_secs(30)),
             seq: None,
         });
         let old_deadline = terminal.next_agent_metadata_expiry().unwrap();

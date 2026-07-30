@@ -101,19 +101,16 @@ Live handoff is for update and remote attach flows that need to replace a runnin
 
 This is different from snapshot restore, pane history replay, and native agent session restore. Handoff tries to keep the current processes alive. The others reconstruct state after the old server has already stopped.
 
-Request live handoff explicitly:
+Signed updates coordinate live handoff automatically. Remote attach can request a same-build handoff explicitly:
 
 ```bash
-axis update --handoff
 axis --remote workbox --handoff
 ```
 
-Compatibility is based on the wire protocol, not the Axis semantic version. A same-wire handoff keeps full app clients in the terminal and reconnects them with bounded retry/backoff. If that retry expires, Axis restores the terminal and prints an exact reattach command. Direct terminal attaches exit and must be rerun.
+Compatibility is based on the Axis Link protocol range, not the Axis semantic version. A compatible Link handoff keeps full app clients in the terminal and reconnects them with bounded retry/backoff. If that retry expires, Axis restores the terminal and prints an exact reattach command. Direct terminal attaches exit and must be rerun.
 
 On systemd Linux, current Axis-managed servers and their managed handoff replacements use process-only service cleanup so the old server can exit without systemd terminating delegated pane processes. Axis validates this policy before transferring live panes. An attested legacy control-group unit automatically receives a one-time runtime-only drop-in, followed by a user-manager reload and strict verification that the same service process, start time, cgroup, and delegation remain active with process-only cleanup before any handoff side effects. The drop-in remains for the life of the legacy unit; mixed, unknown, non-delegated, or changed units are rejected.
 
-For a cross-wire handoff, stage the compatible new binary at the client's canonical launch path before replacing the server. Only the typed handoff mismatch may re-exec that trusted path, and it does so at most once while preserving the original target and arguments. Ordinary protocol mismatches never auto-exec. Clients from before this migration need one manual update/restart before they can cross a protocol-changing handoff.
+For a signed update, the coordinator owns the verified executable, exact active/prior pointers, drain, transfer, commit, and rollback. Clients reconnect through Axis Link state; ordinary protocol mismatches never auto-exec an arbitrary path. Homebrew, mise, and Nix installs remain package-manager owned.
 
-Plain `axis update` leaves a compatible running server alone. `axis update --handoff` only applies to installs managed by Axis's own updater. Homebrew, mise, and Nix installs update through their package managers; restart or reattach the session when ready to run the new server.
-
-Fleet update uses the same live transfer without a destructive stop fallback: it discovers and stages every explicit host before activation, stops on unreachable or indeterminate state, and reverse-handoffs only when rollback identity is authoritative. See [Install and update](/docs/install/#safe-fleet-update) for sequencing and recovery.
+Signed updates use the same live transfer without a destructive stop fallback. Compatible sessions stage and activate through Axis Link; incompatible or missing remote servers use only the fixed finite bootstrap. See [Install and update](/docs/install/#incompatible-or-missing-server) for recovery boundaries.

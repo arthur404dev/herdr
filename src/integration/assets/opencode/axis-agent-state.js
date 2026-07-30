@@ -4,7 +4,7 @@
 // AXIS_INTEGRATION_ID=opencode
 // AXIS_INTEGRATION_VERSION=10
 
-import net from "node:net";
+import { spawn } from "node:child_process";
 
 const SOURCE = "axis:opencode";
 const AGENT = "opencode";
@@ -48,42 +48,18 @@ function stateFromSessionStatus(status) {
 
 function request(method, params) {
   const paneId = process.env.AXIS_PANE_ID;
-  const socketPath = process.env.AXIS_SOCKET_PATH;
-
-  if (!paneId || !socketPath) {
-    return Promise.resolve();
-  }
-
-  const requestId = `${SOURCE}:${Date.now()}:${Math.floor(Math.random() * 1_000_000)
-    .toString()
-    .padStart(6, "0")}`;
-  const request = {
-    id: requestId,
-    method,
-    params: {
-      pane_id: paneId,
-      source: SOURCE,
-      agent: AGENT,
-      seq: nextReportSeq(),
-      ...params,
-    },
-  };
-
+  const axisBin = process.env.AXIS_BIN_PATH;
+  if (!paneId || !axisBin) return Promise.resolve();
+  const operation = method === "pane.report_agent_session" ? "report-agent-session" : "report-agent";
+  const args = ["pane", operation, paneId, "--source", SOURCE, "--agent", AGENT, "--seq", String(nextReportSeq())];
+  if (params.state) args.push("--state", params.state);
+  if (params.agent_session_id) args.push("--agent-session-id", params.agent_session_id);
+  if (params.session_start_source) args.push("--session-start-source", params.session_start_source);
   return new Promise((resolve) => {
-    const client = net.createConnection(socketPath, () => {
-      client.write(`${JSON.stringify(request)}\n`);
-    });
-
-    const finish = () => {
-      client.destroy();
-      resolve();
-    };
-
-    client.setTimeout(500, finish);
-    client.on("data", finish);
-    client.on("error", finish);
-    client.on("end", finish);
-    client.on("close", resolve);
+    const child = spawn(axisBin, args, { stdio: "ignore" });
+    const finish = () => resolve();
+    child.on("error", finish);
+    child.on("exit", finish);
   });
 }
 
@@ -109,7 +85,7 @@ function reportState(state, sessionID) {
 export const AxisAgentStatePlugin = async () => {
   if (
     process.env.AXIS_ENV !== "1" ||
-    !process.env.AXIS_SOCKET_PATH ||
+    !process.env.AXIS_BIN_PATH ||
     !process.env.AXIS_PANE_ID
   ) {
     return {};

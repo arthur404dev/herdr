@@ -1,4 +1,9 @@
-use crate::api::schema::{EmptyParams, Method, Request, ServerLiveHandoffParams};
+use crate::api::client::{ApiClient, ApiClientError};
+use crate::protocol::axis_link_v1::generated::{
+    api_operation_arguments, api_operation_result, operation_arguments, operation_result,
+    ApiOperationArguments, ApiRequestEmptyParams, ApiRequestServerLiveHandoffParams,
+    ApiResultResponseAgentManifestStatus, OperationArguments, OperationCode, OperationResult,
+};
 
 pub(super) fn run_server_command(args: &[String]) -> std::io::Result<Option<i32>> {
     let Some(subcommand) = args.first().map(|arg| arg.as_str()) else {
@@ -30,10 +35,14 @@ fn server_stop(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    match crate::session::stop_active_server() {
+    match crate::session::stop_socket_with_timeout(
+        crate::api::link_socket_path(),
+        crate::api::client::DEFAULT_API_IO_TIMEOUT,
+        "server",
+    ) {
         Ok(()) => Ok(0),
-        Err(err) => {
-            eprintln!("{err}");
+        Err(error) => {
+            eprintln!("{error}");
             Ok(1)
         }
     }
@@ -45,10 +54,11 @@ fn server_reload_config(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:server:reload-config".into(),
-        method: Method::ServerReloadConfig(EmptyParams::default()),
-    })?)
+    print_typed_result(request_api(
+        OperationCode::OperationServerReloadConfig,
+        api_operation_arguments::Value::ServerReloadConfig(ApiRequestEmptyParams {}),
+        crate::api::client::DEFAULT_API_IO_TIMEOUT,
+    ))
 }
 
 fn server_agent_manifests(args: &[String]) -> std::io::Result<i32> {
@@ -61,15 +71,15 @@ fn server_agent_manifests(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    let response = super::send_request(&Request {
-        id: "cli:server:agent-manifests".into(),
-        method: Method::ServerAgentManifests(EmptyParams::default()),
-    })?;
-    if json || response.get("error").is_some() {
-        return super::print_response(&response);
+    let response = request_manifest_status(OperationCode::OperationServerAgentManifests)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&response).map_err(std::io::Error::other)?
+        );
+    } else {
+        print_agent_manifest_status(&response);
     }
-
-    print_agent_manifest_status(&response);
     Ok(0)
 }
 
@@ -79,10 +89,11 @@ fn server_reload_agent_manifests(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::print_response(&super::send_request(&Request {
-        id: "cli:server:reload-agent-manifests".into(),
-        method: Method::ServerReloadAgentManifests(EmptyParams::default()),
-    })?)
+    print_typed_result(request_api(
+        OperationCode::OperationServerReloadAgentManifests,
+        api_operation_arguments::Value::ServerReloadAgentManifests(ApiRequestEmptyParams {}),
+        crate::api::client::DEFAULT_API_IO_TIMEOUT,
+    ))
 }
 
 fn server_update_agent_manifests(args: &[String]) -> std::io::Result<i32> {
@@ -95,47 +106,121 @@ fn server_update_agent_manifests(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    let response = match update_agent_manifest_status(super::send_request, || {
+    let response = match update_agent_manifest_status(request_empty, || {
         crate::detect::manifest_update::check_and_update().map(|_| ())
     })? {
         Ok(response) => response,
         Err(err) => {
             if json {
-                return super::print_response(&agent_manifest_update_error_response(&err));
+                println!("{}", agent_manifest_update_error_response(&err));
+            } else {
+                eprintln!("failed to update agent detection manifests: {err}");
             }
-            eprintln!("failed to update agent detection manifests: {err}");
             return Ok(1);
         }
     };
-    if json || response.get("error").is_some() {
-        return super::print_response(&response);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&response).map_err(std::io::Error::other)?
+        );
+    } else {
+        print_agent_manifest_status(&response);
     }
-
-    print_agent_manifest_status(&response);
     Ok(0)
 }
 
 fn update_agent_manifest_status(
-    mut send_request: impl FnMut(&Request) -> std::io::Result<serde_json::Value>,
+    mut request: impl FnMut(OperationCode) -> std::io::Result<OperationResult>,
     update_manifests: impl FnOnce() -> Result<(), String>,
-) -> std::io::Result<Result<serde_json::Value, String>> {
+) -> std::io::Result<Result<ApiResultResponseAgentManifestStatus, String>> {
     if let Err(err) = update_manifests() {
         return Ok(Err(err));
     }
+    request(OperationCode::OperationServerReloadAgentManifests)?;
+    manifest_status(request(OperationCode::OperationServerAgentManifests)?).map(Ok)
+}
 
-    let reload_response = send_request(&Request {
-        id: "cli:server:reload-agent-manifests".into(),
-        method: Method::ServerReloadAgentManifests(EmptyParams::default()),
-    })?;
-    if reload_response.get("error").is_some() {
-        return Ok(Ok(reload_response));
+fn request_api(
+    operation: OperationCode,
+    value: api_operation_arguments::Value,
+    timeout: std::time::Duration,
+) -> Result<OperationResult, ApiClientError> {
+    let mut client = ApiClient::connect()?;
+    client.request(
+        operation,
+        OperationArguments {
+            value: Some(operation_arguments::Value::Api(ApiOperationArguments {
+                value: Some(value),
+                authority: None,
+            })),
+        },
+        timeout,
+    )
+}
+
+fn request_empty(operation: OperationCode) -> std::io::Result<OperationResult> {
+    let value = match operation {
+        OperationCode::OperationServerAgentManifests => {
+            api_operation_arguments::Value::ServerAgentManifests(ApiRequestEmptyParams {})
+        }
+        OperationCode::OperationServerReloadAgentManifests => {
+            api_operation_arguments::Value::ServerReloadAgentManifests(ApiRequestEmptyParams {})
+        }
+        _ => return Err(std::io::Error::other("unsupported empty server operation")),
+    };
+    request_api(operation, value, crate::api::client::DEFAULT_API_IO_TIMEOUT)
+        .map_err(api_client_error_to_io)
+}
+
+fn request_manifest_status(
+    operation: OperationCode,
+) -> std::io::Result<ApiResultResponseAgentManifestStatus> {
+    manifest_status(request_empty(operation)?)
+}
+
+fn manifest_status(
+    result: OperationResult,
+) -> std::io::Result<ApiResultResponseAgentManifestStatus> {
+    match result.value {
+        Some(operation_result::Value::Api(result)) => match result.value {
+            Some(api_operation_result::Value::AgentManifestStatus(status)) => Ok(status),
+            _ => Err(std::io::Error::other(
+                "Axis Link returned the wrong manifest result",
+            )),
+        },
+        _ => Err(std::io::Error::other(
+            "Axis Link returned the wrong server result",
+        )),
     }
+}
 
-    send_request(&Request {
-        id: "cli:server:agent-manifests".into(),
-        method: Method::ServerAgentManifests(EmptyParams::default()),
-    })
-    .map(Ok)
+fn print_typed_result(result: Result<OperationResult, ApiClientError>) -> std::io::Result<i32> {
+    match result {
+        Ok(result) => {
+            let json = match result.value.as_ref() {
+                Some(operation_result::Value::Api(api)) => serde_json::to_string(api),
+                _ => serde_json::to_string(&result),
+            }
+            .map_err(std::io::Error::other)?;
+            println!("{json}");
+            Ok(0)
+        }
+        Err(err) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({ "error": { "message": err.to_string() } })
+            );
+            Ok(1)
+        }
+    }
+}
+
+fn api_client_error_to_io(err: ApiClientError) -> std::io::Error {
+    match err {
+        ApiClientError::Io(err) => err,
+        err => std::io::Error::other(err),
+    }
 }
 
 fn agent_manifest_update_error_response(err: &str) -> serde_json::Value {
@@ -148,34 +233,30 @@ fn agent_manifest_update_error_response(err: &str) -> serde_json::Value {
     })
 }
 
-fn print_agent_manifest_status(response: &serde_json::Value) {
-    let result = &response["result"];
-    let last_check = result["last_check_unix"]
-        .as_u64()
+fn print_agent_manifest_status(result: &ApiResultResponseAgentManifestStatus) {
+    let last_check = result
+        .last_check_unix
         .map(|value| value.to_string())
         .unwrap_or_else(|| "never".to_string());
-    let last_result = result["last_result"].as_str().unwrap_or("not checked");
+    let last_result = result.last_result.as_deref().unwrap_or("not checked");
     println!("last check: {last_check}");
     println!("result: {last_result}");
     println!();
 
-    let Some(manifests) = result["manifests"].as_array() else {
-        return;
-    };
-    for manifest in manifests {
-        let agent = manifest["agent"].as_str().unwrap_or("-");
-        let source = manifest["source_kind"].as_str().unwrap_or("-");
-        let active_version = manifest["active_version"].as_str().unwrap_or("-");
-        let remote_version = manifest["cached_remote_version"].as_str().unwrap_or("-");
-        let remote_result = manifest["remote_update_result"]
-            .as_str()
+    for manifest in &result.manifests {
+        let agent = manifest.agent.as_deref().unwrap_or("-");
+        let source = manifest.source_kind.as_deref().unwrap_or("-");
+        let active_version = manifest.active_version.as_deref().unwrap_or("-");
+        let remote_version = manifest.cached_remote_version.as_deref().unwrap_or("-");
+        let remote_result = manifest
+            .remote_update_result
+            .as_deref()
             .unwrap_or("not checked");
-        let local_override_shadowing_remote = manifest["local_override_shadowing_remote"]
-            .as_bool()
-            .unwrap_or(false);
+        let local_override_shadowing_remote =
+            manifest.local_override_shadowing_remote.unwrap_or(false);
         let marker = if local_override_shadowing_remote {
             "!"
-        } else if manifest["remote_update_error"].as_str().is_some() {
+        } else if manifest.remote_update_error.is_some() {
             "x"
         } else {
             " "
@@ -183,11 +264,11 @@ fn print_agent_manifest_status(response: &serde_json::Value) {
         println!(
             "{marker} {agent:<9} {source:<14} active {active_version:<14} remote {remote_version:<14} {remote_result}"
         );
-        if let Some(error) = manifest["remote_update_error"].as_str() {
+        if let Some(error) = manifest.remote_update_error.as_deref() {
             println!("  {error}");
         } else if local_override_shadowing_remote {
             println!("  local override shadows cached remote rules");
-        } else if let Some(warning) = manifest["warning"].as_str() {
+        } else if let Some(warning) = manifest.warning.as_deref() {
             println!("  {warning}");
         }
     }
@@ -196,27 +277,20 @@ fn print_agent_manifest_status(response: &serde_json::Value) {
 fn server_live_handoff(args: &[String]) -> std::io::Result<i32> {
     let Some(params) = parse_live_handoff_params(args) else {
         eprintln!(
-            "usage: axis server live-handoff [--import-exe <path>] [--expected-protocol <n>] [--expected-version <version>]"
+            "usage: axis server live-handoff [--expected-protocol <n>] [--expected-version <version>]"
         );
         return Ok(2);
     };
 
-    let response = crate::api::client::ApiClient::local()
-        .request_value_with_timeout(
-            &Request {
-                id: "cli:server:live-handoff".into(),
-                method: Method::ServerLiveHandoff(params),
-            },
-            crate::api::client::HANDOFF_API_IO_TIMEOUT,
-        )
-        .map_err(super::api_client_error_to_io)?;
-    if response.get("error").is_some() {
-        let rendered = serde_json::to_string(&response).unwrap_or_else(|err| {
-            format!(
-                "{{\"error\":{{\"code\":\"render_failed\",\"message\":\"failed to render error response: {err}\"}}}}"
-            )
-        });
-        eprintln!("{rendered}");
+    if let Err(err) = request_api(
+        OperationCode::OperationServerLiveHandoff,
+        api_operation_arguments::Value::ServerLiveHandoff(params),
+        crate::api::client::HANDOFF_API_IO_TIMEOUT,
+    ) {
+        eprintln!(
+            "{}",
+            serde_json::json!({ "error": { "message": err.to_string() } })
+        );
         return Ok(1);
     }
 
@@ -227,8 +301,8 @@ fn server_live_handoff(args: &[String]) -> std::io::Result<i32> {
     Ok(0)
 }
 
-fn parse_live_handoff_params(args: &[String]) -> Option<ServerLiveHandoffParams> {
-    let mut params = ServerLiveHandoffParams::default();
+fn parse_live_handoff_params(args: &[String]) -> Option<ApiRequestServerLiveHandoffParams> {
+    let mut params = ApiRequestServerLiveHandoffParams::default();
     let mut idx = 0;
     while idx < args.len() {
         let arg = &args[idx];
@@ -241,7 +315,6 @@ fn parse_live_handoff_params(args: &[String]) -> Option<ServerLiveHandoffParams>
         };
         let value = value?;
         match flag {
-            "--import-exe" => params.import_exe = Some(value),
             "--expected-protocol" => {
                 params.expected_protocol = Some(value.parse().ok()?);
             }
@@ -270,47 +343,55 @@ fn print_server_help() {
 mod tests {
     use super::*;
 
+    fn api_result(value: api_operation_result::Value) -> OperationResult {
+        OperationResult {
+            code: Default::default(),
+            value: Some(operation_result::Value::Api(
+                crate::protocol::axis_link_v1::generated::ApiOperationResult { value: Some(value) },
+            )),
+        }
+    }
+
     #[test]
-    fn update_agent_manifest_status_fetches_reloads_then_reads_status() {
-        let mut methods = Vec::new();
+    fn manifest_update_maps_reload_then_status_to_closed_operations() {
+        let mut operations = Vec::new();
         let response = update_agent_manifest_status(
-            |request| {
-                methods.push(request.method.clone());
-                match &request.method {
-                    Method::ServerReloadAgentManifests(_) => Ok(serde_json::json!({
-                        "id": request.id,
-                        "result": { "type": "agent_manifest_reload", "manifests": [] }
-                    })),
-                    Method::ServerAgentManifests(_) => Ok(serde_json::json!({
-                        "id": request.id,
-                        "result": {
-                            "type": "agent_manifest_status",
-                            "last_result": "checked",
-                            "manifests": []
-                        }
-                    })),
-                    _ => panic!("unexpected request"),
-                }
+            |operation| {
+                operations.push(operation);
+                Ok(match operation {
+                    OperationCode::OperationServerReloadAgentManifests => api_result(
+                        api_operation_result::Value::AgentManifestReload(Default::default()),
+                    ),
+                    OperationCode::OperationServerAgentManifests => {
+                        api_result(api_operation_result::Value::AgentManifestStatus(
+                            ApiResultResponseAgentManifestStatus {
+                                last_result: Some("checked".into()),
+                                ..Default::default()
+                            },
+                        ))
+                    }
+                    _ => panic!("unexpected operation"),
+                })
             },
             || Ok(()),
         )
         .unwrap()
         .unwrap();
 
-        assert_eq!(response["result"]["type"], "agent_manifest_status");
+        assert_eq!(response.last_result.as_deref(), Some("checked"));
         assert_eq!(
-            methods,
-            vec![
-                Method::ServerReloadAgentManifests(EmptyParams::default()),
-                Method::ServerAgentManifests(EmptyParams::default())
+            operations,
+            [
+                OperationCode::OperationServerReloadAgentManifests,
+                OperationCode::OperationServerAgentManifests,
             ]
         );
     }
 
     #[test]
-    fn update_agent_manifest_status_skips_server_when_fetch_fails() {
+    fn manifest_update_skips_server_when_fetch_fails() {
         let response = update_agent_manifest_status(
-            |_request| panic!("server should not be called after fetch failure"),
+            |_operation| panic!("server should not be called after fetch failure"),
             || Err("network unavailable".to_string()),
         )
         .unwrap();
@@ -323,36 +404,8 @@ mod tests {
     }
 
     #[test]
-    fn update_agent_manifest_status_stops_after_reload_error() {
-        let mut methods = Vec::new();
-        let response = update_agent_manifest_status(
-            |request| {
-                methods.push(request.method.clone());
-                Ok(serde_json::json!({
-                    "id": request.id,
-                    "error": {
-                        "code": "reload_failed",
-                        "message": "reload failed"
-                    }
-                }))
-            },
-            || Ok(()),
-        )
-        .unwrap()
-        .unwrap();
-
-        assert_eq!(response["error"]["code"], "reload_failed");
-        assert_eq!(
-            methods,
-            vec![Method::ServerReloadAgentManifests(EmptyParams::default())]
-        );
-    }
-
-    #[test]
     fn live_handoff_params_parse_remote_update_fields() {
         let args = vec![
-            "--import-exe".to_string(),
-            "/home/me/.local/bin/axis".to_string(),
             "--expected-protocol=9".to_string(),
             "--expected-version".to_string(),
             "0.6.2".to_string(),
@@ -360,11 +413,8 @@ mod tests {
 
         let params = parse_live_handoff_params(&args).expect("params");
 
-        assert_eq!(
-            params.import_exe.as_deref(),
-            Some("/home/me/.local/bin/axis")
-        );
         assert_eq!(params.expected_protocol, Some(9));
         assert_eq!(params.expected_version.as_deref(), Some("0.6.2"));
+        assert!(parse_live_handoff_params(&["--import-exe=/tmp/axis".into()]).is_none());
     }
 }

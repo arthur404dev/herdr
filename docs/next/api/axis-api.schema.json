@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "protocol": 19,
+  "protocol": 1,
   "schema_version": 1,
   "schemas": {
     "error_response": {
@@ -1696,15 +1696,6 @@
         },
         "BrowserOpenParams": {
           "properties": {
-            "callback_port": {
-              "format": "uint16",
-              "maximum": 65535,
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
             "pane_id": {
               "type": "string"
             },
@@ -3546,12 +3537,6 @@
               ]
             },
             "expected_version": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "import_exe": {
               "type": [
                 "string",
                 "null"

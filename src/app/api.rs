@@ -117,13 +117,6 @@ impl App {
             return;
         }
 
-        if let AppEvent::PaneTcpListenerDemandChanged = ev {
-            if self.event_hub.tcp_listener_demanded() {
-                self.mark_listener_snapshot_refresh_due(Instant::now());
-            }
-            return;
-        }
-
         if let AppEvent::PaneTcpListenerSnapshotsRefreshed { snapshots } = ev {
             self.listener_snapshot_in_flight = false;
             let now = Instant::now();
@@ -1117,12 +1110,6 @@ impl App {
             Method::PaneProcessInfo(params) => {
                 return self.handle_pane_process_info(request.id, params);
             }
-            Method::PaneTcpListeners(params) => {
-                return self.handle_pane_tcp_listeners(request.id, params);
-            }
-            Method::PaneTcpListenerResolve(params) => {
-                return self.handle_pane_tcp_listener_resolve(request.id, params);
-            }
             Method::LayoutExport(params) => return self.handle_layout_export(request.id, params),
             Method::LayoutApply(params) => return self.handle_layout_apply(request.id, params),
             Method::LayoutSetSplitRatio(params) => {
@@ -1775,52 +1762,6 @@ mod tests {
 
         assert_eq!(response["result"]["type"], "pane_process_info");
         assert_eq!(response["result"]["process_info"]["pane_id"], target);
-    }
-
-    #[test]
-    fn pane_tcp_listener_api_returns_cached_generation_and_starts_reconciliation() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = App::new(
-            &crate::config::Config::default(),
-            true,
-            None,
-            api_rx,
-            crate::api::EventHub::default(),
-        );
-        app.state.workspaces = vec![crate::workspace::Workspace::test_new("listeners")];
-        app.state.ensure_test_terminals();
-        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
-        let target = app.public_pane_id(0, pane_id).unwrap();
-        app.state.pane_tcp_listener_snapshots.insert(
-            pane_id,
-            crate::platform::PaneTcpListenerSnapshot {
-                generation: 4,
-                supported: true,
-                complete: true,
-                authoritative: true,
-                listeners: Vec::new(),
-            },
-        );
-
-        let response = app.handle_api_request(crate::api::schema::Request {
-            id: "listeners".into(),
-            method: crate::api::schema::Method::PaneTcpListeners(
-                crate::api::schema::PaneTcpListenersParams {
-                    pane_id: Some(target),
-                },
-            ),
-        });
-        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
-        assert_eq!(response["result"]["snapshot"]["generation"], 4);
-        assert_eq!(response["result"]["snapshot"]["authoritative"], true);
-        assert!(app.listener_snapshot_demanded_at(Instant::now()));
-        assert_eq!(app.listener_snapshot_query_target, Some(pane_id));
-        assert_eq!(
-            app.listener_snapshot_deadline(),
-            Some(app.next_listener_snapshot_refresh)
-        );
-        app.listener_snapshot_query_demand_until = Some(Instant::now() - Duration::from_secs(1));
-        assert!(!app.listener_snapshot_demanded_at(Instant::now()));
     }
 
     #[test]

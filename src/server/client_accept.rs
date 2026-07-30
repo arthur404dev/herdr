@@ -1,70 +1,59 @@
 use std::io;
 use std::sync::{atomic::AtomicBool, Arc};
 
-use interprocess::local_socket::traits::{Listener as _, Stream as _};
 use tokio::sync::mpsc;
-use tracing::{debug, error, warn};
+use tracing::{debug, error};
 
-use crate::ipc::LocalListener;
-use crate::server::client_transport::{self, ServerEvent};
+use crate::protocol::axis_link_v1::carrier::LocalEndpoint;
+use crate::server::client_transport::{self, ServerEvent, SharedLinkRuntime};
 
-/// Accepts pending thin-client connections and starts their handshake readers.
 pub(crate) fn accept_pending_client_connections(
-    listener: &LocalListener,
+    endpoint: &LocalEndpoint,
     next_client_id: &mut u64,
+    runtime: &SharedLinkRuntime,
     should_quit: &Arc<AtomicBool>,
     server_event_tx: &mpsc::Sender<ServerEvent>,
 ) -> io::Result<()> {
     loop {
-        match listener.accept() {
-            Ok(stream) => {
+        match endpoint.accept() {
+            Ok(connection) => {
                 let client_id = *next_client_id;
                 *next_client_id = next_client_id.saturating_add(1);
-
-                if let Err(err) = stream.set_nonblocking(true) {
-                    warn!(err = %err, "failed to set client stream nonblocking");
-                    continue;
-                }
-
+                let runtime = runtime.clone();
                 let should_quit = should_quit.clone();
                 let server_event_tx = server_event_tx.clone();
                 std::thread::spawn(move || {
-                    if let Err(err) = client_transport::handle_client_handshake(
-                        stream,
+                    if let Err(error) = client_transport::handle_client_handshake(
+                        connection,
                         client_id,
+                        runtime,
                         &server_event_tx,
                         &should_quit,
                     ) {
-                        debug!(client_id, err = %err, "client handshake failed");
+                        debug!(client_id, %error, "Axis Link client handshake failed");
                     }
                 });
             }
-            Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
-            Err(err) => {
-                error!(err = %err, "client listener accept failed");
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => {
+                error!(%error, "Axis Link listener accept failed");
                 break;
             }
         }
     }
-
     Ok(())
 }
 
-/// Drains pending thin-client connections without starting handshakes.
-///
-/// During live handoff the old server must not let clients sit in the Unix
-/// listener backlog waiting for a welcome frame that will never be sent.
-pub(crate) fn reject_pending_client_connections(listener: &LocalListener) -> io::Result<()> {
+pub(crate) fn reject_pending_client_connections(endpoint: &LocalEndpoint) -> io::Result<()> {
     loop {
-        match listener.accept() {
-            Ok(_stream) => {}
-            Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
-            Err(err) => {
-                error!(err = %err, "client listener reject failed");
+        match endpoint.accept() {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => {
+                error!(%error, "Axis Link listener reject failed");
                 break;
             }
         }
     }
-
     Ok(())
 }

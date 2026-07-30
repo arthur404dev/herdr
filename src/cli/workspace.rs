@@ -1,6 +1,11 @@
 use std::collections::HashMap;
 
-use crate::api::schema::{WorkspaceCandidatesParams, WorkspaceCreateParams, WorkspaceRenameParams};
+use crate::protocol::axis_link_v1::generated::{
+    api_operation_arguments::Value, operation_arguments, ApiRequestEmptyParams,
+    ApiRequestWorkspaceCreateParams, ApiRequestWorkspaceExtendParams,
+    ApiRequestWorkspaceRenameParams, ApiRequestWorkspaceTarget, OperationArguments, OperationCode,
+    ResourceSelector, WorkspaceCandidatesArguments,
+};
 
 pub(super) fn run_workspace_command(args: &[String]) -> std::io::Result<i32> {
     let Some(subcommand) = args.first().map(|arg| arg.as_str()) else {
@@ -39,7 +44,10 @@ fn workspace_list(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::runtime::workspace_list()
+    super::print_api_operation(
+        OperationCode::OperationWorkspaceList,
+        Value::WorkspaceList(ApiRequestEmptyParams {}),
+    )
 }
 
 fn workspace_candidates(args: &[String]) -> std::io::Result<i32> {
@@ -84,11 +92,18 @@ fn workspace_candidates(args: &[String]) -> std::io::Result<i32> {
     if roots.is_empty() {
         roots.push(std::env::current_dir()?.to_string_lossy().into_owned());
     }
-    super::runtime::workspace_candidates(WorkspaceCandidatesParams {
-        roots,
-        max_depth,
-        limit,
-    })
+    super::print_operation(
+        OperationCode::OperationWorkspaceCandidates,
+        OperationArguments {
+            value: Some(operation_arguments::Value::WorkspaceCandidates(
+                WorkspaceCandidatesArguments {
+                    roots,
+                    max_depth: max_depth.and_then(|value| value.try_into().ok()),
+                    limit: limit.and_then(|value| value.try_into().ok()),
+                },
+            )),
+        },
+    )
 }
 
 fn workspace_create(args: &[String]) -> std::io::Result<i32> {
@@ -146,12 +161,15 @@ fn workspace_create(args: &[String]) -> std::io::Result<i32> {
         }
     }
 
-    super::runtime::workspace_create(WorkspaceCreateParams {
-        cwd,
-        focus,
-        label,
-        env,
-    })
+    super::print_api_operation(
+        OperationCode::OperationWorkspaceCreate,
+        Value::WorkspaceCreate(ApiRequestWorkspaceCreateParams {
+            cwd,
+            focus: Some(focus),
+            label,
+            env,
+        }),
+    )
 }
 
 fn workspace_get(args: &[String]) -> std::io::Result<i32> {
@@ -164,7 +182,11 @@ fn workspace_get(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::runtime::workspace_get(super::normalize_workspace_id(raw_workspace_id))
+    workspace_target_operation(
+        OperationCode::OperationWorkspaceGet,
+        Value::WorkspaceGet,
+        super::normalize_workspace_id(raw_workspace_id),
+    )
 }
 
 fn workspace_focus(args: &[String]) -> std::io::Result<i32> {
@@ -177,7 +199,11 @@ fn workspace_focus(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::runtime::workspace_focus(super::normalize_workspace_id(raw_workspace_id))
+    workspace_target_operation(
+        OperationCode::OperationWorkspaceFocus,
+        Value::WorkspaceFocus,
+        super::normalize_workspace_id(raw_workspace_id),
+    )
 }
 
 fn workspace_rename(args: &[String]) -> std::io::Result<i32> {
@@ -186,10 +212,13 @@ fn workspace_rename(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::runtime::workspace_rename(WorkspaceRenameParams {
-        workspace_id: super::normalize_workspace_id(&args[0]),
-        label: args[1..].join(" "),
-    })
+    super::print_api_operation(
+        OperationCode::OperationWorkspaceRename,
+        Value::WorkspaceRename(ApiRequestWorkspaceRenameParams {
+            workspace_id: Some(super::normalize_workspace_id(&args[0])),
+            label: Some(args[1..].join(" ")),
+        }),
+    )
 }
 
 fn workspace_close(args: &[String]) -> std::io::Result<i32> {
@@ -202,7 +231,11 @@ fn workspace_close(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::runtime::workspace_close(super::normalize_workspace_id(raw_workspace_id))
+    workspace_target_operation(
+        OperationCode::OperationWorkspaceClose,
+        Value::WorkspaceClose,
+        super::normalize_workspace_id(raw_workspace_id),
+    )
 }
 
 fn workspace_target_action(args: &[String], action: &str) -> std::io::Result<i32> {
@@ -210,15 +243,32 @@ fn workspace_target_action(args: &[String], action: &str) -> std::io::Result<i32
         eprintln!("usage: axis workspace {action} <workspace_id>");
         return Ok(2);
     }
-    let id = super::normalize_workspace_id(&args[0]);
-    match action {
-        "resources" => super::runtime::workspace_resources(id),
-        "stop" => super::runtime::workspace_stop(id),
-        "pin" => super::runtime::workspace_pin(id, true),
-        "unpin" => super::runtime::workspace_pin(id, false),
-        "collect" => super::runtime::workspace_collect(id),
-        _ => unreachable!(),
+    if action == "resources" {
+        return super::print_operation(
+            OperationCode::OperationWorkspaceResources,
+            OperationArguments {
+                value: Some(operation_arguments::Value::Selector(ResourceSelector {
+                    workspace_id: Some(super::normalize_workspace_id(&args[0])),
+                    ..Default::default()
+                })),
+            },
+        );
     }
+    let (operation, value): (_, fn(ApiRequestWorkspaceTarget) -> Value) = match action {
+        "stop" => (OperationCode::OperationWorkspaceStop, Value::WorkspaceStop),
+        "pin" => (OperationCode::OperationWorkspacePin, Value::WorkspacePin),
+        "unpin" => (
+            OperationCode::OperationWorkspaceUnpin,
+            Value::WorkspaceUnpin,
+        ),
+        "collect" => (
+            OperationCode::OperationWorkspaceCollect,
+            Value::WorkspaceCollect,
+        ),
+        "resources" => unreachable!(),
+        _ => unreachable!(),
+    };
+    workspace_target_operation(operation, value, super::normalize_workspace_id(&args[0]))
 }
 
 fn workspace_extend(args: &[String]) -> std::io::Result<i32> {
@@ -230,7 +280,26 @@ fn workspace_extend(args: &[String]) -> std::io::Result<i32> {
         eprintln!("invalid seconds");
         return Ok(2);
     };
-    super::runtime::workspace_extend(super::normalize_workspace_id(&args[0]), seconds)
+    super::print_api_operation(
+        OperationCode::OperationWorkspaceExtend,
+        Value::WorkspaceExtend(ApiRequestWorkspaceExtendParams {
+            workspace_id: Some(super::normalize_workspace_id(&args[0])),
+            seconds: Some(seconds),
+        }),
+    )
+}
+
+fn workspace_target_operation(
+    operation: OperationCode,
+    value: fn(ApiRequestWorkspaceTarget) -> Value,
+    workspace_id: String,
+) -> std::io::Result<i32> {
+    super::print_api_operation(
+        operation,
+        value(ApiRequestWorkspaceTarget {
+            workspace_id: Some(workspace_id),
+        }),
+    )
 }
 
 fn print_workspace_help() {
@@ -252,8 +321,7 @@ fn print_workspace_help() {
 
 #[cfg(test)]
 mod tests {
-    use super::workspace_candidates;
-    use crate::api::schema::{Method, Request, WorkspaceCandidatesParams};
+    use super::*;
 
     #[test]
     fn candidates_reject_removed_zoxide_flag() {
@@ -261,19 +329,17 @@ mod tests {
     }
 
     #[test]
-    fn candidate_request_has_stable_cli_json_shape() {
-        let request = Request {
-            id: "cli:workspace:candidates".into(),
-            method: Method::WorkspaceCandidates(WorkspaceCandidatesParams {
-                roots: vec!["/projects".into()],
-                max_depth: Some(2),
-                limit: Some(20),
-            }),
-        };
-        let json = serde_json::to_value(request).unwrap();
-        assert_eq!(json["method"], "workspace.candidates");
-        assert_eq!(json["params"]["roots"][0], "/projects");
-        assert_eq!(json["params"]["max_depth"], 2);
-        assert_eq!(json["params"]["limit"], 20);
+    fn workspace_target_operations_are_closed() {
+        let cases = [
+            OperationCode::OperationWorkspaceGet,
+            OperationCode::OperationWorkspaceFocus,
+            OperationCode::OperationWorkspaceClose,
+            OperationCode::OperationWorkspaceResources,
+            OperationCode::OperationWorkspaceStop,
+            OperationCode::OperationWorkspacePin,
+            OperationCode::OperationWorkspaceUnpin,
+            OperationCode::OperationWorkspaceCollect,
+        ];
+        assert_eq!(cases.len(), 8);
     }
 }

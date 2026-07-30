@@ -1506,14 +1506,7 @@ impl App {
                 transport,
                 target,
                 propagate_keybindings,
-                auto_forward_ports,
-            } => self.create_connection(
-                name,
-                transport,
-                target,
-                propagate_keybindings,
-                auto_forward_ports,
-            ),
+            } => self.create_connection(name, transport, target, propagate_keybindings),
             ControlPlaneRequest::Retry => {
                 if let Some(target) = self.state.control_plane.reconnect_retry_target.clone() {
                     self.pending_client_reconnect = Some(target);
@@ -1555,7 +1548,6 @@ impl App {
                 transport,
                 target,
                 propagate_keybindings,
-                auto_forward_ports,
             } => {
                 self.state.control_plane.pending_connection_input =
                     Some(crate::app::control_plane::ConnectionInput {
@@ -1563,7 +1555,6 @@ impl App {
                         transport,
                         target: target.clone(),
                         propagate_keybindings,
-                        auto_forward_ports,
                         field: crate::app::control_plane::ConnectionInputField::Target,
                     });
                 ClientControlPlaneOperation::AddConnection {
@@ -1571,7 +1562,6 @@ impl App {
                     transport,
                     target,
                     propagate_keybindings,
-                    auto_forward_ports,
                 }
             }
             ControlPlaneRequest::CreateSession {
@@ -1617,14 +1607,13 @@ impl App {
         transport: crate::control_plane::RemoteTransport,
         target: String,
         propagate_keybindings: bool,
-        auto_forward_ports: bool,
     ) {
         match crate::config::create_remote_connection(
             &name,
             transport,
             &target,
             propagate_keybindings,
-            auto_forward_ports,
+            false,
         ) {
             Ok(()) => {
                 self.apply_config_from_disk(false);
@@ -1640,7 +1629,6 @@ impl App {
                         target,
                         transport,
                         propagate_keybindings,
-                        auto_forward_ports,
                         field: crate::app::control_plane::ConnectionInputField::Target,
                     });
                 self.state.control_plane.error = Some(error);
@@ -2224,11 +2212,13 @@ components = ["explorer"]
     struct StallOnceExecutor {
         attempt: usize,
         gate: Arc<(Mutex<bool>, Condvar)>,
+        started: mpsc::SyncSender<usize>,
         completed: mpsc::SyncSender<usize>,
     }
 
     impl ControlPlaneJobExecutor for StallOnceExecutor {
         fn execute(&mut self, _operation: ControlPlaneOperation) -> ControlPlaneJobResult {
+            let _ = self.started.send(self.attempt);
             if self.attempt == 0 {
                 let (lock, wake) = &*self.gate;
                 let mut released = lock.lock().expect("gate lock");
@@ -2465,6 +2455,7 @@ components = ["explorer"]
     fn stalled_worker_is_bounded_and_replaced_for_future_crud() {
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started_tx, started_rx) = mpsc::sync_channel(4);
         let (completed_tx, completed_rx) = mpsc::sync_channel(4);
         let mut jobs = ControlPlaneJobs::with_factory(Duration::from_millis(20), {
             let attempts = Arc::clone(&attempts);
@@ -2473,11 +2464,13 @@ components = ["explorer"]
                 Box::new(StallOnceExecutor {
                     attempt: attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
                     gate: Arc::clone(&gate),
+                    started: started_tx.clone(),
                     completed: completed_tx.clone(),
                 })
             }
         });
         jobs.submit(create_workspace("stalled")).unwrap();
+        assert_eq!(started_rx.recv().unwrap(), 0);
         jobs.submit(create_workspace("next")).unwrap();
         jobs.submit(create_workspace("last")).unwrap();
 
@@ -2506,6 +2499,7 @@ components = ["explorer"]
     #[test]
     fn second_stalled_worker_trips_circuit_and_drains_queue() {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started_tx, _started_rx) = mpsc::sync_channel(4);
         let (completed_tx, _completed_rx) = mpsc::sync_channel(4);
         let mut jobs = ControlPlaneJobs::with_factory(Duration::from_millis(20), {
             let gate = Arc::clone(&gate);
@@ -2513,6 +2507,7 @@ components = ["explorer"]
                 Box::new(StallOnceExecutor {
                     attempt: 0,
                     gate: Arc::clone(&gate),
+                    started: started_tx.clone(),
                     completed: completed_tx.clone(),
                 })
             }
@@ -2896,7 +2891,6 @@ components = ["explorer"]
                     transport: crate::control_plane::RemoteTransport::Openssh,
                     target: "example.com".into(),
                     propagate_keybindings: false,
-                    auto_forward_ports: false,
                 },
                 3 => ControlPlaneRequest::Refresh,
                 4 => ControlPlaneRequest::ResetSession(session.clone()),

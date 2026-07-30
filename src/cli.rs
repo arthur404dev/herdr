@@ -1,13 +1,13 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::api::client::{ApiClient, ApiClientError};
-use crate::api::schema::{
-    AgentStatus, ClientWindowTitleSetParams, EmptyParams, EventData, EventMatch, EventsWaitParams,
-    Method, OutputMatch, PaneAgentState, PaneWaitForOutputParams, ReadFormat, ReadSource, Request,
-    ResponseResult, SplitDirection, SubscriptionEventData, SubscriptionEventEnvelope,
-    SubscriptionEventKind,
+use crate::api::client::{ApiClient, ApiClientError, SubscriptionUpdate};
+use crate::api::schema::{AgentStatus, PaneAgentState, ReadFormat, ReadSource, SplitDirection};
+use crate::protocol::axis_link_v1::generated::{
+    api_operation_arguments, operation_arguments, operation_result, snapshot,
+    ApiOperationArguments, ApiOperationAuthority, ApiRequestPaneTarget, ApiResultAgentStatus,
+    Domain, OperationArguments, OperationCode, OperationResult,
 };
 
 mod agent;
@@ -22,9 +22,11 @@ mod catalog;
 mod completion;
 mod connection;
 mod integration;
+mod link;
 mod notification;
 mod pane;
 mod plugin;
+mod port;
 mod runtime;
 mod server;
 mod session;
@@ -74,6 +76,8 @@ pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
         "completion" | "completions" => completion::run_completion_command(&args[2..])?,
         "config" => run_config_command(&args[2..])?,
         "connection" => connection::run_connection_command(&args[2..])?,
+        "link" => link::run_link_command(&args[2..])?,
+        "port" => port::run_port_command(&args[2..])?,
         "catalog" => catalog::run_catalog_command(&args[2..])?,
         "channel" => run_channel_command(&args[2..])?,
         "workspace" => workspace::run_workspace_command(&args[2..])?,
@@ -174,7 +178,7 @@ fn channel_set(args: &[String]) -> std::io::Result<i32> {
         ChannelSetInstallAction::RunSelfUpdate => {}
     }
 
-    if let Err(err) = crate::update::self_update(crate::update::SelfUpdateOptions::default()) {
+    if let Err(err) = crate::update::self_update(crate::update::SelfUpdateOptions) {
         eprintln!("update failed: {err}");
         eprintln!("Run `axis update` to retry.");
         return Ok(1);
@@ -537,22 +541,24 @@ fn terminal_title(args: &[String]) -> std::io::Result<i32> {
                 eprintln!("usage: axis terminal title set <title>");
                 return Ok(2);
             }
-            print_response(&send_request(&Request {
-                id: "cli:terminal:title:set".into(),
-                method: Method::ClientWindowTitleSet(ClientWindowTitleSetParams {
-                    title: args[1].clone(),
-                }),
-            })?)
+            print_api_operation(
+                OperationCode::OperationClientWindowTitleSet,
+                api_operation_arguments::Value::ClientWindowTitleSet(
+                    crate::protocol::axis_link_v1::generated::ApiRequestClientWindowTitleSetParams {
+                        title: Some(args[1].clone()),
+                    },
+                ),
+            )
         }
         Some("clear") => {
             if args.len() != 1 {
                 eprintln!("usage: axis terminal title clear");
                 return Ok(2);
             }
-            print_response(&send_request(&Request {
-                id: "cli:terminal:title:clear".into(),
-                method: Method::ClientWindowTitleClear(EmptyParams::default()),
-            })?)
+            print_api_operation(
+                OperationCode::OperationClientWindowTitleClear,
+                api_operation_arguments::Value::ClientWindowTitleClear(Default::default()),
+            )
         }
         Some("help" | "--help" | "-h") => {
             eprintln!("usage: axis terminal title set <title>");
@@ -659,30 +665,84 @@ fn wait_output(args: &[String]) -> std::io::Result<i32> {
     };
 
     let matcher = if regex {
-        OutputMatch::Regex { value: match_value }
+        crate::protocol::axis_link_v1::generated::api_request_output_match::Value::Regex(
+            crate::protocol::axis_link_v1::generated::ApiRequestOutputMatchRegex {
+                value: Some(match_value),
+            },
+        )
     } else {
-        OutputMatch::Substring { value: match_value }
+        crate::protocol::axis_link_v1::generated::api_request_output_match::Value::Substring(
+            crate::protocol::axis_link_v1::generated::ApiRequestOutputMatchSubstring {
+                value: Some(match_value),
+            },
+        )
     };
-
-    let response = send_request(&Request {
-        id: "cli:wait:output".into(),
-        method: Method::PaneWaitForOutput(PaneWaitForOutputParams {
-            pane_id,
-            source,
-            lines,
-            r#match: matcher,
-            timeout_ms,
-            strip_ansi,
+    let params = crate::protocol::axis_link_v1::generated::ApiRequestPaneWaitForOutputParams {
+        pane_id: Some(pane_id),
+        source: Some(match source {
+            ReadSource::Visible => {
+                crate::protocol::axis_link_v1::generated::ApiRequestReadSource::Visible as i32
+            }
+            ReadSource::Recent => {
+                crate::protocol::axis_link_v1::generated::ApiRequestReadSource::Recent as i32
+            }
+            ReadSource::RecentUnwrapped => {
+                crate::protocol::axis_link_v1::generated::ApiRequestReadSource::RecentUnwrapped
+                    as i32
+            }
+            ReadSource::Detection => {
+                crate::protocol::axis_link_v1::generated::ApiRequestReadSource::Detection as i32
+            }
         }),
-    })?;
-
-    if response.get("error").is_some() {
-        eprintln!("{}", serde_json::to_string(&response).unwrap());
-        return Ok(1);
+        lines,
+        timeout_ms,
+        strip_ansi: Some(strip_ansi),
+        r#match: Some(
+            crate::protocol::axis_link_v1::generated::ApiRequestOutputMatch {
+                value: Some(matcher),
+            },
+        ),
+    };
+    let deadline = Instant::now()
+        + Duration::from_millis(
+            timeout_ms.unwrap_or(crate::api::client::DEFAULT_API_IO_TIMEOUT.as_millis() as u64),
+        );
+    loop {
+        match send_operation(
+            OperationCode::OperationPaneWaitForOutput,
+            api_operation_arguments(api_operation_arguments::Value::PaneWaitForOutput(
+                params.clone(),
+            )),
+        ) {
+            Ok(result) => {
+                let json = match result.value.as_ref() {
+                    Some(operation_result::Value::Api(value)) => serde_json::to_string(value),
+                    _ => serde_json::to_string(&result),
+                }
+                .map_err(std::io::Error::other)?;
+                println!("{json}");
+                return Ok(0);
+            }
+            Err(ApiClientError::Remote(error))
+                if error.code
+                    == crate::protocol::axis_link_v1::generated::ErrorCode::DeadlineExceeded
+                        as i32
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(
+                    Duration::from_millis(25)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({ "error": { "code": null, "message": error.to_string() } })
+                );
+                return Ok(1);
+            }
+        }
     }
-
-    println!("{}", serde_json::to_string(&response).unwrap());
-    Ok(0)
 }
 
 fn wait_agent_status(args: &[String]) -> std::io::Result<i32> {
@@ -734,143 +794,363 @@ fn wait_for_agent_status_change(
     agent_status: AgentStatus,
     timeout_ms: Option<u64>,
 ) -> std::io::Result<i32> {
-    let request = Request {
-        id: "cli:wait:agent-status".into(),
-        method: Method::EventsWait(EventsWaitParams {
-            match_event: EventMatch::PaneAgentStatusChanged {
-                pane_id,
-                agent_status,
-            },
-            timeout_ms,
-        }),
-    };
-    let response = send_request(&request)?;
-    match crate::api::client::parse_response_value(response) {
-        Ok(success) => {
-            let ResponseResult::WaitMatched { event } = success.result else {
-                return Err(std::io::Error::other("unexpected wait response result"));
-            };
-            let EventData::PaneAgentStatusChanged {
-                pane_id,
-                workspace_id,
-                agent_status,
-                agent,
-                title,
-                display_agent,
-                custom_status,
-                state_labels,
-            } = event.data
-            else {
-                return Err(std::io::Error::other("unexpected wait event data"));
-            };
-            let event = SubscriptionEventEnvelope {
-                event: SubscriptionEventKind::PaneAgentStatusChanged,
-                data: SubscriptionEventData::PaneAgentStatusChanged(
-                    crate::api::schema::PaneAgentStatusChangedEvent {
-                        pane_id,
-                        workspace_id,
-                        agent_status,
-                        agent,
-                        custom_status,
-                        title,
-                        display_agent,
-                        state_labels,
-                    },
-                ),
-            };
-            println!(
-                "{}",
-                serde_json::to_string(&event).map_err(std::io::Error::other)?
-            );
-            Ok(0)
-        }
-        Err(ApiClientError::ErrorResponse(response)) => {
-            if response.error.code == "timeout" {
-                eprintln!("timed out waiting for agent status change");
-            } else {
-                eprintln!(
-                    "{}",
-                    serde_json::to_string(&response).map_err(std::io::Error::other)?
-                );
-            }
-            Ok(1)
-        }
-        Err(err) => Err(api_client_error_to_io(err)),
+    let pane = resolve_pane(&pane_id).map_err(api_client_error_to_io)?;
+    if pane_agent_status_satisfied(agent_status, pane.agent_status) {
+        println!(
+            "{}",
+            serde_json::to_string(&pane).map_err(std::io::Error::other)?
+        );
+        return Ok(0);
     }
-}
-
-pub(super) fn wait_for_agent_change(
-    request: Request,
-    timeout_ms: Option<u64>,
-    timeout_message: &str,
-) -> std::io::Result<i32> {
-    let read_timeout = timeout_ms.map(Duration::from_millis);
-    let (ack, mut stream) = ApiClient::local()
-        .subscribe_value(&request, read_timeout)
-        .map_err(api_client_error_to_io)?;
-    if let Err(err) = crate::api::client::parse_response_value(ack) {
-        if let ApiClientError::ErrorResponse(response) = err {
-            eprintln!("{}", serde_json::to_string(&response).unwrap());
-            return Ok(1);
-        }
-        return Err(api_client_error_to_io(err));
-    }
-
-    match stream.next_event() {
-        Ok(None) => {
-            eprintln!("subscription closed before event arrived");
-            Ok(1)
-        }
-        Ok(Some(event_value)) => {
-            println!("{}", serde_json::to_string(&event_value).unwrap());
-            Ok(0)
-        }
-        Err(ApiClientError::Io(err)) if api_timeout_error(&err) => {
-            eprintln!("{timeout_message}");
-            Ok(1)
-        }
-        Err(err) => Err(api_client_error_to_io(err)),
-    }
-}
-
-pub(super) fn print_response(response: &serde_json::Value) -> std::io::Result<i32> {
-    if response.get("error").is_some() {
-        eprintln!("{}", serde_json::to_string(response).unwrap());
-        return Ok(1);
-    }
-
-    println!("{}", serde_json::to_string(response).unwrap());
-    Ok(0)
-}
-
-pub(super) fn send_ok_request(method: Method) -> std::io::Result<i32> {
-    let response = send_request(&Request {
-        id: "cli:request".into(),
-        method,
-    })?;
-
-    if response.get("error").is_some() {
-        eprintln!("{}", serde_json::to_string(&response).unwrap());
-        return Ok(1);
-    }
-
-    Ok(0)
-}
-
-pub(super) fn send_request(request: &Request) -> std::io::Result<serde_json::Value> {
-    ApiClient::local()
-        .request_value(request)
-        .map_err(api_client_error_to_io)
-}
-
-fn api_timeout_error(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    wait_for_domain_predicate(
+        Domain::Panes,
+        pane.revision.unwrap_or_default(),
+        timeout_ms,
+        "timed out waiting for agent status",
+        || {
+            let pane = resolve_pane(&pane_id).map_err(api_client_error_to_io)?;
+            pane_agent_status_satisfied(agent_status, pane.agent_status)
+                .then(|| serde_json::to_string(&pane).map_err(std::io::Error::other))
+                .transpose()
+        },
     )
 }
 
-fn api_client_error_to_io(err: ApiClientError) -> std::io::Error {
+fn resolve_pane(
+    pane_id: &str,
+) -> Result<crate::protocol::axis_link_v1::generated::ApiResultPaneInfo, ApiClientError> {
+    let result = send_operation(
+        OperationCode::OperationPaneGet,
+        api_operation_arguments(api_operation_arguments::Value::PaneGet(
+            ApiRequestPaneTarget {
+                pane_id: Some(pane_id.to_owned()),
+            },
+        )),
+    )?;
+    let Some(operation_result::Value::Api(api)) = result.value else {
+        return Err(ApiClientError::Protocol(
+            "pane get returned a non-API result",
+        ));
+    };
+    let Some(crate::protocol::axis_link_v1::generated::api_operation_result::Value::PaneInfo(
+        result,
+    )) = api.value
+    else {
+        return Err(ApiClientError::Protocol(
+            "pane get returned an unexpected API result",
+        ));
+    };
+    result.pane.ok_or(ApiClientError::Protocol(
+        "pane get response did not include pane",
+    ))
+}
+
+fn pane_agent_status_satisfied(desired: AgentStatus, current: Option<i32>) -> bool {
+    let Some(current) = current.and_then(|value| ApiResultAgentStatus::try_from(value).ok()) else {
+        return false;
+    };
+    matches!(
+        (desired, current),
+        (AgentStatus::Idle, ApiResultAgentStatus::Idle)
+            | (AgentStatus::Working, ApiResultAgentStatus::Working)
+            | (AgentStatus::Blocked, ApiResultAgentStatus::Blocked)
+            | (AgentStatus::Done, ApiResultAgentStatus::Done)
+            | (AgentStatus::Unknown, ApiResultAgentStatus::Unknown)
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WaitUpdateAction {
+    Print,
+    Ignore,
+    Resync,
+}
+
+fn wait_update_action(
+    update: &SubscriptionUpdate,
+    domain: Domain,
+    revision: u64,
+) -> WaitUpdateAction {
+    match update {
+        SubscriptionUpdate::Snapshot(value) if value.domain == domain as i32 => {
+            WaitUpdateAction::Print
+        }
+        SubscriptionUpdate::Delta(value) if value.domain == domain as i32 => {
+            if revision.checked_add(1) == Some(value.revision) {
+                WaitUpdateAction::Print
+            } else {
+                WaitUpdateAction::Resync
+            }
+        }
+        SubscriptionUpdate::ResyncRequired(value) if value.domain == domain as i32 => {
+            WaitUpdateAction::Resync
+        }
+        _ => WaitUpdateAction::Ignore,
+    }
+}
+
+pub(super) fn wait_for_domain_predicate(
+    domain: Domain,
+    after_revision: u64,
+    timeout_ms: Option<u64>,
+    timeout_message: &str,
+    mut predicate: impl FnMut() -> std::io::Result<Option<String>>,
+) -> std::io::Result<i32> {
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(15_000));
+    let deadline = Instant::now() + timeout;
+    let mut client = ApiClient::connect().map_err(api_client_error_to_io)?;
+    let snapshot = client
+        .subscribe(domain, after_revision, timeout)
+        .map_err(api_client_error_to_io)?;
+    let mut revision = snapshot.revision;
+    if let Some(value) = predicate()? {
+        println!("{value}");
+        return Ok(0);
+    }
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            eprintln!("{timeout_message}");
+            return Ok(1);
+        }
+        let update = match client.next_update(remaining) {
+            Ok(update) => update,
+            Err(error) if wait_connection_can_reconnect(&error) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    eprintln!("{timeout_message}");
+                    return Ok(1);
+                }
+                client = ApiClient::connect().map_err(api_client_error_to_io)?;
+                revision = client
+                    .subscribe(domain, revision, remaining)
+                    .map_err(api_client_error_to_io)?
+                    .revision;
+                if let Some(value) = predicate()? {
+                    println!("{value}");
+                    return Ok(0);
+                }
+                continue;
+            }
+            Err(error) => return Err(api_client_error_to_io(error)),
+        };
+        match wait_update_action(&update, domain, revision) {
+            WaitUpdateAction::Ignore => continue,
+            WaitUpdateAction::Resync => {
+                revision = client
+                    .resync(domain, remaining)
+                    .map_err(api_client_error_to_io)?
+                    .revision;
+            }
+            WaitUpdateAction::Print => {
+                revision = match &update {
+                    SubscriptionUpdate::Snapshot(value) => value.revision,
+                    SubscriptionUpdate::Delta(value) => value.revision,
+                    SubscriptionUpdate::ResyncRequired(_) => revision,
+                };
+            }
+        }
+        if let Some(value) = predicate()? {
+            println!("{value}");
+            return Ok(0);
+        }
+    }
+}
+
+fn wait_connection_can_reconnect(error: &ApiClientError) -> bool {
+    match error {
+        ApiClientError::Closed => true,
+        ApiClientError::Io(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    }
+}
+
+pub(super) fn api_operation_arguments(value: api_operation_arguments::Value) -> OperationArguments {
+    api_operation_arguments_with_authority(value, None)
+}
+
+pub(super) fn api_operation_arguments_with_authority(
+    value: api_operation_arguments::Value,
+    authority: Option<ApiOperationAuthority>,
+) -> OperationArguments {
+    OperationArguments {
+        value: Some(operation_arguments::Value::Api(ApiOperationArguments {
+            value: Some(value),
+            authority,
+        })),
+    }
+}
+
+pub(super) fn pane_authority(pane_id: &str) -> std::io::Result<ApiOperationAuthority> {
+    let mut client = ApiClient::connect().map_err(api_client_error_to_io)?;
+    pane_authority_with_client(&mut client, pane_id)
+}
+
+fn pane_authority_with_client(
+    client: &mut ApiClient,
+    pane_id: &str,
+) -> std::io::Result<ApiOperationAuthority> {
+    let snapshot = client
+        .subscribe(Domain::Panes, 0, crate::api::client::DEFAULT_API_IO_TIMEOUT)
+        .map_err(api_client_error_to_io)?;
+    let Some(snapshot::Value::Panes(catalog)) = snapshot.value else {
+        return Err(std::io::Error::other(
+            "pane snapshot returned an unexpected domain",
+        ));
+    };
+    let pane = catalog
+        .panes
+        .into_iter()
+        .find(|pane| pane.pane_id == pane_id)
+        .ok_or_else(|| std::io::Error::other(format!("pane not found: {pane_id}")))?;
+    Ok(ApiOperationAuthority {
+        workspace_id: Some(pane.workspace_id),
+        pane_id: Some(pane.pane_id),
+        ownership_generation: Some(pane.ownership_generation),
+        ..Default::default()
+    })
+}
+
+pub(super) fn send_operation(
+    operation: OperationCode,
+    arguments: OperationArguments,
+) -> Result<OperationResult, ApiClientError> {
+    ApiClient::connect()?.request(
+        operation,
+        arguments,
+        crate::api::client::DEFAULT_API_IO_TIMEOUT,
+    )
+}
+
+#[cfg(test)]
+fn api_result(
+    result: &OperationResult,
+) -> std::io::Result<&crate::protocol::axis_link_v1::generated::ApiOperationResult> {
+    match result.value.as_ref() {
+        Some(operation_result::Value::Api(value)) => Ok(value),
+        _ => Err(std::io::Error::other("operation returned a non-API result")),
+    }
+}
+
+pub(super) fn print_operation(
+    operation: OperationCode,
+    arguments: OperationArguments,
+) -> std::io::Result<i32> {
+    let mut client = ApiClient::connect().map_err(api_client_error_to_io)?;
+    print_operation_with_client(&mut client, operation, arguments)
+}
+
+fn print_operation_with_client(
+    client: &mut ApiClient,
+    operation: OperationCode,
+    arguments: OperationArguments,
+) -> std::io::Result<i32> {
+    let agent_start_name = match arguments.value.as_ref() {
+        Some(operation_arguments::Value::Api(api)) => match api.value.as_ref() {
+            Some(api_operation_arguments::Value::AgentStart(params)) => params.name.clone(),
+            _ => None,
+        },
+        _ => None,
+    };
+    match client.request(
+        operation,
+        arguments,
+        crate::api::client::DEFAULT_API_IO_TIMEOUT,
+    ) {
+        Ok(result) => {
+            let json = match result.value.as_ref() {
+                Some(operation_result::Value::Api(value)) => serde_json::to_string(value),
+                _ => serde_json::to_string(&result),
+            }
+            .map_err(std::io::Error::other)?;
+            println!("{json}");
+            Ok(0)
+        }
+        Err(err) => {
+            let (code, message) = match (&operation, &err) {
+                (OperationCode::OperationWorktreeRemove, ApiClientError::Remote(error))
+                    if error.code
+                        == crate::protocol::axis_link_v1::generated::ErrorCode::FailedPrecondition
+                            as i32 =>
+                {
+                    (Some("dirty_worktree_requires_force"), err.to_string())
+                }
+                (OperationCode::OperationAgentStart, ApiClientError::Remote(error))
+                    if error.code
+                        == crate::protocol::axis_link_v1::generated::ErrorCode::Conflict as i32 =>
+                {
+                    (
+                        Some("agent_name_conflict"),
+                        format!(
+                            "agent {} already exists",
+                            agent_start_name.as_deref().unwrap_or("with that name")
+                        ),
+                    )
+                }
+                _ => (None, err.to_string()),
+            };
+            eprintln!(
+                "{}",
+                serde_json::json!({ "error": { "code": code, "message": message } })
+            );
+            Ok(1)
+        }
+    }
+}
+
+pub(super) fn print_api_operation(
+    operation: OperationCode,
+    value: api_operation_arguments::Value,
+) -> std::io::Result<i32> {
+    print_operation(operation, api_operation_arguments(value))
+}
+
+pub(super) fn print_authorized_api_operation(
+    operation: OperationCode,
+    value: api_operation_arguments::Value,
+    pane_id: &str,
+) -> std::io::Result<i32> {
+    let mut client = ApiClient::connect().map_err(api_client_error_to_io)?;
+    let mut authority = pane_authority_with_client(&mut client, pane_id)?;
+    // Pane-targeted operations bind only pane identity and ownership generation.
+    // Workspace identity is projected context, not part of their ratified authority fields.
+    authority.workspace_id = None;
+    print_operation_with_client(
+        &mut client,
+        operation,
+        api_operation_arguments_with_authority(value, Some(authority)),
+    )
+}
+
+pub(super) fn print_typed_operation(operation: OperationCode) -> std::io::Result<i32> {
+    let arguments = OperationArguments {
+        value: Some(operation_arguments::Value::Empty(Default::default())),
+    };
+    match send_operation(operation, arguments) {
+        Ok(result) => {
+            println!(
+                "{}",
+                serde_json::to_string(&result).map_err(std::io::Error::other)?
+            );
+            Ok(0)
+        }
+        Err(err) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({ "error": { "message": err.to_string() } })
+            );
+            Ok(1)
+        }
+    }
+}
+
+pub(super) fn api_client_error_to_io(err: ApiClientError) -> std::io::Error {
     match err {
         ApiClientError::Io(err) => err,
         err => std::io::Error::other(err),
@@ -1062,6 +1342,99 @@ mod tests {
         assert_eq!(
             super::parse_env_assignment("AXIS_ROLE").unwrap_err(),
             "env must use KEY=VALUE"
+        );
+    }
+
+    #[test]
+    fn top_level_agent_wait_rechecks_exact_status() {
+        use crate::api::schema::AgentStatus;
+        use crate::protocol::axis_link_v1::generated::ApiResultAgentStatus;
+
+        assert!(super::pane_agent_status_satisfied(
+            AgentStatus::Done,
+            Some(ApiResultAgentStatus::Done as i32),
+        ));
+        assert!(!super::pane_agent_status_satisfied(
+            AgentStatus::Idle,
+            Some(ApiResultAgentStatus::Done as i32),
+        ));
+        assert!(!super::pane_agent_status_satisfied(
+            AgentStatus::Working,
+            None
+        ));
+    }
+
+    #[test]
+    fn wait_reconnects_only_after_transport_closure() {
+        assert!(super::wait_connection_can_reconnect(
+            &crate::api::client::ApiClientError::Closed
+        ));
+        assert!(super::wait_connection_can_reconnect(
+            &crate::api::client::ApiClientError::Io(std::io::Error::from(
+                std::io::ErrorKind::ConnectionReset
+            ))
+        ));
+        assert!(!super::wait_connection_can_reconnect(
+            &crate::api::client::ApiClientError::DeadlineExceeded
+        ));
+    }
+
+    #[test]
+    fn wait_gap_requires_domain_resync() {
+        use crate::api::client::SubscriptionUpdate;
+        use crate::protocol::axis_link_v1::generated::{Delta, Domain};
+
+        let update = SubscriptionUpdate::Delta(Delta {
+            domain: Domain::Panes as i32,
+            revision: 5,
+            ..Default::default()
+        });
+        assert_eq!(
+            super::wait_update_action(&update, Domain::Panes, 3),
+            super::WaitUpdateAction::Resync
+        );
+        assert_eq!(
+            super::wait_update_action(&update, Domain::Panes, 4),
+            super::WaitUpdateAction::Print
+        );
+    }
+
+    #[test]
+    fn typed_api_arguments_preserve_exact_authority() {
+        use crate::protocol::axis_link_v1::generated::{
+            api_operation_arguments, operation_arguments, ApiOperationAuthority,
+            ApiRequestEmptyParams,
+        };
+
+        let arguments = super::api_operation_arguments_with_authority(
+            api_operation_arguments::Value::SessionSnapshot(ApiRequestEmptyParams {}),
+            Some(ApiOperationAuthority {
+                pane_id: Some("pane-7".into()),
+                ownership_generation: Some(42),
+                ..Default::default()
+            }),
+        );
+        let Some(operation_arguments::Value::Api(api)) = arguments.value else {
+            panic!("expected typed API arguments");
+        };
+        let authority = api.authority.expect("authority");
+        assert_eq!(authority.pane_id.as_deref(), Some("pane-7"));
+        assert_eq!(authority.ownership_generation, Some(42));
+    }
+
+    #[test]
+    fn operation_result_mismatch_is_rejected() {
+        use crate::protocol::axis_link_v1::generated::{
+            operation_result, EmptyResult, OperationResult, ResultCode,
+        };
+
+        let result = OperationResult {
+            code: ResultCode::ResultOk as i32,
+            value: Some(operation_result::Value::Empty(EmptyResult {})),
+        };
+        assert_eq!(
+            super::api_result(&result).unwrap_err().to_string(),
+            "operation returned a non-API result"
         );
     }
 }

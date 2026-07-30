@@ -18,7 +18,7 @@ case "$action" in
 esac
 
 [ "${AXIS_ENV:-}" = "1" ] || exit 0
-[ -n "${AXIS_SOCKET_PATH:-}" ] || exit 0
+[ -n "${AXIS_BIN_PATH:-}" ] || exit 0
 [ -n "${AXIS_PANE_ID:-}" ] || exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
 
@@ -26,16 +26,16 @@ AXIS_ACTION="$action" AXIS_HOOK_INPUT_FILE="$hook_input_file" python3 - <<'PY'
 import json
 import os
 import random
-import socket
+import subprocess
 import time
 
 source = "axis:mastracode"
 action = os.environ.get("AXIS_ACTION", "")
 pane_id = os.environ.get("AXIS_PANE_ID")
-socket_path = os.environ.get("AXIS_SOCKET_PATH")
+axis_bin = os.environ.get("AXIS_BIN_PATH")
 hook_input_file = os.environ.get("AXIS_HOOK_INPUT_FILE")
 
-if not pane_id or not socket_path:
+if not pane_id or not axis_bin:
     raise SystemExit(0)
 
 hook_input = {}
@@ -82,15 +82,15 @@ else:
         request["params"]["agent_session_id"] = agent_session_id
 
 try:
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    client.settimeout(0.5)
-    client.connect(socket_path)
-    client.sendall((json.dumps(request) + "\n").encode())
-    try:
-        client.recv(4096)
-    except Exception:
-        pass
-    client.close()
+    operation = "release-agent" if action == "release" else "report-agent"
+    args = [axis_bin, "pane", operation, pane_id, "--source", source,
+            "--agent", "mastracode", "--seq", str(report_seq)]
+    if action != "release":
+        args += ["--state", action]
+    if agent_session_id:
+        args += ["--agent-session-id", agent_session_id]
+    subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=2, check=False)
 except Exception:
     pass
 PY

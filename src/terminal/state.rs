@@ -269,8 +269,9 @@ impl TerminalState {
                 .hook_authority
                 .as_ref()
                 .map(|authority| authority.source.clone());
-            self.suppress_current_full_lifecycle_hook_authority(
+            self.suppress_current_full_lifecycle_hook_authority_at(
                 FullLifecycleHookSuppressionReason::ProcessExit,
+                now,
             );
             if let Some(source) = cleared_source {
                 self.hook_report_sequences.remove(&source);
@@ -536,6 +537,14 @@ impl TerminalState {
         &mut self,
         reason: FullLifecycleHookSuppressionReason,
     ) {
+        self.suppress_current_full_lifecycle_hook_authority_at(reason, Instant::now());
+    }
+
+    fn suppress_current_full_lifecycle_hook_authority_at(
+        &mut self,
+        reason: FullLifecycleHookSuppressionReason,
+        observed_at: Instant,
+    ) {
         if let Some((source, agent_label, session_ref)) =
             self.hook_authority.as_ref().and_then(|authority| {
                 crate::detect::full_lifecycle_hook_authority(
@@ -551,11 +560,12 @@ impl TerminalState {
                 })
             })
         {
-            self.suppress_full_lifecycle_hook_report_with_session_ref(
+            self.suppress_full_lifecycle_hook_report_with_session_ref_at(
                 source,
                 agent_label,
                 session_ref,
                 reason,
+                observed_at,
             );
         }
     }
@@ -587,12 +597,29 @@ impl TerminalState {
         session_ref: Option<crate::agent_resume::AgentSessionRef>,
         reason: FullLifecycleHookSuppressionReason,
     ) {
+        self.suppress_full_lifecycle_hook_report_with_session_ref_at(
+            source,
+            agent_label,
+            session_ref,
+            reason,
+            Instant::now(),
+        );
+    }
+
+    fn suppress_full_lifecycle_hook_report_with_session_ref_at(
+        &mut self,
+        source: String,
+        agent_label: String,
+        session_ref: Option<crate::agent_resume::AgentSessionRef>,
+        reason: FullLifecycleHookSuppressionReason,
+        observed_at: Instant,
+    ) {
         self.suppressed_full_lifecycle_hook_reports.insert(
             source,
             SuppressedFullLifecycleHookReport {
                 agent_label,
                 session_ref,
-                observed_at: Instant::now(),
+                observed_at,
                 reason,
             },
         );

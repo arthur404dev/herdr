@@ -6,28 +6,26 @@ description: Author local Axis plugins with manifest actions, event hooks, and p
 Axis plugins are shareable, executable workflow packages. A plugin can be a
 Bash script, JavaScript app, Lua script, Rust binary, or any other argv command
 your machine can run. Axis owns the host surface: installation, manifest
-validation, keybindings, terminal panes, events, invocation context, and socket
-access. The plugin owns its implementation language, dependencies, files, and
+validation, keybindings, terminal panes, events, invocation context, and Link-backed
+CLI access. The plugin owns its implementation language, dependencies, files, and
 durable state.
 
 Plugins exist so Axis can stay lean. The core stays focused on terminal
-workspaces, panes, agents, and a stable CLI/socket API. Plugins turn that
+workspaces, panes, agents, and a stable CLI backed by Axis Link. Plugins turn that
 existing extension surface into reusable workflows that people can build,
 install, and share without adding every workflow to Axis itself.
 
 A plugin is not an SDK integration. It is a directory with a
 `axis-plugin.toml` manifest and commands Axis can launch. Axis validates the
 manifest, injects runtime context, starts the declared commands, and records
-logs. The commands call back into Axis through the CLI or socket when they need
+logs. The commands call back into Axis through fixed CLI operations when they need
 to do more work.
 
-There is no separate plugin SDK or restricted command set. The entire Axis CLI
-is the plugin API: every command in the [CLI reference](/docs/cli-reference/) is
-available to a plugin, and anything you can run as `axis ...` yourself a plugin
-can run too. Most plugins should call Axis through `AXIS_BIN_PATH`, which
-points at the running Axis binary. That keeps plugins portable across Unix
-sockets and Windows named pipes. Use the [socket API](/docs/socket-api/) when
-you want to send raw JSON requests yourself.
+There is no separate plugin SDK. The Axis CLI is the plugin API: commands in the
+[CLI reference](/docs/cli-reference/) are available through `AXIS_BIN_PATH`,
+which points at the running Axis binary. Fixed CLI operations use Axis Link and
+stay portable across Unix and Windows; plugins should not write protocol frames
+to `AXIS_SOCKET_PATH` or build a generic API-method tunnel.
 
 Runtime action registration and native non-terminal plugin UI are not part of
 plugin v1. Actions, event hooks, panes, and link handlers are all declared in
@@ -246,13 +244,12 @@ agent, selected text, clicked URL, and link handler fields when they are
 available for that invocation. Shell plugins can read the individual env vars
 for common ids, or parse the context JSON for the full shape.
 
-Use `AXIS_BIN_PATH` when a plugin needs to call Axis portably from Node,
-PowerShell, Bash, or another runtime. The raw socket transport behind
-`AXIS_SOCKET_PATH` is OS-specific: Unix clients connect to a Unix socket path,
-while Windows clients connect to a named pipe. CLI calls through
-`AXIS_BIN_PATH` avoid that transport difference. See the
-[CLI reference](/docs/cli-reference/) for available commands and
-[socket API](/docs/socket-api/) for raw request shapes.
+Use `AXIS_BIN_PATH` when a plugin needs to call Axis from Node, PowerShell,
+Bash, or another runtime. Invoke a fixed operation such as
+`pane report-agent` or `pane report-agent-session`; the CLI uses Axis Link and
+handles the platform endpoint. `AXIS_SOCKET_PATH` identifies that canonical
+Link endpoint but is not a newline-JSON plugin interface. See the
+[CLI reference](/docs/cli-reference/) for available commands.
 
 ## Panes
 
@@ -263,7 +260,7 @@ closes. A `plugin.pane.open` request can override the manifest placement with
 
 Plugin panes are normal Axis panes after they open. Plugins can call standard
 pane APIs such as `pane.move`, `pane.swap`, `pane.resize`, and `pane.zoom`
-through the socket or CLI; Axis keeps plugin pane ownership attached to the
+through fixed CLI operations; Axis keeps plugin pane ownership attached to the
 underlying pane when it moves across tabs or workspaces.
 
 On Windows, build commands, action commands, and event commands resolve common

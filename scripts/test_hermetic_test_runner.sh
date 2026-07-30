@@ -37,7 +37,6 @@ assert "AXIS_ENV" not in os.environ
 assert "AXIS_CONFIG_PATH" not in os.environ
 assert "AXIS_LIVE_SYSTEMD_TEST" not in os.environ
 os.environ.pop("AXIS_SOCKET_PATH", None)
-os.environ.pop("AXIS_CLIENT_SOCKET_PATH", None)
 fallback = Path(os.environ["XDG_CONFIG_HOME"]) / "axis-dev/axis.sock"
 assert not fallback.exists()
 os.environ.pop("AXIS_CONFIG_PATH", None)
@@ -63,7 +62,6 @@ else:
         "AXIS_ENV": "1",
         "AXIS_CONFIG_PATH": str(outer / "installed-config.toml"),
         "AXIS_SOCKET_PATH": str(sentinel),
-        "AXIS_CLIENT_SOCKET_PATH": str(outer / "installed-client.sock"),
         "AXIS_LIVE_SYSTEMD_TEST": "1",
     })
     subprocess.run(

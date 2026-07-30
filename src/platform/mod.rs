@@ -45,6 +45,7 @@ pub struct PaneTcpDialEndpoint {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneTcpListenerResolveError {
+    #[cfg(not(target_os = "linux"))]
     Unsupported,
     Incomplete,
     NotFound,
@@ -59,11 +60,42 @@ pub struct PaneTcpListenerSnapshot {
     pub listeners: Vec<PaneTcpListener>,
 }
 
+/// Axis-owned listener evidence used by the neutral Link port catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortCatalogListener {
+    pub listener_id: [u8; 32],
+    pub port: u16,
+    pub family: crate::api::schema::TcpListenerFamily,
+    pub bind: crate::api::schema::TcpListenerBind,
+    pub address: std::net::IpAddr,
+    pub pid: u32,
+    pub process_start_time: u64,
+    pub socket_inode: u64,
+    pub network_namespace_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortCatalogSnapshot {
+    pub supported: bool,
+    pub complete: bool,
+    pub authoritative: bool,
+    pub listeners: Vec<PortCatalogListener>,
+}
+
 #[cfg(not(target_os = "linux"))]
-pub fn resolve_pane_tcp_listener(
-    _request: &PaneProcessRequest<'_>,
-    _listener_id: &str,
-    _listener_limit: usize,
+pub fn port_catalog_snapshot(_server_lineage: &[u8; 16]) -> PortCatalogSnapshot {
+    PortCatalogSnapshot {
+        supported: false,
+        complete: false,
+        authoritative: false,
+        listeners: Vec::new(),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn resolve_port_catalog_listener(
+    _server_lineage: &[u8; 16],
+    _expected: &PortCatalogListener,
 ) -> Result<PaneTcpDialEndpoint, PaneTcpListenerResolveError> {
     Err(PaneTcpListenerResolveError::Unsupported)
 }
@@ -236,23 +268,20 @@ pub(crate) fn detached_custom_command_process(command: &str) -> std::process::Co
     detached_custom_command_process_platform(command)
 }
 
-pub(crate) fn exec_staged_client(
+pub(crate) fn exec_exact(
+    retained: std::fs::File,
     executable: &std::path::Path,
     args: &[std::ffi::OsString],
-    marker: &str,
 ) -> std::io::Error {
-    exec_staged_client_platform(executable, args, marker)
-}
-
-#[cfg(not(windows))]
-pub(crate) fn launch_transient_update(args: &[std::ffi::OsString]) -> std::io::Result<()> {
-    launch_transient_update_platform(args)
+    exec_staged_client_platform(retained, executable, args)
 }
 
 pub(crate) fn pane_custom_command_pty_builder(command: &str) -> portable_pty::CommandBuilder {
     pane_custom_command_pty_builder_platform(command)
 }
 
+// Retained for the isolated legacy remote/client compatibility module until its later migration.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlatformCapabilities {
     pub(crate) live_handoff: bool,
@@ -260,6 +289,8 @@ pub(crate) struct PlatformCapabilities {
     pub(crate) direct_terminal_attach: bool,
 }
 
+// Retained for the isolated legacy remote/client compatibility module until its later migration.
+#[allow(dead_code)]
 pub(crate) const fn capabilities() -> PlatformCapabilities {
     PlatformCapabilities {
         live_handoff: cfg!(unix),
@@ -338,6 +369,40 @@ pub fn launch_managed_server_daemon(
     socket_path: &std::path::Path,
 ) -> std::io::Result<ManagedDaemonLaunch> {
     launch_managed_server_daemon_platform(command, socket_path, ManagedDaemonReadiness::Socket)
+}
+
+#[cfg(unix)]
+pub(crate) fn terminate_managed_daemon(launch: &ManagedDaemonLaunch) -> std::io::Result<()> {
+    if launch.disposition != ManagedDaemonLaunchDisposition::Started || launch.pid == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to terminate a daemon not started by this launcher",
+        ));
+    }
+    match &launch.owner {
+        ManagedDaemonOwner::SystemdUserService { unit } => {
+            let status = std::process::Command::new("systemctl")
+                .args(["--user", "stop", unit])
+                .status()?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("failed to stop managed systemd unit"))
+            }
+        }
+        #[cfg(unix)]
+        ManagedDaemonOwner::ProcessSession => {
+            if unsafe { libc::kill(launch.pid as i32, libc::SIGTERM) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "managed daemon termination is unsupported on this platform",
+        )),
+    }
 }
 
 #[cfg(unix)]
@@ -644,6 +709,7 @@ pub(super) fn already_running_managed_daemon(owner: ManagedDaemonOwner) -> Manag
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn managed_daemon_child_attested() -> bool {
     MANAGED_DAEMON_ATTESTED.load(std::sync::atomic::Ordering::Acquire)
 }
@@ -663,6 +729,8 @@ pub fn detach_server_daemon_command(command: &mut std::process::Command) {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+// Retained for the later JSON API migration; the Link endpoint attests before startup directly.
+#[allow(dead_code)]
 pub fn current_process_is_detached_server_daemon() -> bool {
     managed_daemon_child_attested()
 }
@@ -1052,16 +1120,6 @@ mod launch_guard_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn failed_staged_client_exec_returns_actionable_io_error() {
-        let error = exec_staged_client(
-            std::path::Path::new("/axis-test/missing/staged-client"),
-            &["axis".into(), "client".into()],
-            "AXIS_TEST_REEXEC",
-        );
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-    }
 
     #[test]
     fn relative_socket_identity_is_anchored_to_the_launch_cwd() {

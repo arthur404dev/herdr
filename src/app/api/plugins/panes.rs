@@ -210,7 +210,7 @@ impl App {
         env.extend(super::env::plugin_path_env(plugin));
         env.push((
             crate::api::SOCKET_PATH_ENV_VAR.to_string(),
-            crate::api::socket_path().display().to_string(),
+            crate::api::link_socket_path().display().to_string(),
         ));
         env.push(("AXIS_ENV".to_string(), "1".to_string()));
         env.push(("AXIS_PLUGIN_ID".to_string(), plugin.plugin_id.clone()));

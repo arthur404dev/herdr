@@ -463,8 +463,10 @@ impl App {
                 tracing::warn!(err = %err, url = %url, "failed to invoke plugin link handler");
             }
         }
-        if let Err(err) = crate::platform::open_url(&url) {
-            tracing::warn!(err = %err, url = %url, "failed to open pane URL");
+        if self.route_host_effects_to_client {
+            self.queue_client_host_effect(super::ClientHostEffectIntent::BrowserOpen { url });
+        } else if let Err(err) = crate::platform::open_url(&url) {
+            tracing::warn!(err = %err, "failed to open pane URL");
         }
         true
     }
