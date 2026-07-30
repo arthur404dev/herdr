@@ -7155,11 +7155,11 @@ fn query_completion<C: Clock>(
                     }
                 }
                 let mut channels = BTreeSet::new();
-                if status.activated_sequences.iter().any(|row| {
-                    row.channel.is_empty()
-                        || row.highest_sequence == 0
-                        || !channels.insert(row.channel.as_str())
-                }) {
+                if status
+                    .activated_sequences
+                    .iter()
+                    .any(|row| row.channel.is_empty() || !channels.insert(row.channel.as_str()))
+                {
                     fail(
                         generated::ErrorCode::FailedPrecondition,
                         "activated update sequence invalid",
@@ -9813,6 +9813,44 @@ mod tests {
             .services
             .attachments
             .clear_cleanup_diagnostics_for_test();
+    }
+
+    #[test]
+    fn link_doctor_accepts_unactivated_update_sequences() {
+        let id = [57; 16];
+        let (mut runtime, _) = runtime_with(Role::FullApp, id, 57);
+        let mut snapshots: Vec<_> = {
+            let state = runtime.services.state.lock().unwrap();
+            DOMAINS
+                .into_iter()
+                .map(|domain| state.snapshot(domain).unwrap())
+                .collect()
+        };
+        let update = snapshots
+            .iter_mut()
+            .find(|snapshot| snapshot.domain == Domain::UpdateStatus as i32)
+            .unwrap();
+        update.value = Some(snapshot::Value::UpdateStatus(
+            generated::UpdateStatusState {
+                active: None,
+                activated_sequences: vec![
+                    generated::ActivatedSequence {
+                        channel: "stable".into(),
+                        highest_sequence: 0,
+                    },
+                    generated::ActivatedSequence {
+                        channel: "preview".into(),
+                        highest_sequence: 0,
+                    },
+                ],
+            },
+        ));
+        let server_instance_id = runtime.services.state.lock().unwrap().server_instance_id();
+        *runtime.services.state.lock().unwrap() =
+            RuntimeState::from_snapshots(server_instance_id, snapshots).unwrap();
+
+        let report = doctor_report(&mut runtime, id, 1);
+        assert!(report.healthy, "unexpected failures: {:?}", report.failures);
     }
 
     #[test]
