@@ -732,12 +732,21 @@ impl crate::protocol::axis_link_v1::runtime::RuntimeCleanupService for LinkClean
 }
 
 pub(crate) fn new_shared_runtime(session_id: String) -> io::Result<SharedLinkRuntime> {
-    let mut runtime = CanonicalRuntime::with_system_clock(
+    new_shared_runtime_with_identity(
+        session_id,
         next_server_identity(0x51),
         next_server_identity(0xa7),
-        session_id.clone(),
     )
-    .map_err(runtime_io)?;
+}
+
+pub(crate) fn new_shared_runtime_with_identity(
+    session_id: String,
+    server_instance_id: [u8; 16],
+    process_epoch: [u8; 16],
+) -> io::Result<SharedLinkRuntime> {
+    let mut runtime =
+        CanonicalRuntime::with_system_clock(server_instance_id, process_epoch, session_id.clone())
+            .map_err(runtime_io)?;
     install_production_stream_storage(&mut runtime, &session_id)?;
     runtime.register_cleanup_service(Arc::new(LinkCleanup));
     Ok(Arc::new(Mutex::new(runtime)))

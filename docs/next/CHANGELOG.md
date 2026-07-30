@@ -17,7 +17,7 @@
 ### Fixed
 - Remote clipboard-image forwarding now repairs stale forwarding state and retries without requiring a fresh attach.
 - Live handoff now preserves alternate-screen state.
-- Running 0.8.27 servers can perform the one-time live handoff into the 0.8.28 Axis Link runtime without restoring a legacy client/server transport.
+- Running 0.8.27 servers can perform the one-time live handoff into the 0.8.28 Axis Link runtime without restoring a legacy client/server transport. Replacement runtimes also retain production attachment cleanup, so short-lived Link clients do not accumulate after handoff.
 - New Axis-managed Linux systemd servers and handoff replacements now use process-only service cleanup, so live handoff preserves delegated pane processes. Before handoff, servers started by an older attested runtime automatically receive a one-time runtime-only process-cleanup drop-in; Axis reloads and strictly verifies the unchanged running unit before transferring panes.
 - `axis --remote` now uses only the fixed signed bootstrap command for incompatible or missing servers; shell installers, destination paths, and local executable overrides are no longer update authority.
 

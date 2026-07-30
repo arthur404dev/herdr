@@ -1012,18 +1012,11 @@ impl HeadlessServer {
         let bootstrap_owned =
             crate::bootstrap::parse_owned_marker(&std::env::args().collect::<Vec<_>>())?;
         let link_runtime = if let Some((server, process, context, transfers, _)) = link_handoff {
-            let mut canonical =
-                crate::protocol::axis_link_v1::runtime::CanonicalRuntime::with_system_clock(
-                    server,
-                    process,
-                    reconnect_session.clone(),
-                )
-                .map_err(|error| io::Error::other(format!("{error:?}")))?;
-            crate::server::client_transport::install_production_stream_storage(
-                &mut canonical,
-                &reconnect_session,
+            let runtime = crate::server::client_transport::new_shared_runtime_with_identity(
+                reconnect_session.clone(),
+                server,
+                process,
             )?;
-            let runtime = std::sync::Arc::new(std::sync::Mutex::new(canonical));
             runtime
                 .lock()
                 .map_err(|_| io::Error::other("Axis Link runtime lock poisoned"))?
