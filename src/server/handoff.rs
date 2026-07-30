@@ -351,6 +351,20 @@ pub(crate) fn wait_owned_ack(stream: &mut UnixStream) {
 }
 
 #[cfg(unix)]
+fn is_0_8_27_link_cutover(manifest: &HandoffManifest, current_version: &str) -> bool {
+    manifest.source_version == "0.8.27"
+        && manifest.source_protocol == 19
+        && manifest.expected_version.as_deref() == Some(current_version)
+        && manifest.expected_protocol
+            == Some(crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR)
+        && manifest.link_server_instance_id == [0; 16]
+        && manifest.link_process_epoch == [0; 16]
+        && manifest.link_reconnect_context_id.is_empty()
+        && manifest.link_transferable_nonces.is_empty()
+        && manifest.update.is_none()
+}
+
+#[cfg(unix)]
 pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHandoff> {
     let mut stream = UnixStream::connect(socket_path)?;
     stream.write_all(token.as_bytes())?;
@@ -358,13 +372,20 @@ pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHan
     stream.flush()?;
 
     let manifest_line = read_line_unbuffered(&mut stream)?;
-    let manifest: HandoffManifest =
+    let mut manifest: HandoffManifest =
         serde_json::from_str(&manifest_line).map_err(io::Error::other)?;
     if manifest.version != HANDOFF_VERSION {
         return Err(io::Error::other(format!(
             "unsupported handoff version {}",
             manifest.version
         )));
+    }
+    let current_version = crate::build_info::version();
+    if is_0_8_27_link_cutover(&manifest, &current_version) {
+        manifest.link_server_instance_id =
+            crate::server::client_transport::next_server_identity(0x51);
+        manifest.link_process_epoch = crate::server::client_transport::next_server_identity(0xa7);
+        manifest.link_reconnect_context_id = "axis-link-v1-cutover".into();
     }
     let invalid_update = manifest.update.as_ref().is_some_and(|update| {
         update.transaction_id.is_empty()
@@ -654,6 +675,86 @@ mod tests {
             std::thread::spawn(move || replacement.write_all(reply.as_bytes()).unwrap());
             assert_eq!(wait_owned_result(&mut source).is_ok(), accepted);
         }
+    }
+
+    #[test]
+    fn cutover_gate_rejects_every_near_match() {
+        let manifest = || HandoffManifest {
+            version: HANDOFF_VERSION,
+            source_version: "0.8.27".into(),
+            source_protocol: 19,
+            expected_version: Some(crate::build_info::version()),
+            expected_protocol: Some(crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR),
+            snapshot: serde_json::from_value(serde_json::json!({
+                "version": 3,
+                "workspaces": [],
+                "active": null,
+                "selected": 0
+            }))
+            .unwrap(),
+            host_terminal_theme: crate::terminal_theme::TerminalTheme::default(),
+            panes: vec![],
+            link_server_instance_id: [0; 16],
+            link_process_epoch: [0; 16],
+            link_reconnect_context_id: String::new(),
+            link_transferable_nonces: vec![],
+            update: None,
+        };
+        let current = crate::build_info::version();
+        assert!(is_0_8_27_link_cutover(&manifest(), &current));
+
+        let mut wrong_source = manifest();
+        wrong_source.source_version = "0.8.26".into();
+        assert!(!is_0_8_27_link_cutover(&wrong_source, &current));
+        let mut wrong_protocol = manifest();
+        wrong_protocol.expected_protocol = Some(19);
+        assert!(!is_0_8_27_link_cutover(&wrong_protocol, &current));
+        let mut preexisting_authority = manifest();
+        preexisting_authority.link_server_instance_id = [1; 16];
+        assert!(!is_0_8_27_link_cutover(&preexisting_authority, &current));
+    }
+
+    #[test]
+    fn exact_0_8_27_cutover_import_gets_fresh_link_authority() {
+        let socket_path = std::env::temp_dir().join(format!(
+            "axis-handoff-cutover-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let source = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(read_line_unbuffered(&mut stream).unwrap(), "token\n");
+            serde_json::to_writer(
+                &mut stream,
+                &serde_json::json!({
+                    "version": 2,
+                    "source_version": "0.8.27",
+                    "source_protocol": 19,
+                    "expected_version": crate::build_info::version(),
+                    "expected_protocol": crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR,
+                    "snapshot": {"version": 3, "workspaces": [], "active": null, "selected": 0},
+                    "panes": []
+                }),
+            )
+            .unwrap();
+            stream.write_all(b"\n").unwrap();
+            assert_eq!(read_line_unbuffered(&mut stream).unwrap(), "validated\n");
+        });
+
+        let received = receive(&socket_path, "token").unwrap();
+        assert_ne!(received.manifest.link_server_instance_id, [0; 16]);
+        assert_ne!(received.manifest.link_process_epoch, [0; 16]);
+        assert_eq!(
+            received.manifest.link_reconnect_context_id,
+            "axis-link-v1-cutover"
+        );
+        assert!(received.manifest.link_transferable_nonces.is_empty());
+        source.join().unwrap();
+        std::fs::remove_file(socket_path).unwrap();
     }
 
     #[test]

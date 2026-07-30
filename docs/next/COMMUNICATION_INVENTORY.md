@@ -420,16 +420,16 @@ The JSON manifest is authoritative. Every physical site has a stable path + encl
 | `source:src/server/autodetect.rs:build_server_daemon_command:process_spawn:5ed2b05bc206:1` | 297 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local daemon/session orchestration; not a client-server protocol |
 | `source:src/server/client_transport.rs:fill:framing_read:5b5846d2bd50:1` | 120 | `framing_read` | `production` | `IN_PROCESS_NO_BOUNDARY` | OS entropy read for typed reconnect nonce; not client-server IPC |
 | `source:src/server/handoff.rs:accept_and_validate_on:framing_write:ff4eceb0c673:1` | 286 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
-| `source:src/server/handoff.rs:accept_with_timeout:listener_accept:43889f0984ca:1` | 511 | `listener_accept` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
+| `source:src/server/handoff.rs:accept_with_timeout:listener_accept:43889f0984ca:1` | 532 | `listener_accept` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
 | `source:src/server/handoff.rs:bind_listener:unix_socket:12143bcca95a:1` | 260 | `unix_socket` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
-| `source:src/server/handoff.rs:receive:framing_write:2b8144716312:1` | 409 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
-| `source:src/server/handoff.rs:receive:framing_write:42b719957551:1` | 356 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
-| `source:src/server/handoff.rs:receive:framing_write:ff4eceb0c673:1` | 357 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
-| `source:src/server/handoff.rs:receive:unix_socket:2ba41579b3ca:1` | 355 | `unix_socket` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
+| `source:src/server/handoff.rs:receive:framing_write:2b8144716312:1` | 430 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
+| `source:src/server/handoff.rs:receive:framing_write:42b719957551:1` | 370 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
+| `source:src/server/handoff.rs:receive:framing_write:ff4eceb0c673:1` | 371 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
+| `source:src/server/handoff.rs:receive:unix_socket:2ba41579b3ca:1` | 369 | `unix_socket` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
 | `source:src/server/handoff.rs:report_committed:framing_write:ece0da2c98a9:1` | 330 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
-| `source:src/server/handoff.rs:report_owned:framing_write:b7067de991f5:1` | 443 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
-| `source:src/server/handoff.rs:report_ready:framing_write:99dd3af1f2ec:1` | 427 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
-| `source:src/server/handoff.rs:report_restored:framing_write:2c75c073c4b4:1` | 421 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
+| `source:src/server/handoff.rs:report_owned:framing_write:b7067de991f5:1` | 464 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
+| `source:src/server/handoff.rs:report_ready:framing_write:99dd3af1f2ec:1` | 448 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
+| `source:src/server/handoff.rs:report_restored:framing_write:2c75c073c4b4:1` | 442 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
 | `source:src/server/handoff.rs:spawn_handoff_import:process_spawn:5ed2b05bc206:1` | 95 | `process_spawn` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
 | `source:src/server/handoff.rs:spawn_handoff_import_from_verified_path:process_spawn:f4d75e18e800:1` | 133 | `process_spawn` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
 | `source:src/server/headless.rs:spawn_windows_client_accept_thread:listener_accept:43889f0984ca:1` | 569 | `listener_accept` | `production` | `TRANSPORT_ONLY` | canonical Axis Link listener acceptance |
