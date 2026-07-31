@@ -136,14 +136,30 @@ fn link_server_message(_attachment_id: [u8; 16], message: &ServerOutput) -> Opti
                 })),
             }),
         )),
+        ServerOutput::ControlPlaneRequest {
+            client_id,
+            epoch,
+            request_id,
+            operation,
+        } => Some(LinkOutbound::body(
+            envelope::Body::ClientControlPlaneRequest(
+                crate::protocol::axis_link_v1::generated::ClientControlPlaneRequest {
+                    client_id: *client_id,
+                    epoch: *epoch,
+                    request_id: *request_id,
+                    operation: Some(crate::protocol::client_control_plane::operation_to_link(
+                        operation.clone(),
+                    )),
+                },
+            ),
+        )),
         // Host effects must be created by CanonicalRuntime with current authority.
         ServerOutput::Frame(_)
         | ServerOutput::WindowTitle { .. }
         | ServerOutput::Notify { .. }
         | ServerOutput::Clipboard { .. }
         | ServerOutput::Reconnect { .. }
-        | ServerOutput::ReconnectAccepted { .. }
-        | ServerOutput::ControlPlaneRequest { .. } => None,
+        | ServerOutput::ReconnectAccepted { .. } => None,
     }
 }
 
@@ -281,6 +297,8 @@ pub struct HeadlessServer {
     control_plane_discovery_jobs:
         HashMap<u64, crate::app::control_plane_runtime::ControlPlaneDiscoveryJob>,
     control_plane_discovery_pending: std::collections::HashSet<u64>,
+    control_plane_client_id: Option<u64>,
+    control_plane_catalog_client_id: Option<u64>,
     #[cfg(unix)]
     next_client_id: u64,
     /// The client currently driving the shared pane runtime size, theme, and input keybindings.
@@ -1258,6 +1276,8 @@ impl HeadlessServer {
             clients: HashMap::new(),
             control_plane_discovery_jobs: HashMap::new(),
             control_plane_discovery_pending: std::collections::HashSet::new(),
+            control_plane_client_id: None,
+            control_plane_catalog_client_id: None,
             #[cfg(unix)]
             next_client_id: 1,
             foreground_client_id: None,
@@ -2671,6 +2691,23 @@ impl HeadlessServer {
         let was_foreground = self.foreground_client_id == Some(client_id);
         self.send_client_graphics_cleanup(client_id);
         self.control_plane_discovery_pending.remove(&client_id);
+        self.control_plane_discovery_jobs.remove(&client_id);
+        if self.control_plane_catalog_client_id == Some(client_id) {
+            self.control_plane_catalog_client_id = None;
+            self.app.apply_control_plane_catalog(Default::default());
+            self.app.state.control_plane.next_client_poll = Some(Instant::now());
+        }
+        if self.control_plane_client_id == Some(client_id) {
+            self.control_plane_client_id = None;
+            let state = &mut self.app.state.control_plane;
+            state.pending_client_request_id = None;
+            state.queued_client_operation = None;
+            state.loading = false;
+            state.error = Some("control-plane client disconnected".into());
+        }
+        if self.control_plane_discovery_jobs.is_empty() && self.control_plane_client_id.is_none() {
+            self.app.state.control_plane.loading = false;
+        }
         let removed = self.clients.remove(&client_id);
         self.notify_workspace_geometry_owner_disconnect(client_id);
         if let Some(removed) = removed {
@@ -4434,25 +4471,23 @@ impl HeadlessServer {
             if let Some(job) = self.control_plane_discovery_jobs.remove(&client_id) {
                 let _ = job.worker.join();
             }
-            let Some(surface) = self
+            if !self
                 .clients
-                .get_mut(&client_id)
-                .and_then(|client| client.surface.as_mut())
-            else {
+                .get(&client_id)
+                .is_some_and(ClientConnection::has_app_surface)
+            {
                 continue;
-            };
-            surface.control_plane.candidates = candidates;
+            }
+            self.app.state.control_plane.candidates = candidates;
             let restart = self.control_plane_discovery_pending.remove(&client_id)
-                && surface.mode == crate::app::Mode::ControlPlane;
-            if surface.mode == crate::app::Mode::ControlPlane {
-                surface.control_plane.loading = restart;
-                surface.control_plane.clamp();
+                && self.app.state.mode == crate::app::Mode::ControlPlane;
+            if self.app.state.mode == crate::app::Mode::ControlPlane {
+                self.app.state.control_plane.loading = restart;
+                self.app.state.control_plane.clamp();
                 changed = true;
             }
             if restart {
-                let _ = self.with_shared_app_state(client_id, |this| {
-                    this.app.start_control_plane_discovery();
-                });
+                self.app.start_control_plane_discovery();
                 if let Some(job) = self.app.control_plane_discovery_job.take() {
                     self.control_plane_discovery_jobs.insert(client_id, job);
                 }
@@ -4462,64 +4497,115 @@ impl HeadlessServer {
     }
 
     fn poll_client_control_planes(&mut self) {
-        let now = Instant::now();
-        let client_ids = self
-            .clients
-            .iter()
-            .filter_map(|(client_id, client)| {
-                client.surface.as_ref().and_then(|surface| {
-                    let state = &surface.control_plane;
-                    (surface.mode == crate::app::Mode::ControlPlane
-                        && state.pending_client_request_id.is_none()
-                        && state
-                            .next_client_poll
-                            .is_some_and(|deadline| deadline <= now))
-                    .then_some(*client_id)
+        let state = &self.app.state.control_plane;
+        if self.app.state.mode != crate::app::Mode::ControlPlane
+            || state.pending_client_request_id.is_some()
+            || !state
+                .next_client_poll
+                .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            return;
+        }
+        let Some(client_id) = self
+            .control_plane_catalog_client_id
+            .filter(|client_id| {
+                self.clients
+                    .get(client_id)
+                    .is_some_and(ClientConnection::has_app_surface)
+            })
+            .or_else(|| {
+                self.foreground_client_id.filter(|client_id| {
+                    self.clients
+                        .get(client_id)
+                        .is_some_and(ClientConnection::has_app_surface)
                 })
             })
-            .collect::<Vec<_>>();
-        for client_id in client_ids {
-            let _ = self.with_shared_app_state(client_id, |this| {
-                this.app.state.control_plane.next_client_poll = None;
-                this.app.pending_client_control_plane =
-                    Some(crate::protocol::ClientControlPlaneOperation::Refresh);
-            });
-            self.send_pending_client_control_plane(client_id);
+            .or_else(|| latest_app_client(&self.clients))
+        else {
+            return;
+        };
+        self.app.state.control_plane.next_client_poll = None;
+        self.app.pending_client_control_plane =
+            Some(crate::protocol::ClientControlPlaneOperation::Refresh);
+        self.send_pending_client_control_plane(client_id);
+    }
+
+    fn client_supports_control_plane(&self, client_id: u64) -> bool {
+        #[cfg(test)]
+        if self
+            .clients
+            .get(&client_id)
+            .and_then(|client| client.writer.as_ref())
+            .is_some_and(ClientWriter::is_test_channel)
+        {
+            return true;
         }
+        self.link_attachments
+            .get(&client_id)
+            .and_then(|attachment_id| {
+                self.link_runtime.lock().ok().map(|runtime| {
+                    runtime
+                        .require_active_capability(
+                            *attachment_id,
+                            crate::protocol::axis_link_v1::generated::Capability::ClientControlPlane,
+                        )
+                        .is_ok()
+                })
+            })
+            .unwrap_or(false)
     }
 
     fn send_pending_client_control_plane(&mut self, client_id: u64) {
         let Some(operation) = self.app.pending_client_control_plane.take() else {
             return;
         };
-        if let Some(surface) = self
-            .clients
-            .get_mut(&client_id)
-            .and_then(|client| client.surface.as_mut())
-        {
-            if surface.control_plane.pending_client_request_id.is_some() {
-                if surface.control_plane.queued_client_operation.is_none() {
-                    surface.control_plane.queued_client_operation = Some(operation);
-                } else {
-                    surface.control_plane.error =
-                        Some("one Sessions action is already queued".into());
-                }
-                return;
-            }
-        }
-        let Some((epoch, request_id)) = self
-            .clients
-            .get_mut(&client_id)
-            .and_then(|client| client.surface.as_mut())
-            .map(|surface| {
-                let state = &mut surface.control_plane;
-                state.next_client_request_id = state.next_client_request_id.wrapping_add(1);
-                state.pending_client_request_id = Some(state.next_client_request_id);
-                (state.client_epoch, state.next_client_request_id)
-            })
-        else {
-            return;
+        let client_id = if matches!(
+            &operation,
+            crate::protocol::ClientControlPlaneOperation::Refresh
+        ) {
+            client_id
+        } else {
+            self.control_plane_catalog_client_id.unwrap_or(client_id)
         };
+        if !self
+            .clients
+            .get(&client_id)
+            .is_some_and(ClientConnection::has_app_surface)
+        {
+            let state = &mut self.app.state.control_plane;
+            state.loading = false;
+            state.error = Some("control-plane client is unavailable".into());
+            return;
+        }
+        if !self.client_supports_control_plane(client_id) {
+            let state = &mut self.app.state.control_plane;
+            state.loading = false;
+            state.error = Some("restart the Axis client to load Sessions after this update".into());
+            return;
+        }
+        if matches!(
+            &operation,
+            crate::protocol::ClientControlPlaneOperation::Refresh
+        ) && self.control_plane_catalog_client_id != Some(client_id)
+        {
+            self.control_plane_catalog_client_id = None;
+            self.app.apply_control_plane_catalog(Default::default());
+        }
+        let state = &mut self.app.state.control_plane;
+        if state.pending_client_request_id.is_some() {
+            if self.control_plane_client_id != Some(client_id) {
+                state.error = Some("a Sessions action is running in another client".into());
+            } else if state.queued_client_operation.is_none() {
+                state.queued_client_operation = Some(operation);
+            } else {
+                state.error = Some("one Sessions action is already queued".into());
+            }
+            return;
+        }
+        state.next_client_request_id = state.next_client_request_id.wrapping_add(1).max(1);
+        state.pending_client_request_id = Some(state.next_client_request_id);
+        let (epoch, request_id) = (state.client_epoch.max(1), state.next_client_request_id);
+        self.control_plane_client_id = Some(client_id);
         if !self.send_to_client(
             client_id,
             ServerOutput::ControlPlaneRequest {
@@ -4529,15 +4615,11 @@ impl HeadlessServer {
                 operation,
             },
         ) {
-            if let Some(surface) = self
-                .clients
-                .get_mut(&client_id)
-                .and_then(|client| client.surface.as_mut())
-            {
-                surface.control_plane.pending_client_request_id = None;
-                surface.control_plane.loading = false;
-                surface.control_plane.error = Some("control-plane client is unavailable".into());
-            }
+            self.control_plane_client_id = None;
+            let state = &mut self.app.state.control_plane;
+            state.pending_client_request_id = None;
+            state.loading = false;
+            state.error = Some("control-plane client is unavailable".into());
         }
     }
 
@@ -4552,12 +4634,13 @@ impl HeadlessServer {
         error: Option<String>,
     ) -> bool {
         let accepted = claimed_client_id == client_id
-            && self.clients.get(&client_id).is_some_and(|client| {
-                client.surface.as_ref().is_some_and(|surface| {
-                    surface.control_plane.client_epoch == epoch
-                        && surface.control_plane.pending_client_request_id == Some(request_id)
-                })
-            });
+            && self.control_plane_client_id == Some(client_id)
+            && self
+                .clients
+                .get(&client_id)
+                .is_some_and(ClientConnection::has_app_surface)
+            && self.app.state.control_plane.client_epoch.max(1) == epoch
+            && self.app.state.control_plane.pending_client_request_id == Some(request_id);
         if !accepted {
             warn!(
                 client_id,
@@ -4568,38 +4651,33 @@ impl HeadlessServer {
             );
             return false;
         }
-        let _ = self.with_shared_app_state(client_id, |this| {
-            {
-                let state = &mut this.app.state.control_plane;
-                state.pending_client_request_id = None;
-                state.next_client_poll = Some(Instant::now() + Duration::from_secs(1));
-                state.loading = false;
-                state.error = error;
-                if state.error.is_some() {
-                    state.connection_input = state.pending_connection_input.take();
-                } else {
-                    state.pending_connection_input = None;
-                }
-            }
-            // Reuse the shared estate-assignment + reseed path so estate
-            // connections/sessions survive while local Workspaces/Activities are
-            // re-seeded from the server-owned runtime. Direct assignment would
-            // wipe local runtime rows.
-            if let Some(catalog) = catalog {
-                this.app.apply_control_plane_catalog(catalog);
-            }
-            if let Some(target) = reconnect {
-                this.app.pending_client_reconnect =
-                    Some(crate::control_plane::ReconnectTarget::session_only(target));
-                this.app.close_control_plane();
-            }
-        });
-        if let Some(operation) = self
-            .clients
-            .get_mut(&client_id)
-            .and_then(|client| client.surface.as_mut())
-            .and_then(|surface| surface.control_plane.queued_client_operation.take())
+        self.control_plane_client_id = None;
         {
+            let state = &mut self.app.state.control_plane;
+            state.pending_client_request_id = None;
+            state.next_client_poll = Some(Instant::now() + Duration::from_secs(1));
+            state.loading = false;
+            state.error = error;
+            if state.error.is_some() {
+                state.connection_input = state.pending_connection_input.take();
+            } else {
+                state.pending_connection_input = None;
+            }
+        }
+        // Reuse the shared estate-assignment + reseed path so estate
+        // connections/sessions survive while local Workspaces/Activities are
+        // re-seeded from the server-owned runtime. Direct assignment would
+        // wipe local runtime rows.
+        if let Some(catalog) = catalog {
+            self.control_plane_catalog_client_id = Some(client_id);
+            self.app.apply_control_plane_catalog(catalog);
+        }
+        if let Some(target) = reconnect {
+            self.app.pending_client_reconnect =
+                Some(crate::control_plane::ReconnectTarget::session_only(target));
+            self.app.close_control_plane();
+        }
+        if let Some(operation) = self.app.state.control_plane.queued_client_operation.take() {
             self.app.pending_client_control_plane = Some(operation);
             self.send_pending_client_control_plane(client_id);
         }
@@ -7466,6 +7544,8 @@ mod tests {
             clients: HashMap::new(),
             control_plane_discovery_jobs: HashMap::new(),
             control_plane_discovery_pending: std::collections::HashSet::new(),
+            control_plane_client_id: None,
+            control_plane_catalog_client_id: None,
             #[cfg(unix)]
             next_client_id: 1,
             foreground_client_id: None,
@@ -8021,7 +8101,7 @@ mod tests {
     }
 
     #[test]
-    fn control_plane_discovery_result_reaches_attached_client_surface() {
+    fn control_plane_discovery_result_reaches_shared_app_state() {
         let mut server = test_headless_server();
         connect_test_app_client(&mut server, 1, 80, 24);
         let candidate = crate::api::schema::WorkspaceCandidate {
@@ -8035,22 +8115,14 @@ mod tests {
             1,
             crate::app::control_plane_runtime::ControlPlaneDiscoveryJob { result, worker },
         );
-        let surface = server
-            .clients
-            .get_mut(&1)
-            .unwrap()
-            .surface
-            .as_mut()
-            .unwrap();
-        surface.mode = crate::app::Mode::ControlPlane;
-        surface.control_plane.loading = true;
+        server.app.state.mode = crate::app::Mode::ControlPlane;
+        server.app.state.control_plane.loading = true;
 
         while !server.poll_client_control_plane_discoveries() {
             std::thread::yield_now();
         }
-        let state = &server.clients[&1].surface.as_ref().unwrap().control_plane;
-        assert_eq!(state.candidates, vec![candidate]);
-        assert!(!state.loading);
+        assert_eq!(server.app.state.control_plane.candidates, vec![candidate]);
+        assert!(!server.app.state.control_plane.loading);
         shutdown_test_runtimes(&mut server);
     }
 
@@ -8071,6 +8143,11 @@ mod tests {
             1,
             crate::app::control_plane_runtime::ControlPlaneDiscoveryJob { result, worker },
         );
+        server.app.state.mode = crate::app::Mode::ControlPlane;
+        server.app.state.control_plane.section =
+            crate::app::control_plane::ControlPlaneSection::Workspaces;
+        server.app.state.control_plane.loading = true;
+        // The legacy test-channel harness still swaps its compatibility surface.
         let surface = server
             .clients
             .get_mut(&1)
@@ -8096,42 +8173,31 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(server.control_plane_discovery_jobs.contains_key(&1));
-        assert!(
-            server.clients[&1]
-                .surface
-                .as_ref()
-                .unwrap()
-                .control_plane
-                .loading
-        );
+        assert!(server.app.state.control_plane.loading);
 
         while !server.poll_client_control_plane_discoveries() {
             std::thread::yield_now();
         }
-        let state = &server.clients[&1].surface.as_ref().unwrap().control_plane;
-        assert!(state
+        assert!(server
+            .app
+            .state
+            .control_plane
             .candidates
             .iter()
             .any(|candidate| candidate.path == project.to_string_lossy()));
-        assert!(!state.loading);
+        assert!(!server.app.state.control_plane.loading);
         std::fs::remove_dir_all(root).unwrap();
         shutdown_test_runtimes(&mut server);
     }
 
     #[test]
-    fn control_plane_result_updates_only_its_client_surface() {
+    fn control_plane_result_updates_shared_app_state() {
         let mut server = test_headless_server();
         connect_test_app_client(&mut server, 1, 80, 24);
         connect_test_app_client(&mut server, 2, 80, 24);
-        let surface = server
-            .clients
-            .get_mut(&1)
-            .unwrap()
-            .surface
-            .as_mut()
-            .unwrap();
-        surface.control_plane.client_epoch = 5;
-        surface.control_plane.pending_client_request_id = Some(8);
+        server.app.state.control_plane.client_epoch = 5;
+        server.app.state.control_plane.pending_client_request_id = Some(8);
+        server.control_plane_client_id = Some(1);
 
         assert!(
             server.handle_server_event(ServerEvent::ClientControlPlaneResult {
@@ -8146,22 +8212,9 @@ mod tests {
         );
 
         assert_eq!(
-            server.clients[&1]
-                .surface
-                .as_ref()
-                .unwrap()
-                .control_plane
-                .error
-                .as_deref(),
+            server.app.state.control_plane.error.as_deref(),
             Some("host unavailable")
         );
-        assert!(server.clients[&2]
-            .surface
-            .as_ref()
-            .unwrap()
-            .control_plane
-            .error
-            .is_none());
         shutdown_test_runtimes(&mut server);
     }
 
@@ -8170,37 +8223,22 @@ mod tests {
         let mut server = workspace_test_server(&["local-ws"]);
         connect_test_app_client(&mut server, 1, 80, 24);
 
-        // Simulate opening the control plane: seed local runtime rows into the
-        // client's surface catalog before the estate catalog arrives.
-        let _ = server.with_shared_app_state(1, |this| {
-            this.app.state.control_plane.current_session = Some(crate::control_plane::SessionRef {
-                connection: "local".into(),
-                session: "default".into(),
-            });
-            this.app.apply_control_plane_catalog(
-                crate::control_plane_read::ControlPlaneCatalog::default(),
-            );
+        // Simulate opening the control plane: seed local runtime rows before
+        // the client-owned estate catalog arrives.
+        server.app.state.control_plane.current_session = Some(crate::control_plane::SessionRef {
+            connection: "local".into(),
+            session: "default".into(),
         });
-        let seeded = server.clients[&1]
-            .surface
-            .as_ref()
-            .unwrap()
-            .control_plane
-            .catalog
-            .workspaces
-            .len();
+        server
+            .app
+            .apply_control_plane_catalog(crate::control_plane_read::ControlPlaneCatalog::default());
+        let seeded = server.app.state.control_plane.catalog.workspaces.len();
         assert!(seeded > 0, "open must seed local runtime workspaces");
 
-        let surface = server
-            .clients
-            .get_mut(&1)
-            .unwrap()
-            .surface
-            .as_mut()
-            .unwrap();
-        surface.mode = crate::app::Mode::ControlPlane;
-        surface.control_plane.client_epoch = 5;
-        surface.control_plane.pending_client_request_id = Some(8);
+        server.app.state.mode = crate::app::Mode::ControlPlane;
+        server.app.state.control_plane.client_epoch = 5;
+        server.app.state.control_plane.pending_client_request_id = Some(8);
+        server.control_plane_client_id = Some(1);
 
         let mut estate = crate::control_plane_read::ControlPlaneCatalog::default();
         estate.disconnect("remote-host");
@@ -8216,12 +8254,7 @@ mod tests {
             })
         );
 
-        let catalog = &server.clients[&1]
-            .surface
-            .as_ref()
-            .unwrap()
-            .control_plane
-            .catalog;
+        let catalog = &server.app.state.control_plane.catalog;
         assert!(
             catalog
                 .connections
@@ -8241,24 +8274,17 @@ mod tests {
     fn control_plane_requests_queue_without_losing_the_first_result() {
         let mut server = test_headless_server();
         let (control, _) = connect_test_app_client(&mut server, 1, 80, 24);
-        let surface = server
-            .clients
-            .get_mut(&1)
-            .unwrap()
-            .surface
-            .as_mut()
-            .unwrap();
-        surface.control_plane.client_epoch = 5;
-        surface.control_plane.pending_client_request_id = Some(8);
+        server.app.state.control_plane.client_epoch = 5;
+        server.app.state.control_plane.pending_client_request_id = Some(8);
+        server.control_plane_client_id = Some(1);
         server.app.pending_client_control_plane =
             Some(crate::protocol::ClientControlPlaneOperation::Refresh);
 
         server.send_pending_client_control_plane(1);
         assert!(control.try_recv().is_err());
-        assert!(server.clients[&1]
-            .surface
-            .as_ref()
-            .unwrap()
+        assert!(server
+            .app
+            .state
             .control_plane
             .queued_client_operation
             .is_some());
@@ -8289,20 +8315,15 @@ mod tests {
     fn control_plane_result_rejects_wrong_client_and_stale_epoch() {
         let mut server = test_headless_server();
         connect_test_app_client(&mut server, 1, 80, 24);
-        let surface = server
-            .clients
-            .get_mut(&1)
-            .unwrap()
-            .surface
-            .as_mut()
-            .unwrap();
-        surface.control_plane.client_epoch = 5;
-        surface.control_plane.pending_client_request_id = Some(8);
+        connect_test_app_client(&mut server, 2, 80, 24);
+        server.app.state.control_plane.client_epoch = 5;
+        server.app.state.control_plane.pending_client_request_id = Some(8);
+        server.control_plane_client_id = Some(1);
 
-        for (claimed_client_id, epoch) in [(2, 5), (1, 4)] {
+        for (client_id, claimed_client_id, epoch) in [(1, 2, 5), (1, 1, 4), (2, 2, 5)] {
             assert!(
                 !server.handle_server_event(ServerEvent::ClientControlPlaneResult {
-                    client_id: 1,
+                    client_id,
                     claimed_client_id,
                     epoch,
                     request_id: 8,
@@ -8313,9 +8334,50 @@ mod tests {
             );
         }
 
-        let state = &server.clients[&1].surface.as_ref().unwrap().control_plane;
-        assert_eq!(state.pending_client_request_id, Some(8));
-        assert!(state.error.is_none());
+        assert_eq!(
+            server.app.state.control_plane.pending_client_request_id,
+            Some(8)
+        );
+        assert!(server.app.state.control_plane.error.is_none());
+        shutdown_test_runtimes(&mut server);
+    }
+
+    #[test]
+    fn switching_catalog_clients_quarantines_stale_catalog_on_refresh_failure() {
+        let mut server = test_headless_server();
+        let (_first_control, _first_frames) = connect_test_app_client(&mut server, 1, 80, 24);
+        let (_second_control, _second_frames) = connect_test_app_client(&mut server, 2, 80, 24);
+        let mut catalog = crate::control_plane_read::ControlPlaneCatalog::default();
+        catalog.disconnect("first-client");
+        server.app.apply_control_plane_catalog(catalog);
+        server.control_plane_catalog_client_id = Some(1);
+        server.app.pending_client_control_plane =
+            Some(crate::protocol::ClientControlPlaneOperation::Refresh);
+
+        server.send_pending_client_control_plane(2);
+        assert_eq!(server.control_plane_client_id, Some(2));
+        assert!(server.control_plane_catalog_client_id.is_none());
+        assert!(server
+            .app
+            .state
+            .control_plane
+            .catalog
+            .connections
+            .iter()
+            .all(|connection| connection.id != "first-client"));
+
+        assert!(
+            server.handle_server_event(ServerEvent::ClientControlPlaneResult {
+                client_id: 2,
+                claimed_client_id: 2,
+                epoch: 1,
+                request_id: 1,
+                catalog: None,
+                reconnect: None,
+                error: Some("refresh failed".into()),
+            })
+        );
+        assert!(server.control_plane_catalog_client_id.is_none());
         shutdown_test_runtimes(&mut server);
     }
 
@@ -12950,6 +13012,35 @@ next_tab = ""
             }
         )
         .is_none());
+    }
+
+    #[test]
+    fn link_static_conversion_carries_control_plane_requests() {
+        let Some(LinkOutbound::Body(body)) = link_server_message(
+            [9; 16],
+            &ServerOutput::ControlPlaneRequest {
+                client_id: 7,
+                epoch: 3,
+                request_id: 11,
+                operation: crate::protocol::ClientControlPlaneOperation::Refresh,
+            },
+        ) else {
+            panic!("missing typed control-plane request")
+        };
+        let crate::protocol::axis_link_v1::generated::envelope::Body::ClientControlPlaneRequest(
+            request,
+        ) = *body
+        else {
+            panic!("wrong Axis Link body")
+        };
+        assert_eq!(
+            (request.client_id, request.epoch, request.request_id),
+            (7, 3, 11)
+        );
+        assert_eq!(
+            crate::protocol::client_control_plane::operation_from_link(request.operation.unwrap(),),
+            Ok(crate::protocol::ClientControlPlaneOperation::Refresh)
+        );
     }
 
     #[test]

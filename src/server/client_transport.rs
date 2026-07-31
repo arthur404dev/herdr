@@ -1140,6 +1140,7 @@ fn read_loop(
             break;
         };
         let mut stream_dispatch = None;
+        let mut control_plane_event = None;
         let dispatch = {
             let mut runtime = runtime
                 .lock()
@@ -1158,6 +1159,41 @@ fn read_loop(
                 Some(envelope::Body::ClientEffectResult(result)) => {
                     runtime.complete_client_effect(attachment_id, result);
                     writer_shared.wake();
+                    None
+                }
+                Some(envelope::Body::ClientControlPlaneResult(result)) => {
+                    if result.client_id == 0
+                        || result.epoch == 0
+                        || result.request_id == 0
+                        || result
+                            .error
+                            .as_ref()
+                            .is_some_and(|error| error.len() > 1024)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid client control-plane result",
+                        ));
+                    }
+                    let catalog = result
+                        .catalog
+                        .map(crate::protocol::client_control_plane::catalog_from_link)
+                        .transpose()
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                    let reconnect = result
+                        .reconnect_session
+                        .map(crate::protocol::client_control_plane::session_ref_from_link)
+                        .transpose()
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                    control_plane_event = Some(ServerEvent::ClientControlPlaneResult {
+                        client_id,
+                        claimed_client_id: result.client_id,
+                        epoch: result.epoch,
+                        request_id: result.request_id,
+                        catalog,
+                        reconnect,
+                        error: result.error,
+                    });
                     None
                 }
                 Some(envelope::Body::PresentationControl(control)) => {
@@ -1221,6 +1257,11 @@ fn read_loop(
                 }
             }
         };
+        if let Some(event) = control_plane_event {
+            server_event_tx.blocking_send(event).map_err(|_| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "headless server stopped")
+            })?;
+        }
         if let Some(dispatch) = dispatch {
             emit_terminal_dispatch(client_id, dispatch, server_event_tx)?;
         }

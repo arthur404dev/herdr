@@ -444,7 +444,7 @@ class AxisLinkSchemaTests(unittest.TestCase):
         envelope = self.proto[self.proto.index("oneof body {"):self.proto.index("  reserved 81 to 199;")]
         bodies = set(re.findall(r"^\s+\w+\s+(\w+)\s*=\s*\d+;", envelope, re.MULTILINE))
         directions = self.contract["body_direction_matrix"]
-        self.assertEqual(len(directions), 42)
+        self.assertEqual(len(directions), 44)
         self.assertEqual({row[0] for row in directions}, bodies)
         self.assertTrue(all(row[3] for row in directions))
 

@@ -215,6 +215,82 @@ impl ControlPlaneJobExecutor for RealControlPlaneJobExecutor {
     }
 }
 
+pub(crate) fn execute_client_control_plane_operation(
+    operation: ClientControlPlaneOperation,
+) -> (
+    Option<ControlPlaneCatalog>,
+    Option<SessionRef>,
+    Option<String>,
+) {
+    if let ClientControlPlaneOperation::AddConnection {
+        name,
+        transport,
+        target,
+        propagate_keybindings,
+    } = &operation
+    {
+        if let Err(error) = crate::config::create_remote_connection(
+            name,
+            *transport,
+            target,
+            *propagate_keybindings,
+            false,
+        ) {
+            return (None, None, Some(error));
+        }
+    }
+
+    let service = match crate::connection::ConnectionService::from_config(
+        &crate::config::Config::load().config,
+    ) {
+        Ok(service) => service,
+        Err(error) => return (None, None, Some(error.message)),
+    };
+    let mut executor = RealControlPlaneJobExecutor::new(ControlPlaneClient::new(service));
+    let reconnect_after_reset = match &operation {
+        ClientControlPlaneOperation::ResetSession {
+            session,
+            reconnect: true,
+        } => Some(session.clone()),
+        _ => None,
+    };
+    let mut result = match operation {
+        ClientControlPlaneOperation::Refresh
+        | ClientControlPlaneOperation::AddConnection { .. } => executor.refresh(None),
+        ClientControlPlaneOperation::DefaultSession { connection } => {
+            executor.activate_connection(connection)
+        }
+        ClientControlPlaneOperation::CreateSession {
+            connection,
+            session,
+            root,
+        } => executor.request(ControlPlaneRequest::CreateSession {
+            connection,
+            session,
+            root,
+        }),
+        ClientControlPlaneOperation::StopSession(session) => executor.request(
+            ControlPlaneRequest::Stop(ControlPlaneTarget::Session(session)),
+        ),
+        ClientControlPlaneOperation::ResetSession { session, .. } => {
+            executor.request(ControlPlaneRequest::ResetSession(session))
+        }
+        ClientControlPlaneOperation::DeleteSession(session) => {
+            executor.request(ControlPlaneRequest::DeleteSession(session))
+        }
+        ClientControlPlaneOperation::StartSession(session) => {
+            executor.request(ControlPlaneRequest::StartSession(session))
+        }
+    };
+    if let Some(reconnect) = reconnect_after_reset {
+        result.catalog = None;
+        if result.error == Some(None) {
+            result.reconnect = Some(reconnect);
+        }
+    }
+    (result.catalog, result.reconnect, result.error.flatten())
+}
+
 struct RunningControlPlaneJob {
     generation: u64,
     kind: ControlPlaneResultKind,

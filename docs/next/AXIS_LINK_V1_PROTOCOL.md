@@ -138,10 +138,10 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 
 | Artifact | SHA-256 |
 |---|---|
-| `proto/axis_link_v1.proto` | `8cd01a394cd96888b60e710272d49b63bed340c860f21c170ad04c30c86516a6` |
+| `proto/axis_link_v1.proto` | `7fcc99f5bb2cc4c3a49a0e01f0abdb5108411f8ed8b0ebadc51e25169e67d276` |
 | `proto/axis_link_v1_api.proto` | `d991e8e8b64f2ae169c7a70650e21f6e0066a4b250fd386e8ef60b60adea9f9c` |
-| descriptor set | `763ed30d7bd707085363ab64b11e30e8a06c2f050a5f412ee3553e6df756d1a6` |
-| public JSON Schema | `0336020918dc753db410d4f1869ee5f0dd62e379989a8e460e643223415c7c3d` |
+| descriptor set | `2d261aa1903eaf0d5ae9f82b7df46442b57b4702cf736c37783a143afa4dd1cc` |
+| public JSON Schema | `302cc7c0a70c4162a13457ac702791426741a3a48766a8a4e8858b67fca9399a` |
 
 ## Exact field-number and reservation table
 
@@ -1497,6 +1497,8 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.Envelope` | `handoff_owned` | 74 | singular | `.axis.link.v1.HandoffOwned` | `body` |
 | `axis.link.v1.Envelope` | `handoff_abort` | 75 | singular | `.axis.link.v1.HandoffAbort` | `body` |
 | `axis.link.v1.Envelope` | `observability_event` | 80 | singular | `.axis.link.v1.ObservabilityEvent` | `body` |
+| `axis.link.v1.Envelope` | `client_control_plane_request` | 202 | singular | `.axis.link.v1.ClientControlPlaneRequest` | `body` |
+| `axis.link.v1.Envelope` | `client_control_plane_result` | 203 | singular | `.axis.link.v1.ClientControlPlaneResult` | `body` |
 | `axis.link.v1.Envelope` | **reserved** | 7..20 (end exclusive) | - | - | - |
 | `axis.link.v1.Envelope` | **reserved** | 81..200 (end exclusive) | - | - | - |
 | `axis.link.v1.Envelope` | **reserved** | 1000..536870912 (end exclusive) | - | - | - |
@@ -2461,6 +2463,68 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.ClientEffectResult` | `error` | 3 | singular | `.axis.link.v1.Error` | `outcome` |
 | `axis.link.v1.ClientEffectResult` | `clipboard_offer` | 16 | singular | `.axis.link.v1.ClipboardOffer` | `outcome` |
 | `axis.link.v1.ClientEffectResult` | **reserved** | 4..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientControlPlaneRequest` | `client_id` | 1 | singular | `uint64` | `-` |
+| `axis.link.v1.ClientControlPlaneRequest` | `epoch` | 2 | singular | `uint64` | `-` |
+| `axis.link.v1.ClientControlPlaneRequest` | `request_id` | 3 | singular | `uint64` | `-` |
+| `axis.link.v1.ClientControlPlaneRequest` | `operation` | 4 | singular | `.axis.link.v1.ClientControlPlaneOperation` | `-` |
+| `axis.link.v1.ClientControlPlaneRequest` | **reserved** | 5..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientControlPlaneResult` | `client_id` | 1 | singular | `uint64` | `-` |
+| `axis.link.v1.ClientControlPlaneResult` | `epoch` | 2 | singular | `uint64` | `-` |
+| `axis.link.v1.ClientControlPlaneResult` | `request_id` | 3 | singular | `uint64` | `-` |
+| `axis.link.v1.ClientControlPlaneResult` | `catalog` | 4 | singular | `.axis.link.v1.ClientSessionCatalog` | `-` |
+| `axis.link.v1.ClientControlPlaneResult` | `reconnect_session` | 5 | singular | `.axis.link.v1.ControlPlaneSessionRef` | `-` |
+| `axis.link.v1.ClientControlPlaneResult` | `error` | 6 | optional | `string` | `_error` |
+| `axis.link.v1.ClientControlPlaneResult` | **reserved** | 7..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientControlPlaneOperation` | `refresh` | 1 | singular | `.axis.link.v1.EmptyResult` | `operation` |
+| `axis.link.v1.ClientControlPlaneOperation` | `default_session` | 2 | singular | `.axis.link.v1.ClientControlPlaneConnection` | `operation` |
+| `axis.link.v1.ClientControlPlaneOperation` | `create_session` | 3 | singular | `.axis.link.v1.ClientControlPlaneCreateSession` | `operation` |
+| `axis.link.v1.ClientControlPlaneOperation` | `stop_session` | 4 | singular | `.axis.link.v1.ControlPlaneSessionRef` | `operation` |
+| `axis.link.v1.ClientControlPlaneOperation` | `reset_session` | 5 | singular | `.axis.link.v1.ClientControlPlaneResetSession` | `operation` |
+| `axis.link.v1.ClientControlPlaneOperation` | `delete_session` | 6 | singular | `.axis.link.v1.ControlPlaneSessionRef` | `operation` |
+| `axis.link.v1.ClientControlPlaneOperation` | `add_connection` | 7 | singular | `.axis.link.v1.ClientControlPlaneAddConnection` | `operation` |
+| `axis.link.v1.ClientControlPlaneOperation` | `start_session` | 8 | singular | `.axis.link.v1.ControlPlaneSessionRef` | `operation` |
+| `axis.link.v1.ClientControlPlaneOperation` | **reserved** | 9..32 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientControlPlaneConnection` | `connection` | 1 | singular | `string` | `-` |
+| `axis.link.v1.ClientControlPlaneConnection` | **reserved** | 2..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientControlPlaneCreateSession` | `connection` | 1 | singular | `string` | `-` |
+| `axis.link.v1.ClientControlPlaneCreateSession` | `session` | 2 | singular | `string` | `-` |
+| `axis.link.v1.ClientControlPlaneCreateSession` | `root` | 3 | optional | `string` | `_root` |
+| `axis.link.v1.ClientControlPlaneCreateSession` | **reserved** | 4..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientControlPlaneResetSession` | `session` | 1 | singular | `.axis.link.v1.ControlPlaneSessionRef` | `-` |
+| `axis.link.v1.ClientControlPlaneResetSession` | `reconnect` | 2 | singular | `bool` | `-` |
+| `axis.link.v1.ClientControlPlaneResetSession` | **reserved** | 3..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientControlPlaneAddConnection` | `name` | 1 | singular | `string` | `-` |
+| `axis.link.v1.ClientControlPlaneAddConnection` | `transport` | 2 | singular | `.axis.link.v1.ClientRemoteTransport` | `-` |
+| `axis.link.v1.ClientControlPlaneAddConnection` | `target` | 3 | singular | `string` | `-` |
+| `axis.link.v1.ClientControlPlaneAddConnection` | `propagate_keybindings` | 4 | singular | `bool` | `-` |
+| `axis.link.v1.ClientControlPlaneAddConnection` | **reserved** | 5..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ControlPlaneSessionRef` | `connection` | 1 | singular | `string` | `-` |
+| `axis.link.v1.ControlPlaneSessionRef` | `session` | 2 | singular | `string` | `-` |
+| `axis.link.v1.ControlPlaneSessionRef` | **reserved** | 3..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientControlActions` | `inspect` | 1 | singular | `bool` | `-` |
+| `axis.link.v1.ClientControlActions` | `focus` | 2 | singular | `bool` | `-` |
+| `axis.link.v1.ClientControlActions` | `stop` | 3 | singular | `bool` | `-` |
+| `axis.link.v1.ClientControlActions` | **reserved** | 4..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientConnectionView` | `id` | 1 | singular | `string` | `-` |
+| `axis.link.v1.ClientConnectionView` | `freshness` | 2 | singular | `.axis.link.v1.ClientCatalogFreshness` | `-` |
+| `axis.link.v1.ClientConnectionView` | `actions` | 3 | singular | `.axis.link.v1.ClientControlActions` | `-` |
+| `axis.link.v1.ClientConnectionView` | **reserved** | 4..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientSessionView` | `id` | 1 | singular | `.axis.link.v1.ControlPlaneSessionRef` | `-` |
+| `axis.link.v1.ClientSessionView` | `running` | 2 | singular | `bool` | `-` |
+| `axis.link.v1.ClientSessionView` | `configured` | 3 | singular | `bool` | `-` |
+| `axis.link.v1.ClientSessionView` | `root` | 4 | optional | `string` | `_root` |
+| `axis.link.v1.ClientSessionView` | `root_conflict` | 5 | singular | `bool` | `-` |
+| `axis.link.v1.ClientSessionView` | `freshness` | 6 | singular | `.axis.link.v1.ClientCatalogFreshness` | `-` |
+| `axis.link.v1.ClientSessionView` | `actions` | 7 | singular | `.axis.link.v1.ClientControlActions` | `-` |
+| `axis.link.v1.ClientSessionView` | **reserved** | 8..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientSessionCandidateView` | `connection` | 1 | singular | `string` | `-` |
+| `axis.link.v1.ClientSessionCandidateView` | `suggested_name` | 2 | singular | `string` | `-` |
+| `axis.link.v1.ClientSessionCandidateView` | `root` | 3 | singular | `string` | `-` |
+| `axis.link.v1.ClientSessionCandidateView` | **reserved** | 4..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientSessionCatalog` | `connections` | 1 | repeated | `.axis.link.v1.ClientConnectionView` | `-` |
+| `axis.link.v1.ClientSessionCatalog` | `sessions` | 2 | repeated | `.axis.link.v1.ClientSessionView` | `-` |
+| `axis.link.v1.ClientSessionCatalog` | `session_candidates` | 3 | repeated | `.axis.link.v1.ClientSessionCandidateView` | `-` |
+| `axis.link.v1.ClientSessionCatalog` | **reserved** | 4..16 (end exclusive) | - | - | - |
 | `axis.link.v1.WindowTitle` | `title` | 1 | optional | `string` | `_title` |
 | `axis.link.v1.WindowTitle` | **reserved** | 2..16 (end exclusive) | - | - | - |
 | `axis.link.v1.Notification` | `title` | 1 | singular | `string` | `-` |
@@ -2920,6 +2984,7 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.Capability` | `CAPABILITY_UPDATE_STAGE` | 13 |
 | `axis.link.v1.Capability` | `CAPABILITY_UPDATE_ACTIVATE_REQUEST` | 14 |
 | `axis.link.v1.Capability` | `CAPABILITY_SESSION_MANAGE` | 15 |
+| `axis.link.v1.Capability` | `CAPABILITY_CLIENT_CONTROL_PLANE` | 64 |
 | `axis.link.v1.Capability` | **reserved** | 16..=63 |
 | `axis.link.v1.AttachmentState` | `ATTACHMENT_STATE_UNSPECIFIED` | 0 |
 | `axis.link.v1.AttachmentState` | `ATTACHMENT_STATE_NEW` | 1 |
@@ -3297,6 +3362,15 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.WorkspaceLifecyclePhase` | `WORKSPACE_LIFECYCLE_PHASE_STOPPED` | 6 |
 | `axis.link.v1.WorkspaceLifecyclePhase` | `WORKSPACE_LIFECYCLE_PHASE_PRESERVED_ORPHAN` | 7 |
 | `axis.link.v1.WorkspaceLifecyclePhase` | **reserved** | 8..=15 |
+| `axis.link.v1.ClientRemoteTransport` | `CLIENT_REMOTE_TRANSPORT_UNSPECIFIED` | 0 |
+| `axis.link.v1.ClientRemoteTransport` | `CLIENT_REMOTE_TRANSPORT_OPENSSH` | 1 |
+| `axis.link.v1.ClientRemoteTransport` | `CLIENT_REMOTE_TRANSPORT_NETBIRD` | 2 |
+| `axis.link.v1.ClientRemoteTransport` | **reserved** | 3..=15 |
+| `axis.link.v1.ClientCatalogFreshness` | `CLIENT_CATALOG_FRESHNESS_UNSPECIFIED` | 0 |
+| `axis.link.v1.ClientCatalogFreshness` | `CLIENT_CATALOG_FRESHNESS_FRESH` | 1 |
+| `axis.link.v1.ClientCatalogFreshness` | `CLIENT_CATALOG_FRESHNESS_STALE` | 2 |
+| `axis.link.v1.ClientCatalogFreshness` | `CLIENT_CATALOG_FRESHNESS_DISCONNECTED` | 3 |
+| `axis.link.v1.ClientCatalogFreshness` | **reserved** | 4..=15 |
 | `axis.link.v1.HandoffFdKind` | `HANDOFF_FD_KIND_UNSPECIFIED` | 0 |
 | `axis.link.v1.HandoffFdKind` | `HANDOFF_FD_KIND_LINK_SOCKET` | 1 |
 | `axis.link.v1.HandoffFdKind` | `HANDOFF_FD_KIND_PTY_MASTER` | 2 |
@@ -3520,6 +3594,8 @@ Argument variants are closed `OperationArguments` oneof arms and the listed fiel
 | handoff_owned | NEW_SERVER | handoff COMMIT | fail closed and close server link |
 | handoff_abort | EITHER_SERVER | before OWNED | close server link; ownership matrix decides resume |
 | observability_event | SERVER | ACTIVE or DRAINING with authorized subscription | CLOSE protocol violation |
+| client_control_plane_request | SERVER | ACTIVE FULL_APP with CLIENT_CONTROL_PLANE grant | CLOSE protocol violation |
+| client_control_plane_result | CLIENT | ACTIVE FULL_APP with CLIENT_CONTROL_PLANE grant; owner correlates request | CLOSE protocol violation |
 
 ## Attachment transition matrix
 
@@ -3614,6 +3690,7 @@ Argument variants are closed `OperationArguments` oneof arms and the listed fiel
 |---|---|---|---|---|
 | `CAPABILITY_ARTIFACT_RECEIVE` | deny | grant | deny | deny |
 | `CAPABILITY_BROWSER_OPEN` | grant | grant | deny | deny |
+| `CAPABILITY_CLIENT_CONTROL_PLANE` | deny | grant | deny | deny |
 | `CAPABILITY_CLIPBOARD_READ_MEDIA` | deny | grant | deny | deny |
 | `CAPABILITY_CLIPBOARD_READ_TEXT` | deny | grant | deny | deny |
 | `CAPABILITY_CLIPBOARD_WRITE_MEDIA` | deny | grant | deny | deny |
@@ -4467,6 +4544,23 @@ All arithmetic is checked and admission rejects before allocation. Defaults belo
 | `.axis.link.v1.ClientEffect.workspace_id` | `String` | maxBytes=4096 |
 | `.axis.link.v1.ClientEffect.pane_id` | `String` | maxBytes=4096 |
 | `.axis.link.v1.ClientEffect.target_attachment_id` | `Bytes` | maxBytes=16, minBytes=16 |
+| `.axis.link.v1.ClientControlPlaneResult.error` | `String` | maxBytes=1024 |
+| `.axis.link.v1.ClientControlPlaneConnection.connection` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ClientControlPlaneCreateSession.connection` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ClientControlPlaneCreateSession.session` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ClientControlPlaneCreateSession.root` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ClientControlPlaneAddConnection.name` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ClientControlPlaneAddConnection.target` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ControlPlaneSessionRef.connection` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ControlPlaneSessionRef.session` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ClientConnectionView.id` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ClientSessionView.root` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ClientSessionCandidateView.connection` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ClientSessionCandidateView.suggested_name` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ClientSessionCandidateView.root` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ClientSessionCatalog.connections` | `Message repeated` | maxItems=4096 |
+| `.axis.link.v1.ClientSessionCatalog.sessions` | `Message repeated` | maxItems=4096 |
+| `.axis.link.v1.ClientSessionCatalog.session_candidates` | `Message repeated` | maxItems=4096 |
 | `.axis.link.v1.WindowTitle.title` | `String` | maxBytes=4096 |
 | `.axis.link.v1.Notification.title` | `String` | maxBytes=4096 |
 | `.axis.link.v1.Notification.body` | `String` | maxBytes=4096 |

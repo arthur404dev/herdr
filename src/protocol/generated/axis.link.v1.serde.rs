@@ -44128,6 +44128,7 @@ impl serde::Serialize for Capability {
             Self::UpdateStage => "CAPABILITY_UPDATE_STAGE",
             Self::UpdateActivateRequest => "CAPABILITY_UPDATE_ACTIVATE_REQUEST",
             Self::SessionManage => "CAPABILITY_SESSION_MANAGE",
+            Self::ClientControlPlane => "CAPABILITY_CLIENT_CONTROL_PLANE",
         };
         serializer.serialize_str(variant)
     }
@@ -44155,6 +44156,7 @@ impl<'de> serde::Deserialize<'de> for Capability {
             "CAPABILITY_UPDATE_STAGE",
             "CAPABILITY_UPDATE_ACTIVATE_REQUEST",
             "CAPABILITY_SESSION_MANAGE",
+            "CAPABILITY_CLIENT_CONTROL_PLANE",
         ];
 
         struct GeneratedVisitor;
@@ -44211,6 +44213,7 @@ impl<'de> serde::Deserialize<'de> for Capability {
                     "CAPABILITY_UPDATE_STAGE" => Ok(Capability::UpdateStage),
                     "CAPABILITY_UPDATE_ACTIVATE_REQUEST" => Ok(Capability::UpdateActivateRequest),
                     "CAPABILITY_SESSION_MANAGE" => Ok(Capability::SessionManage),
+                    "CAPABILITY_CLIENT_CONTROL_PLANE" => Ok(Capability::ClientControlPlane),
                     _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
                 }
             }
@@ -44838,6 +44841,1345 @@ impl<'de> serde::Deserialize<'de> for CellRun {
             }
         }
         deserializer.deserialize_struct("axis.link.v1.CellRun", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ClientCatalogFreshness {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let variant = match self {
+            Self::Unspecified => "CLIENT_CATALOG_FRESHNESS_UNSPECIFIED",
+            Self::Fresh => "CLIENT_CATALOG_FRESHNESS_FRESH",
+            Self::Stale => "CLIENT_CATALOG_FRESHNESS_STALE",
+            Self::Disconnected => "CLIENT_CATALOG_FRESHNESS_DISCONNECTED",
+        };
+        serializer.serialize_str(variant)
+    }
+}
+impl<'de> serde::Deserialize<'de> for ClientCatalogFreshness {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "CLIENT_CATALOG_FRESHNESS_UNSPECIFIED",
+            "CLIENT_CATALOG_FRESHNESS_FRESH",
+            "CLIENT_CATALOG_FRESHNESS_STALE",
+            "CLIENT_CATALOG_FRESHNESS_DISCONNECTED",
+        ];
+
+        struct GeneratedVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ClientCatalogFreshness;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "expected one of: {:?}", &FIELDS)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Signed(v), &self)
+                    })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Unsigned(v), &self)
+                    })
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "CLIENT_CATALOG_FRESHNESS_UNSPECIFIED" => Ok(ClientCatalogFreshness::Unspecified),
+                    "CLIENT_CATALOG_FRESHNESS_FRESH" => Ok(ClientCatalogFreshness::Fresh),
+                    "CLIENT_CATALOG_FRESHNESS_STALE" => Ok(ClientCatalogFreshness::Stale),
+                    "CLIENT_CATALOG_FRESHNESS_DISCONNECTED" => Ok(ClientCatalogFreshness::Disconnected),
+                    _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
+                }
+            }
+        }
+        deserializer.deserialize_any(GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ClientConnectionView {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.id.is_empty() {
+            len += 1;
+        }
+        if self.freshness != 0 {
+            len += 1;
+        }
+        if self.actions.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("axis.link.v1.ClientConnectionView", len)?;
+        if !self.id.is_empty() {
+            struct_ser.serialize_field("id", &self.id)?;
+        }
+        if self.freshness != 0 {
+            let v = ClientCatalogFreshness::try_from(self.freshness)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.freshness)))?;
+            struct_ser.serialize_field("freshness", &v)?;
+        }
+        if let Some(v) = self.actions.as_ref() {
+            struct_ser.serialize_field("actions", v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ClientConnectionView {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "id",
+            "freshness",
+            "actions",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Id,
+            Freshness,
+            Actions,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "id" => Ok(GeneratedField::Id),
+                            "freshness" => Ok(GeneratedField::Freshness),
+                            "actions" => Ok(GeneratedField::Actions),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ClientConnectionView;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct axis.link.v1.ClientConnectionView")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ClientConnectionView, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut id__ = None;
+                let mut freshness__ = None;
+                let mut actions__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Id => {
+                            if id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("id"));
+                            }
+                            id__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Freshness => {
+                            if freshness__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("freshness"));
+                            }
+                            freshness__ = Some(map_.next_value::<ClientCatalogFreshness>()? as i32);
+                        }
+                        GeneratedField::Actions => {
+                            if actions__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("actions"));
+                            }
+                            actions__ = map_.next_value()?;
+                        }
+                    }
+                }
+                Ok(ClientConnectionView {
+                    id: id__.unwrap_or_default(),
+                    freshness: freshness__.unwrap_or_default(),
+                    actions: actions__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("axis.link.v1.ClientConnectionView", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ClientControlActions {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.inspect {
+            len += 1;
+        }
+        if self.focus {
+            len += 1;
+        }
+        if self.stop {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("axis.link.v1.ClientControlActions", len)?;
+        if self.inspect {
+            struct_ser.serialize_field("inspect", &self.inspect)?;
+        }
+        if self.focus {
+            struct_ser.serialize_field("focus", &self.focus)?;
+        }
+        if self.stop {
+            struct_ser.serialize_field("stop", &self.stop)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ClientControlActions {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "inspect",
+            "focus",
+            "stop",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Inspect,
+            Focus,
+            Stop,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "inspect" => Ok(GeneratedField::Inspect),
+                            "focus" => Ok(GeneratedField::Focus),
+                            "stop" => Ok(GeneratedField::Stop),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ClientControlActions;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct axis.link.v1.ClientControlActions")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ClientControlActions, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut inspect__ = None;
+                let mut focus__ = None;
+                let mut stop__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Inspect => {
+                            if inspect__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("inspect"));
+                            }
+                            inspect__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Focus => {
+                            if focus__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("focus"));
+                            }
+                            focus__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Stop => {
+                            if stop__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("stop"));
+                            }
+                            stop__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(ClientControlActions {
+                    inspect: inspect__.unwrap_or_default(),
+                    focus: focus__.unwrap_or_default(),
+                    stop: stop__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("axis.link.v1.ClientControlActions", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ClientControlPlaneAddConnection {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if self.transport != 0 {
+            len += 1;
+        }
+        if !self.target.is_empty() {
+            len += 1;
+        }
+        if self.propagate_keybindings {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("axis.link.v1.ClientControlPlaneAddConnection", len)?;
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if self.transport != 0 {
+            let v = ClientRemoteTransport::try_from(self.transport)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.transport)))?;
+            struct_ser.serialize_field("transport", &v)?;
+        }
+        if !self.target.is_empty() {
+            struct_ser.serialize_field("target", &self.target)?;
+        }
+        if self.propagate_keybindings {
+            struct_ser.serialize_field("propagateKeybindings", &self.propagate_keybindings)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ClientControlPlaneAddConnection {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "name",
+            "transport",
+            "target",
+            "propagate_keybindings",
+            "propagateKeybindings",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Name,
+            Transport,
+            Target,
+            PropagateKeybindings,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "name" => Ok(GeneratedField::Name),
+                            "transport" => Ok(GeneratedField::Transport),
+                            "target" => Ok(GeneratedField::Target),
+                            "propagateKeybindings" | "propagate_keybindings" => Ok(GeneratedField::PropagateKeybindings),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ClientControlPlaneAddConnection;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct axis.link.v1.ClientControlPlaneAddConnection")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ClientControlPlaneAddConnection, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut name__ = None;
+                let mut transport__ = None;
+                let mut target__ = None;
+                let mut propagate_keybindings__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Transport => {
+                            if transport__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("transport"));
+                            }
+                            transport__ = Some(map_.next_value::<ClientRemoteTransport>()? as i32);
+                        }
+                        GeneratedField::Target => {
+                            if target__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("target"));
+                            }
+                            target__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::PropagateKeybindings => {
+                            if propagate_keybindings__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("propagateKeybindings"));
+                            }
+                            propagate_keybindings__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(ClientControlPlaneAddConnection {
+                    name: name__.unwrap_or_default(),
+                    transport: transport__.unwrap_or_default(),
+                    target: target__.unwrap_or_default(),
+                    propagate_keybindings: propagate_keybindings__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("axis.link.v1.ClientControlPlaneAddConnection", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ClientControlPlaneConnection {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.connection.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("axis.link.v1.ClientControlPlaneConnection", len)?;
+        if !self.connection.is_empty() {
+            struct_ser.serialize_field("connection", &self.connection)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ClientControlPlaneConnection {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "connection",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Connection,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "connection" => Ok(GeneratedField::Connection),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ClientControlPlaneConnection;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct axis.link.v1.ClientControlPlaneConnection")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ClientControlPlaneConnection, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut connection__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Connection => {
+                            if connection__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("connection"));
+                            }
+                            connection__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(ClientControlPlaneConnection {
+                    connection: connection__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("axis.link.v1.ClientControlPlaneConnection", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ClientControlPlaneCreateSession {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.connection.is_empty() {
+            len += 1;
+        }
+        if !self.session.is_empty() {
+            len += 1;
+        }
+        if self.root.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("axis.link.v1.ClientControlPlaneCreateSession", len)?;
+        if !self.connection.is_empty() {
+            struct_ser.serialize_field("connection", &self.connection)?;
+        }
+        if !self.session.is_empty() {
+            struct_ser.serialize_field("session", &self.session)?;
+        }
+        if let Some(v) = self.root.as_ref() {
+            struct_ser.serialize_field("root", v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ClientControlPlaneCreateSession {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "connection",
+            "session",
+            "root",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Connection,
+            Session,
+            Root,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "connection" => Ok(GeneratedField::Connection),
+                            "session" => Ok(GeneratedField::Session),
+                            "root" => Ok(GeneratedField::Root),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ClientControlPlaneCreateSession;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct axis.link.v1.ClientControlPlaneCreateSession")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ClientControlPlaneCreateSession, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut connection__ = None;
+                let mut session__ = None;
+                let mut root__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Connection => {
+                            if connection__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("connection"));
+                            }
+                            connection__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Session => {
+                            if session__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("session"));
+                            }
+                            session__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Root => {
+                            if root__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("root"));
+                            }
+                            root__ = map_.next_value()?;
+                        }
+                    }
+                }
+                Ok(ClientControlPlaneCreateSession {
+                    connection: connection__.unwrap_or_default(),
+                    session: session__.unwrap_or_default(),
+                    root: root__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("axis.link.v1.ClientControlPlaneCreateSession", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ClientControlPlaneOperation {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.operation.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("axis.link.v1.ClientControlPlaneOperation", len)?;
+        if let Some(v) = self.operation.as_ref() {
+            match v {
+                client_control_plane_operation::Operation::Refresh(v) => {
+                    struct_ser.serialize_field("refresh", v)?;
+                }
+                client_control_plane_operation::Operation::DefaultSession(v) => {
+                    struct_ser.serialize_field("defaultSession", v)?;
+                }
+                client_control_plane_operation::Operation::CreateSession(v) => {
+                    struct_ser.serialize_field("createSession", v)?;
+                }
+                client_control_plane_operation::Operation::StopSession(v) => {
+                    struct_ser.serialize_field("stopSession", v)?;
+                }
+                client_control_plane_operation::Operation::ResetSession(v) => {
+                    struct_ser.serialize_field("resetSession", v)?;
+                }
+                client_control_plane_operation::Operation::DeleteSession(v) => {
+                    struct_ser.serialize_field("deleteSession", v)?;
+                }
+                client_control_plane_operation::Operation::AddConnection(v) => {
+                    struct_ser.serialize_field("addConnection", v)?;
+                }
+                client_control_plane_operation::Operation::StartSession(v) => {
+                    struct_ser.serialize_field("startSession", v)?;
+                }
+            }
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ClientControlPlaneOperation {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "refresh",
+            "default_session",
+            "defaultSession",
+            "create_session",
+            "createSession",
+            "stop_session",
+            "stopSession",
+            "reset_session",
+            "resetSession",
+            "delete_session",
+            "deleteSession",
+            "add_connection",
+            "addConnection",
+            "start_session",
+            "startSession",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Refresh,
+            DefaultSession,
+            CreateSession,
+            StopSession,
+            ResetSession,
+            DeleteSession,
+            AddConnection,
+            StartSession,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "refresh" => Ok(GeneratedField::Refresh),
+                            "defaultSession" | "default_session" => Ok(GeneratedField::DefaultSession),
+                            "createSession" | "create_session" => Ok(GeneratedField::CreateSession),
+                            "stopSession" | "stop_session" => Ok(GeneratedField::StopSession),
+                            "resetSession" | "reset_session" => Ok(GeneratedField::ResetSession),
+                            "deleteSession" | "delete_session" => Ok(GeneratedField::DeleteSession),
+                            "addConnection" | "add_connection" => Ok(GeneratedField::AddConnection),
+                            "startSession" | "start_session" => Ok(GeneratedField::StartSession),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ClientControlPlaneOperation;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct axis.link.v1.ClientControlPlaneOperation")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ClientControlPlaneOperation, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut operation__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Refresh => {
+                            if operation__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("refresh"));
+                            }
+                            operation__ = map_.next_value::<::std::option::Option<_>>()?.map(client_control_plane_operation::Operation::Refresh)
+;
+                        }
+                        GeneratedField::DefaultSession => {
+                            if operation__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("defaultSession"));
+                            }
+                            operation__ = map_.next_value::<::std::option::Option<_>>()?.map(client_control_plane_operation::Operation::DefaultSession)
+;
+                        }
+                        GeneratedField::CreateSession => {
+                            if operation__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("createSession"));
+                            }
+                            operation__ = map_.next_value::<::std::option::Option<_>>()?.map(client_control_plane_operation::Operation::CreateSession)
+;
+                        }
+                        GeneratedField::StopSession => {
+                            if operation__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("stopSession"));
+                            }
+                            operation__ = map_.next_value::<::std::option::Option<_>>()?.map(client_control_plane_operation::Operation::StopSession)
+;
+                        }
+                        GeneratedField::ResetSession => {
+                            if operation__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("resetSession"));
+                            }
+                            operation__ = map_.next_value::<::std::option::Option<_>>()?.map(client_control_plane_operation::Operation::ResetSession)
+;
+                        }
+                        GeneratedField::DeleteSession => {
+                            if operation__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("deleteSession"));
+                            }
+                            operation__ = map_.next_value::<::std::option::Option<_>>()?.map(client_control_plane_operation::Operation::DeleteSession)
+;
+                        }
+                        GeneratedField::AddConnection => {
+                            if operation__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("addConnection"));
+                            }
+                            operation__ = map_.next_value::<::std::option::Option<_>>()?.map(client_control_plane_operation::Operation::AddConnection)
+;
+                        }
+                        GeneratedField::StartSession => {
+                            if operation__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("startSession"));
+                            }
+                            operation__ = map_.next_value::<::std::option::Option<_>>()?.map(client_control_plane_operation::Operation::StartSession)
+;
+                        }
+                    }
+                }
+                Ok(ClientControlPlaneOperation {
+                    operation: operation__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("axis.link.v1.ClientControlPlaneOperation", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ClientControlPlaneRequest {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.client_id != 0 {
+            len += 1;
+        }
+        if self.epoch != 0 {
+            len += 1;
+        }
+        if self.request_id != 0 {
+            len += 1;
+        }
+        if self.operation.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("axis.link.v1.ClientControlPlaneRequest", len)?;
+        if self.client_id != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("clientId", ToString::to_string(&self.client_id).as_str())?;
+        }
+        if self.epoch != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("epoch", ToString::to_string(&self.epoch).as_str())?;
+        }
+        if self.request_id != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("requestId", ToString::to_string(&self.request_id).as_str())?;
+        }
+        if let Some(v) = self.operation.as_ref() {
+            struct_ser.serialize_field("operation", v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ClientControlPlaneRequest {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "client_id",
+            "clientId",
+            "epoch",
+            "request_id",
+            "requestId",
+            "operation",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            ClientId,
+            Epoch,
+            RequestId,
+            Operation,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "clientId" | "client_id" => Ok(GeneratedField::ClientId),
+                            "epoch" => Ok(GeneratedField::Epoch),
+                            "requestId" | "request_id" => Ok(GeneratedField::RequestId),
+                            "operation" => Ok(GeneratedField::Operation),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ClientControlPlaneRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct axis.link.v1.ClientControlPlaneRequest")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ClientControlPlaneRequest, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut client_id__ = None;
+                let mut epoch__ = None;
+                let mut request_id__ = None;
+                let mut operation__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::ClientId => {
+                            if client_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("clientId"));
+                            }
+                            client_id__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Epoch => {
+                            if epoch__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("epoch"));
+                            }
+                            epoch__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::RequestId => {
+                            if request_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("requestId"));
+                            }
+                            request_id__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Operation => {
+                            if operation__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("operation"));
+                            }
+                            operation__ = map_.next_value()?;
+                        }
+                    }
+                }
+                Ok(ClientControlPlaneRequest {
+                    client_id: client_id__.unwrap_or_default(),
+                    epoch: epoch__.unwrap_or_default(),
+                    request_id: request_id__.unwrap_or_default(),
+                    operation: operation__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("axis.link.v1.ClientControlPlaneRequest", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ClientControlPlaneResetSession {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.session.is_some() {
+            len += 1;
+        }
+        if self.reconnect {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("axis.link.v1.ClientControlPlaneResetSession", len)?;
+        if let Some(v) = self.session.as_ref() {
+            struct_ser.serialize_field("session", v)?;
+        }
+        if self.reconnect {
+            struct_ser.serialize_field("reconnect", &self.reconnect)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ClientControlPlaneResetSession {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "session",
+            "reconnect",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Session,
+            Reconnect,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "session" => Ok(GeneratedField::Session),
+                            "reconnect" => Ok(GeneratedField::Reconnect),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ClientControlPlaneResetSession;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct axis.link.v1.ClientControlPlaneResetSession")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ClientControlPlaneResetSession, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut session__ = None;
+                let mut reconnect__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Session => {
+                            if session__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("session"));
+                            }
+                            session__ = map_.next_value()?;
+                        }
+                        GeneratedField::Reconnect => {
+                            if reconnect__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("reconnect"));
+                            }
+                            reconnect__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(ClientControlPlaneResetSession {
+                    session: session__,
+                    reconnect: reconnect__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("axis.link.v1.ClientControlPlaneResetSession", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ClientControlPlaneResult {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.client_id != 0 {
+            len += 1;
+        }
+        if self.epoch != 0 {
+            len += 1;
+        }
+        if self.request_id != 0 {
+            len += 1;
+        }
+        if self.catalog.is_some() {
+            len += 1;
+        }
+        if self.reconnect_session.is_some() {
+            len += 1;
+        }
+        if self.error.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("axis.link.v1.ClientControlPlaneResult", len)?;
+        if self.client_id != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("clientId", ToString::to_string(&self.client_id).as_str())?;
+        }
+        if self.epoch != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("epoch", ToString::to_string(&self.epoch).as_str())?;
+        }
+        if self.request_id != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("requestId", ToString::to_string(&self.request_id).as_str())?;
+        }
+        if let Some(v) = self.catalog.as_ref() {
+            struct_ser.serialize_field("catalog", v)?;
+        }
+        if let Some(v) = self.reconnect_session.as_ref() {
+            struct_ser.serialize_field("reconnectSession", v)?;
+        }
+        if let Some(v) = self.error.as_ref() {
+            struct_ser.serialize_field("error", v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ClientControlPlaneResult {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "client_id",
+            "clientId",
+            "epoch",
+            "request_id",
+            "requestId",
+            "catalog",
+            "reconnect_session",
+            "reconnectSession",
+            "error",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            ClientId,
+            Epoch,
+            RequestId,
+            Catalog,
+            ReconnectSession,
+            Error,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "clientId" | "client_id" => Ok(GeneratedField::ClientId),
+                            "epoch" => Ok(GeneratedField::Epoch),
+                            "requestId" | "request_id" => Ok(GeneratedField::RequestId),
+                            "catalog" => Ok(GeneratedField::Catalog),
+                            "reconnectSession" | "reconnect_session" => Ok(GeneratedField::ReconnectSession),
+                            "error" => Ok(GeneratedField::Error),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ClientControlPlaneResult;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct axis.link.v1.ClientControlPlaneResult")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ClientControlPlaneResult, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut client_id__ = None;
+                let mut epoch__ = None;
+                let mut request_id__ = None;
+                let mut catalog__ = None;
+                let mut reconnect_session__ = None;
+                let mut error__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::ClientId => {
+                            if client_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("clientId"));
+                            }
+                            client_id__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Epoch => {
+                            if epoch__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("epoch"));
+                            }
+                            epoch__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::RequestId => {
+                            if request_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("requestId"));
+                            }
+                            request_id__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Catalog => {
+                            if catalog__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("catalog"));
+                            }
+                            catalog__ = map_.next_value()?;
+                        }
+                        GeneratedField::ReconnectSession => {
+                            if reconnect_session__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("reconnectSession"));
+                            }
+                            reconnect_session__ = map_.next_value()?;
+                        }
+                        GeneratedField::Error => {
+                            if error__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("error"));
+                            }
+                            error__ = map_.next_value()?;
+                        }
+                    }
+                }
+                Ok(ClientControlPlaneResult {
+                    client_id: client_id__.unwrap_or_default(),
+                    epoch: epoch__.unwrap_or_default(),
+                    request_id: request_id__.unwrap_or_default(),
+                    catalog: catalog__,
+                    reconnect_session: reconnect_session__,
+                    error: error__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("axis.link.v1.ClientControlPlaneResult", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for ClientEffect {
@@ -45531,6 +46873,528 @@ impl<'de> serde::Deserialize<'de> for ClientHello {
             }
         }
         deserializer.deserialize_struct("axis.link.v1.ClientHello", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ClientRemoteTransport {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let variant = match self {
+            Self::Unspecified => "CLIENT_REMOTE_TRANSPORT_UNSPECIFIED",
+            Self::Openssh => "CLIENT_REMOTE_TRANSPORT_OPENSSH",
+            Self::Netbird => "CLIENT_REMOTE_TRANSPORT_NETBIRD",
+        };
+        serializer.serialize_str(variant)
+    }
+}
+impl<'de> serde::Deserialize<'de> for ClientRemoteTransport {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "CLIENT_REMOTE_TRANSPORT_UNSPECIFIED",
+            "CLIENT_REMOTE_TRANSPORT_OPENSSH",
+            "CLIENT_REMOTE_TRANSPORT_NETBIRD",
+        ];
+
+        struct GeneratedVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ClientRemoteTransport;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "expected one of: {:?}", &FIELDS)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Signed(v), &self)
+                    })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Unsigned(v), &self)
+                    })
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "CLIENT_REMOTE_TRANSPORT_UNSPECIFIED" => Ok(ClientRemoteTransport::Unspecified),
+                    "CLIENT_REMOTE_TRANSPORT_OPENSSH" => Ok(ClientRemoteTransport::Openssh),
+                    "CLIENT_REMOTE_TRANSPORT_NETBIRD" => Ok(ClientRemoteTransport::Netbird),
+                    _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
+                }
+            }
+        }
+        deserializer.deserialize_any(GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ClientSessionCandidateView {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.connection.is_empty() {
+            len += 1;
+        }
+        if !self.suggested_name.is_empty() {
+            len += 1;
+        }
+        if !self.root.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("axis.link.v1.ClientSessionCandidateView", len)?;
+        if !self.connection.is_empty() {
+            struct_ser.serialize_field("connection", &self.connection)?;
+        }
+        if !self.suggested_name.is_empty() {
+            struct_ser.serialize_field("suggestedName", &self.suggested_name)?;
+        }
+        if !self.root.is_empty() {
+            struct_ser.serialize_field("root", &self.root)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ClientSessionCandidateView {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "connection",
+            "suggested_name",
+            "suggestedName",
+            "root",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Connection,
+            SuggestedName,
+            Root,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "connection" => Ok(GeneratedField::Connection),
+                            "suggestedName" | "suggested_name" => Ok(GeneratedField::SuggestedName),
+                            "root" => Ok(GeneratedField::Root),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ClientSessionCandidateView;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct axis.link.v1.ClientSessionCandidateView")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ClientSessionCandidateView, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut connection__ = None;
+                let mut suggested_name__ = None;
+                let mut root__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Connection => {
+                            if connection__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("connection"));
+                            }
+                            connection__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::SuggestedName => {
+                            if suggested_name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("suggestedName"));
+                            }
+                            suggested_name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Root => {
+                            if root__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("root"));
+                            }
+                            root__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(ClientSessionCandidateView {
+                    connection: connection__.unwrap_or_default(),
+                    suggested_name: suggested_name__.unwrap_or_default(),
+                    root: root__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("axis.link.v1.ClientSessionCandidateView", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ClientSessionCatalog {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.connections.is_empty() {
+            len += 1;
+        }
+        if !self.sessions.is_empty() {
+            len += 1;
+        }
+        if !self.session_candidates.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("axis.link.v1.ClientSessionCatalog", len)?;
+        if !self.connections.is_empty() {
+            struct_ser.serialize_field("connections", &self.connections)?;
+        }
+        if !self.sessions.is_empty() {
+            struct_ser.serialize_field("sessions", &self.sessions)?;
+        }
+        if !self.session_candidates.is_empty() {
+            struct_ser.serialize_field("sessionCandidates", &self.session_candidates)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ClientSessionCatalog {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "connections",
+            "sessions",
+            "session_candidates",
+            "sessionCandidates",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Connections,
+            Sessions,
+            SessionCandidates,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "connections" => Ok(GeneratedField::Connections),
+                            "sessions" => Ok(GeneratedField::Sessions),
+                            "sessionCandidates" | "session_candidates" => Ok(GeneratedField::SessionCandidates),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ClientSessionCatalog;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct axis.link.v1.ClientSessionCatalog")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ClientSessionCatalog, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut connections__ = None;
+                let mut sessions__ = None;
+                let mut session_candidates__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Connections => {
+                            if connections__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("connections"));
+                            }
+                            connections__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Sessions => {
+                            if sessions__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("sessions"));
+                            }
+                            sessions__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::SessionCandidates => {
+                            if session_candidates__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("sessionCandidates"));
+                            }
+                            session_candidates__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(ClientSessionCatalog {
+                    connections: connections__.unwrap_or_default(),
+                    sessions: sessions__.unwrap_or_default(),
+                    session_candidates: session_candidates__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("axis.link.v1.ClientSessionCatalog", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ClientSessionView {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.id.is_some() {
+            len += 1;
+        }
+        if self.running {
+            len += 1;
+        }
+        if self.configured {
+            len += 1;
+        }
+        if self.root.is_some() {
+            len += 1;
+        }
+        if self.root_conflict {
+            len += 1;
+        }
+        if self.freshness != 0 {
+            len += 1;
+        }
+        if self.actions.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("axis.link.v1.ClientSessionView", len)?;
+        if let Some(v) = self.id.as_ref() {
+            struct_ser.serialize_field("id", v)?;
+        }
+        if self.running {
+            struct_ser.serialize_field("running", &self.running)?;
+        }
+        if self.configured {
+            struct_ser.serialize_field("configured", &self.configured)?;
+        }
+        if let Some(v) = self.root.as_ref() {
+            struct_ser.serialize_field("root", v)?;
+        }
+        if self.root_conflict {
+            struct_ser.serialize_field("rootConflict", &self.root_conflict)?;
+        }
+        if self.freshness != 0 {
+            let v = ClientCatalogFreshness::try_from(self.freshness)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.freshness)))?;
+            struct_ser.serialize_field("freshness", &v)?;
+        }
+        if let Some(v) = self.actions.as_ref() {
+            struct_ser.serialize_field("actions", v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ClientSessionView {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "id",
+            "running",
+            "configured",
+            "root",
+            "root_conflict",
+            "rootConflict",
+            "freshness",
+            "actions",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Id,
+            Running,
+            Configured,
+            Root,
+            RootConflict,
+            Freshness,
+            Actions,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "id" => Ok(GeneratedField::Id),
+                            "running" => Ok(GeneratedField::Running),
+                            "configured" => Ok(GeneratedField::Configured),
+                            "root" => Ok(GeneratedField::Root),
+                            "rootConflict" | "root_conflict" => Ok(GeneratedField::RootConflict),
+                            "freshness" => Ok(GeneratedField::Freshness),
+                            "actions" => Ok(GeneratedField::Actions),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ClientSessionView;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct axis.link.v1.ClientSessionView")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ClientSessionView, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut id__ = None;
+                let mut running__ = None;
+                let mut configured__ = None;
+                let mut root__ = None;
+                let mut root_conflict__ = None;
+                let mut freshness__ = None;
+                let mut actions__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Id => {
+                            if id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("id"));
+                            }
+                            id__ = map_.next_value()?;
+                        }
+                        GeneratedField::Running => {
+                            if running__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("running"));
+                            }
+                            running__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Configured => {
+                            if configured__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("configured"));
+                            }
+                            configured__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Root => {
+                            if root__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("root"));
+                            }
+                            root__ = map_.next_value()?;
+                        }
+                        GeneratedField::RootConflict => {
+                            if root_conflict__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("rootConflict"));
+                            }
+                            root_conflict__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Freshness => {
+                            if freshness__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("freshness"));
+                            }
+                            freshness__ = Some(map_.next_value::<ClientCatalogFreshness>()? as i32);
+                        }
+                        GeneratedField::Actions => {
+                            if actions__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("actions"));
+                            }
+                            actions__ = map_.next_value()?;
+                        }
+                    }
+                }
+                Ok(ClientSessionView {
+                    id: id__,
+                    running: running__.unwrap_or_default(),
+                    configured: configured__.unwrap_or_default(),
+                    root: root__,
+                    root_conflict: root_conflict__.unwrap_or_default(),
+                    freshness: freshness__.unwrap_or_default(),
+                    actions: actions__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("axis.link.v1.ClientSessionView", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for ClipboardBlobPurpose {
@@ -46658,6 +48522,114 @@ impl<'de> serde::Deserialize<'de> for ConnectionSpec {
             }
         }
         deserializer.deserialize_struct("axis.link.v1.ConnectionSpec", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ControlPlaneSessionRef {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.connection.is_empty() {
+            len += 1;
+        }
+        if !self.session.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("axis.link.v1.ControlPlaneSessionRef", len)?;
+        if !self.connection.is_empty() {
+            struct_ser.serialize_field("connection", &self.connection)?;
+        }
+        if !self.session.is_empty() {
+            struct_ser.serialize_field("session", &self.session)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ControlPlaneSessionRef {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "connection",
+            "session",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Connection,
+            Session,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "connection" => Ok(GeneratedField::Connection),
+                            "session" => Ok(GeneratedField::Session),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ControlPlaneSessionRef;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct axis.link.v1.ControlPlaneSessionRef")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ControlPlaneSessionRef, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut connection__ = None;
+                let mut session__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Connection => {
+                            if connection__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("connection"));
+                            }
+                            connection__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Session => {
+                            if session__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("session"));
+                            }
+                            session__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(ControlPlaneSessionRef {
+                    connection: connection__.unwrap_or_default(),
+                    session: session__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("axis.link.v1.ControlPlaneSessionRef", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for Cursor {
@@ -48190,6 +50162,12 @@ impl serde::Serialize for Envelope {
                 envelope::Body::ObservabilityEvent(v) => {
                     struct_ser.serialize_field("observabilityEvent", v)?;
                 }
+                envelope::Body::ClientControlPlaneRequest(v) => {
+                    struct_ser.serialize_field("clientControlPlaneRequest", v)?;
+                }
+                envelope::Body::ClientControlPlaneResult(v) => {
+                    struct_ser.serialize_field("clientControlPlaneResult", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -48286,6 +50264,10 @@ impl<'de> serde::Deserialize<'de> for Envelope {
             "handoffAbort",
             "observability_event",
             "observabilityEvent",
+            "client_control_plane_request",
+            "clientControlPlaneRequest",
+            "client_control_plane_result",
+            "clientControlPlaneResult",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -48338,6 +50320,8 @@ impl<'de> serde::Deserialize<'de> for Envelope {
             HandoffOwned,
             HandoffAbort,
             ObservabilityEvent,
+            ClientControlPlaneRequest,
+            ClientControlPlaneResult,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -48407,6 +50391,8 @@ impl<'de> serde::Deserialize<'de> for Envelope {
                             "handoffOwned" | "handoff_owned" => Ok(GeneratedField::HandoffOwned),
                             "handoffAbort" | "handoff_abort" => Ok(GeneratedField::HandoffAbort),
                             "observabilityEvent" | "observability_event" => Ok(GeneratedField::ObservabilityEvent),
+                            "clientControlPlaneRequest" | "client_control_plane_request" => Ok(GeneratedField::ClientControlPlaneRequest),
+                            "clientControlPlaneResult" | "client_control_plane_result" => Ok(GeneratedField::ClientControlPlaneResult),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -48773,6 +50759,20 @@ impl<'de> serde::Deserialize<'de> for Envelope {
                                 return Err(serde::de::Error::duplicate_field("observabilityEvent"));
                             }
                             body__ = map_.next_value::<::std::option::Option<_>>()?.map(envelope::Body::ObservabilityEvent)
+;
+                        }
+                        GeneratedField::ClientControlPlaneRequest => {
+                            if body__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("clientControlPlaneRequest"));
+                            }
+                            body__ = map_.next_value::<::std::option::Option<_>>()?.map(envelope::Body::ClientControlPlaneRequest)
+;
+                        }
+                        GeneratedField::ClientControlPlaneResult => {
+                            if body__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("clientControlPlaneResult"));
+                            }
+                            body__ = map_.next_value::<::std::option::Option<_>>()?.map(envelope::Body::ClientControlPlaneResult)
 ;
                         }
                     }

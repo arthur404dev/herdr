@@ -15,6 +15,18 @@
     "repeated_max_items": 64
   },
   "field_overrides": {
+    ".axis.link.v1.ClientControlPlaneResult.error": {
+      "maxBytes": 1024
+    },
+    ".axis.link.v1.ClientSessionCatalog.connections": {
+      "maxItems": 4096
+    },
+    ".axis.link.v1.ClientSessionCatalog.sessions": {
+      "maxItems": 4096
+    },
+    ".axis.link.v1.ClientSessionCatalog.session_candidates": {
+      "maxItems": 4096
+    },
     ".axis.link.v1.Envelope.server_instance_id": {
       "minBytes": 16,
       "maxBytes": 16
@@ -505,7 +517,8 @@
       "CAPABILITY_ARTIFACT_RECEIVE",
       "CAPABILITY_UPDATE_STAGE",
       "CAPABILITY_UPDATE_ACTIVATE_REQUEST",
-      "CAPABILITY_SESSION_MANAGE"
+      "CAPABILITY_SESSION_MANAGE",
+      "CAPABILITY_CLIENT_CONTROL_PLANE"
     ],
     "ROLE_TERMINAL_CONTROL": [
       "CAPABILITY_TERMINAL_READ",
@@ -6579,6 +6592,18 @@
       "observability_event",
       "SERVER",
       "ACTIVE or DRAINING with authorized subscription",
+      "CLOSE protocol violation"
+    ],
+    [
+      "client_control_plane_request",
+      "SERVER",
+      "ACTIVE FULL_APP with CLIENT_CONTROL_PLANE grant",
+      "CLOSE protocol violation"
+    ],
+    [
+      "client_control_plane_result",
+      "CLIENT",
+      "ACTIVE FULL_APP with CLIENT_CONTROL_PLANE grant; owner correlates request",
       "CLOSE protocol violation"
     ]
   ],

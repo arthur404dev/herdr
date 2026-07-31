@@ -270,12 +270,12 @@ The JSON manifest is authoritative. Every physical site has a stable path + encl
 | `source:src/cli/plugin.rs:run_plugin_build_command:child_stdio:7b2a892e1d4c:1` | 1148 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/cli/plugin.rs:run_plugin_build_command:child_stdio:d1a87c0f7719:1` | 1160 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/cli/plugin.rs:scrub_axis_runtime_env:endpoint_env:bb49373297d9:1` | 1330 | `endpoint_env` | `production` | `IN_PROCESS_NO_BOUNDARY` | scrubs inherited runtime identity from a local plugin installer child |
-| `source:src/client/mod.rs:drop:framing_write:736c505cf3a0:1` | 175 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/client/mod.rs:impl_Write:framing_write:51939b9ee73f:1` | 960 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/client/mod.rs:impl_Write:framing_write:91a6a630d86e:1` | 961 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/client/mod.rs:impl_Write:framing_write:d39e6237c9c7:1` | 962 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/client/mod.rs:impl_Write:framing_write:de87b7a25d56:1` | 919 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/client/mod.rs:render_projection:framing_write:ff4eceb0c673:1` | 904 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/client/mod.rs:drop:framing_write:736c505cf3a0:1` | 316 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/client/mod.rs:impl_Write:framing_write:51939b9ee73f:1` | 1138 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/client/mod.rs:impl_Write:framing_write:91a6a630d86e:1` | 1139 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/client/mod.rs:impl_Write:framing_write:d39e6237c9c7:1` | 1140 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/client/mod.rs:impl_Write:framing_write:de87b7a25d56:1` | 1097 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/client/mod.rs:render_projection:framing_write:ff4eceb0c673:1` | 1082 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
 | `source:src/client/port_loopback.rs:reconcile:tcp_socket:bd3052b7c6ab:1` | 104 | `tcp_socket` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
 | `source:src/client/port_loopback.rs:tick:listener_accept:43889f0984ca:1` | 135 | `listener_accept` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
 | `source:src/config/io.rs:create_remote_connection:framing_write:5c18274a80ea:1` | 606 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
@@ -432,7 +432,7 @@ The JSON manifest is authoritative. Every physical site has a stable path + encl
 | `source:src/server/handoff.rs:report_restored:framing_write:2c75c073c4b4:1` | 442 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
 | `source:src/server/handoff.rs:spawn_handoff_import:process_spawn:5ed2b05bc206:1` | 95 | `process_spawn` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
 | `source:src/server/handoff.rs:spawn_handoff_import_from_verified_path:process_spawn:f4d75e18e800:1` | 133 | `process_spawn` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
-| `source:src/server/headless.rs:spawn_windows_client_accept_thread:listener_accept:43889f0984ca:1` | 569 | `listener_accept` | `production` | `TRANSPORT_ONLY` | canonical Axis Link listener acceptance |
+| `source:src/server/headless.rs:spawn_windows_client_accept_thread:listener_accept:43889f0984ca:1` | 587 | `listener_accept` | `production` | `TRANSPORT_ONLY` | canonical Axis Link listener acceptance |
 | `source:src/server/update.rs:append:framing_write:583f62adaf6e:1` | 1481 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
 | `source:src/server/update.rs:append:framing_write:d3ff90eb8562:1` | 1482 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
 | `source:src/server/update.rs:append:framing_write:e47ac492d592:1` | 1483 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |

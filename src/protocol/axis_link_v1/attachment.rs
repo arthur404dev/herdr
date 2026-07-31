@@ -2022,6 +2022,7 @@ mod tests {
     #[test]
     fn windows_platform_filter_omits_only_clipboard_media() {
         let supported = (Capability::TerminalRead as i32..=Capability::SessionManage as i32)
+            .chain(std::iter::once(Capability::ClientControlPlane as i32))
             .collect::<HashSet<_>>();
         let allowed = role_values(ROLE_CAPABILITIES, Role::FullApp as i32).unwrap();
         let windows = platform_capabilities(allowed, &supported, true);

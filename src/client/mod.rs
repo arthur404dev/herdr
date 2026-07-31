@@ -92,8 +92,149 @@ impl LaunchMode {
 enum ClientEvent {
     Input(Vec<u8>),
     Resize(u16, u16, u32, u32),
-    Scroll { event: InputEvent, attached: bool },
+    Scroll {
+        event: InputEvent,
+        attached: bool,
+    },
     Mouse(InputEvent),
+    ControlPlaneCompleted {
+        generation: u64,
+        result: generated::ClientControlPlaneResult,
+    },
+}
+
+const CLIENT_CONTROL_PLANE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn spawn_control_plane_worker(
+    event_tx: tokio::sync::mpsc::Sender<ClientEvent>,
+    active_generation: Arc<AtomicU64>,
+) -> std::sync::mpsc::SyncSender<(u64, generated::ClientControlPlaneRequest)> {
+    spawn_control_plane_worker_with(
+        event_tx,
+        active_generation,
+        CLIENT_CONTROL_PLANE_TIMEOUT,
+        execute_control_plane_request,
+    )
+}
+
+fn spawn_control_plane_worker_with(
+    event_tx: tokio::sync::mpsc::Sender<ClientEvent>,
+    active_generation: Arc<AtomicU64>,
+    timeout: Duration,
+    execute: impl Fn(generated::ClientControlPlaneRequest) -> generated::ClientControlPlaneResult
+        + Send
+        + Sync
+        + 'static,
+) -> std::sync::mpsc::SyncSender<(u64, generated::ClientControlPlaneRequest)> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, generated::ClientControlPlaneRequest)>(8);
+    let execute = Arc::new(execute);
+    std::thread::spawn(move || {
+        let mut circuit_open = false;
+        while let Ok((generation, request)) = rx.recv() {
+            if active_generation.load(Ordering::Acquire) != generation {
+                continue;
+            }
+            let result = if circuit_open {
+                control_plane_error_result(
+                    request,
+                    "control-plane worker is unavailable after a timed-out operation".into(),
+                )
+            } else {
+                let fallback = request.clone();
+                let panic_fallback = fallback.clone();
+                let execute = execute.clone();
+                let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
+                std::thread::spawn(move || {
+                    let result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(request)))
+                            .unwrap_or_else(|_| {
+                                control_plane_error_result(
+                                    panic_fallback,
+                                    "control-plane worker panicked".into(),
+                                )
+                            });
+                    let _ = result_tx.send(result);
+                });
+                match result_rx.recv_timeout(timeout) {
+                    Ok(result) => result,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        circuit_open = true;
+                        control_plane_error_result(
+                            fallback,
+                            "control-plane operation timed out".into(),
+                        )
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        control_plane_error_result(
+                            fallback,
+                            "control-plane worker stopped unexpectedly".into(),
+                        )
+                    }
+                }
+            };
+            if active_generation.load(Ordering::Acquire) != generation {
+                continue;
+            }
+            if event_tx
+                .blocking_send(ClientEvent::ControlPlaneCompleted { generation, result })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    tx
+}
+
+fn execute_control_plane_request(
+    mut request: generated::ClientControlPlaneRequest,
+) -> generated::ClientControlPlaneResult {
+    let operation = match request.operation.take() {
+        Some(operation) => {
+            match crate::protocol::client_control_plane::operation_from_link(operation) {
+                Ok(operation) => operation,
+                Err(error) => return control_plane_error_result(request, error),
+            }
+        }
+        None => {
+            return control_plane_error_result(request, "missing control-plane operation".into())
+        }
+    };
+    let (catalog, reconnect, error) =
+        crate::app::control_plane_runtime::execute_client_control_plane_operation(operation);
+    generated::ClientControlPlaneResult {
+        client_id: request.client_id,
+        epoch: request.epoch,
+        request_id: request.request_id,
+        catalog: catalog.map(crate::protocol::client_control_plane::catalog_to_link),
+        reconnect_session: reconnect
+            .map(crate::protocol::client_control_plane::session_ref_to_link),
+        error: error.map(bounded_control_plane_error),
+    }
+}
+
+fn control_plane_error_result(
+    request: generated::ClientControlPlaneRequest,
+    error: String,
+) -> generated::ClientControlPlaneResult {
+    generated::ClientControlPlaneResult {
+        client_id: request.client_id,
+        epoch: request.epoch,
+        request_id: request.request_id,
+        error: Some(bounded_control_plane_error(error)),
+        ..Default::default()
+    }
+}
+
+fn bounded_control_plane_error(mut error: String) -> String {
+    if error.len() > 1024 {
+        let mut end = 1024;
+        while !error.is_char_boundary(end) {
+            end -= 1;
+        }
+        error.truncate(end);
+    }
+    error
 }
 
 #[derive(Default)]
@@ -381,6 +522,11 @@ fn run_link_loop(
         let interactive = terminal.is_some();
         let has_event_readers = interactive || matches!(mode, LaunchMode::Control { .. });
         let mut line_reader_done = None;
+        let control_plane_generation = Arc::new(AtomicU64::new(0));
+        let control_plane_worker = spawn_control_plane_worker(
+            event_tx.clone(),
+            control_plane_generation.clone(),
+        );
         if interactive {
             spawn_stdin_reader(event_tx.clone(), stop.clone());
             spawn_resize_reader(event_tx.clone(), stop.clone(), geometry);
@@ -392,10 +538,14 @@ fn run_link_loop(
         drop(event_tx);
 
         let mut projection_deadline: Option<Instant> = None;
+        let mut connection_generation = 0_u64;
         let mut port_loopback = port_loopback::PortLoopback::new(
             port_map_loopback && matches!(mode, LaunchMode::App),
         );
         let result = 'connections: loop {
+            connection_generation = connection_generation.wrapping_add(1);
+            let active_generation = connection_generation;
+            control_plane_generation.store(active_generation, Ordering::Release);
             let mut transport = connection.spawn_tasks()?;
             let mut target_ready = try_send_initial_control(
                 runtime,
@@ -441,6 +591,25 @@ fn run_link_loop(
                             graphics.server_instance_id.clone_from(&envelope.server_instance_id);
                         }
                         runtime.accept_server_envelope(envelope).map_err(client_runtime_error)?;
+                        while let Some(request) = runtime.take_control_plane_request() {
+                            let failed = match control_plane_worker
+                                .try_send((active_generation, request))
+                            {
+                                Ok(()) => None,
+                                Err(std::sync::mpsc::TrySendError::Full((_, request))) => {
+                                    Some((request, "control-plane worker queue is full"))
+                                }
+                                Err(std::sync::mpsc::TrySendError::Disconnected((_, request))) => {
+                                    Some((request, "control-plane worker is unavailable"))
+                                }
+                            };
+                            if let Some((request, error)) = failed {
+                                let result = control_plane_error_result(request, error.into());
+                                transport.outbound.send(
+                                    runtime.control_plane_result(result).map_err(client_runtime_error)?
+                                ).await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Axis Link writer closed"))?;
+                            }
+                        }
                         port_loopback.reconcile(runtime);
                         port_loopback.tick(runtime)?;
                         flush_stream_outbound(runtime, &transport.outbound).await?;
@@ -537,10 +706,19 @@ fn run_link_loop(
                                 transport.outbound.send(runtime.presentation_control(control).map_err(client_runtime_error)?).await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Axis Link writer closed"))?;
                                 send_input_events(runtime, &transport.outbound, &mode, vec![event]).await?;
                             }
+                            ClientEvent::ControlPlaneCompleted { generation, result }
+                                if generation == active_generation =>
+                            {
+                                transport.outbound.send(
+                                    runtime.control_plane_result(result).map_err(client_runtime_error)?
+                                ).await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Axis Link writer closed"))?;
+                            }
+                            ClientEvent::ControlPlaneCompleted { .. } => {}
                         }
                     }
                 }
             };
+            control_plane_generation.store(0, Ordering::Release);
             transport.hard_close().await;
             port_loopback.shutdown();
             let Some(action) = action else { break 'connections Ok(()) };
@@ -1649,6 +1827,57 @@ mod tests {
         fn restore(&mut self) {
             self.restores.set(self.restores.get() + 1);
         }
+    }
+
+    #[tokio::test]
+    async fn control_plane_worker_times_out_once_then_opens_its_circuit() {
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4);
+        let active_generation = Arc::new(AtomicU64::new(9));
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let worker = spawn_control_plane_worker_with(
+            event_tx,
+            active_generation,
+            Duration::from_millis(10),
+            move |request| {
+                let _ = release_rx.lock().unwrap().recv();
+                generated::ClientControlPlaneResult {
+                    client_id: request.client_id,
+                    epoch: request.epoch,
+                    request_id: request.request_id,
+                    ..Default::default()
+                }
+            },
+        );
+        let request = |request_id| generated::ClientControlPlaneRequest {
+            client_id: 1,
+            epoch: 2,
+            request_id,
+            operation: Some(crate::protocol::client_control_plane::operation_to_link(
+                crate::protocol::ClientControlPlaneOperation::Refresh,
+            )),
+        };
+
+        worker.send((9, request(3))).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ClientEvent::ControlPlaneCompleted { result, .. } = first else {
+            panic!("control-plane timeout result")
+        };
+        assert!(result.error.unwrap().contains("timed out"));
+
+        worker.send((9, request(4))).unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ClientEvent::ControlPlaneCompleted { result, .. } = second else {
+            panic!("control-plane circuit result")
+        };
+        assert!(result.error.unwrap().contains("unavailable"));
+        release_tx.send(()).unwrap();
     }
 
     #[test]

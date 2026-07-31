@@ -4379,7 +4379,7 @@ pub struct Envelope {
     pub priority: i32,
     #[prost(
         oneof = "envelope::Body",
-        tags = "20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 40, 41, 42, 45, 46, 47, 48, 50, 51, 52, 53, 54, 55, 56, 57, 60, 61, 62, 63, 64, 65, 70, 71, 72, 73, 74, 75, 80"
+        tags = "20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 40, 41, 42, 45, 46, 47, 48, 50, 51, 52, 53, 54, 55, 56, 57, 60, 61, 62, 63, 64, 65, 70, 71, 72, 73, 74, 75, 80, 202, 203"
     )]
     pub body: ::core::option::Option<envelope::Body>,
 }
@@ -4471,6 +4471,10 @@ pub mod envelope {
         HandoffAbort(super::HandoffAbort),
         #[prost(message, tag = "80")]
         ObservabilityEvent(super::ObservabilityEvent),
+        #[prost(message, tag = "202")]
+        ClientControlPlaneRequest(super::ClientControlPlaneRequest),
+        #[prost(message, tag = "203")]
+        ClientControlPlaneResult(super::ClientControlPlaneResult),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -6707,6 +6711,156 @@ pub mod client_effect_result {
         ClipboardOffer(super::ClipboardOffer),
     }
 }
+/// Host-local session and connection work executes in the FullApp client so
+/// remote Axis servers never read or mutate the operator machine's catalog.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClientControlPlaneRequest {
+    #[prost(uint64, tag = "1")]
+    pub client_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub epoch: u64,
+    #[prost(uint64, tag = "3")]
+    pub request_id: u64,
+    #[prost(message, optional, tag = "4")]
+    pub operation: ::core::option::Option<ClientControlPlaneOperation>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClientControlPlaneResult {
+    #[prost(uint64, tag = "1")]
+    pub client_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub epoch: u64,
+    #[prost(uint64, tag = "3")]
+    pub request_id: u64,
+    #[prost(message, optional, tag = "4")]
+    pub catalog: ::core::option::Option<ClientSessionCatalog>,
+    #[prost(message, optional, tag = "5")]
+    pub reconnect_session: ::core::option::Option<ControlPlaneSessionRef>,
+    #[prost(string, optional, tag = "6")]
+    pub error: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClientControlPlaneOperation {
+    #[prost(
+        oneof = "client_control_plane_operation::Operation",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8"
+    )]
+    pub operation: ::core::option::Option<client_control_plane_operation::Operation>,
+}
+/// Nested message and enum types in `ClientControlPlaneOperation`.
+pub mod client_control_plane_operation {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Operation {
+        #[prost(message, tag = "1")]
+        Refresh(super::EmptyResult),
+        #[prost(message, tag = "2")]
+        DefaultSession(super::ClientControlPlaneConnection),
+        #[prost(message, tag = "3")]
+        CreateSession(super::ClientControlPlaneCreateSession),
+        #[prost(message, tag = "4")]
+        StopSession(super::ControlPlaneSessionRef),
+        #[prost(message, tag = "5")]
+        ResetSession(super::ClientControlPlaneResetSession),
+        #[prost(message, tag = "6")]
+        DeleteSession(super::ControlPlaneSessionRef),
+        #[prost(message, tag = "7")]
+        AddConnection(super::ClientControlPlaneAddConnection),
+        #[prost(message, tag = "8")]
+        StartSession(super::ControlPlaneSessionRef),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClientControlPlaneConnection {
+    #[prost(string, tag = "1")]
+    pub connection: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClientControlPlaneCreateSession {
+    #[prost(string, tag = "1")]
+    pub connection: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub session: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "3")]
+    pub root: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClientControlPlaneResetSession {
+    #[prost(message, optional, tag = "1")]
+    pub session: ::core::option::Option<ControlPlaneSessionRef>,
+    #[prost(bool, tag = "2")]
+    pub reconnect: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClientControlPlaneAddConnection {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(enumeration = "ClientRemoteTransport", tag = "2")]
+    pub transport: i32,
+    #[prost(string, tag = "3")]
+    pub target: ::prost::alloc::string::String,
+    #[prost(bool, tag = "4")]
+    pub propagate_keybindings: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ControlPlaneSessionRef {
+    #[prost(string, tag = "1")]
+    pub connection: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub session: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ClientControlActions {
+    #[prost(bool, tag = "1")]
+    pub inspect: bool,
+    #[prost(bool, tag = "2")]
+    pub focus: bool,
+    #[prost(bool, tag = "3")]
+    pub stop: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClientConnectionView {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(enumeration = "ClientCatalogFreshness", tag = "2")]
+    pub freshness: i32,
+    #[prost(message, optional, tag = "3")]
+    pub actions: ::core::option::Option<ClientControlActions>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClientSessionView {
+    #[prost(message, optional, tag = "1")]
+    pub id: ::core::option::Option<ControlPlaneSessionRef>,
+    #[prost(bool, tag = "2")]
+    pub running: bool,
+    #[prost(bool, tag = "3")]
+    pub configured: bool,
+    #[prost(string, optional, tag = "4")]
+    pub root: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(bool, tag = "5")]
+    pub root_conflict: bool,
+    #[prost(enumeration = "ClientCatalogFreshness", tag = "6")]
+    pub freshness: i32,
+    #[prost(message, optional, tag = "7")]
+    pub actions: ::core::option::Option<ClientControlActions>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClientSessionCandidateView {
+    #[prost(string, tag = "1")]
+    pub connection: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub suggested_name: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub root: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClientSessionCatalog {
+    #[prost(message, repeated, tag = "1")]
+    pub connections: ::prost::alloc::vec::Vec<ClientConnectionView>,
+    #[prost(message, repeated, tag = "2")]
+    pub sessions: ::prost::alloc::vec::Vec<ClientSessionView>,
+    #[prost(message, repeated, tag = "3")]
+    pub session_candidates: ::prost::alloc::vec::Vec<ClientSessionCandidateView>,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WindowTitle {
     #[prost(string, optional, tag = "1")]
@@ -7187,6 +7341,7 @@ pub enum Capability {
     UpdateStage = 13,
     UpdateActivateRequest = 14,
     SessionManage = 15,
+    ClientControlPlane = 64,
 }
 impl Capability {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -7211,6 +7366,7 @@ impl Capability {
             Self::UpdateStage => "CAPABILITY_UPDATE_STAGE",
             Self::UpdateActivateRequest => "CAPABILITY_UPDATE_ACTIVATE_REQUEST",
             Self::SessionManage => "CAPABILITY_SESSION_MANAGE",
+            Self::ClientControlPlane => "CAPABILITY_CLIENT_CONTROL_PLANE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -7232,6 +7388,7 @@ impl Capability {
             "CAPABILITY_UPDATE_STAGE" => Some(Self::UpdateStage),
             "CAPABILITY_UPDATE_ACTIVATE_REQUEST" => Some(Self::UpdateActivateRequest),
             "CAPABILITY_SESSION_MANAGE" => Some(Self::SessionManage),
+            "CAPABILITY_CLIENT_CONTROL_PLANE" => Some(Self::ClientControlPlane),
             _ => None,
         }
     }
@@ -8831,6 +8988,67 @@ impl WorkspaceLifecyclePhase {
             "WORKSPACE_LIFECYCLE_PHASE_COLLECTING" => Some(Self::Collecting),
             "WORKSPACE_LIFECYCLE_PHASE_STOPPED" => Some(Self::Stopped),
             "WORKSPACE_LIFECYCLE_PHASE_PRESERVED_ORPHAN" => Some(Self::PreservedOrphan),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ClientRemoteTransport {
+    Unspecified = 0,
+    Openssh = 1,
+    Netbird = 2,
+}
+impl ClientRemoteTransport {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "CLIENT_REMOTE_TRANSPORT_UNSPECIFIED",
+            Self::Openssh => "CLIENT_REMOTE_TRANSPORT_OPENSSH",
+            Self::Netbird => "CLIENT_REMOTE_TRANSPORT_NETBIRD",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CLIENT_REMOTE_TRANSPORT_UNSPECIFIED" => Some(Self::Unspecified),
+            "CLIENT_REMOTE_TRANSPORT_OPENSSH" => Some(Self::Openssh),
+            "CLIENT_REMOTE_TRANSPORT_NETBIRD" => Some(Self::Netbird),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ClientCatalogFreshness {
+    Unspecified = 0,
+    Fresh = 1,
+    Stale = 2,
+    Disconnected = 3,
+}
+impl ClientCatalogFreshness {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "CLIENT_CATALOG_FRESHNESS_UNSPECIFIED",
+            Self::Fresh => "CLIENT_CATALOG_FRESHNESS_FRESH",
+            Self::Stale => "CLIENT_CATALOG_FRESHNESS_STALE",
+            Self::Disconnected => "CLIENT_CATALOG_FRESHNESS_DISCONNECTED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CLIENT_CATALOG_FRESHNESS_UNSPECIFIED" => Some(Self::Unspecified),
+            "CLIENT_CATALOG_FRESHNESS_FRESH" => Some(Self::Fresh),
+            "CLIENT_CATALOG_FRESHNESS_STALE" => Some(Self::Stale),
+            "CLIENT_CATALOG_FRESHNESS_DISCONNECTED" => Some(Self::Disconnected),
             _ => None,
         }
     }

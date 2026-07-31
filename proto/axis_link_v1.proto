@@ -60,6 +60,8 @@ message Envelope {
     HandoffOwned handoff_owned = 74;
     HandoffAbort handoff_abort = 75;
     ObservabilityEvent observability_event = 80;
+    ClientControlPlaneRequest client_control_plane_request = 202;
+    ClientControlPlaneResult client_control_plane_result = 203;
   }
   reserved 81 to 199;
   reserved 1000 to max;
@@ -101,6 +103,7 @@ enum Capability {
   CAPABILITY_UPDATE_ACTIVATE_REQUEST = 14;
   CAPABILITY_SESSION_MANAGE = 15;
   reserved 16 to 63;
+  CAPABILITY_CLIENT_CONTROL_PLANE = 64;
 }
 
 enum AttachmentState {
@@ -1876,6 +1879,110 @@ message ClientEffectResult {
   }
   reserved 4 to 15;
 }
+
+// Host-local session and connection work executes in the FullApp client so
+// remote Axis servers never read or mutate the operator machine's catalog.
+message ClientControlPlaneRequest {
+  uint64 client_id = 1;
+  uint64 epoch = 2;
+  uint64 request_id = 3;
+  ClientControlPlaneOperation operation = 4;
+  reserved 5 to 15;
+}
+message ClientControlPlaneResult {
+  uint64 client_id = 1;
+  uint64 epoch = 2;
+  uint64 request_id = 3;
+  ClientSessionCatalog catalog = 4;
+  ControlPlaneSessionRef reconnect_session = 5;
+  optional string error = 6;
+  reserved 7 to 15;
+}
+message ClientControlPlaneOperation {
+  oneof operation {
+    EmptyResult refresh = 1;
+    ClientControlPlaneConnection default_session = 2;
+    ClientControlPlaneCreateSession create_session = 3;
+    ControlPlaneSessionRef stop_session = 4;
+    ClientControlPlaneResetSession reset_session = 5;
+    ControlPlaneSessionRef delete_session = 6;
+    ClientControlPlaneAddConnection add_connection = 7;
+    ControlPlaneSessionRef start_session = 8;
+  }
+  reserved 9 to 31;
+}
+message ClientControlPlaneConnection { string connection = 1; reserved 2 to 15; }
+message ClientControlPlaneCreateSession {
+  string connection = 1;
+  string session = 2;
+  optional string root = 3;
+  reserved 4 to 15;
+}
+message ClientControlPlaneResetSession {
+  ControlPlaneSessionRef session = 1;
+  bool reconnect = 2;
+  reserved 3 to 15;
+}
+message ClientControlPlaneAddConnection {
+  string name = 1;
+  ClientRemoteTransport transport = 2;
+  string target = 3;
+  bool propagate_keybindings = 4;
+  reserved 5 to 15;
+}
+message ControlPlaneSessionRef {
+  string connection = 1;
+  string session = 2;
+  reserved 3 to 15;
+}
+enum ClientRemoteTransport {
+  CLIENT_REMOTE_TRANSPORT_UNSPECIFIED = 0;
+  CLIENT_REMOTE_TRANSPORT_OPENSSH = 1;
+  CLIENT_REMOTE_TRANSPORT_NETBIRD = 2;
+  reserved 3 to 15;
+}
+enum ClientCatalogFreshness {
+  CLIENT_CATALOG_FRESHNESS_UNSPECIFIED = 0;
+  CLIENT_CATALOG_FRESHNESS_FRESH = 1;
+  CLIENT_CATALOG_FRESHNESS_STALE = 2;
+  CLIENT_CATALOG_FRESHNESS_DISCONNECTED = 3;
+  reserved 4 to 15;
+}
+message ClientControlActions {
+  bool inspect = 1;
+  bool focus = 2;
+  bool stop = 3;
+  reserved 4 to 15;
+}
+message ClientConnectionView {
+  string id = 1;
+  ClientCatalogFreshness freshness = 2;
+  ClientControlActions actions = 3;
+  reserved 4 to 15;
+}
+message ClientSessionView {
+  ControlPlaneSessionRef id = 1;
+  bool running = 2;
+  bool configured = 3;
+  optional string root = 4;
+  bool root_conflict = 5;
+  ClientCatalogFreshness freshness = 6;
+  ClientControlActions actions = 7;
+  reserved 8 to 15;
+}
+message ClientSessionCandidateView {
+  string connection = 1;
+  string suggested_name = 2;
+  string root = 3;
+  reserved 4 to 15;
+}
+message ClientSessionCatalog {
+  repeated ClientConnectionView connections = 1;
+  repeated ClientSessionView sessions = 2;
+  repeated ClientSessionCandidateView session_candidates = 3;
+  reserved 4 to 15;
+}
+
 message WindowTitle { optional string title = 1; reserved 2 to 15; }
 message Notification { string title = 1; string body = 2; string level = 3; reserved 4 to 15; }
 

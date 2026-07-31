@@ -256,6 +256,7 @@ fn platform_supported_capabilities(platform: ClientPlatform) -> Vec<i32> {
                 ),
             }
         })
+        .chain(std::iter::once(Capability::ClientControlPlane as i32))
         .collect()
 }
 
@@ -280,6 +281,7 @@ pub struct ClientLinkRuntime {
     stream_effects: VecDeque<ClientStreamEvent>,
     host_effects: VecDeque<ClientHostEffect>,
     pending_host_effects: HashSet<u64>,
+    control_plane_requests: VecDeque<generated::ClientControlPlaneRequest>,
     pending_file_objects: BTreeMap<u64, PendingFileObject>,
     file_objects: BTreeMap<String, ReceivedFileObject>,
     file_reserved_bytes: u64,
@@ -343,6 +345,7 @@ impl ClientLinkRuntime {
             stream_effects: VecDeque::new(),
             host_effects: VecDeque::new(),
             pending_host_effects: HashSet::new(),
+            control_plane_requests: VecDeque::new(),
             pending_file_objects: BTreeMap::new(),
             file_objects: BTreeMap::new(),
             file_reserved_bytes: 0,
@@ -422,6 +425,7 @@ impl ClientLinkRuntime {
             self.presentation_state = ClientPresentationState::default();
             self.stream_outbound.clear();
             self.clear_host_effects();
+            self.control_plane_requests.clear();
             self.clear_graphics();
             self.clear_clipboard();
             self.clear_file_objects();
@@ -467,6 +471,25 @@ impl ClientLinkRuntime {
                 self.apply_presentation_control(control)
             }
             envelope::Body::ClientEffect(effect) => self.apply_client_effect(effect),
+            envelope::Body::ClientControlPlaneRequest(request) => {
+                if self.requested_role != Role::FullApp
+                    || !self
+                        .granted_capabilities
+                        .contains(&(Capability::ClientControlPlane as i32))
+                    || request.client_id == 0
+                    || request.epoch == 0
+                    || request.request_id == 0
+                    || request.operation.is_none()
+                    || self.control_plane_requests.len() >= MAX_CLIENT_HOST_EFFECTS
+                {
+                    return Err(ClientRuntimeError::ProtocolViolation);
+                }
+                self.control_plane_requests.push_back(request);
+                Ok(())
+            }
+            envelope::Body::ClientControlPlaneResult(_) => {
+                Err(ClientRuntimeError::ProtocolViolation)
+            }
             envelope::Body::ReconnectNonceIssue(issue) => self.accept_reconnect_issue(issue),
             envelope::Body::ReconnectResult(result) if !result.accepted => {
                 Err(ClientRuntimeError::InvalidReconnect)
@@ -849,6 +872,44 @@ impl ClientLinkRuntime {
 
     pub fn take_host_effect(&mut self) -> Option<ClientHostEffect> {
         self.host_effects.pop_front()
+    }
+
+    pub fn take_control_plane_request(&mut self) -> Option<generated::ClientControlPlaneRequest> {
+        self.control_plane_requests.pop_front()
+    }
+
+    pub fn control_plane_result(
+        &mut self,
+        result: generated::ClientControlPlaneResult,
+    ) -> Result<Envelope, ClientRuntimeError> {
+        if self.requested_role != Role::FullApp
+            || !self
+                .granted_capabilities
+                .contains(&(Capability::ClientControlPlane as i32))
+            || result.client_id == 0
+            || result.epoch == 0
+            || result.request_id == 0
+            || result
+                .error
+                .as_ref()
+                .is_some_and(|error| error.len() > 1024)
+        {
+            return Err(ClientRuntimeError::ProtocolViolation);
+        }
+        let identity = (result.client_id, result.epoch, result.request_id);
+        let mut envelope = self.outbound(envelope::Body::ClientControlPlaneResult(result));
+        if envelope.encoded_len() > core::MAX_FRAME_BYTES {
+            envelope.body = Some(envelope::Body::ClientControlPlaneResult(
+                generated::ClientControlPlaneResult {
+                    client_id: identity.0,
+                    epoch: identity.1,
+                    request_id: identity.2,
+                    error: Some("control-plane catalog exceeds Axis Link frame limit".into()),
+                    ..Default::default()
+                },
+            ));
+        }
+        Ok(envelope)
     }
 
     pub fn complete_host_effect(
@@ -2900,6 +2961,41 @@ mod tests {
                 )
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn oversized_control_plane_catalog_becomes_a_correlated_error() {
+        let mut client = hello_for(Role::FullApp, [29; 16]);
+        client
+            .granted_capabilities
+            .insert(Capability::ClientControlPlane as i32);
+        let connection = generated::ClientConnectionView {
+            id: "x".repeat(4096),
+            freshness: generated::ClientCatalogFreshness::Fresh as i32,
+            actions: Some(generated::ClientControlActions::default()),
+        };
+        let envelope = client
+            .control_plane_result(generated::ClientControlPlaneResult {
+                client_id: 1,
+                epoch: 2,
+                request_id: 3,
+                catalog: Some(generated::ClientSessionCatalog {
+                    connections: vec![connection; 300],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(envelope.encoded_len() <= core::MAX_FRAME_BYTES);
+        let Some(envelope::Body::ClientControlPlaneResult(result)) = envelope.body else {
+            panic!("control-plane result")
+        };
+        assert_eq!(
+            (result.client_id, result.epoch, result.request_id),
+            (1, 2, 3)
+        );
+        assert!(result.catalog.is_none());
+        assert!(result.error.unwrap().contains("frame limit"));
     }
 
     #[test]

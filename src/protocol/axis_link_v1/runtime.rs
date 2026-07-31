@@ -1854,10 +1854,17 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
         body: generated::envelope::Body,
     ) -> Result<(), RuntimeError> {
         use generated::envelope::Body;
+        if matches!(&body, Body::ClientControlPlaneRequest(_)) {
+            self.require_active_capability(attachment_id, Capability::ClientControlPlane)?;
+            if self.attachment_role(attachment_id)? != Role::FullApp {
+                return Err(RuntimeError::PermissionDenied);
+            }
+        }
         if !matches!(
             &body,
             Body::PresentationControl(_)
                 | Body::ClientEffect(_)
+                | Body::ClientControlPlaneRequest(_)
                 | Body::Drain(_)
                 | Body::Close(_)
                 | Body::ProtocolError(_)
@@ -1999,7 +2006,7 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
         }
     }
 
-    fn require_active_capability(
+    pub(crate) fn require_active_capability(
         &self,
         attachment_id: [u8; 16],
         capability: Capability,

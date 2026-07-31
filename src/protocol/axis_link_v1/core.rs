@@ -695,6 +695,8 @@ pub fn body_priority(body: &Body) -> Priority {
         | Body::ServerHello(_)
         | Body::ClientEffect(_)
         | Body::ClientEffectResult(_)
+        | Body::ClientControlPlaneRequest(_)
+        | Body::ClientControlPlaneResult(_)
         | Body::InputBatch(_)
         | Body::PresentationControl(_)
         | Body::HandoffPrepare(_)

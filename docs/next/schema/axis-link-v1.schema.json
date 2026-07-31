@@ -8289,7 +8289,8 @@
         "CAPABILITY_ARTIFACT_RECEIVE",
         "CAPABILITY_UPDATE_STAGE",
         "CAPABILITY_UPDATE_ACTIVATE_REQUEST",
-        "CAPABILITY_SESSION_MANAGE"
+        "CAPABILITY_SESSION_MANAGE",
+        "CAPABILITY_CLIENT_CONTROL_PLANE"
       ],
       "type": "string"
     },
@@ -8392,6 +8393,239 @@
           "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.ClientCatalogFreshness": {
+      "enum": [
+        "CLIENT_CATALOG_FRESHNESS_UNSPECIFIED",
+        "CLIENT_CATALOG_FRESHNESS_FRESH",
+        "CLIENT_CATALOG_FRESHNESS_STALE",
+        "CLIENT_CATALOG_FRESHNESS_DISCONNECTED"
+      ],
+      "type": "string"
+    },
+    "axis.link.v1.ClientConnectionView": {
+      "additionalProperties": false,
+      "properties": {
+        "actions": {
+          "$ref": "#/$defs/axis.link.v1.ClientControlActions"
+        },
+        "freshness": {
+          "$ref": "#/$defs/axis.link.v1.ClientCatalogFreshness"
+        },
+        "id": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.ClientControlActions": {
+      "additionalProperties": false,
+      "properties": {
+        "focus": {
+          "type": "boolean"
+        },
+        "inspect": {
+          "type": "boolean"
+        },
+        "stop": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.ClientControlPlaneAddConnection": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "propagateKeybindings": {
+          "type": "boolean"
+        },
+        "target": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "transport": {
+          "$ref": "#/$defs/axis.link.v1.ClientRemoteTransport"
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.ClientControlPlaneConnection": {
+      "additionalProperties": false,
+      "properties": {
+        "connection": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.ClientControlPlaneCreateSession": {
+      "additionalProperties": false,
+      "properties": {
+        "connection": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "root": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "session": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.ClientControlPlaneOperation": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "oneOf": [
+            {
+              "required": [
+                "refresh"
+              ]
+            },
+            {
+              "required": [
+                "defaultSession"
+              ]
+            },
+            {
+              "required": [
+                "createSession"
+              ]
+            },
+            {
+              "required": [
+                "stopSession"
+              ]
+            },
+            {
+              "required": [
+                "resetSession"
+              ]
+            },
+            {
+              "required": [
+                "deleteSession"
+              ]
+            },
+            {
+              "required": [
+                "addConnection"
+              ]
+            },
+            {
+              "required": [
+                "startSession"
+              ]
+            }
+          ]
+        }
+      ],
+      "properties": {
+        "addConnection": {
+          "$ref": "#/$defs/axis.link.v1.ClientControlPlaneAddConnection"
+        },
+        "createSession": {
+          "$ref": "#/$defs/axis.link.v1.ClientControlPlaneCreateSession"
+        },
+        "defaultSession": {
+          "$ref": "#/$defs/axis.link.v1.ClientControlPlaneConnection"
+        },
+        "deleteSession": {
+          "$ref": "#/$defs/axis.link.v1.ControlPlaneSessionRef"
+        },
+        "refresh": {
+          "$ref": "#/$defs/axis.link.v1.EmptyResult"
+        },
+        "resetSession": {
+          "$ref": "#/$defs/axis.link.v1.ClientControlPlaneResetSession"
+        },
+        "startSession": {
+          "$ref": "#/$defs/axis.link.v1.ControlPlaneSessionRef"
+        },
+        "stopSession": {
+          "$ref": "#/$defs/axis.link.v1.ControlPlaneSessionRef"
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.ClientControlPlaneRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "clientId": {
+          "pattern": "^[0-9]+$",
+          "type": "string"
+        },
+        "epoch": {
+          "pattern": "^[0-9]+$",
+          "type": "string"
+        },
+        "operation": {
+          "$ref": "#/$defs/axis.link.v1.ClientControlPlaneOperation"
+        },
+        "requestId": {
+          "pattern": "^[0-9]+$",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.ClientControlPlaneResetSession": {
+      "additionalProperties": false,
+      "properties": {
+        "reconnect": {
+          "type": "boolean"
+        },
+        "session": {
+          "$ref": "#/$defs/axis.link.v1.ControlPlaneSessionRef"
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.ClientControlPlaneResult": {
+      "additionalProperties": false,
+      "properties": {
+        "catalog": {
+          "$ref": "#/$defs/axis.link.v1.ClientSessionCatalog"
+        },
+        "clientId": {
+          "pattern": "^[0-9]+$",
+          "type": "string"
+        },
+        "epoch": {
+          "pattern": "^[0-9]+$",
+          "type": "string"
+        },
+        "error": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 1024
+        },
+        "reconnectSession": {
+          "$ref": "#/$defs/axis.link.v1.ControlPlaneSessionRef"
+        },
+        "requestId": {
+          "pattern": "^[0-9]+$",
+          "type": "string"
         }
       },
       "type": "object"
@@ -8581,6 +8815,94 @@
       },
       "type": "object"
     },
+    "axis.link.v1.ClientRemoteTransport": {
+      "enum": [
+        "CLIENT_REMOTE_TRANSPORT_UNSPECIFIED",
+        "CLIENT_REMOTE_TRANSPORT_OPENSSH",
+        "CLIENT_REMOTE_TRANSPORT_NETBIRD"
+      ],
+      "type": "string"
+    },
+    "axis.link.v1.ClientSessionCandidateView": {
+      "additionalProperties": false,
+      "properties": {
+        "connection": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "root": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "suggestedName": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.ClientSessionCatalog": {
+      "additionalProperties": false,
+      "properties": {
+        "connections": {
+          "items": {
+            "$ref": "#/$defs/axis.link.v1.ClientConnectionView",
+            "maxItems": 4096
+          },
+          "maxItems": 4096,
+          "type": "array"
+        },
+        "sessionCandidates": {
+          "items": {
+            "$ref": "#/$defs/axis.link.v1.ClientSessionCandidateView",
+            "maxItems": 4096
+          },
+          "maxItems": 4096,
+          "type": "array"
+        },
+        "sessions": {
+          "items": {
+            "$ref": "#/$defs/axis.link.v1.ClientSessionView",
+            "maxItems": 4096
+          },
+          "maxItems": 4096,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.ClientSessionView": {
+      "additionalProperties": false,
+      "properties": {
+        "actions": {
+          "$ref": "#/$defs/axis.link.v1.ClientControlActions"
+        },
+        "configured": {
+          "type": "boolean"
+        },
+        "freshness": {
+          "$ref": "#/$defs/axis.link.v1.ClientCatalogFreshness"
+        },
+        "id": {
+          "$ref": "#/$defs/axis.link.v1.ControlPlaneSessionRef"
+        },
+        "root": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "rootConflict": {
+          "type": "boolean"
+        },
+        "running": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "axis.link.v1.ClipboardBlobPurpose": {
       "additionalProperties": false,
       "properties": {
@@ -8755,6 +9077,22 @@
           "x-axis-maxBytes": 4096
         },
         "target": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.ControlPlaneSessionRef": {
+      "additionalProperties": false,
+      "properties": {
+        "connection": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "session": {
           "maxLength": 4096,
           "type": "string",
           "x-axis-maxBytes": 4096
@@ -9277,6 +9615,16 @@
               "required": [
                 "observabilityEvent"
               ]
+            },
+            {
+              "required": [
+                "clientControlPlaneRequest"
+              ]
+            },
+            {
+              "required": [
+                "clientControlPlaneResult"
+              ]
             }
           ]
         }
@@ -9297,6 +9645,12 @@
         },
         "capabilityRevoke": {
           "$ref": "#/$defs/axis.link.v1.CapabilityRevoke"
+        },
+        "clientControlPlaneRequest": {
+          "$ref": "#/$defs/axis.link.v1.ClientControlPlaneRequest"
+        },
+        "clientControlPlaneResult": {
+          "$ref": "#/$defs/axis.link.v1.ClientControlPlaneResult"
         },
         "clientEffect": {
           "$ref": "#/$defs/axis.link.v1.ClientEffect"
