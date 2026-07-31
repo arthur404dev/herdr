@@ -75,6 +75,17 @@ You do not need to edit the changelog for normal PRs. Maintainers prepare `docs/
 
 If you are unsure whether docs are needed, mention it in the PR.
 
+## Development loop
+
+Keep normal iteration focused and observable:
+
+```bash
+just test-one <filter>  # smallest test proving the change
+just dev-build          # identifiable binary under .local/dev-builds/
+```
+
+Test the development binary through the real user-facing path before committing. Do not bump the release version for local testing. Run broader suites only after the coherent change is ready; `just check` is a release gate, not an edit-loop command.
+
 ## Before submitting a PR
 
 Install the repo hook once in your clone.
@@ -83,15 +94,15 @@ Install the repo hook once in your clone.
 just install-hooks
 ```
 
-The pre-commit hook runs `cargo fmt --check` before every commit.
+The pre-commit hook runs the formatting-only `just fmt-check` recipe.
 
-Run the PR checks and make sure they pass.
+Run the full PR checks once on the final candidate and make sure they pass.
 
 ```bash
 just ci
 ```
 
-`just ci` runs `cargo fmt --check` and `cargo nextest run`.
+`just ci` includes formatting, Clippy, the full Rust test suite, and repository integration/contract guards. Do not ask every implementation worker or reviewer to rerun it.
 
 Do not open a PR that bypasses failing tests, formatting, or build errors.
 

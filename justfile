@@ -17,9 +17,12 @@ test-one filter:
 live-governance-test:
     AXIS_LIVE_SYSTEMD_TEST=1 scripts/test_live_systemd_governance.sh
 
-# Run fast local lint checks
-lint:
+# Check formatting without compiling the project
+fmt-check:
     cargo fmt --check
+
+# Run local lint checks
+lint: fmt-check
     cargo clippy --all-targets --locked -- -D warnings
 
 # Verify unreleased localized docs match the English heading structure
@@ -87,6 +90,10 @@ install-hooks:
 # Build release binary
 build:
     cargo build --release --locked
+
+# Build an identifiable development binary under .local/dev-builds/
+dev-build:
+    scripts/dev-build.sh
 
 # Build the website and documentation
 website-build:

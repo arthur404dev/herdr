@@ -82,29 +82,39 @@ After the change is integrated, remove the task worktree and delete the task bra
 
 ## Testing
 
-Use `just` recipes by default instead of invoking cargo or scripts directly.
+### Fast development loop
 
-```bash
-just test               # cargo nextest + maintenance script tests
-just check              # formatting check + cargo nextest + maintenance script tests
-```
+Optimize normal development for the shortest objective feedback loop:
 
-Run `just check` before committing unless Can explicitly accepts narrower validation. Do not bypass failing checks; fix the failure or explain exactly why a narrower check is enough.
+1. Add or identify one focused regression test that proves the changed behavior.
+2. Implement the smallest coherent fix or increment.
+3. Run only that focused test with `just test-one <filter>` or the narrowest relevant script test.
+4. After the focused proof passes, the coordinating agent runs `just dev-build` and reports the development binary path, version, SHA-256, and exact manual test.
+5. Iterate on the same uncommitted change until the human accepts the behavior; commit afterward.
 
-### Validation cadence
+Implementation workers and subagents must not run `just test`, `just ci`, `just check`, cross-target builds, full suites, or independent review loops. Their validation budget is the focused test for their own change. If it fails, fix the failure and rerun that focused test only. The coordinating agent owns the single development build after integrating worker results.
 
-Keep the iteration loop focused during implementation. Run the narrowest relevant tests after small edits and consolidate review findings into one correction pass. For a multi-task feature, run broad independent review, full cross-platform validation, and `just check` once per coherent feature or meaningful checkpoint—not after every internal task or small verifier-driven correction.
+Do not bump `Cargo.toml` merely to test a change. `just dev-build` creates an identifiable binary under `.local/dev-builds/` without changing the release version. Unless the task is research, docs-only, or the user opts out, provide this build automatically after focused validation.
 
-Repeat a broad gate immediately only when the latest change crosses the schema or wire-compatibility contract, a security or trust boundary, persisted identity/state, a data-loss boundary, or another release-risk surface. Otherwise, use focused regression tests until the next checkpoint. This cadence does not weaken the required final `just check`, release checks, or the rule against bypassing failures.
+A local or remote installation is a separate mutation. Perform it only when the user asks for installation or has already approved that deployment in the current task. Install the exact reported artifact, preserve the previous binary for rollback, avoid restarting unrelated sessions, and verify the installed version and SHA-256. For remote client testing, reuse the user's approved transport, account, destination, and client/server topology from trusted project context; never invent a host or credential, and never turn a client-only target into a server.
+
+### Expensive gates
+
+Broad gates validate integration and releases, not individual edits:
+
+- `just ci` runs once for a coherent merge/push candidate, after the development build has been manually accepted.
+- `just check` runs once before a large release or when the maintainer explicitly requests the full release gate.
+- Cross-platform, schema-wide, migration, security, and roundtable reviews run once against the final candidate when that release actually needs them.
+
+Never ask multiple workers or verifiers to repeat a broad gate. A read-only reviewer inspects the final diff and existing evidence; it does not rerun full suites. Never rerun a passing gate for the same Git tree. After a broad-gate failure, rerun the smallest failed recipe while fixing it, then run the broad gate once more on the final tree.
+
+Do not bypass a failing focused or required final gate. Fix the failure or report the exact blocker, but do not expand every local change into release validation.
 
 Unit tests live next to the code (`#[cfg(test)] mod tests`). New `AppState` or `Workspace` behavior should be testable with `AppState::test_new()` and `Workspace::test_new()` without PTYs.
 
-For broad refactors or release-risk regressions, classify the risk before editing. Treat changes as refactor-risk when they touch two or more core surfaces, persisted state, protocol/API IDs, workspace/tab/pane identity, restore/handoff, agent detection authority, or UI/input state projection. Before moving code, identify the protected behavior and add or name characterization tests. Identity/state refactors should use the test-only invariants `AppState::assert_invariants_for_test()` or `Workspace::assert_invariants_for_test()` with adversarial state from `AppState::test_with_adversarial_identity_state()` or `Workspace::test_adversarial_identity_state()`. Run a roundtable for broad refactors and release-risk regressions, not for routine local fixes.
+For broad refactors or release-risk regressions, identify the protected behavior before editing and add or name characterization tests. Identity/state refactors should use the test-only invariants `AppState::assert_invariants_for_test()` or `Workspace::assert_invariants_for_test()` with adversarial state from `AppState::test_with_adversarial_identity_state()` or `Workspace::test_adversarial_identity_state()`. Keep these focused during implementation; reserve any roundtable for the final candidate.
 
-When testing a new Axis build from inside an existing Axis session, use
-`cargo run -- ...` and clear inherited Axis socket overrides so the debug
-binary talks to the debug `axis-dev` server instead of the installed stable
-server:
+When testing a debug build from inside an existing Axis session, clear inherited Axis socket overrides so it talks to the debug `axis-dev` server:
 
 ```bash
 env -u AXIS_SOCKET_PATH cargo run -- <command>

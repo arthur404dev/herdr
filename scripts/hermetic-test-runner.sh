@@ -9,6 +9,7 @@ fi
 original_home=${HOME:-/nonexistent}
 export CARGO_HOME=${CARGO_HOME:-${original_home:+$original_home/.cargo}}
 export RUSTUP_HOME=${RUSTUP_HOME:-${original_home:+$original_home/.rustup}}
+export PATH="$CARGO_HOME/bin:$PATH"
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 # Keep Zig's dependency cache across hermetic invocations. It contains build output only,
 # lives under ignored target/, and avoids repeated downloads/rebuilds without exposing HOME.
