@@ -118,12 +118,12 @@ use sha2::{Digest, Sha256};
 use super::{
     already_running_managed_daemon, managed_daemon_child_attested, normalized_socket_path,
     pane_process_snapshot, read_limited_reader, wait_for_managed_daemon_attestation,
-    wait_for_managed_daemon_socket, ClipboardCommand, ClipboardImage, ForegroundJob,
-    ForegroundProcess, LimitedRead, ManagedDaemonAttestation, ManagedDaemonLaunch,
-    ManagedDaemonLaunchDisposition, ManagedDaemonLaunchGuard, ManagedDaemonOwner,
-    ManagedDaemonReadiness, PaneProcessRequest, PaneProcessSnapshot, PaneTcpDialEndpoint,
-    PaneTcpListener, PaneTcpListenerResolveError, PaneTcpListenerSnapshot, PortCatalogListener,
-    PortCatalogSnapshot, ServerShutdownSignal, Signal,
+    ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess, LimitedRead,
+    ManagedDaemonAttestation, ManagedDaemonLaunch, ManagedDaemonLaunchDisposition,
+    ManagedDaemonLaunchGuard, ManagedDaemonOwner, ManagedDaemonReadiness, PaneProcessRequest,
+    PaneProcessSnapshot, PaneTcpDialEndpoint, PaneTcpListener, PaneTcpListenerResolveError,
+    PaneTcpListenerSnapshot, PortCatalogListener, PortCatalogSnapshot, ServerShutdownSignal,
+    Signal,
 };
 use crate::api::schema::{TcpListenerBind, TcpListenerFamily};
 
@@ -267,6 +267,19 @@ static FOREGROUND_MEMBERS_CACHE: Mutex<ForegroundMembersCache> =
 
 pub fn raise_server_nofile_limit() {}
 
+pub(crate) fn relaunch_executable() -> std::io::Result<PathBuf> {
+    std::env::current_exe()
+        .map(|executable| relaunch_executable_from(executable, std::process::id()))
+}
+
+fn relaunch_executable_from(executable: PathBuf, pid: u32) -> PathBuf {
+    if executable.as_os_str().as_bytes().ends_with(b" (deleted)") {
+        PathBuf::from(format!("/proc/{pid}/exe"))
+    } else {
+        executable
+    }
+}
+
 pub(super) fn launch_managed_server_daemon_platform(
     mut command: Command,
     socket_path: &Path,
@@ -293,13 +306,8 @@ fn launch_process_session(
     attestation.configure(&mut command, &owner);
     super::detach_server_daemon_command(&mut command);
     let mut child = command.spawn()?;
-    let ready =
-        wait_for_managed_daemon_attestation(&attestation, Some(&mut child)).and_then(|()| {
-            match readiness {
-                ManagedDaemonReadiness::Socket => wait_for_managed_daemon_socket(socket_path),
-                ManagedDaemonReadiness::OwnershipOnly => Ok(()),
-            }
-        });
+    let ready = wait_for_managed_daemon_attestation(&attestation, Some(&mut child))
+        .and_then(|()| wait_for_managed_daemon_readiness(socket_path, readiness));
     if let Err(err) = ready {
         let _ = child.kill();
         let _ = child.wait();
@@ -333,7 +341,7 @@ fn launch_systemd_user_service(
     if !created_unit {
         if readiness == ManagedDaemonReadiness::Socket {
             if let Ok(pid) = systemd_main_pid(&unit) {
-                if wait_for_managed_daemon_socket(socket_path).is_ok() {
+                if wait_for_managed_daemon_readiness(socket_path, readiness).is_ok() {
                     return Ok(ManagedDaemonLaunch {
                         pid,
                         owner,
@@ -364,11 +372,30 @@ fn launch_systemd_user_service(
             return Err(err);
         }
     };
+    if let Err(err) = wait_for_managed_daemon_readiness(socket_path, readiness) {
+        cleanup_failed_systemd_unit(&unit, created_unit);
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!("systemd user service {unit} failed readiness: {err}"),
+        ));
+    }
     Ok(ManagedDaemonLaunch {
         pid,
         owner,
         disposition: ManagedDaemonLaunchDisposition::Started,
     })
+}
+
+fn wait_for_managed_daemon_readiness(
+    socket_path: &Path,
+    readiness: ManagedDaemonReadiness,
+) -> std::io::Result<()> {
+    match readiness {
+        ManagedDaemonReadiness::Socket => {
+            crate::server::autodetect::wait_for_server_socket(socket_path, Duration::from_secs(5))
+        }
+        ManagedDaemonReadiness::OwnershipOnly => Ok(()),
+    }
 }
 
 fn managed_server_unit_name(socket_path: &Path) -> std::io::Result<String> {
@@ -3170,6 +3197,182 @@ mod tests {
     fn linger_command_failure_is_actionable() {
         let error = parse_linger_status(false, b"yes\n").unwrap_err();
         assert!(error.to_string().contains("loginctl enable-linger"));
+    }
+
+    fn managed_candidate_command(
+        test_name: &str,
+        mode: &str,
+        base: &Path,
+        socket_path: &Path,
+    ) -> Command {
+        let config_home = base.join("config");
+        let runtime_dir = base.join("runtime");
+        std::fs::create_dir_all(config_home.join("axis-dev")).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::write(
+            config_home.join("axis-dev/config.toml"),
+            "onboarding = false\n",
+        )
+        .unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .arg(test_name)
+            .arg("--exact")
+            .env("AXIS_TEST_MANAGED_POST_ATTESTATION", mode)
+            .env(crate::api::SOCKET_PATH_ENV_VAR, socket_path)
+            .env("XDG_CONFIG_HOME", config_home)
+            .env("XDG_RUNTIME_DIR", runtime_dir)
+            .env_remove("AXIS_ENV")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command
+    }
+
+    fn run_managed_process_session_fixture(mode: &str, socket_path: &Path) -> std::io::Result<()> {
+        validate_process_session_leader()?;
+        if std::env::var_os(super::super::MANAGED_DAEMON_OWNER_ENV_VAR).as_deref()
+            != Some(OsStr::new("process-session"))
+        {
+            return Err(std::io::Error::other(
+                "test child is not a managed process-session candidate",
+            ));
+        }
+        let attestation = std::env::var_os(super::super::MANAGED_DAEMON_ATTESTATION_ENV_VAR)
+            .ok_or_else(|| std::io::Error::other("test child has no managed attestation path"))?;
+        std::env::remove_var(super::super::MANAGED_DAEMON_OWNER_ENV_VAR);
+        std::env::remove_var(super::super::MANAGED_DAEMON_ATTESTATION_ENV_VAR);
+        let mut attestation = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(attestation)?;
+        attestation.write_all(super::super::MANAGED_DAEMON_ATTESTATION_CONTENT)?;
+
+        if mode == "fail-before-bind" {
+            return Err(std::io::Error::other(
+                "test managed server failure after attestation before Link bind",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let endpoint = crate::protocol::axis_link_v1::carrier::LocalEndpoint::bind_at(
+            socket_path.to_path_buf(),
+        )?;
+        let runtime = crate::server::client_transport::new_shared_runtime(format!(
+            "managed-process-session-fixture-{}",
+            std::process::id()
+        ))?;
+        let (events, mut event_rx) = tokio::sync::mpsc::channel(8);
+        std::thread::spawn(move || {
+            while let Some(event) = event_rx.blocking_recv() {
+                if let crate::server::client_transport::ServerEvent::AutomationConnected {
+                    ack,
+                    ..
+                } = event
+                {
+                    let _ = ack.send(());
+                }
+            }
+        });
+        let should_quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for client_id in 1.. {
+            crate::server::client_transport::handle_client_handshake(
+                endpoint.accept()?,
+                client_id,
+                runtime.clone(),
+                &events,
+                &should_quit,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deleted_running_executable_relaunches_through_proc_identity() {
+        assert_eq!(
+            relaunch_executable_from(PathBuf::from("/tmp/axis-dev (deleted)"), 42),
+            PathBuf::from("/proc/42/exe")
+        );
+        assert_eq!(
+            relaunch_executable_from(PathBuf::from("/tmp/axis-dev"), 42),
+            PathBuf::from("/tmp/axis-dev")
+        );
+    }
+
+    #[test]
+    fn managed_first_install_candidate_failure_before_bind_fails_launch() {
+        const TEST_NAME: &str = "platform::linux::tests::managed_first_install_candidate_failure_before_bind_fails_launch";
+        if std::env::var("AXIS_TEST_MANAGED_POST_ATTESTATION").as_deref() == Ok("fail-before-bind")
+        {
+            assert!(run_managed_process_session_fixture(
+                "fail-before-bind",
+                &crate::api::link_socket_path()
+            )
+            .is_err());
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "axis-managed-candidate-failure-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let socket_path = base.join("axis.sock");
+        let command = managed_candidate_command(TEST_NAME, "fail-before-bind", &base, &socket_path);
+
+        let result = launch_process_session(command, &socket_path, ManagedDaemonReadiness::Socket);
+
+        assert!(
+            result.is_err(),
+            "attestation alone must not complete launch"
+        );
+        assert!(!socket_path.exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn managed_daemon_socket_readiness_waits_for_compatible_link() {
+        const TEST_NAME: &str =
+            "platform::linux::tests::managed_daemon_socket_readiness_waits_for_compatible_link";
+        if std::env::var("AXIS_TEST_MANAGED_POST_ATTESTATION").as_deref() == Ok("delay-before-bind")
+        {
+            run_managed_process_session_fixture(
+                "delay-before-bind",
+                &crate::api::link_socket_path(),
+            )
+            .unwrap();
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "axis-managed-candidate-ready-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let socket_path = base.join("axis.sock");
+        let command =
+            managed_candidate_command(TEST_NAME, "delay-before-bind", &base, &socket_path);
+        let started_at = Instant::now();
+
+        let launch =
+            launch_process_session(command, &socket_path, ManagedDaemonReadiness::Socket).unwrap();
+
+        assert!(started_at.elapsed() >= Duration::from_millis(250));
+        assert!(
+            crate::server::autodetect::link_endpoint_accepts_hello(&socket_path).unwrap(),
+            "managed launch must return only after compatible typed Link readiness"
+        );
+        crate::platform::terminate_managed_daemon(&launch).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while socket_path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

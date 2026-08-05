@@ -4829,6 +4829,8 @@ pub struct ResourceMutation {
     pub enabled: ::core::option::Option<bool>,
     #[prost(uint64, optional, tag = "6")]
     pub ownership_generation: ::core::option::Option<u64>,
+    #[prost(string, optional, tag = "32")]
+    pub root: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TextInput {
@@ -5125,8 +5127,6 @@ pub struct ConnectionSpec {
     pub name: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub target: ::prost::alloc::string::String,
-    #[prost(bool, tag = "3")]
-    pub auto_forward_ports: bool,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct Cancel {
@@ -5158,7 +5158,7 @@ pub struct OperationResult {
     pub code: i32,
     #[prost(
         oneof = "operation_result::Value",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 64, 65, 66"
     )]
     pub value: ::core::option::Option<operation_result::Value>,
 }
@@ -5200,8 +5200,6 @@ pub mod operation_result {
         StagedObject(super::StagedObject),
         #[prost(message, tag = "18")]
         UpdateTransaction(super::UpdateTransaction),
-        #[prost(message, tag = "19")]
-        ReconnectNonce(super::ReconnectNonceIssue),
         #[prost(message, tag = "20")]
         LinkPeers(super::PeerCatalogState),
         #[prost(message, tag = "21")]
@@ -5242,6 +5240,12 @@ pub mod operation_result {
         WorktreeList(super::WorktreeListResult),
         #[prost(message, tag = "39")]
         Api(super::ApiOperationResult),
+        #[prost(message, tag = "64")]
+        SessionList(super::HostSessionListResult),
+        #[prost(message, tag = "65")]
+        SessionCatalog(super::HostSessionCatalogResult),
+        #[prost(message, tag = "66")]
+        SessionInspect(super::HostSessionInspectResult),
     }
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -5449,6 +5453,96 @@ pub struct LinkDoctorReport {
     pub checks: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(message, repeated, tag = "3")]
     pub failures: ::prost::alloc::vec::Vec<Error>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostSessionRecord {
+    #[prost(string, tag = "1")]
+    pub session_id: ::prost::alloc::string::String,
+    #[prost(bool, tag = "2")]
+    pub running: bool,
+    #[prost(string, optional, tag = "3")]
+    pub root: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(bool, tag = "4")]
+    pub configured: bool,
+    #[prost(bool, tag = "5")]
+    pub root_conflict: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostSessionCandidate {
+    #[prost(string, tag = "1")]
+    pub suggested_name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub root: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostSessionCapabilities {
+    #[prost(string, repeated, tag = "1")]
+    pub host: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "2")]
+    pub session: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostSessionListResult {
+    #[prost(message, repeated, tag = "1")]
+    pub sessions: ::prost::alloc::vec::Vec<HostSessionRecord>,
+    #[prost(message, repeated, tag = "2")]
+    pub candidates: ::prost::alloc::vec::Vec<HostSessionCandidate>,
+    #[prost(message, optional, tag = "3")]
+    pub capabilities: ::core::option::Option<HostSessionCapabilities>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostWorkspaceProjection {
+    #[prost(string, tag = "1")]
+    pub workspace_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub label: ::prost::alloc::string::String,
+    #[prost(bool, tag = "3")]
+    pub focused: bool,
+    #[prost(enumeration = "ApiResultAgentStatus", tag = "4")]
+    pub agent_status: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostAgentProjection {
+    #[prost(string, tag = "1")]
+    pub agent_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub workspace_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub tab_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub pane_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub label: ::prost::alloc::string::String,
+    #[prost(enumeration = "ApiResultAgentStatus", tag = "6")]
+    pub agent_status: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostSessionProjection {
+    #[prost(string, tag = "1")]
+    pub session_id: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "2")]
+    pub workspaces: ::prost::alloc::vec::Vec<HostWorkspaceProjection>,
+    #[prost(message, repeated, tag = "3")]
+    pub activities: ::prost::alloc::vec::Vec<HostAgentProjection>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostSessionDiagnostic {
+    #[prost(string, tag = "1")]
+    pub session_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub detail: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostSessionCatalogResult {
+    #[prost(message, repeated, tag = "1")]
+    pub sessions: ::prost::alloc::vec::Vec<HostSessionProjection>,
+    #[prost(message, repeated, tag = "2")]
+    pub diagnostics: ::prost::alloc::vec::Vec<HostSessionDiagnostic>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostSessionInspectResult {
+    #[prost(message, optional, tag = "1")]
+    pub session: ::core::option::Option<HostSessionRecord>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TextResult {
@@ -6616,6 +6710,8 @@ pub struct TerminalAttach {
 pub struct TerminalObserve {
     #[prost(string, tag = "1")]
     pub pane_id: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "16")]
+    pub dimensions: ::core::option::Option<Dimensions>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TerminalTakeover {
@@ -6669,7 +6765,7 @@ pub struct ClientEffect {
     pub target_attachment_id: ::prost::alloc::vec::Vec<u8>,
     #[prost(enumeration = "Capability", tag = "7")]
     pub required_capability: i32,
-    #[prost(oneof = "client_effect::Effect", tags = "10, 11, 12, 13, 14, 15, 16")]
+    #[prost(oneof = "client_effect::Effect", tags = "10, 11, 12, 13")]
     pub effect: ::core::option::Option<client_effect::Effect>,
 }
 /// Nested message and enum types in `ClientEffect`.
@@ -6684,12 +6780,6 @@ pub mod client_effect {
         WindowTitle(super::WindowTitle),
         #[prost(message, tag = "13")]
         Notification(super::Notification),
-        #[prost(message, tag = "14")]
-        MouseCapture(super::MouseCapture),
-        #[prost(message, tag = "15")]
-        InputSource(super::InputSource),
-        #[prost(message, tag = "16")]
-        SoundConfig(super::SoundConfig),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -6808,6 +6898,30 @@ pub struct ControlPlaneSessionRef {
     #[prost(string, tag = "2")]
     pub session: ::prost::alloc::string::String,
 }
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ControlPlaneWorkspaceRef {
+    #[prost(string, tag = "1")]
+    pub connection: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub session: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub workspace_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ControlPlaneAgentRef {
+    #[prost(string, tag = "1")]
+    pub connection: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub session: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub workspace_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub tab_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub pane_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub agent_id: ::prost::alloc::string::String,
+}
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ClientControlActions {
     #[prost(bool, tag = "1")]
@@ -6853,6 +6967,34 @@ pub struct ClientSessionCandidateView {
     pub root: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClientWorkspaceView {
+    #[prost(message, optional, tag = "1")]
+    pub id: ::core::option::Option<ControlPlaneWorkspaceRef>,
+    #[prost(string, tag = "2")]
+    pub label: ::prost::alloc::string::String,
+    #[prost(enumeration = "ApiResultAgentStatus", tag = "3")]
+    pub agent_status: i32,
+    #[prost(enumeration = "ClientCatalogFreshness", tag = "4")]
+    pub freshness: i32,
+    #[prost(message, optional, tag = "5")]
+    pub actions: ::core::option::Option<ClientControlActions>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClientAgentView {
+    #[prost(message, optional, tag = "1")]
+    pub id: ::core::option::Option<ControlPlaneAgentRef>,
+    #[prost(string, tag = "2")]
+    pub label: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub context: ::prost::alloc::string::String,
+    #[prost(enumeration = "ApiResultAgentStatus", tag = "4")]
+    pub state: i32,
+    #[prost(enumeration = "ClientCatalogFreshness", tag = "5")]
+    pub freshness: i32,
+    #[prost(message, optional, tag = "6")]
+    pub actions: ::core::option::Option<ClientControlActions>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ClientSessionCatalog {
     #[prost(message, repeated, tag = "1")]
     pub connections: ::prost::alloc::vec::Vec<ClientConnectionView>,
@@ -6860,6 +7002,12 @@ pub struct ClientSessionCatalog {
     pub sessions: ::prost::alloc::vec::Vec<ClientSessionView>,
     #[prost(message, repeated, tag = "3")]
     pub session_candidates: ::prost::alloc::vec::Vec<ClientSessionCandidateView>,
+    #[prost(message, repeated, tag = "4")]
+    pub workspaces: ::prost::alloc::vec::Vec<ClientWorkspaceView>,
+    #[prost(message, repeated, tag = "5")]
+    pub agents: ::prost::alloc::vec::Vec<ClientAgentView>,
+    #[prost(message, repeated, tag = "6")]
+    pub runtime_snapshots: ::prost::alloc::vec::Vec<ControlPlaneSessionRef>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WindowTitle {
@@ -8256,15 +8404,11 @@ pub enum OperationCode {
     OperationClipboardContentRequestMedia = 109,
     OperationUpdateStage = 110,
     OperationUpdateActivateRequest = 111,
-    OperationReconnectNonceRequest = 112,
     OperationSessionCreate = 120,
-    OperationSessionDefault = 121,
     OperationSessionDelete = 122,
-    OperationSessionRefresh = 123,
     OperationSessionReset = 124,
     OperationSessionStart = 125,
     OperationSessionStop = 126,
-    OperationConnectionAdd = 127,
     OperationLinkPeers = 130,
     OperationLinkInspect = 131,
     OperationLinkCapabilities = 132,
@@ -8272,6 +8416,9 @@ pub enum OperationCode {
     OperationLinkStreams = 134,
     OperationLinkEvents = 135,
     OperationLinkDoctor = 136,
+    OperationSessionList = 137,
+    OperationSessionCatalog = 138,
+    OperationSessionInspect = 139,
 }
 impl OperationCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -8400,15 +8547,11 @@ impl OperationCode {
             }
             Self::OperationUpdateStage => "OPERATION_UPDATE_STAGE",
             Self::OperationUpdateActivateRequest => "OPERATION_UPDATE_ACTIVATE_REQUEST",
-            Self::OperationReconnectNonceRequest => "OPERATION_RECONNECT_NONCE_REQUEST",
             Self::OperationSessionCreate => "OPERATION_SESSION_CREATE",
-            Self::OperationSessionDefault => "OPERATION_SESSION_DEFAULT",
             Self::OperationSessionDelete => "OPERATION_SESSION_DELETE",
-            Self::OperationSessionRefresh => "OPERATION_SESSION_REFRESH",
             Self::OperationSessionReset => "OPERATION_SESSION_RESET",
             Self::OperationSessionStart => "OPERATION_SESSION_START",
             Self::OperationSessionStop => "OPERATION_SESSION_STOP",
-            Self::OperationConnectionAdd => "OPERATION_CONNECTION_ADD",
             Self::OperationLinkPeers => "OPERATION_LINK_PEERS",
             Self::OperationLinkInspect => "OPERATION_LINK_INSPECT",
             Self::OperationLinkCapabilities => "OPERATION_LINK_CAPABILITIES",
@@ -8416,6 +8559,9 @@ impl OperationCode {
             Self::OperationLinkStreams => "OPERATION_LINK_STREAMS",
             Self::OperationLinkEvents => "OPERATION_LINK_EVENTS",
             Self::OperationLinkDoctor => "OPERATION_LINK_DOCTOR",
+            Self::OperationSessionList => "OPERATION_SESSION_LIST",
+            Self::OperationSessionCatalog => "OPERATION_SESSION_CATALOG",
+            Self::OperationSessionInspect => "OPERATION_SESSION_INSPECT",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -8551,17 +8697,11 @@ impl OperationCode {
             "OPERATION_UPDATE_ACTIVATE_REQUEST" => {
                 Some(Self::OperationUpdateActivateRequest)
             }
-            "OPERATION_RECONNECT_NONCE_REQUEST" => {
-                Some(Self::OperationReconnectNonceRequest)
-            }
             "OPERATION_SESSION_CREATE" => Some(Self::OperationSessionCreate),
-            "OPERATION_SESSION_DEFAULT" => Some(Self::OperationSessionDefault),
             "OPERATION_SESSION_DELETE" => Some(Self::OperationSessionDelete),
-            "OPERATION_SESSION_REFRESH" => Some(Self::OperationSessionRefresh),
             "OPERATION_SESSION_RESET" => Some(Self::OperationSessionReset),
             "OPERATION_SESSION_START" => Some(Self::OperationSessionStart),
             "OPERATION_SESSION_STOP" => Some(Self::OperationSessionStop),
-            "OPERATION_CONNECTION_ADD" => Some(Self::OperationConnectionAdd),
             "OPERATION_LINK_PEERS" => Some(Self::OperationLinkPeers),
             "OPERATION_LINK_INSPECT" => Some(Self::OperationLinkInspect),
             "OPERATION_LINK_CAPABILITIES" => Some(Self::OperationLinkCapabilities),
@@ -8569,6 +8709,9 @@ impl OperationCode {
             "OPERATION_LINK_STREAMS" => Some(Self::OperationLinkStreams),
             "OPERATION_LINK_EVENTS" => Some(Self::OperationLinkEvents),
             "OPERATION_LINK_DOCTOR" => Some(Self::OperationLinkDoctor),
+            "OPERATION_SESSION_LIST" => Some(Self::OperationSessionList),
+            "OPERATION_SESSION_CATALOG" => Some(Self::OperationSessionCatalog),
+            "OPERATION_SESSION_INSPECT" => Some(Self::OperationSessionInspect),
             _ => None,
         }
     }
@@ -8707,7 +8850,6 @@ pub enum ResultCode {
     ResultClipboardOffer = 102,
     ResultStagedObject = 103,
     ResultUpdateTransaction = 104,
-    ResultReconnectNonce = 105,
     ResultLinkPeers = 110,
     ResultLinkInspect = 111,
     ResultLinkCapabilities = 112,
@@ -8715,6 +8857,9 @@ pub enum ResultCode {
     ResultLinkStreams = 114,
     ResultLinkEvents = 115,
     ResultLinkDoctor = 116,
+    ResultSessionList = 117,
+    ResultSessionCatalog = 118,
+    ResultSessionInspect = 119,
 }
 impl ResultCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -8790,7 +8935,6 @@ impl ResultCode {
             Self::ResultClipboardOffer => "RESULT_CLIPBOARD_OFFER",
             Self::ResultStagedObject => "RESULT_STAGED_OBJECT",
             Self::ResultUpdateTransaction => "RESULT_UPDATE_TRANSACTION",
-            Self::ResultReconnectNonce => "RESULT_RECONNECT_NONCE",
             Self::ResultLinkPeers => "RESULT_LINK_PEERS",
             Self::ResultLinkInspect => "RESULT_LINK_INSPECT",
             Self::ResultLinkCapabilities => "RESULT_LINK_CAPABILITIES",
@@ -8798,6 +8942,9 @@ impl ResultCode {
             Self::ResultLinkStreams => "RESULT_LINK_STREAMS",
             Self::ResultLinkEvents => "RESULT_LINK_EVENTS",
             Self::ResultLinkDoctor => "RESULT_LINK_DOCTOR",
+            Self::ResultSessionList => "RESULT_SESSION_LIST",
+            Self::ResultSessionCatalog => "RESULT_SESSION_CATALOG",
+            Self::ResultSessionInspect => "RESULT_SESSION_INSPECT",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -8872,7 +9019,6 @@ impl ResultCode {
             "RESULT_CLIPBOARD_OFFER" => Some(Self::ResultClipboardOffer),
             "RESULT_STAGED_OBJECT" => Some(Self::ResultStagedObject),
             "RESULT_UPDATE_TRANSACTION" => Some(Self::ResultUpdateTransaction),
-            "RESULT_RECONNECT_NONCE" => Some(Self::ResultReconnectNonce),
             "RESULT_LINK_PEERS" => Some(Self::ResultLinkPeers),
             "RESULT_LINK_INSPECT" => Some(Self::ResultLinkInspect),
             "RESULT_LINK_CAPABILITIES" => Some(Self::ResultLinkCapabilities),
@@ -8880,6 +9026,9 @@ impl ResultCode {
             "RESULT_LINK_STREAMS" => Some(Self::ResultLinkStreams),
             "RESULT_LINK_EVENTS" => Some(Self::ResultLinkEvents),
             "RESULT_LINK_DOCTOR" => Some(Self::ResultLinkDoctor),
+            "RESULT_SESSION_LIST" => Some(Self::ResultSessionList),
+            "RESULT_SESSION_CATALOG" => Some(Self::ResultSessionCatalog),
+            "RESULT_SESSION_INSPECT" => Some(Self::ResultSessionInspect),
             _ => None,
         }
     }

@@ -193,6 +193,9 @@ fn run(command: Command) -> Result<(), Error> {
 }
 
 fn install(os: TargetOs, arch: TargetArch, channel: UpdateChannel) -> Result<(), Error> {
+    if os.as_str_name() != current_target_os() || arch.as_str_name() != current_target_arch() {
+        return Err(Error::TargetMismatch);
+    }
     state("OFFER_SIGNED_MANIFEST");
     let mut input = io::stdin().lock();
     let envelope = read_block(&mut input, MAX_ENVELOPE)?;
@@ -236,7 +239,7 @@ fn install(os: TargetOs, arch: TargetArch, channel: UpdateChannel) -> Result<(),
         target_triple: crate::build_info::TARGET_TRIPLE,
         target_os: os,
         target_arch: arch,
-        protocol_major: 1,
+        protocol_major: crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR,
         protocol_minor: 0,
         highest_activated_sequence: highest,
     };
@@ -294,7 +297,7 @@ fn install(os: TargetOs, arch: TargetArch, channel: UpdateChannel) -> Result<(),
     {
         return activate_existing(coordinator, root, object_id, manifest);
     }
-    let (transaction_id, ownership_epoch) = transaction_identity();
+    let (transaction_id, ownership_epoch) = transaction_identity()?;
     coordinator
         .prepare_initial_activation(transaction_id.clone(), &OWNER, &object_id, ownership_epoch)
         .map_err(|_| Error::InstallFailed)?;
@@ -309,26 +312,23 @@ fn install(os: TargetOs, arch: TargetArch, channel: UpdateChannel) -> Result<(),
 
     state("START_LINK_SERVER");
     let marker = format!("{OWNED_MARKER_PREFIX}{transaction_id}:{ownership_epoch}");
-    match crate::server::autodetect::spawn_server_daemon_from_verified_path_with_marker(
+    let launch = crate::server::autodetect::spawn_server_daemon_from_verified_path_with_marker(
         executable,
         path,
         Some(&marker),
-    ) {
-        Ok(_) => {
-            ready();
-            Ok(())
-        }
-        Err(_) => {
-            let mut coordinator = reopen_coordinator_after_termination(&root)?;
-            if coordinator.status().active.is_none() {
-                return restart_owned_candidate(coordinator);
-            }
-            coordinator
-                .recover_failed_startup()
-                .map_err(|_| Error::StartFailed)?;
-            Err(Error::StartFailed)
-        }
+    );
+    if launched_endpoint_matches_manifest(launch, &manifest) {
+        ready();
+        return Ok(());
     }
+    let mut coordinator = reopen_coordinator_after_termination(&root)?;
+    if coordinator.status().active.is_none() {
+        return restart_owned_candidate(coordinator, &manifest);
+    }
+    coordinator
+        .recover_failed_startup()
+        .map_err(|_| Error::StartFailed)?;
+    Err(Error::StartFailed)
 }
 
 #[cfg(unix)]
@@ -336,13 +336,13 @@ fn activate_existing(
     mut coordinator: crate::server::update::UpdateCoordinator,
     root: std::path::PathBuf,
     object_id: String,
-    _manifest: UpdateManifest,
+    manifest: UpdateManifest,
 ) -> Result<(), Error> {
     let prior = coordinator
         .active_artifact()
         .map_err(|_| Error::InstallFailed)?
         .ok_or(Error::InstallFailed)?;
-    let (transaction_id, ownership_epoch) = transaction_identity();
+    let (transaction_id, ownership_epoch) = transaction_identity()?;
     if coordinator
         .prepare_activation(
             transaction_id.clone(),
@@ -383,13 +383,13 @@ fn activate_existing(
         path,
         Some(&marker),
     );
-    if launch.is_ok() {
+    if launched_endpoint_matches_manifest(launch, &manifest) {
         ready();
         return Ok(());
     }
     let mut reopened = reopen_coordinator_after_termination(&root)?;
     let Some(active) = reopened.status().active else {
-        return restart_owned_candidate(reopened);
+        return restart_owned_candidate(reopened, &manifest);
     };
     if active.transaction_id != transaction_id || active.ownership_epoch != ownership_epoch {
         return Err(Error::StartFailed);
@@ -424,10 +424,9 @@ fn activate_existing(
 
 fn restart_owned_candidate(
     coordinator: crate::server::update::UpdateCoordinator,
+    manifest: &UpdateManifest,
 ) -> Result<(), Error> {
-    if crate::server::autodetect::link_endpoint_accepts_hello(&crate::api::link_socket_path())
-        .unwrap_or(false)
-    {
+    if endpoint_matches_manifest(manifest) {
         ready();
         return Ok(());
     }
@@ -435,23 +434,63 @@ fn restart_owned_candidate(
         .reopen_active_executable()
         .map_err(|_| Error::StartFailed)?;
     drop(coordinator);
-    crate::server::autodetect::spawn_server_daemon_from_verified_path_with_marker(
+    let launch = crate::server::autodetect::spawn_server_daemon_from_verified_path_with_marker(
         executable, path, None,
-    )
-    .map_err(|_| Error::StartFailed)?;
+    );
+    if !launched_endpoint_matches_manifest(launch, manifest) {
+        return Err(Error::StartFailed);
+    }
     ready();
     Ok(())
 }
 
-fn transaction_identity() -> (String, u64) {
-    let seed = crate::server::client_transport::next_server_identity(0xb0);
-    let transaction_id = seed
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+fn endpoint_matches_manifest(manifest: &UpdateManifest) -> bool {
+    crate::server::autodetect::link_endpoint_matches_product(
+        &crate::api::link_socket_path(),
+        Some(manifest),
+    )
+    .unwrap_or(false)
+}
+
+fn launched_endpoint_matches_manifest(
+    launch: io::Result<crate::platform::ManagedDaemonLaunch>,
+    manifest: &UpdateManifest,
+) -> bool {
+    let matches = endpoint_matches_manifest(manifest);
+    #[cfg(unix)]
+    if !matches {
+        if let Ok(launch) = &launch {
+            let _ = crate::platform::terminate_managed_daemon(launch);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = launch;
+    matches
+}
+
+fn transaction_identity() -> Result<(String, u64), Error> {
+    transaction_identity_with(|| crate::protocol::axis_link_v1::new_identity())
+        .map_err(|_| Error::InstallFailed)
+}
+
+fn transaction_identity_with(
+    mut identity: impl FnMut() -> io::Result<[u8; 16]>,
+) -> io::Result<(String, u64)> {
+    let transaction = identity()?;
+    let epoch_identity = identity()?;
     let mut epoch = [0_u8; 8];
-    epoch.copy_from_slice(&seed[..8]);
-    (transaction_id, u64::from_be_bytes(epoch).max(1))
+    epoch.copy_from_slice(&epoch_identity[..8]);
+    let epoch = u64::from_be_bytes(epoch);
+    if transaction == [0; 16] || epoch == 0 {
+        return Err(io::Error::other("invalid zero bootstrap identity"));
+    }
+    Ok((
+        transaction
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        epoch,
+    ))
 }
 
 #[cfg(unix)]
@@ -483,7 +522,8 @@ fn map_verify(error: UpdateManifestVerificationError) -> Error {
     match error {
         UpdateManifestVerificationError::InvalidStructure
         | UpdateManifestVerificationError::NonCanonicalManifest => Error::BadManifest,
-        UpdateManifestVerificationError::PolicyMismatch => Error::TargetMismatch,
+        UpdateManifestVerificationError::PolicyMismatch
+        | UpdateManifestVerificationError::WrongTarget => Error::TargetMismatch,
         UpdateManifestVerificationError::Rollback => Error::RollbackRejected,
         UpdateManifestVerificationError::ArtifactMismatch => Error::DigestMismatch,
         _ => Error::BadSignature,
@@ -548,6 +588,21 @@ fn emit_error(error: Error) -> i32 {
 mod tests {
     use super::*;
     #[test]
+    fn bootstrap_initialization_fails_closed_when_entropy_fails_or_is_zero() {
+        let unavailable = transaction_identity_with(|| {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "injected entropy failure",
+            ))
+        });
+        assert_eq!(unavailable.unwrap_err().kind(), io::ErrorKind::NotFound);
+
+        let mut identities = [[1; 16], [0; 16]].into_iter();
+        assert!(transaction_identity_with(|| Ok(identities.next().unwrap())).is_err());
+        assert!(transaction_identity_with(|| Ok([0; 16])).is_err());
+    }
+
+    #[test]
     fn parser_is_closed() {
         let a = |tail: &[&str]| {
             std::iter::once("axis")
@@ -561,6 +616,15 @@ mod tests {
             Ok(Command::Probe)
         );
         assert!(parse(&a(&["probe", "--format", "axis-bootstrap-v1", "extra"])).is_err());
+        let wrong_os = if current_target_os() == "TARGET_OS_LINUX" {
+            TargetOs::Macos
+        } else {
+            TargetOs::Linux
+        };
+        assert_eq!(
+            install(wrong_os, TargetArch::X8664, UpdateChannel::Stable),
+            Err(Error::TargetMismatch)
+        );
         assert!(parse(&a(&[
             "install",
             "--target-os",

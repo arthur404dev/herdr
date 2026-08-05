@@ -1,8 +1,8 @@
 //! Auto-detect launch behavior for the `axis` command.
 //!
 //! When the user runs `axis` with no subcommand:
-//! 1. Check if a server is already listening on the client socket
-//! 2. If no server → spawn one as a background daemon → wait for socket readiness (up to 15s)
+//! 1. Check if a server is already listening on the canonical Axis Link endpoint
+//! 2. If no server → spawn one as a background daemon → wait for Link readiness (up to 15s)
 //! 3. Attach as a thin client to the server
 //!
 //! The `--no-session` flag bypasses server/client entirely and runs monolithically
@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use tracing::info;
 
-/// Maximum time to wait for the server's client socket to become ready
+/// Maximum time to wait for the server's Axis Link endpoint to become ready
 /// after spawning the server process.
 const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -33,9 +33,9 @@ pub(crate) const STARTUP_CWD_ENV_VAR: &str = "AXIS_STARTUP_CWD";
 // Server detection
 // ---------------------------------------------------------------------------
 
-/// Checks whether a axis server is currently listening on the client socket.
+/// Checks whether an Axis server is accepting the canonical Link handshake.
 ///
-/// This works by attempting to connect to the client socket. If the connection
+/// This works by attempting to connect to the Link endpoint. If the connection
 /// succeeds, a server is running. If the socket file doesn't exist or the
 /// connection is refused, no server is running. Stale sockets (from a crashed
 /// server) are detected because connect returns `ConnectionRefused`
@@ -54,7 +54,7 @@ pub(crate) fn link_endpoint_accepts_hello(socket_path: &Path) -> io::Result<bool
     link_endpoint_matches_product(socket_path, None)
 }
 
-fn link_endpoint_matches_product(
+pub(crate) fn link_endpoint_matches_product(
     socket_path: &Path,
     expected: Option<&crate::protocol::axis_link_v1::generated::UpdateManifest>,
 ) -> io::Result<bool> {
@@ -78,9 +78,7 @@ fn link_endpoint_matches_product(
             Err(error) => return Err(error),
         };
     connection.set_read_timeout(Some(LINK_PROBE_TIMEOUT))?;
-    let mut id = [0_u8; 16];
-    id[8..].copy_from_slice(&(std::process::id() as u64).to_be_bytes());
-    id[0] = 1;
+    let id = crate::protocol::axis_link_v1::new_identity()?;
     let mut runtime = ClientLinkRuntime::new(
         id,
         id,
@@ -414,6 +412,34 @@ mod tests {
         std::path::PathBuf::from(format!("/tmp/ha-{name}-{}-{nanos}", std::process::id()))
     }
 
+    fn running_product_manifest() -> crate::protocol::axis_link_v1::generated::UpdateManifest {
+        use crate::protocol::axis_link_v1::generated::{UpdateChannel, UpdateManifest};
+
+        UpdateManifest {
+            version: crate::build_info::version(),
+            build_id: crate::build_info::build_id()
+                .unwrap_or(crate::build_info::BASE_VERSION)
+                .into(),
+            channel: match crate::build_info::channel() {
+                "preview" => UpdateChannel::Preview as i32,
+                _ => UpdateChannel::Stable as i32,
+            },
+            target_triple: crate::build_info::TARGET_TRIPLE.into(),
+            protocol_major_min: crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR,
+            protocol_major_max: crate::protocol::axis_link_v1::generated::PROTOCOL_MAJOR,
+            protocol_minor_max: 0,
+            ..Default::default()
+        }
+    }
+
+    fn wait_for_probe_socket(path: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !path.exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn spawn_link_probe_server(
         path: PathBuf,
         delay: Duration,
@@ -578,6 +604,37 @@ cat /proc/self/cgroup
 
         let _listener = UnixListener::bind(&path).unwrap();
         assert!(!is_server_listening_at(&path));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn product_probe_accepts_exact_candidate() {
+        let dir = unique_test_dir("exact-product");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.sock");
+        let server = spawn_link_probe_server(path.clone(), Duration::ZERO);
+        wait_for_probe_socket(&path);
+
+        assert!(link_endpoint_matches_product(&path, Some(&running_product_manifest())).unwrap());
+
+        server.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn product_probe_rejects_competing_stale_server() {
+        let dir = unique_test_dir("stale-product");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.sock");
+        let server = spawn_link_probe_server(path.clone(), Duration::ZERO);
+        wait_for_probe_socket(&path);
+        let mut expected = running_product_manifest();
+        expected.version.push_str("-candidate");
+        expected.build_id.push_str("-candidate");
+
+        assert!(!link_endpoint_matches_product(&path, Some(&expected)).unwrap());
+
+        let _ = server.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

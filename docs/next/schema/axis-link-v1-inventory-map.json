@@ -1,5 +1,5 @@
 {
-  "entry_count": 647,
+  "entry_count": 648,
   "mappings": {
     "message:api_event:AttentionCleared": {
       "classification": "LINK_STREAM",
@@ -2629,6 +2629,12 @@
       "kind": "source_site",
       "target": "in_process.framing_write"
     },
+    "source:src/main.rs:main:endpoint_env:0d186d459f85:1": {
+      "classification": "IN_PROCESS_NO_BOUNDARY",
+      "disposition": "explicit user socket override check before development default-connection dispatch; not a client-server transport or legacy fallback",
+      "kind": "source_site",
+      "target": "in_process.endpoint_env"
+    },
     "source:src/main.rs:main:framing_write:59b9e7fc2fe8:1": {
       "classification": "IN_PROCESS_NO_BOUNDARY",
       "disposition": "local helper, not a client-server boundary",
@@ -2900,12 +2906,6 @@
       "target": "axis.link.v1.carrier"
     },
     "source:src/protocol/axis_link_v1/carrier.rs:bridge_unchanged:framing_write:fb1a01d3368b:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
-      "kind": "source_site",
-      "target": "axis.link.v1.carrier"
-    },
-    "source:src/protocol/axis_link_v1/carrier.rs:spawn_tasks:framing_write:e55576538169:1": {
       "classification": "TRANSPORT_ONLY",
       "disposition": "physical carrier for Link",
       "kind": "source_site",
@@ -3277,6 +3277,12 @@
       "kind": "source_site",
       "target": "axis.link.v1.carrier"
     },
+    "source:src/remote/bridge.rs:spawn_bridge_child:child_stdio:7b2a892e1d4c:1": {
+      "classification": "TRANSPORT_ONLY",
+      "disposition": "carrier/helper; application protocol migrates to Link",
+      "kind": "source_site",
+      "target": "axis.link.v1.carrier"
+    },
     "source:src/remote/bridge.rs:spawn_bridge_child:child_stdio:e5ed18108d8e:1": {
       "classification": "TRANSPORT_ONLY",
       "disposition": "carrier/helper; application protocol migrates to Link",
@@ -3452,196 +3458,196 @@
       "target": "axis.link.v1.carrier"
     },
     "source:src/server/update.rs:append:framing_write:583f62adaf6e:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.framing_write"
     },
     "source:src/server/update.rs:append:framing_write:d3ff90eb8562:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.framing_write"
     },
     "source:src/server/update.rs:append:framing_write:e47ac492d592:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.framing_write"
     },
     "source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.framing_write"
     },
     "source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:2": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.framing_write"
     },
     "source:src/server/update.rs:copy_bounded_hash:framing_write:0484b0eb24a5:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.framing_write"
     },
     "source:src/server/update.rs:create_private_file:filesystem_openat:6a11196b1436:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.filesystem_openat"
     },
     "source:src/server/update.rs:create_private_file:inherited_fd:13dd9b917e21:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.inherited_fd"
     },
     "source:src/server/update.rs:directory_names:filesystem_dirfd:388be43bbc9d:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.filesystem_dirfd"
     },
     "source:src/server/update.rs:directory_names:filesystem_dirfd:7a26aa7c0d36:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.filesystem_dirfd"
     },
     "source:src/server/update.rs:directory_names:filesystem_dirfd:c4778682cfd7:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.filesystem_dirfd"
     },
     "source:src/server/update.rs:directory_names:filesystem_openat:65223e581624:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.filesystem_openat"
     },
     "source:src/server/update.rs:impl_Read:framing_read:09cedc257c82:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.framing_read"
     },
     "source:src/server/update.rs:impl_Read:framing_write:d7cb09e1ed2a:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.framing_write"
     },
     "source:src/server/update.rs:link_named_noreplace:filesystem_linkat:483f0e9d8c8a:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.filesystem_linkat"
     },
     "source:src/server/update.rs:open_artifact_unverified:filesystem_openat:65f883efedf3:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.filesystem_openat"
     },
     "source:src/server/update.rs:open_artifact_unverified:inherited_fd:13dd9b917e21:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.inherited_fd"
     },
     "source:src/server/update.rs:open_private_file:filesystem_openat:230cbf93bc51:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.filesystem_openat"
     },
     "source:src/server/update.rs:open_private_file:inherited_fd:13dd9b917e21:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.inherited_fd"
     },
     "source:src/server/update.rs:open_private_file_unverified:filesystem_openat:bc35772a3813:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.filesystem_openat"
     },
     "source:src/server/update.rs:open_private_file_unverified:inherited_fd:13dd9b917e21:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.inherited_fd"
     },
     "source:src/server/update.rs:open_source_artifact:inherited_fd:13dd9b917e21:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.inherited_fd"
     },
     "source:src/server/update.rs:open_update_root_with_creation:filesystem_mkdirat:8008e122d5de:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.filesystem_mkdirat"
     },
     "source:src/server/update.rs:open_update_root_with_creation:inherited_fd:13dd9b917e21:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.inherited_fd"
     },
     "source:src/server/update.rs:openat_directory:filesystem_openat:41b3528a17ae:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.filesystem_openat"
     },
     "source:src/server/update.rs:openat_directory:inherited_fd:13dd9b917e21:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.inherited_fd"
     },
     "source:src/server/update.rs:persist_staged_index:framing_write:d3ff90eb8562:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.framing_write"
     },
     "source:src/server/update.rs:recover_journal:framing_read:0f263d3f436e:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.framing_read"
     },
     "source:src/server/update.rs:recover_journal:framing_read:112c306e5767:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.framing_read"
     },
     "source:src/server/update.rs:recover_journal:framing_read:74f9db44eb86:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.framing_read"
     },
     "source:src/server/update.rs:remove_named:filesystem_unlinkat:2ae797097bea:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.filesystem_unlinkat"
     },
     "source:src/server/update.rs:rename_named:filesystem_renameat:31bdb5b26d5f:1": {
-      "classification": "TRANSPORT_ONLY",
-      "disposition": "physical carrier for Link",
+      "classification": "ADMINISTRATIVE_EXCEPTION",
+      "disposition": "finite update filesystem and journal operation; not Link transport",
       "kind": "source_site",
-      "target": "axis.link.v1.carrier"
+      "target": "exception.administrative.filesystem_renameat"
     },
     "source:src/session.rs:active_api_socket_path:endpoint_env:14d952511f85:1": {
       "classification": "IN_PROCESS_NO_BOUNDARY",
@@ -3815,13 +3821,13 @@
       "classification": "LINK_REQUEST",
       "disposition": "client-owned Sessions operations",
       "kind": "logical_surface",
-      "target": "OperationCode.OPERATION_CONNECTION_ADD|OperationCode.OPERATION_SESSION_CREATE|OperationCode.OPERATION_SESSION_DEFAULT|OperationCode.OPERATION_SESSION_DELETE|OperationCode.OPERATION_SESSION_REFRESH|OperationCode.OPERATION_SESSION_RESET|OperationCode.OPERATION_SESSION_START|OperationCode.OPERATION_SESSION_STOP"
+      "target": "OperationCode.OPERATION_SESSION_CREATE|OperationCode.OPERATION_SESSION_DELETE|OperationCode.OPERATION_SESSION_RESET|OperationCode.OPERATION_SESSION_START|OperationCode.OPERATION_SESSION_STOP"
     },
     "surface:effects": {
       "classification": "LINK_STATE",
       "disposition": "mouse, input source, config, sound, title, notification, clipboard, browser effects",
       "kind": "logical_surface",
-      "target": "ClientEffect.browser_open|ClientEffect.clipboard|ClientEffect.window_title|ClientEffect.notification|ClientEffect.mouse_capture|ClientEffect.input_source|ClientEffect.sound_config"
+      "target": "ClientEffect.browser_open|ClientEffect.clipboard|ClientEffect.window_title|ClientEffect.notification"
     },
     "surface:full_tui": {
       "classification": "LINK_PRESENTATION",

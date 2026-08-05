@@ -20,6 +20,26 @@ pub(super) const MAX_LAYOUT_SPLITS: usize = 23;
 pub(super) const MAX_LAYOUT_NODES: usize = 47;
 pub(super) const MAX_LAYOUT_DEPTH: usize = 16;
 
+pub(crate) fn new_identity() -> std::io::Result<[u8; 16]> {
+    new_identity_with(|bytes| {
+        getrandom::fill(bytes)
+            .map_err(|error| std::io::Error::other(format!("OS CSPRNG unavailable: {error}")))
+    })
+}
+
+fn new_identity_with(
+    fill: impl FnOnce(&mut [u8]) -> std::io::Result<()>,
+) -> std::io::Result<[u8; 16]> {
+    let mut identity = [0; 16];
+    fill(&mut identity)?;
+    if identity == [0; 16] {
+        return Err(std::io::Error::other(
+            "OS CSPRNG returned an invalid zero identity",
+        ));
+    }
+    Ok(identity)
+}
+
 pub mod attachment;
 pub mod automation_client;
 pub mod carrier;
@@ -31,6 +51,7 @@ pub mod operation;
 pub mod presentation;
 pub mod request;
 pub mod runtime;
+pub(crate) mod session_query;
 pub mod staging;
 pub mod state;
 pub mod stream;
@@ -41,6 +62,38 @@ pub mod update_manifest_verifier;
 mod tests {
     use super::generated as current;
     use prost::Message;
+
+    #[test]
+    fn identity_generation_propagates_entropy_failure_and_rejects_zero() {
+        let unavailable = super::new_identity_with(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "injected entropy failure",
+            ))
+        });
+        assert_eq!(
+            unavailable.unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(super::new_identity_with(|_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn identity_generation_uses_all_injected_bytes() {
+        let first = super::new_identity_with(|bytes| {
+            bytes.copy_from_slice(&[1; 16]);
+            Ok(())
+        })
+        .unwrap();
+        let second = super::new_identity_with(|bytes| {
+            bytes.copy_from_slice(&[2; 16]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(first, [1; 16]);
+        assert_eq!(second, [2; 16]);
+        assert_ne!(first, second);
+    }
 
     // Generated from proto/fixtures/axis_link_v1_newer.proto, not handwritten.
     #[allow(dead_code, clippy::enum_variant_names)]

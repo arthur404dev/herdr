@@ -15,6 +15,14 @@ use super::core::{encode_frame, FrameDecoder};
 use super::generated::{Envelope, TransportPrincipal};
 
 const OWNER_SOCKET_MODE: u32 = 0o600;
+/// Avoid busy-spinning while a nonblocking local carrier has no I/O progress.
+const TRANSPORT_TASK_PARK_TIMEOUT: Duration = Duration::from_millis(1);
+
+fn wait_for_transport_io(stop: &AtomicBool) {
+    if !stop.load(Ordering::Acquire) {
+        std::thread::park_timeout(TRANSPORT_TASK_PARK_TIMEOUT);
+    }
+}
 
 pub fn canonical_endpoint_path() -> PathBuf {
     crate::api::link_socket_path()
@@ -119,6 +127,14 @@ impl LocalConnection {
         self.stream.set_recv_timeout(timeout)
     }
 
+    pub(crate) fn set_nonblocking(&self) -> io::Result<()> {
+        self.stream.set_nonblocking(true)
+    }
+
+    pub(crate) fn write_partial(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream.write(bytes)
+    }
+
     pub fn write_envelope(&mut self, envelope: &Envelope) -> io::Result<()> {
         let frame = encode_frame(envelope)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
@@ -161,13 +177,18 @@ impl LocalConnection {
 
     pub fn spawn_tasks(mut self) -> io::Result<TransportTasks> {
         let mut write_stream = self.stream.try_clone()?;
-        let _ = self
-            .stream
-            .set_recv_timeout(Some(Duration::from_millis(100)));
+        self.stream.set_nonblocking(true)?;
+        write_stream.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let (inbound_tx, inbound) = tokio::sync::mpsc::channel(64);
         let (outbound, mut outbound_rx) = tokio::sync::mpsc::channel::<Envelope>(64);
+        #[cfg(test)]
+        let worker_exit_mask = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        #[cfg(test)]
+        let writer_would_block = Arc::new(AtomicBool::new(false));
         let reader_stop = stop.clone();
+        #[cfg(test)]
+        let reader_exit_mask = worker_exit_mask.clone();
         let reader = tokio::task::spawn_blocking(move || {
             while !reader_stop.load(Ordering::Acquire) {
                 match self.read_envelope() {
@@ -177,31 +198,49 @@ impl LocalConnection {
                         }
                     }
                     Ok(None) => break,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                        ) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        wait_for_transport_io(&reader_stop);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) => {
                         let _ = inbound_tx.blocking_send(Err(error));
                         break;
                     }
                 }
             }
+            #[cfg(test)]
+            reader_exit_mask.fetch_or(0b01, Ordering::Release);
         });
         let writer_stop = stop.clone();
+        #[cfg(test)]
+        let writer_exit_mask = worker_exit_mask.clone();
+        #[cfg(test)]
+        let writer_would_block_seen = writer_would_block.clone();
         let writer = tokio::task::spawn_blocking(move || {
-            while !writer_stop.load(Ordering::Acquire) {
+            'writer: while !writer_stop.load(Ordering::Acquire) {
                 let Some(envelope) = outbound_rx.blocking_recv() else {
                     break;
                 };
                 let Ok(frame) = encode_frame(&envelope) else {
                     break;
                 };
-                if write_stream.write_all(&frame).is_err() {
-                    break;
+                let mut offset = 0;
+                while offset < frame.len() && !writer_stop.load(Ordering::Acquire) {
+                    match write_stream.write(&frame[offset..]) {
+                        Ok(0) => break 'writer,
+                        Ok(written) => offset += written,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            #[cfg(test)]
+                            writer_would_block_seen.store(true, Ordering::Release);
+                            wait_for_transport_io(&writer_stop);
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break 'writer,
+                    }
                 }
             }
+            #[cfg(test)]
+            writer_exit_mask.fetch_or(0b10, Ordering::Release);
         });
         Ok(TransportTasks {
             inbound,
@@ -209,6 +248,10 @@ impl LocalConnection {
             stop,
             reader,
             writer,
+            #[cfg(test)]
+            worker_exit_mask,
+            #[cfg(test)]
+            writer_would_block,
         })
     }
 }
@@ -219,14 +262,52 @@ pub struct TransportTasks {
     stop: Arc<AtomicBool>,
     reader: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
+    #[cfg(test)]
+    worker_exit_mask: Arc<std::sync::atomic::AtomicU8>,
+    #[cfg(test)]
+    writer_would_block: Arc<AtomicBool>,
 }
 
 impl TransportTasks {
+    #[cfg(test)]
+    fn worker_exit_mask_for_test(&self) -> Arc<std::sync::atomic::AtomicU8> {
+        self.worker_exit_mask.clone()
+    }
+
+    #[cfg(test)]
+    fn writer_would_block_for_test(&self) -> Arc<AtomicBool> {
+        self.writer_would_block.clone()
+    }
+
     pub async fn hard_close(self) {
-        self.stop.store(true, Ordering::Release);
-        drop(self.outbound);
-        let _ = self.reader.await;
-        let _ = self.writer.await;
+        let Self {
+            inbound,
+            outbound,
+            stop,
+            reader,
+            writer,
+            ..
+        } = self;
+        stop.store(true, Ordering::Release);
+        drop(inbound);
+        drop(outbound);
+        let _ = tokio::join!(reader, writer);
+    }
+
+    pub async fn flush_close(self) {
+        let Self {
+            inbound,
+            outbound,
+            stop,
+            reader,
+            writer,
+            ..
+        } = self;
+        drop(inbound);
+        drop(outbound);
+        let _ = writer.await;
+        stop.store(true, Ordering::Release);
+        let _ = reader.await;
     }
 }
 
@@ -372,8 +453,53 @@ mod tests {
         }
     }
 
+    fn large_frame(message_id: u64) -> Envelope {
+        Envelope {
+            message_id,
+            body: Some(envelope::Body::StreamData(
+                crate::protocol::axis_link_v1::generated::StreamData {
+                    stream_id: 1,
+                    offset: 0,
+                    data: vec![0; 256 * 1024],
+                },
+            )),
+            ..ping(message_id)
+        }
+    }
+
+    #[tokio::test]
+    async fn link_carrier_bounded_close() {
+        let path = temp_path("bounded-close");
+        let endpoint = LocalEndpoint::bind_at(path.clone()).unwrap();
+        let client = std::thread::spawn(move || LocalConnection::connect_at(&path).unwrap());
+        let peer = endpoint.accept().unwrap();
+        let client = client.join().unwrap();
+        let tasks = client.spawn_tasks().unwrap();
+        let worker_exits = tasks.worker_exit_mask_for_test();
+        let writer_would_block = tasks.writer_would_block_for_test();
+
+        for message_id in 1..=128 {
+            if tasks.outbound.try_send(large_frame(message_id)).is_err() {
+                break;
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !writer_would_block.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("non-reading peer must backpressure the writer");
+
+        tokio::time::timeout(Duration::from_secs(3), tasks.hard_close())
+            .await
+            .expect("hard close must await both cooperative workers");
+        assert_eq!(worker_exits.load(Ordering::Acquire), 0b11);
+        drop(peer);
+    }
+
     #[test]
-    fn openssh_and_netbird_harness_preserve_fragmented_and_coalesced_bytes() {
+    fn link_full_app_product_parity_bridge_preserves_fragmented_and_coalesced_bytes() {
         let frames = [
             encode_frame(&ping(1)).unwrap(),
             encode_frame(&ping(2)).unwrap(),

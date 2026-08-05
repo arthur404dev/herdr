@@ -25,6 +25,7 @@ pub(super) fn run_session_command(args: &[String]) -> io::Result<i32> {
         Some("list") => list(&service, &args[1..]),
         Some("create") => named(&service, Operation::Create, &args[1..]),
         Some("inspect") => named(&service, Operation::Inspect, &args[1..]),
+        Some("start") => named(&service, Operation::Start, &args[1..]),
         Some("attach") => attach(&service, &args[1..]),
         Some("stop") => named(&service, Operation::Stop, &args[1..]),
         Some("reset") => named(&service, Operation::Reset, &args[1..]),
@@ -44,6 +45,7 @@ pub(super) fn run_session_command(args: &[String]) -> io::Result<i32> {
 enum Operation {
     Create,
     Inspect,
+    Start,
     Stop,
     Reset,
     Delete,
@@ -54,6 +56,7 @@ impl Operation {
         match self {
             Self::Create => "create",
             Self::Inspect => "inspect",
+            Self::Start => "start",
             Self::Stop => "stop",
             Self::Reset => "reset",
             Self::Delete => "delete",
@@ -61,24 +64,31 @@ impl Operation {
     }
 }
 
-fn list(_service: &ConnectionService, args: &[String]) -> io::Result<i32> {
+fn list(service: &ConnectionService, args: &[String]) -> io::Result<i32> {
     let connection_aware = args.iter().any(|arg| arg == "--connection");
     let (connection, json) = match parse_list(args) {
         Ok(options) => options,
         Err(_) => return Ok(2),
     };
-    if connection != LOCAL {
-        return Ok(fail(remote_cold_unsupported("list sessions")));
-    }
-    let result = crate::control_plane_read::local_session_catalog()
-        .map(|(sessions, candidates)| HostResult::SessionList {
-            sessions,
-            candidates,
+    let result = if connection == LOCAL {
+        crate::control_plane_read::local_session_catalog().map(|(sessions, candidates)| {
+            HostResult::SessionList {
+                sessions,
+                candidates,
+            }
         })
-        .map_err(|message| ConnectionError {
-            code: "session",
-            message,
-        });
+    } else {
+        crate::control_plane_read::linked_session_catalog(service, &connection).map(
+            |(sessions, candidates, _, _, _)| HostResult::SessionList {
+                sessions,
+                candidates,
+            },
+        )
+    }
+    .map_err(|message| ConnectionError {
+        code: "session",
+        message,
+    });
     match result {
         Ok(HostResult::SessionList {
             sessions,
@@ -153,7 +163,7 @@ fn list(_service: &ConnectionService, args: &[String]) -> io::Result<i32> {
     }
 }
 
-fn named(_service: &ConnectionService, operation: Operation, args: &[String]) -> io::Result<i32> {
+fn named(service: &ConnectionService, operation: Operation, args: &[String]) -> io::Result<i32> {
     let connection_aware = args.first().is_some_and(|arg| arg.contains('/'))
         || args.iter().any(|arg| arg == "--connection");
     let (connection, session, root, json, force) = match parse_named(operation, args) {
@@ -175,34 +185,33 @@ fn named(_service: &ConnectionService, operation: Operation, args: &[String]) ->
     let request = match operation {
         Operation::Create => HostRequest::SessionCreate { session, root },
         Operation::Inspect => HostRequest::SessionInspect { session },
+        Operation::Start => HostRequest::SessionStart { session },
         Operation::Stop => HostRequest::SessionStop { session },
         Operation::Reset => HostRequest::SessionReset { session },
         Operation::Delete => HostRequest::SessionDelete { session },
     };
-    if connection != LOCAL {
-        return Ok(fail(remote_cold_unsupported(match operation {
-            Operation::Create => "create a session root",
-            Operation::Inspect => "inspect a stopped session",
-            Operation::Stop | Operation::Reset | Operation::Delete => "mutate a cold session",
-        })));
-    }
     let reference = SessionRef {
         connection,
         session: match &request {
             HostRequest::SessionCreate { session, .. }
             | HostRequest::SessionInspect { session }
+            | HostRequest::SessionStart { session }
             | HostRequest::SessionStop { session }
             | HostRequest::SessionReset { session }
             | HostRequest::SessionDelete { session } => session.clone(),
             _ => unreachable!(),
         },
     };
+    let result = if reference.connection == LOCAL {
+        crate::control_plane_read::local_session_action(&reference, request)
+    } else {
+        crate::control_plane_read::ControlPlaneClient::new(service.clone())
+            .execute_session_action(&reference, request)
+    };
     render_local_result(
-        crate::control_plane_read::local_session_action(&reference, request).map_err(|message| {
-            ConnectionError {
-                code: "session",
-                message,
-            }
+        result.map_err(|message| ConnectionError {
+            code: "session",
+            message,
         }),
         operation,
         json,
@@ -273,6 +282,9 @@ fn render_result_value(result: HostResult, json: bool) -> io::Result<i32> {
         match &result {
             HostResult::SessionCreated { session } => {
                 println!("created session {}", canonical(&session.reference))
+            }
+            HostResult::SessionStarted { session } => {
+                println!("started session {}", canonical(&session.reference))
             }
             HostResult::SessionInspected { session } => println!(
                 "{}: {}",
@@ -452,12 +464,6 @@ fn confirm_destructive(operation: Operation, connection: &str, session: &str) ->
 fn canonical(reference: &SessionRef) -> String {
     format!("{}/{}", reference.connection, reference.session)
 }
-fn remote_cold_unsupported(operation: &str) -> ConnectionError {
-    ConnectionError {
-        code: "unsupported",
-        message: format!("remote {operation} is unsupported until Automation Link provides host-wide cold-session authority"),
-    }
-}
 fn protocol_error() -> ConnectionError {
     ConnectionError {
         code: "protocol",
@@ -497,7 +503,7 @@ fn print_help() {
     eprintln!("  axis session list [--connection <name>] [--json]");
     eprintln!("  axis session create <name|connection/name> [--root <path>] [--connection <name>] [--json]");
     eprintln!(
-        "  axis session inspect|attach|stop <name|connection/name> [--connection <name>] [--json]"
+        "  axis session inspect|start|attach|stop <name|connection/name> [--connection <name>] [--json]"
     );
     eprintln!(
         "  axis session reset|delete <name|connection/name> [--connection <name>] [--force] [--json]"

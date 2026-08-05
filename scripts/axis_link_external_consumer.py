@@ -88,7 +88,7 @@ def consume(root: Path) -> dict[str, object]:
     if request_schema["additionalProperties"] is not False:
         raise ValueError("typed Automation requests accept unknown fields")
     operations = schema["$defs"]["axis.link.v1.OperationCode"]["enum"]
-    if len(operations) != 122 or "OPERATION_PING" not in operations:
+    if len(operations) != 121 or "OPERATION_PING" not in operations:
         raise ValueError("typed Automation operation registry is incomplete")
     arguments_schema = schema["$defs"]["axis.link.v1.OperationArguments"]
     if arguments_schema["additionalProperties"] is not False:

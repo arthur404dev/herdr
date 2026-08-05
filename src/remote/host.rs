@@ -47,8 +47,20 @@ pub(super) struct RemoteAxis {
 impl RemoteAxis {
     pub(super) fn fixed() -> Self {
         Self {
-            shell_path: "axis".to_string(),
+            shell_path: fixed_remote_launcher().to_string(),
         }
+    }
+}
+
+pub(super) fn fixed_remote_launcher() -> &'static str {
+    remote_launcher_for_development_mode(crate::config::is_development_mode())
+}
+
+pub(super) fn remote_launcher_for_development_mode(development_mode: bool) -> &'static str {
+    if development_mode {
+        "axis-dev"
+    } else {
+        "axis"
     }
 }
 
@@ -90,6 +102,7 @@ pub(super) struct NetBirdTransport {
 pub(super) trait RemoteBootstrapTransport {
     fn run_bootstrap(
         &self,
+        session: &str,
         args: &[&str],
         payload: Option<&crate::update::RemoteBootstrapPayload>,
     ) -> io::Result<Output>;
@@ -204,12 +217,18 @@ impl OpenSshTransport {
     }
 }
 
-fn run_bootstrap_command(
+pub(super) fn run_bootstrap_command(
     mut command: Command,
+    session: &str,
     args: &[&str],
     payload: Option<&crate::update::RemoteBootstrapPayload>,
 ) -> io::Result<Output> {
-    command.arg("axis").args(args);
+    crate::session::validate_name(session).map_err(io::Error::other)?;
+    command
+        .arg("env")
+        .arg(format!("{}={session}", crate::session::SESSION_ENV_VAR))
+        .arg(fixed_remote_launcher())
+        .args(args);
     if let Some(payload) = payload {
         let mut child = command
             .stdin(Stdio::piped())
@@ -228,20 +247,22 @@ fn run_bootstrap_command(
 impl RemoteBootstrapTransport for OpenSshTransport {
     fn run_bootstrap(
         &self,
+        session: &str,
         args: &[&str],
         payload: Option<&crate::update::RemoteBootstrapPayload>,
     ) -> io::Result<Output> {
-        run_bootstrap_command(self.command(), args, payload)
+        run_bootstrap_command(self.command(), session, args, payload)
     }
 }
 
 impl RemoteBootstrapTransport for NetBirdTransport {
     fn run_bootstrap(
         &self,
+        session: &str,
         args: &[&str],
         payload: Option<&crate::update::RemoteBootstrapPayload>,
     ) -> io::Result<Output> {
-        run_bootstrap_command(self.command(), args, payload)
+        run_bootstrap_command(self.command(), session, args, payload)
     }
 }
 
@@ -266,7 +287,6 @@ impl RemoteTransport for OpenSshTransport {
             request.axis,
             request.local_socket,
             request.session,
-            request.require_running,
         )
         .map(|bridge| Box::new(bridge) as Box<dyn Bridge>)
         .map_err(|err| TransportError::new(TransportErrorKind::Unavailable, err.to_string()))
@@ -293,7 +313,6 @@ impl RemoteTransport for NetBirdTransport {
             request.axis,
             request.local_socket,
             request.session,
-            request.require_running,
         )
         .map(|bridge| Box::new(bridge) as Box<dyn Bridge>)
         .map_err(|err| TransportError::new(TransportErrorKind::Unavailable, err.to_string()))
@@ -367,8 +386,9 @@ pub(super) fn parse_bootstrap_output(output: &Output) -> io::Result<BootstrapPro
 
 pub(super) fn find_existing_remote_axis(
     transport: &impl RemoteBootstrapTransport,
+    session: &str,
 ) -> io::Result<RemoteAxis> {
-    let output = transport.run_bootstrap(&BOOTSTRAP_PROBE_ARGS, None)?;
+    let output = transport.run_bootstrap(session, &BOOTSTRAP_PROBE_ARGS, None)?;
     let probe = parse_bootstrap_output(&output)?;
     if output.status.success() && probe.ready {
         Ok(RemoteAxis::fixed())
@@ -382,10 +402,9 @@ pub(super) fn find_existing_remote_axis(
 
 pub(super) fn prepare_remote_axis(
     transport: &impl RemoteBootstrapTransport,
-    _session_name: &str,
-    _live_handoff_enabled: bool,
+    session: &str,
 ) -> io::Result<PreparedRemoteAxis> {
-    let probe_output = transport.run_bootstrap(&BOOTSTRAP_PROBE_ARGS, None)?;
+    let probe_output = transport.run_bootstrap(session, &BOOTSTRAP_PROBE_ARGS, None)?;
     let probe = parse_bootstrap_output(&probe_output).map_err(|error| {
         if probe_output.status.code() == Some(127) {
             io::Error::new(
@@ -415,7 +434,7 @@ pub(super) fn prepare_remote_axis(
         "--channel",
         payload.channel,
     ];
-    let output = transport.run_bootstrap(&args, Some(&payload))?;
+    let output = transport.run_bootstrap(session, &args, Some(&payload))?;
     let result = parse_bootstrap_output(&output)?;
     if output.status.success() && result.ready && result.platform == probe.platform {
         Ok(PreparedRemoteAxis {
@@ -500,10 +519,10 @@ pub(super) fn apply_managed_ssh_options(
 
 #[cfg(test)]
 pub(super) fn remote_bridge_command(remote_axis: &RemoteAxis, session_name: &str) -> String {
-    bridge_command(&remote_axis.shell_path, session_name, false)
+    bridge_command(&remote_axis.shell_path, session_name)
 }
 
-pub(super) fn bridge_command(axis: &str, session_name: &str, _require_running: bool) -> String {
+pub(super) fn bridge_command(axis: &str, session_name: &str) -> String {
     format!(
         "exec {axis} --session {} remote-client-bridge",
         shell_quote(session_name)
@@ -511,14 +530,16 @@ pub(super) fn bridge_command(axis: &str, session_name: &str, _require_running: b
 }
 
 pub(super) fn reattach_command(
-    program: &str,
     target: &str,
     session_name: &str,
     keybindings: RemoteKeybindings,
     live_handoff: bool,
 ) -> String {
-    let program = if program.is_empty() { "axis" } else { program };
-    let mut command = format!("{} --remote {}", shell_quote(program), shell_quote(target));
+    let mut command = format!(
+        "{} --remote {}",
+        fixed_remote_launcher(),
+        shell_quote(target)
+    );
     if keybindings != RemoteKeybindings::Local {
         command.push_str(" --remote-keybindings ");
         command.push_str(keybindings.as_str());

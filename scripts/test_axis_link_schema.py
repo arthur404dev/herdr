@@ -89,7 +89,7 @@ class AxisLinkSchemaTests(unittest.TestCase):
     def test_every_inventory_operation_is_a_closed_enum_symbol(self):
         symbols = set(re.findall(r"^\s*(OPERATION_[A-Z0-9_]+)\s*=\s*\d+;", self.proto, re.MULTILINE))
         operations = self.contract["operations"]
-        self.assertEqual(len(operations), 121)
+        self.assertEqual(len(operations), 120)
         self.assertEqual({row["name"] for row in operations}, symbols - {"OPERATION_UNSPECIFIED"})
         capabilities = set(re.findall(r"^\s*(CAPABILITY_[A-Z0-9_]+)\s*=\s*\d+;", self.proto, re.MULTILINE))
         results = set(re.findall(r"^\s*(RESULT_[A-Z0-9_]+)\s*=\s*\d+;", self.proto, re.MULTILINE))
@@ -141,7 +141,7 @@ class AxisLinkSchemaTests(unittest.TestCase):
         }
         self.assertEqual(set(mapped_results.values()), set(expected.values()))
 
-    def test_all_121_operation_schema_audit_rows_track_api_semantics(self):
+    def test_all_120_operation_schema_audit_rows_track_api_semantics(self):
         operations = self.contract["operations"]
         summary = self.contract["operation_schema_audit"]
         self.assertEqual(len(operations), summary["operation_count"])
@@ -206,7 +206,7 @@ class AxisLinkSchemaTests(unittest.TestCase):
                 self.assertIsNone(audit["legacy_method"])
             self.assertEqual(audit["status"] == "CORRECTED", operation["name"] in expected_corrections)
             self.assertIn(f"| `{operation['name']}` |", self.audit)
-        self.assertEqual(len(re.findall(r"^\| [0-9]+ \|", self.audit, re.MULTILINE)), 121)
+        self.assertEqual(len(re.findall(r"^\| [0-9]+ \|", self.audit, re.MULTILINE)), 120)
 
     def test_corrected_result_mappings_match_live_handlers(self):
         operations = {row["name"]: row for row in self.contract["operations"]}
@@ -278,7 +278,8 @@ class AxisLinkSchemaTests(unittest.TestCase):
         self.assertNotIn("reserved 24 to 63;", self.proto)
         self.assertNotIn("reserved 39 to 63;", self.proto)
         self.assertIn("reserved 30 to 63;", self.proto)
-        self.assertIn("reserved 40 to 63;", self.proto)
+        self.assertIn("reserved 19, 40 to 63;", self.proto)
+        self.assertIn("reserved 105 to 109;", self.proto)
 
     def test_api_companion_proto_is_generated_and_closed(self):
         result = subprocess.run(
@@ -485,9 +486,26 @@ class AxisLinkSchemaTests(unittest.TestCase):
                     and operation["domain"] in domains[role]
                 )
                 self.assertEqual(allowed, role in operation["roles"], (operation["name"], role))
-        client_effects = {op["inventory_item"]: op["roles"] for op in self.contract["operations"] if op["inventory_item"] in {"ClientWindowTitleClear", "ClientWindowTitleSet", "NotificationShow"}}
-        self.assertEqual(set(client_effects), {"ClientWindowTitleClear", "ClientWindowTitleSet", "NotificationShow"})
-        self.assertTrue(all(value == ["ROLE_FULL_APP"] for value in client_effects.values()))
+        client_effect_names = {
+            "BrowserOpen",
+            "ClientWindowTitleClear",
+            "ClientWindowTitleSet",
+            "NotificationShow",
+        }
+        client_effects = {
+            op["inventory_item"]: op
+            for op in self.contract["operations"]
+            if op["inventory_item"] in client_effect_names
+        }
+        self.assertEqual(set(client_effects), client_effect_names)
+        self.assertTrue(
+            all(
+                operation["roles"] == ["ROLE_FULL_APP", "ROLE_AUTOMATION"]
+                and operation["commit_point"]
+                == "before authorized foreground-owner client effect"
+                for operation in client_effects.values()
+            )
+        )
 
     def test_all_variable_fields_and_aggregate_bounds_are_explicit(self):
         defaults = self.contract["field_defaults"]
@@ -671,7 +689,7 @@ class AxisLinkSchemaTests(unittest.TestCase):
         evidence = json.loads(result.stdout)
         self.assertEqual(evidence["request_id"], 1)
         self.assertEqual(evidence["operation"], "OPERATION_PING")
-        self.assertEqual(evidence["operation_codes"], 121)
+        self.assertEqual(evidence["operation_codes"], 120)
         self.assertEqual(evidence["protojson"], "canonical")
 
     def test_architecture_allowlist_is_exactly_inventory_source_sites(self):
@@ -686,7 +704,7 @@ class AxisLinkSchemaTests(unittest.TestCase):
         self.assertFalse(any(target.startswith(("migration.", "explicit_removal.", "transport.raw_")) for target in targets))
         self.assertTrue(all(
             target == "axis.link.v1.carrier"
-            or target.startswith(("exception.bootstrap.", "exception.server_handoff.", "in_process."))
+            or target.startswith(("exception.bootstrap.", "exception.server_handoff.", "exception.administrative.", "in_process."))
             for target in targets
         ))
 
@@ -733,12 +751,10 @@ class AxisLinkSchemaTests(unittest.TestCase):
             source = path.read_text()
             non_test = re.split(r"#\[cfg\([^\]]*test", source, maxsplit=1)[0]
             self.assertNotIn("AXIS_CLIENT_SOCKET_PATH", non_test)
-            self.assertNotIn("AXIS_LEGACY_API_SOCKET_PATH", non_test)
         for path in (ROOT / "src/integration/assets").rglob("*"):
             if path.is_file():
                 source = path.read_text(errors="ignore")
                 self.assertNotIn("AXIS_CLIENT_SOCKET_PATH", source)
-                self.assertNotIn("AXIS_LEGACY_API_SOCKET_PATH", source)
                 self.assertNotRegex(source, r"(?:UnixStream|NamedPipeClient|net\.connect|createConnection)\s*\(")
 
     def test_task11_link_operations_have_no_compatibility_bridge(self):

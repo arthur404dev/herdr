@@ -261,8 +261,8 @@ The JSON manifest is authoritative. Every physical site has a stable path + encl
 | `source:src/app/mod.rs:begin:framing_write:5578d5c33d22:1` | 196 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/app/mod.rs:drop:framing_write:d0312398e516:1` | 205 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/app/theme_sync.rs:query_host_terminal_theme:framing_write:f2916a4c2b54:1` | 10 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/bootstrap.rs:read_block:framing_read:a82570845033:1` | 508 | `framing_read` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
-| `source:src/bootstrap.rs:read_len:framing_read:74f9db44eb86:1` | 496 | `framing_read` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
+| `source:src/bootstrap.rs:read_block:framing_read:a82570845033:1` | 534 | `framing_read` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
+| `source:src/bootstrap.rs:read_len:framing_read:74f9db44eb86:1` | 522 | `framing_read` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
 | `source:src/cli/completion.rs:run_completion_command:framing_write:c0b560c38b0e:1` | 38 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/cli/plugin.rs:git_output:process_spawn:337a5da3a6a7:1` | 923 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/cli/plugin.rs:run_git:process_spawn:337a5da3a6a7:1` | 907 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
@@ -270,17 +270,17 @@ The JSON manifest is authoritative. Every physical site has a stable path + encl
 | `source:src/cli/plugin.rs:run_plugin_build_command:child_stdio:7b2a892e1d4c:1` | 1148 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/cli/plugin.rs:run_plugin_build_command:child_stdio:d1a87c0f7719:1` | 1160 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/cli/plugin.rs:scrub_axis_runtime_env:endpoint_env:bb49373297d9:1` | 1330 | `endpoint_env` | `production` | `IN_PROCESS_NO_BOUNDARY` | scrubs inherited runtime identity from a local plugin installer child |
-| `source:src/client/mod.rs:drop:framing_write:736c505cf3a0:1` | 316 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/client/mod.rs:impl_Write:framing_write:51939b9ee73f:1` | 1138 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/client/mod.rs:impl_Write:framing_write:91a6a630d86e:1` | 1139 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/client/mod.rs:impl_Write:framing_write:d39e6237c9c7:1` | 1140 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/client/mod.rs:impl_Write:framing_write:de87b7a25d56:1` | 1097 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/client/mod.rs:render_projection:framing_write:ff4eceb0c673:1` | 1082 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/client/port_loopback.rs:reconcile:tcp_socket:bd3052b7c6ab:1` | 104 | `tcp_socket` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/client/port_loopback.rs:tick:listener_accept:43889f0984ca:1` | 135 | `listener_accept` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/config/io.rs:create_remote_connection:framing_write:5c18274a80ea:1` | 606 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/config/io.rs:delete_remote_connection:framing_write:f7cc557ca2d1:1` | 669 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/config/io.rs:write_config_candidate:framing_write:c11f155edbd8:1` | 323 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/client/mod.rs:drop:framing_write:736c505cf3a0:1` | 330 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/client/mod.rs:impl_Write:framing_write:51939b9ee73f:1` | 1476 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/client/mod.rs:impl_Write:framing_write:91a6a630d86e:1` | 1477 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/client/mod.rs:impl_Write:framing_write:d39e6237c9c7:1` | 1478 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/client/mod.rs:impl_Write:framing_write:de87b7a25d56:1` | 1435 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/client/mod.rs:render_projection:framing_write:ff4eceb0c673:1` | 1420 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/client/port_loopback.rs:reconcile:tcp_socket:bd3052b7c6ab:1` | 146 | `tcp_socket` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/client/port_loopback.rs:tick:listener_accept:43889f0984ca:1` | 178 | `listener_accept` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/config/io.rs:create_remote_connection:framing_write:5c18274a80ea:1` | 647 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/config/io.rs:delete_remote_connection:framing_write:f7cc557ca2d1:1` | 710 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/config/io.rs:write_config_candidate:framing_write:c11f155edbd8:1` | 364 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/detect/manifest_update.rs:atomic_write:framing_write:de87b7a25d56:1` | 416 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/detect/manifest_update.rs:fetch_text:child_stdio:3474ab04e0d0:1` | 486 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/detect/manifest_update.rs:fetch_text:child_stdio:67303c034622:1` | 496 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
@@ -296,27 +296,28 @@ The JSON manifest is authoritative. Every physical site has a stable path + encl
 | `source:src/ipc.rs:connect_local_stream:interprocess_socket:bc06387294d9:2` | 45 | `interprocess_socket` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
 | `source:src/kitty_graphics.rs:clear_all_host_graphics:framing_write:d3ff90eb8562:1` | 589 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/kitty_graphics.rs:paint_local_pane_graphics:framing_write:981445715cf7:1` | 173 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/main.rs:main:framing_write:59b9e7fc2fe8:1` | 921 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/main.rs:main:framing_write:5dcd1628655a:1` | 905 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/main.rs:main:framing_write:8eeb9c3e7ca4:1` | 857 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/main.rs:main:endpoint_env:0d186d459f85:1` | 925 | `endpoint_env` | `production` | `IN_PROCESS_NO_BOUNDARY` | explicit user socket override check before development default-connection dispatch; not a client-server transport or legacy fallback |
+| `source:src/main.rs:main:framing_write:59b9e7fc2fe8:1` | 1041 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/main.rs:main:framing_write:5dcd1628655a:1` | 1025 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/main.rs:main:framing_write:8eeb9c3e7ca4:1` | 977 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/main.rs:set_host_color_scheme_reports:framing_write:3e7f0929f9df:1` | 53 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/pane.rs:from_handoff_fd:inherited_fd:5f1ad1de86cc:1` | 1702 | `inherited_fd` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/platform/fallback.rs:detached_custom_command_process_platform:process_spawn:55c7e837cbef:1` | 71 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/platform/linux.rs:detached_custom_command_process_platform:process_spawn:55c7e837cbef:1` | 1057 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/platform/linux.rs:detached_custom_command_process_platform:process_spawn:55c7e837cbef:1` | 1071 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/platform/linux.rs:exec_staged_client_platform:process_spawn:f5f05bdd0562:1` | 92 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/platform/linux.rs:impl_Fn:framing_read:74f9db44eb86:1` | 219 | `framing_read` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/platform/linux.rs:impl_Fn:inherited_fd:6d29786fdff8:1` | 216 | `inherited_fd` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/platform/linux.rs:read_clipboard_image_with_spawned_command_max:child_stdio:3474ab04e0d0:1` | 2333 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/platform/linux.rs:read_clipboard_image_with_spawned_command_max:child_stdio:d1a87c0f7719:1` | 2337 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/platform/linux.rs:read_clipboard_text_with_command:child_stdio:3474ab04e0d0:1` | 2423 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/platform/linux.rs:read_clipboard_text_with_command:child_stdio:d1a87c0f7719:1` | 2428 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/platform/linux.rs:run_clipboard_command:child_stdio:95eb105ddf47:1` | 2492 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/platform/linux.rs:run_clipboard_command:child_stdio:e5ed18108d8e:1` | 2483 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/platform/linux.rs:run_clipboard_command:framing_write:de87b7a25d56:1` | 2498 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/platform/linux.rs:run_clipboard_image_command:child_stdio:95eb105ddf47:1` | 2466 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/platform/linux.rs:run_clipboard_image_command:child_stdio:e5ed18108d8e:1` | 2458 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/platform/linux.rs:run_clipboard_image_command:framing_write:de87b7a25d56:1` | 2471 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/platform/linux.rs:write_managed_live_handoff_drop_in:framing_write:be72912f4f4f:1` | 798 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/platform/linux.rs:read_clipboard_image_with_spawned_command_max:child_stdio:3474ab04e0d0:1` | 2347 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/platform/linux.rs:read_clipboard_image_with_spawned_command_max:child_stdio:d1a87c0f7719:1` | 2351 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/platform/linux.rs:read_clipboard_text_with_command:child_stdio:3474ab04e0d0:1` | 2437 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/platform/linux.rs:read_clipboard_text_with_command:child_stdio:d1a87c0f7719:1` | 2442 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/platform/linux.rs:run_clipboard_command:child_stdio:95eb105ddf47:1` | 2506 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/platform/linux.rs:run_clipboard_command:child_stdio:e5ed18108d8e:1` | 2497 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/platform/linux.rs:run_clipboard_command:framing_write:de87b7a25d56:1` | 2512 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/platform/linux.rs:run_clipboard_image_command:child_stdio:95eb105ddf47:1` | 2480 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/platform/linux.rs:run_clipboard_image_command:child_stdio:e5ed18108d8e:1` | 2472 | `child_stdio` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/platform/linux.rs:run_clipboard_image_command:framing_write:de87b7a25d56:1` | 2485 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/platform/linux.rs:write_managed_live_handoff_drop_in:framing_write:be72912f4f4f:1` | 812 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/platform/macos.rs:detached_custom_command_process_platform:process_spawn:55c7e837cbef:1` | 229 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/platform/macos.rs:exec_staged_client_platform:process_spawn:f5f05bdd0562:1` | 82 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/platform/macos.rs:impl_Fn:framing_read:74f9db44eb86:1` | 198 | `framing_read` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
@@ -333,17 +334,16 @@ The JSON manifest is authoritative. Every physical site has a stable path + encl
 | `source:src/platform/macos.rs:show_desktop_notification:process_spawn:05a7d5f9569c:1` | 960 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/platform/macos.rs:write_clipboard_image:framing_write:de87b7a25d56:1` | 802 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/platform/macos.rs:write_clipboard_image:process_spawn:960c82203401:1` | 806 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/platform/mod.rs:acquire_with_timeout:framing_write:b8a5fa7dc530:1` | 680 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
+| `source:src/platform/mod.rs:acquire_with_timeout:framing_write:b8a5fa7dc530:1` | 681 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/platform/mod.rs:attest_managed_server_child:framing_write:2f6380257e85:1` | 467 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/platform/mod.rs:terminate_managed_daemon:process_spawn:531a2700630b:1` | 384 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/platform/windows.rs:detached_custom_command_process_with_comspec:process_spawn:72ed5dbf038f:1` | 596 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/plugin_command.rs:command_for_program:process_spawn:05a7d5f9569c:1` | 15 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/plugin_command.rs:command_for_program:process_spawn:67ff42cafba6:1` | 36 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/plugin_command.rs:command_for_program:process_spawn:ca78767147ed:1` | 32 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
-| `source:src/protocol/axis_link_v1/carrier.rs:accept:listener_accept:43889f0984ca:1` | 55 | `listener_accept` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/protocol/axis_link_v1/carrier.rs:bridge_unchanged:framing_write:fb1a01d3368b:1` | 246 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/protocol/axis_link_v1/carrier.rs:spawn_tasks:framing_write:e55576538169:1` | 201 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/protocol/axis_link_v1/carrier.rs:write_envelope:framing_write:e55576538169:1` | 125 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/protocol/axis_link_v1/carrier.rs:accept:listener_accept:43889f0984ca:1` | 63 | `listener_accept` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/protocol/axis_link_v1/carrier.rs:bridge_unchanged:framing_write:fb1a01d3368b:1` | 327 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/protocol/axis_link_v1/carrier.rs:write_envelope:framing_write:e55576538169:1` | 141 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
 | `source:src/protocol/axis_link_v1/staging.rs:delete_finalized:filesystem_unlinkat:878f27027742:1` | 347 | `filesystem_unlinkat` | `production` | `IN_PROCESS_NO_BOUNDARY` | private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC |
 | `source:src/protocol/axis_link_v1/staging.rs:link_anonymous_payload:filesystem_linkat:bd256f29cd72:1` | 515 | `filesystem_linkat` | `production` | `IN_PROCESS_NO_BOUNDARY` | private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC |
 | `source:src/protocol/axis_link_v1/staging.rs:mac_create_file:filesystem_openat:6a11196b1436:1` | 985 | `filesystem_openat` | `production` | `IN_PROCESS_NO_BOUNDARY` | private in-process blob storage anchored to reviewed filesystem descriptors; not client-server IPC |
@@ -395,30 +395,31 @@ The JSON manifest is authoritative. Every physical site has a stable path + encl
 | `source:src/pty/backend/unix.rs:spawn_with_portable_pty:inherited_fd:ccf237dd7f76:1` | 31 | `inherited_fd` | `pty_internal` | `IN_PROCESS_NO_BOUNDARY` | explicit PTY-internal allowlist |
 | `source:src/pty/fd.rs:create_wake_pipe:inherited_fd:690544dbc894:1` | 92 | `inherited_fd` | `pty_internal` | `IN_PROCESS_NO_BOUNDARY` | explicit PTY-internal allowlist |
 | `source:src/pty/fd.rs:create_wake_pipe:inherited_fd:6d29786fdff8:1` | 91 | `inherited_fd` | `pty_internal` | `IN_PROCESS_NO_BOUNDARY` | explicit PTY-internal allowlist |
-| `source:src/remote/bridge.rs:bridge_command_process:process_spawn:bc05e2cc1408:1` | 284 | `process_spawn` | `production` | `TRANSPORT_ONLY` | transparent OpenSSH/NetBird Axis Link carrier |
-| `source:src/remote/bridge.rs:bridge_command_process:process_spawn:bc3d871eb0b6:1` | 271 | `process_spawn` | `production` | `TRANSPORT_ONLY` | transparent OpenSSH/NetBird Axis Link carrier |
-| `source:src/remote/bridge.rs:bridge_connection:child_stdio:95eb105ddf47:1` | 313 | `child_stdio` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
-| `source:src/remote/bridge.rs:bridge_connection:child_stdio:d1a87c0f7719:1` | 313 | `child_stdio` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
-| `source:src/remote/bridge.rs:copy_flush_counted:framing_write:8e4ccc8a3504:1` | 410 | `framing_write` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
-| `source:src/remote/bridge.rs:copy_flush_until_exit:framing_write:8e4ccc8a3504:1` | 374 | `framing_write` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
-| `source:src/remote/bridge.rs:impl_FnOnce:endpoint_env:24d7f35c05b9:1` | 505 | `endpoint_env` | `production` | `TRANSPORT_ONLY` | passes the canonical local endpoint to a transparent Axis Link client carrier |
-| `source:src/remote/bridge.rs:impl_FnOnce:process_spawn:e078c0ea21bd:1` | 502 | `process_spawn` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
-| `source:src/remote/bridge.rs:spawn_bridge_child:child_stdio:3474ab04e0d0:1` | 426 | `child_stdio` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
-| `source:src/remote/bridge.rs:spawn_bridge_child:child_stdio:e5ed18108d8e:1` | 425 | `child_stdio` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
-| `source:src/remote/bridge.rs:start:listener_accept:43889f0984ca:1` | 67 | `listener_accept` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
-| `source:src/remote/bridge.rs:start:unix_socket:60bab16295db:1` | 57 | `unix_socket` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
-| `source:src/remote/bridge.rs:write_managed_ssh_config:framing_write:c6cc57c568fe:1` | 248 | `framing_write` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
-| `source:src/remote/host.rs:base_command:process_spawn:bc3d871eb0b6:1` | 199 | `process_spawn` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
-| `source:src/remote/host.rs:command:process_spawn:bc05e2cc1408:1` | 109 | `process_spawn` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
-| `source:src/remote/host.rs:run_bootstrap_command:child_stdio:3474ab04e0d0:1` | 216 | `child_stdio` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
-| `source:src/remote/host.rs:run_bootstrap_command:child_stdio:7b2a892e1d4c:1` | 217 | `child_stdio` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
-| `source:src/remote/host.rs:run_bootstrap_command:child_stdio:95eb105ddf47:1` | 219 | `child_stdio` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
-| `source:src/remote/host.rs:run_bootstrap_command:child_stdio:e5ed18108d8e:1` | 215 | `child_stdio` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
-| `source:src/remote/unix.rs:run_remote_client_bridge:unix_socket:1e264d1f1039:1` | 304 | `unix_socket` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
+| `source:src/remote/bridge.rs:bridge_command_process:process_spawn:bc05e2cc1408:1` | 347 | `process_spawn` | `production` | `TRANSPORT_ONLY` | transparent OpenSSH/NetBird Axis Link carrier |
+| `source:src/remote/bridge.rs:bridge_command_process:process_spawn:bc3d871eb0b6:1` | 334 | `process_spawn` | `production` | `TRANSPORT_ONLY` | transparent OpenSSH/NetBird Axis Link carrier |
+| `source:src/remote/bridge.rs:bridge_connection:child_stdio:95eb105ddf47:1` | 381 | `child_stdio` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
+| `source:src/remote/bridge.rs:bridge_connection:child_stdio:d1a87c0f7719:1` | 381 | `child_stdio` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
+| `source:src/remote/bridge.rs:copy_flush_counted:framing_write:8e4ccc8a3504:1` | 513 | `framing_write` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
+| `source:src/remote/bridge.rs:copy_flush_until_exit:framing_write:8e4ccc8a3504:1` | 479 | `framing_write` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
+| `source:src/remote/bridge.rs:impl_FnOnce:endpoint_env:24d7f35c05b9:1` | 724 | `endpoint_env` | `production` | `TRANSPORT_ONLY` | passes the canonical local endpoint to a transparent Axis Link client carrier |
+| `source:src/remote/bridge.rs:impl_FnOnce:process_spawn:e078c0ea21bd:1` | 721 | `process_spawn` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
+| `source:src/remote/bridge.rs:spawn_bridge_child:child_stdio:3474ab04e0d0:1` | 529 | `child_stdio` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
+| `source:src/remote/bridge.rs:spawn_bridge_child:child_stdio:7b2a892e1d4c:1` | 530 | `child_stdio` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
+| `source:src/remote/bridge.rs:spawn_bridge_child:child_stdio:e5ed18108d8e:1` | 528 | `child_stdio` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
+| `source:src/remote/bridge.rs:start:listener_accept:43889f0984ca:1` | 78 | `listener_accept` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
+| `source:src/remote/bridge.rs:start:unix_socket:60bab16295db:1` | 65 | `unix_socket` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
+| `source:src/remote/bridge.rs:write_managed_ssh_config:framing_write:c6cc57c568fe:1` | 312 | `framing_write` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
+| `source:src/remote/host.rs:base_command:process_spawn:bc3d871eb0b6:1` | 212 | `process_spawn` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
+| `source:src/remote/host.rs:command:process_spawn:bc05e2cc1408:1` | 122 | `process_spawn` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
+| `source:src/remote/host.rs:run_bootstrap_command:child_stdio:3474ab04e0d0:1` | 235 | `child_stdio` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
+| `source:src/remote/host.rs:run_bootstrap_command:child_stdio:7b2a892e1d4c:1` | 236 | `child_stdio` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
+| `source:src/remote/host.rs:run_bootstrap_command:child_stdio:95eb105ddf47:1` | 238 | `child_stdio` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
+| `source:src/remote/host.rs:run_bootstrap_command:child_stdio:e5ed18108d8e:1` | 234 | `child_stdio` | `production` | `BOOTSTRAP_EXCEPTION` | finite signed AXIS_BOOTSTRAP/1 incompatible-host installer |
+| `source:src/remote/unix.rs:run_remote_client_bridge:unix_socket:1e264d1f1039:1` | 300 | `unix_socket` | `production` | `TRANSPORT_ONLY` | carrier/helper; application protocol migrates to Link |
 | `source:src/selection.rs:write_osc52_bytes:framing_write:3e7f0929f9df:1` | 337 | `framing_write` | `production` | `IN_PROCESS_NO_BOUNDARY` | local helper, not a client-server boundary |
 | `source:src/server/autodetect.rs:build_server_daemon_command:endpoint_env:65c4028d2c34:1` | 321 | `endpoint_env` | `production` | `IN_PROCESS_NO_BOUNDARY` | local daemon/session orchestration; not a client-server protocol |
 | `source:src/server/autodetect.rs:build_server_daemon_command:process_spawn:5ed2b05bc206:1` | 297 | `process_spawn` | `production` | `IN_PROCESS_NO_BOUNDARY` | local daemon/session orchestration; not a client-server protocol |
-| `source:src/server/client_transport.rs:fill:framing_read:5b5846d2bd50:1` | 120 | `framing_read` | `production` | `IN_PROCESS_NO_BOUNDARY` | OS entropy read for typed reconnect nonce; not client-server IPC |
+| `source:src/server/client_transport.rs:fill:framing_read:5b5846d2bd50:1` | 169 | `framing_read` | `production` | `IN_PROCESS_NO_BOUNDARY` | OS entropy read for typed reconnect nonce; not client-server IPC |
 | `source:src/server/handoff.rs:accept_and_validate_on:framing_write:ff4eceb0c673:1` | 286 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
 | `source:src/server/handoff.rs:accept_with_timeout:listener_accept:43889f0984ca:1` | 532 | `listener_accept` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
 | `source:src/server/handoff.rs:bind_listener:unix_socket:12143bcca95a:1` | 260 | `unix_socket` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
@@ -432,39 +433,39 @@ The JSON manifest is authoritative. Every physical site has a stable path + encl
 | `source:src/server/handoff.rs:report_restored:framing_write:2c75c073c4b4:1` | 442 | `framing_write` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
 | `source:src/server/handoff.rs:spawn_handoff_import:process_spawn:5ed2b05bc206:1` | 95 | `process_spawn` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
 | `source:src/server/handoff.rs:spawn_handoff_import_from_verified_path:process_spawn:f4d75e18e800:1` | 133 | `process_spawn` | `production` | `SERVER_HANDOFF_EXCEPTION` | finite reviewed live-server handoff operation |
-| `source:src/server/headless.rs:spawn_windows_client_accept_thread:listener_accept:43889f0984ca:1` | 587 | `listener_accept` | `production` | `TRANSPORT_ONLY` | canonical Axis Link listener acceptance |
-| `source:src/server/update.rs:append:framing_write:583f62adaf6e:1` | 1481 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:append:framing_write:d3ff90eb8562:1` | 1482 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:append:framing_write:e47ac492d592:1` | 1483 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:1` | 2835 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:2` | 3382 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:copy_bounded_hash:framing_write:0484b0eb24a5:1` | 2239 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:create_private_file:filesystem_openat:6a11196b1436:1` | 2996 | `filesystem_openat` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:create_private_file:inherited_fd:13dd9b917e21:1` | 3006 | `inherited_fd` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:directory_names:filesystem_dirfd:388be43bbc9d:1` | 2408 | `filesystem_dirfd` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:directory_names:filesystem_dirfd:7a26aa7c0d36:1` | 2411 | `filesystem_dirfd` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:directory_names:filesystem_dirfd:c4778682cfd7:1` | 2400 | `filesystem_dirfd` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:directory_names:filesystem_openat:65223e581624:1` | 2391 | `filesystem_openat` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:impl_Read:framing_read:09cedc257c82:1` | 1196 | `framing_read` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:impl_Read:framing_write:d7cb09e1ed2a:1` | 1197 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:link_named_noreplace:filesystem_linkat:483f0e9d8c8a:1` | 2327 | `filesystem_linkat` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:open_artifact_unverified:filesystem_openat:65f883efedf3:1` | 2308 | `filesystem_openat` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:open_artifact_unverified:inherited_fd:13dd9b917e21:1` | 2318 | `inherited_fd` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:open_private_file:filesystem_openat:230cbf93bc51:1` | 2976 | `filesystem_openat` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:open_private_file:inherited_fd:13dd9b917e21:1` | 2980 | `inherited_fd` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:open_private_file_unverified:filesystem_openat:bc35772a3813:1` | 3064 | `filesystem_openat` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:open_private_file_unverified:inherited_fd:13dd9b917e21:1` | 3074 | `inherited_fd` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:open_source_artifact:inherited_fd:13dd9b917e21:1` | 2180 | `inherited_fd` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:open_update_root_with_creation:filesystem_mkdirat:8008e122d5de:1` | 2926 | `filesystem_mkdirat` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:open_update_root_with_creation:inherited_fd:13dd9b917e21:1` | 2909 | `inherited_fd` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:openat_directory:filesystem_openat:41b3528a17ae:1` | 2948 | `filesystem_openat` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:openat_directory:inherited_fd:13dd9b917e21:1` | 2957 | `inherited_fd` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:persist_staged_index:framing_write:d3ff90eb8562:1` | 2148 | `framing_write` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:recover_journal:framing_read:0f263d3f436e:1` | 2506 | `framing_read` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:recover_journal:framing_read:112c306e5767:1` | 2519 | `framing_read` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:recover_journal:framing_read:74f9db44eb86:1` | 2518 | `framing_read` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:remove_named:filesystem_unlinkat:2ae797097bea:1` | 3099 | `filesystem_unlinkat` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
-| `source:src/server/update.rs:rename_named:filesystem_renameat:31bdb5b26d5f:1` | 3083 | `filesystem_renameat` | `production` | `TRANSPORT_ONLY` | physical carrier for Link |
+| `source:src/server/headless.rs:spawn_windows_client_accept_thread:listener_accept:43889f0984ca:1` | 609 | `listener_accept` | `production` | `TRANSPORT_ONLY` | canonical Axis Link listener acceptance |
+| `source:src/server/update.rs:append:framing_write:583f62adaf6e:1` | 1482 | `framing_write` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:append:framing_write:d3ff90eb8562:1` | 1483 | `framing_write` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:append:framing_write:e47ac492d592:1` | 1484 | `framing_write` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:1` | 2811 | `framing_write` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:2` | 3358 | `framing_write` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:copy_bounded_hash:framing_write:0484b0eb24a5:1` | 2215 | `framing_write` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:create_private_file:filesystem_openat:6a11196b1436:1` | 2972 | `filesystem_openat` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:create_private_file:inherited_fd:13dd9b917e21:1` | 2982 | `inherited_fd` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:directory_names:filesystem_dirfd:388be43bbc9d:1` | 2384 | `filesystem_dirfd` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:directory_names:filesystem_dirfd:7a26aa7c0d36:1` | 2387 | `filesystem_dirfd` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:directory_names:filesystem_dirfd:c4778682cfd7:1` | 2376 | `filesystem_dirfd` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:directory_names:filesystem_openat:65223e581624:1` | 2367 | `filesystem_openat` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:impl_Read:framing_read:09cedc257c82:1` | 1197 | `framing_read` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:impl_Read:framing_write:d7cb09e1ed2a:1` | 1198 | `framing_write` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:link_named_noreplace:filesystem_linkat:483f0e9d8c8a:1` | 2303 | `filesystem_linkat` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:open_artifact_unverified:filesystem_openat:65f883efedf3:1` | 2284 | `filesystem_openat` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:open_artifact_unverified:inherited_fd:13dd9b917e21:1` | 2294 | `inherited_fd` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:open_private_file:filesystem_openat:230cbf93bc51:1` | 2952 | `filesystem_openat` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:open_private_file:inherited_fd:13dd9b917e21:1` | 2956 | `inherited_fd` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:open_private_file_unverified:filesystem_openat:bc35772a3813:1` | 3040 | `filesystem_openat` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:open_private_file_unverified:inherited_fd:13dd9b917e21:1` | 3050 | `inherited_fd` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:open_source_artifact:inherited_fd:13dd9b917e21:1` | 2156 | `inherited_fd` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:open_update_root_with_creation:filesystem_mkdirat:8008e122d5de:1` | 2902 | `filesystem_mkdirat` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:open_update_root_with_creation:inherited_fd:13dd9b917e21:1` | 2885 | `inherited_fd` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:openat_directory:filesystem_openat:41b3528a17ae:1` | 2924 | `filesystem_openat` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:openat_directory:inherited_fd:13dd9b917e21:1` | 2933 | `inherited_fd` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:persist_staged_index:framing_write:d3ff90eb8562:1` | 2124 | `framing_write` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:recover_journal:framing_read:0f263d3f436e:1` | 2482 | `framing_read` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:recover_journal:framing_read:112c306e5767:1` | 2495 | `framing_read` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:recover_journal:framing_read:74f9db44eb86:1` | 2494 | `framing_read` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:remove_named:filesystem_unlinkat:2ae797097bea:1` | 3075 | `filesystem_unlinkat` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
+| `source:src/server/update.rs:rename_named:filesystem_renameat:31bdb5b26d5f:1` | 3059 | `filesystem_renameat` | `administrative` | `ADMINISTRATIVE_EXCEPTION` | finite update filesystem and journal operation; not Link transport |
 | `source:src/session.rs:active_api_socket_path:endpoint_env:14d952511f85:1` | 176 | `endpoint_env` | `production` | `IN_PROCESS_NO_BOUNDARY` | local daemon/session orchestration; not a client-server protocol |
 | `source:src/session.rs:active_restart_after_update_guidance:endpoint_env:23327ca308bd:1` | 132 | `endpoint_env` | `production` | `IN_PROCESS_NO_BOUNDARY` | local daemon/session orchestration; not a client-server protocol |
 | `source:src/session.rs:active_restart_after_update_guidance:endpoint_env:5bf1022b2e68:1` | 136 | `endpoint_env` | `production` | `IN_PROCESS_NO_BOUNDARY` | local daemon/session orchestration; not a client-server protocol |
@@ -519,12 +520,17 @@ Sites: `source:src/workspace/git/test_support.rs:run_git:process_spawn:16ac8e459
 Operations: `create_git_fixture`.
 Messages/files: `src/workspace/git/test_support.rs`.
 
+### `administrative`
+Sites: `source:src/server/update.rs:append:framing_write:583f62adaf6e:1`, `source:src/server/update.rs:append:framing_write:d3ff90eb8562:1`, `source:src/server/update.rs:append:framing_write:e47ac492d592:1`, `source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:1`, `source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:2`, `source:src/server/update.rs:copy_bounded_hash:framing_write:0484b0eb24a5:1`, `source:src/server/update.rs:create_private_file:filesystem_openat:6a11196b1436:1`, `source:src/server/update.rs:create_private_file:inherited_fd:13dd9b917e21:1`, `source:src/server/update.rs:directory_names:filesystem_dirfd:388be43bbc9d:1`, `source:src/server/update.rs:directory_names:filesystem_dirfd:7a26aa7c0d36:1`, `source:src/server/update.rs:directory_names:filesystem_dirfd:c4778682cfd7:1`, `source:src/server/update.rs:directory_names:filesystem_openat:65223e581624:1`, `source:src/server/update.rs:impl_Read:framing_read:09cedc257c82:1`, `source:src/server/update.rs:impl_Read:framing_write:d7cb09e1ed2a:1`, `source:src/server/update.rs:link_named_noreplace:filesystem_linkat:483f0e9d8c8a:1`, `source:src/server/update.rs:open_artifact_unverified:filesystem_openat:65f883efedf3:1`, `source:src/server/update.rs:open_artifact_unverified:inherited_fd:13dd9b917e21:1`, `source:src/server/update.rs:open_private_file:filesystem_openat:230cbf93bc51:1`, `source:src/server/update.rs:open_private_file:inherited_fd:13dd9b917e21:1`, `source:src/server/update.rs:open_private_file_unverified:filesystem_openat:bc35772a3813:1`, `source:src/server/update.rs:open_private_file_unverified:inherited_fd:13dd9b917e21:1`, `source:src/server/update.rs:open_source_artifact:inherited_fd:13dd9b917e21:1`, `source:src/server/update.rs:open_update_root_with_creation:filesystem_mkdirat:8008e122d5de:1`, `source:src/server/update.rs:open_update_root_with_creation:inherited_fd:13dd9b917e21:1`, `source:src/server/update.rs:openat_directory:filesystem_openat:41b3528a17ae:1`, `source:src/server/update.rs:openat_directory:inherited_fd:13dd9b917e21:1`, `source:src/server/update.rs:persist_staged_index:framing_write:d3ff90eb8562:1`, `source:src/server/update.rs:recover_journal:framing_read:0f263d3f436e:1`, `source:src/server/update.rs:recover_journal:framing_read:112c306e5767:1`, `source:src/server/update.rs:recover_journal:framing_read:74f9db44eb86:1`, `source:src/server/update.rs:remove_named:filesystem_unlinkat:2ae797097bea:1`, `source:src/server/update.rs:rename_named:filesystem_renameat:31bdb5b26d5f:1`.
+Operations: `stage`, `recover`, `activate`, `rollback`.
+Messages/files: `src/server/update.rs`.
+
 ## Coverage
 
-Total records: **647**; physical sites: **246**; logical/typed records: **233**; semantic declarations: **168**.
+Total records: **648**; physical sites: **247**; logical/typed records: **233**; semantic declarations: **168**.
 
-Classifications: `BOOTSTRAP_EXCEPTION`=12, `IN_PROCESS_NO_BOUNDARY`=136, `LINK_CONTROL`=6, `LINK_PRESENTATION`=2, `LINK_REQUEST`=152, `LINK_STATE`=1, `LINK_STREAM`=72, `SCHEMA_INPUT`=168, `SERVER_HANDOFF_EXCEPTION`=13, `TRANSPORT_ONLY`=85.
+Classifications: `ADMINISTRATIVE_EXCEPTION`=32, `BOOTSTRAP_EXCEPTION`=12, `IN_PROCESS_NO_BOUNDARY`=137, `LINK_CONTROL`=6, `LINK_PRESENTATION`=2, `LINK_REQUEST`=152, `LINK_STATE`=1, `LINK_STREAM`=72, `SCHEMA_INPUT`=168, `SERVER_HANDOFF_EXCEPTION`=13, `TRANSPORT_ONLY`=53.
 
-Physical primitives: `child_stdio`=28, `endpoint_env`=18, `filesystem_dirfd`=9, `filesystem_linkat`=3, `filesystem_mkdirat`=3, `filesystem_openat`=15, `filesystem_renameat`=1, `filesystem_unlinkat`=3, `framing_read`=9, `framing_write`=76, `inherited_fd`=21, `interprocess_socket`=8, `listener_accept`=5, `process_spawn`=42, `tcp_socket`=1, `unix_socket`=4.
+Physical primitives: `child_stdio`=29, `endpoint_env`=19, `filesystem_dirfd`=9, `filesystem_linkat`=3, `filesystem_mkdirat`=3, `filesystem_openat`=15, `filesystem_renameat`=1, `filesystem_unlinkat`=3, `framing_read`=9, `framing_write`=75, `inherited_fd`=21, `interprocess_socket`=8, `listener_accept`=5, `process_spawn`=42, `tcp_socket`=1, `unix_socket`=4.
 
 The guard rejects new, removed, moved, or edited production sites; arbitrary `.accept()` and clap `Command` are not communication primitives. Test-only and PTY-internal boundaries are finite exact-path/site allowlists.

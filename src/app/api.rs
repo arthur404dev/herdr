@@ -1187,11 +1187,17 @@ impl App {
             Method::PluginPaneClose(params) => {
                 return self.handle_plugin_pane_close(request.id, params);
             }
-            _ => {
+            Method::Ping(_)
+            | Method::BrowserOpen(_)
+            | Method::PaneTcpListeners(_)
+            | Method::PaneTcpListenerResolve(_)
+            | Method::EventsSubscribe(_)
+            | Method::EventsWait(_)
+            | Method::PaneWaitForOutput(_) => {
                 return responses::encode_error(
                     request.id,
-                    "not_implemented",
-                    "method not implemented yet",
+                    "unsupported_in_app_mode",
+                    "method is owned by the headless Axis Link service",
                 );
             }
         };
@@ -1406,6 +1412,29 @@ mod tests {
             },
         );
         app
+    }
+
+    #[test]
+    fn headless_owned_methods_fail_explicitly_in_app_mode() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let response: crate::api::schema::ErrorResponse =
+            serde_json::from_str(&app.handle_api_request(crate::api::schema::Request {
+                id: "headless-owned".into(),
+                method: crate::api::schema::Method::Ping(Default::default()),
+            }))
+            .unwrap();
+        assert_eq!(response.error.code, "unsupported_in_app_mode");
+        assert!(response
+            .error
+            .message
+            .contains("headless Axis Link service"));
     }
 
     #[test]

@@ -365,6 +365,25 @@ fn is_0_8_27_link_cutover(manifest: &HandoffManifest, current_version: &str) -> 
 }
 
 #[cfg(unix)]
+fn apply_link_cutover_authority_with(
+    manifest: &mut HandoffManifest,
+    current_version: &str,
+    mut identity: impl FnMut() -> io::Result<[u8; 16]>,
+) -> io::Result<()> {
+    if is_0_8_27_link_cutover(manifest, current_version) {
+        let server_instance_id = identity()?;
+        let process_epoch = identity()?;
+        if server_instance_id == [0; 16] || process_epoch == [0; 16] {
+            return Err(io::Error::other("invalid zero handoff identity"));
+        }
+        manifest.link_server_instance_id = server_instance_id;
+        manifest.link_process_epoch = process_epoch;
+        manifest.link_reconnect_context_id = "axis-link-v1-cutover".into();
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHandoff> {
     let mut stream = UnixStream::connect(socket_path)?;
     stream.write_all(token.as_bytes())?;
@@ -381,12 +400,9 @@ pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHan
         )));
     }
     let current_version = crate::build_info::version();
-    if is_0_8_27_link_cutover(&manifest, &current_version) {
-        manifest.link_server_instance_id =
-            crate::server::client_transport::next_server_identity(0x51);
-        manifest.link_process_epoch = crate::server::client_transport::next_server_identity(0xa7);
-        manifest.link_reconnect_context_id = "axis-link-v1-cutover".into();
-    }
+    apply_link_cutover_authority_with(&mut manifest, &current_version, || {
+        crate::protocol::axis_link_v1::new_identity()
+    })?;
     let invalid_update = manifest.update.as_ref().is_some_and(|update| {
         update.transaction_id.is_empty()
             || update.transaction_id.len() > 256
@@ -712,6 +728,28 @@ mod tests {
         let mut preexisting_authority = manifest();
         preexisting_authority.link_server_instance_id = [1; 16];
         assert!(!is_0_8_27_link_cutover(&preexisting_authority, &current));
+
+        let mut entropy_failure = manifest();
+        assert!(
+            apply_link_cutover_authority_with(&mut entropy_failure, &current, || {
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "injected entropy failure",
+                ))
+            })
+            .is_err()
+        );
+        assert_eq!(entropy_failure.link_server_instance_id, [0; 16]);
+
+        let mut identities = [[1; 16], [0; 16]].into_iter();
+        let mut zero_epoch = manifest();
+        assert!(
+            apply_link_cutover_authority_with(&mut zero_epoch, &current, || {
+                Ok(identities.next().unwrap())
+            })
+            .is_err()
+        );
+        assert_eq!(zero_epoch.link_server_instance_id, [0; 16]);
     }
 
     #[test]

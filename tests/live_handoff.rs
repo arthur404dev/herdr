@@ -74,7 +74,6 @@ fn spawn_server_with_env(
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
     cmd.env_remove("AXIS_SESSION");
     cmd.env("AXIS_SOCKET_PATH", api_socket);
-    cmd.env_remove("AXIS_LEGACY_API_SOCKET_PATH");
     cmd.env("SHELL", "/bin/sh");
     for (key, value) in extra_env {
         cmd.env(key, value);
@@ -263,7 +262,6 @@ fn try_request(
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_axis"))
         .args(&args)
         .env("AXIS_SOCKET_PATH", socket_path)
-        .env_remove("AXIS_LEGACY_API_SOCKET_PATH")
         .output()
         .map_err(|err| RequestError {
             retryable: true,
@@ -271,9 +269,6 @@ fn try_request(
         })?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
-        if method == "server.live_handoff" && error.contains("Axis Link connection closed") {
-            return Ok(serde_json::json!({"result": {}}));
-        }
         return Ok(serde_json::json!({"error": {"message": error}}));
     }
     if method == "server.stop" || method == "server.live_handoff" {
@@ -528,7 +523,7 @@ fn live_server_holds_one_pty_master_fd_per_pane() {
     let runtime_dir = base.join("runtime");
     let api_socket = runtime_dir.join("axis.sock");
 
-    let spawned = spawn_server(&config_home, &runtime_dir, &api_socket);
+    let mut spawned = spawn_server(&config_home, &runtime_dir, &api_socket);
     wait_for_socket(&api_socket, Duration::from_secs(10));
     register_runtime_dir(&runtime_dir);
     let server_pid = spawned
@@ -595,6 +590,20 @@ fn live_server_holds_one_pty_master_fd_per_pane() {
         replacement_pid,
         baseline_ptmx_fds + 3,
         Duration::from_secs(5),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exited = loop {
+        if spawned.child.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        exited,
+        "old server did not exit after successful live handoff"
     );
     let log = wait_for_file_contains(
         &config_home.join("axis-dev/axis-server.log"),

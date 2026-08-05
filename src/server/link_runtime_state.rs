@@ -289,6 +289,50 @@ pub(crate) fn current_port_catalog(server_lineage: [u8; 16]) -> generated::PortC
     }
 }
 
+/// Resolves only an explicitly loopback-scoped TCP listener for Link port relays.
+pub(crate) fn resolve_loopback_port_listener(
+    server_lineage: [u8; 16],
+    listener_id: &[u8],
+    expected_revision: u64,
+    expected_generation: u64,
+) -> Result<crate::platform::PaneTcpDialEndpoint, crate::platform::PaneTcpListenerResolveError> {
+    let catalog = current_port_catalog(server_lineage);
+    let listener = catalog
+        .listeners
+        .iter()
+        .find(|listener| listener.listener_id == listener_id)
+        .ok_or(crate::platform::PaneTcpListenerResolveError::NotFound)?;
+    let address = listener.local_address.parse::<std::net::IpAddr>().ok();
+    let loopback_record = catalog.catalog_revision == expected_revision
+        && catalog.authoritative
+        && catalog.complete
+        && listener.generation == expected_generation
+        && listener.available
+        && listener.protocol == generated::TransportProtocol::Tcp as i32
+        && listener.bind_scope == generated::BindScope::Loopback as i32
+        && address.is_some_and(|address| {
+            address.is_loopback()
+                && matches!(
+                    (generated::IpFamily::try_from(listener.family), address),
+                    (Ok(generated::IpFamily::V4), std::net::IpAddr::V4(_))
+                        | (Ok(generated::IpFamily::V6), std::net::IpAddr::V6(_))
+                )
+        });
+    if !loopback_record {
+        return Err(crate::platform::PaneTcpListenerResolveError::Incomplete);
+    }
+    let endpoint = resolve_port_listener(
+        server_lineage,
+        listener_id,
+        expected_revision,
+        expected_generation,
+    )?;
+    if !endpoint.address.is_loopback() {
+        return Err(crate::platform::PaneTcpListenerResolveError::Incomplete);
+    }
+    Ok(endpoint)
+}
+
 pub(crate) fn resolve_current_port_listener(
     server_lineage: [u8; 16],
     listener_id: &[u8],
@@ -544,6 +588,28 @@ pub(crate) fn reconcile(
     session_name: &str,
     generations: Generations,
 ) -> Result<Vec<Domain>, RuntimeError> {
+    reconcile_with_identity(
+        runtime,
+        verified,
+        state,
+        terminal_runtimes,
+        session_id,
+        session_name,
+        generations,
+        || crate::protocol::axis_link_v1::new_identity(),
+    )
+}
+
+fn reconcile_with_identity(
+    runtime: &mut CanonicalRuntime<SystemClock>,
+    verified: &mut [Snapshot],
+    state: &AppState,
+    terminal_runtimes: &TerminalRuntimeRegistry,
+    session_id: &str,
+    session_name: &str,
+    generations: Generations,
+    mut identity: impl FnMut() -> std::io::Result<[u8; 16]>,
+) -> Result<Vec<Domain>, RuntimeError> {
     let projected = snapshots(
         state,
         terminal_runtimes,
@@ -552,7 +618,7 @@ pub(crate) fn reconcile(
         generations,
         runtime.server_instance_id()?,
     );
-    let mut changed = Vec::new();
+    let mut pending = Vec::new();
     for next in projected {
         let domain = Domain::try_from(next.domain).map_err(|_| RuntimeError::InvalidArgument)?;
         let previous = verified
@@ -564,15 +630,18 @@ pub(crate) fn reconcile(
         }
         let value = next.value.clone().ok_or(RuntimeError::InvalidArgument)?;
         let change = replacement_change(previous, &next)?;
-        runtime.publish_state(
-            domain,
-            value,
-            change,
-            crate::server::client_transport::next_server_identity(0xb3),
-        )?;
+        let change_id = identity().map_err(|_| RuntimeError::Unavailable)?;
+        if change_id == [0; 16] {
+            return Err(RuntimeError::Unavailable);
+        }
+        pending.push((domain, value, change, change_id));
+    }
+    let mut changed = Vec::with_capacity(pending.len());
+    for (domain, value, change, change_id) in pending {
+        runtime.publish_state(domain, value, change, change_id)?;
         *verified
             .iter_mut()
-            .find(|snapshot| snapshot.domain == next.domain)
+            .find(|snapshot| snapshot.domain == domain as i32)
             .ok_or(RuntimeError::FailedPrecondition)? = runtime.snapshot(domain)?;
         changed.push(domain);
     }
@@ -712,7 +781,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_publish_is_stable_resolvable_and_unpublish_invalidates_catalog() {
+    fn link_port_relay_backpressure_removal_revalidates_stale_listener_and_conflicts() {
         let lineage = [91; 16];
         let id = publish_port(lineage, &explicit_publish("127.0.0.1")).unwrap();
         let first = port_catalog(lineage);
@@ -753,6 +822,40 @@ mod tests {
             unpublish_port(lineage, &current).unwrap();
             let catalog = port_catalog(lineage);
             assert!(catalog.generations.len() <= catalog.listeners.len());
+        }
+    }
+
+    #[test]
+    fn link_port_relay_backpressure_removal_relay_resolver_rejects_non_loopback_records() {
+        let lineage = [95; 16];
+        for (address, scope) in [
+            ("0.0.0.0", generated::BindScope::Wildcard),
+            ("192.0.2.1", generated::BindScope::Interface),
+        ] {
+            let mut publish = explicit_publish(address);
+            publish.bind_scope = scope as i32;
+            let id = publish_port(lineage, &publish).unwrap();
+            let catalog = current_port_catalog(lineage);
+            let record = catalog
+                .listeners
+                .iter()
+                .find(|record| record.listener_id == id)
+                .unwrap();
+            assert!(resolve_port_listener(
+                lineage,
+                &id,
+                catalog.catalog_revision,
+                record.generation
+            )
+            .is_ok());
+            assert!(resolve_loopback_port_listener(
+                lineage,
+                &id,
+                catalog.catalog_revision,
+                record.generation,
+            )
+            .is_err());
+            unpublish_port(lineage, &id).unwrap();
         }
     }
 
@@ -977,6 +1080,48 @@ mod tests {
             .push(crate::workspace::Workspace::test_new("second"));
         state.ensure_test_terminals();
         runtimes = test_runtimes(&state);
+        let revisions_before_entropy_failure = verified
+            .iter()
+            .map(|snapshot| snapshot.revision)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reconcile_with_identity(
+                &mut runtime,
+                &mut verified,
+                &state,
+                &runtimes,
+                "main",
+                "main",
+                generations,
+                || {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "injected entropy failure",
+                    ))
+                },
+            ),
+            Err(RuntimeError::Unavailable)
+        );
+        assert_eq!(
+            verified
+                .iter()
+                .map(|snapshot| snapshot.revision)
+                .collect::<Vec<_>>(),
+            revisions_before_entropy_failure
+        );
+        assert_eq!(
+            reconcile_with_identity(
+                &mut runtime,
+                &mut verified,
+                &state,
+                &runtimes,
+                "main",
+                "main",
+                generations,
+                || Ok([0; 16]),
+            ),
+            Err(RuntimeError::Unavailable)
+        );
         assert_eq!(
             reconcile(
                 &mut runtime,

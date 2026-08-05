@@ -5,11 +5,10 @@ use serde::{Deserialize, Serialize};
 use crate::api::schema::{AgentInfo, AgentStatus, WorkspaceInfo};
 use crate::connection::ConnectionService;
 use crate::control_plane::{
-    validate_session_catalog, AgentRef, HostCapabilities, HostRequest, HostResult,
-    SessionActivityProjection, SessionCandidate, SessionRecord, SessionRef,
-    SessionRuntimeProjection, SessionWorkspaceProjection, WorkspaceRef,
+    AgentRef, HostCapabilities, HostRequest, HostResult, SessionActivityProjection,
+    SessionCandidate, SessionRecord, SessionRef, SessionRuntimeProjection,
+    SessionWorkspaceProjection, WorkspaceRef,
 };
-use std::sync::Arc;
 
 pub const MAX_CATALOG_ITEMS: usize = 4096;
 
@@ -184,6 +183,7 @@ impl ControlPlaneCatalog {
             let running = item.running;
             let configured = item.configured;
             let root_conflict = item.root_conflict;
+            let has_root = item.root.is_some();
             SessionView {
                 id: item.reference,
                 running,
@@ -196,7 +196,7 @@ impl ControlPlaneCatalog {
                         && if running {
                             capabilities.session.focus
                         } else {
-                            capabilities.session_start
+                            has_root && capabilities.session_start
                         },
                     ..capabilities.session
                 },
@@ -419,28 +419,9 @@ impl ControlPlaneCatalog {
     }
 }
 
-/// Phase-2 boundary for facts and mutations that require a running runtime.
-/// The base local catalog and stopped-session lifecycle deliberately bypass this hook.
-pub(crate) trait RunningSessionHook: Send + Sync {
-    fn enrich(&self, session: &SessionRef) -> Result<Option<SessionRuntimeProjection>, String>;
-    fn mutate(&self, session: &SessionRef, action: HostRequest) -> Result<HostResult, String>;
-}
-
-struct UnwiredRunningSessionHook;
-impl RunningSessionHook for UnwiredRunningSessionHook {
-    fn enrich(&self, _session: &SessionRef) -> Result<Option<SessionRuntimeProjection>, String> {
-        Ok(None)
-    }
-
-    fn mutate(&self, _session: &SessionRef, _action: HostRequest) -> Result<HostResult, String> {
-        Err("running-session Automation Link support is not wired yet".into())
-    }
-}
-
 pub struct ControlPlaneClient {
     service: ConnectionService,
     catalog: ControlPlaneCatalog,
-    running: Arc<dyn RunningSessionHook>,
 }
 
 fn select_session<I>(connection: &str, sessions: I) -> Option<SessionRef>
@@ -521,9 +502,16 @@ fn activate_connection_for_service(
     connection: &str,
 ) -> Result<SessionRef, String> {
     if connection != "local" {
-        return Err(remote_cold_unsupported(
-            "start a session without a running server",
-        ));
+        let session = service
+            .default_session(connection)
+            .map_err(|error| error.message)?;
+        service
+            .runtime_api(connection, &session)
+            .map_err(|error| error.message)?;
+        return Ok(SessionRef {
+            connection: connection.into(),
+            session,
+        });
     }
     let (sessions, _) = local_session_catalog()?;
     if let Some(target) = select_connection_session(connection, &sessions) {
@@ -548,119 +536,9 @@ fn activate_connection_for_service(
     })
 }
 
-fn remote_cold_unsupported(operation: &str) -> String {
-    format!("remote {operation} is unsupported until Automation Link provides host-wide cold-session authority")
-}
-
-fn local_reference(session: &str) -> SessionRef {
-    SessionRef {
-        connection: "local".into(),
-        session: session.into(),
-    }
-}
-
-fn local_record(info: crate::session::SessionInfo) -> SessionRecord {
-    let target = crate::session::parse_target_name(&info.name).ok().flatten();
-    SessionRecord {
-        reference: local_reference(&info.name),
-        running: info.running,
-        root: crate::session::stored_root(target.as_deref())
-            .map(|root| root.to_string_lossy().into_owned()),
-        configured: false,
-        root_conflict: false,
-    }
-}
-
 pub(crate) fn local_session_catalog() -> Result<(Vec<SessionRecord>, Vec<SessionCandidate>), String>
 {
-    let mut records = crate::session::list_sessions()
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .map(local_record)
-        .map(|record| (record.reference.session.clone(), record))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let loaded = crate::config::Config::load();
-    if loaded
-        .invalid_sections
-        .iter()
-        .any(|section| matches!(section.as_str(), "sessions" | "discovery"))
-    {
-        return Err(loaded.diagnostics.join("; "));
-    }
-    let config = loaded.config;
-    let mut configured_roots = std::collections::HashSet::new();
-    for (name, configured) in config.sessions {
-        if crate::session::validate_name(&name).is_err() {
-            continue;
-        }
-        let root = crate::session::resolve_root(&configured.root)
-            .unwrap_or_else(|_| crate::worktree::expand_tilde_absolute_path(&configured.root));
-        configured_roots.insert(root.clone());
-        let root = root.to_string_lossy().into_owned();
-        records
-            .entry(name.clone())
-            .and_modify(|record| {
-                record.configured = true;
-                if let Some(stored) = &record.root {
-                    record.root_conflict =
-                        crate::worktree::canonical_or_original(std::path::Path::new(stored))
-                            != crate::worktree::canonical_or_original(std::path::Path::new(&root));
-                } else {
-                    record.root = Some(root.clone());
-                }
-            })
-            .or_insert_with(|| SessionRecord {
-                reference: local_reference(&name),
-                running: false,
-                root: Some(root),
-                configured: true,
-                root_conflict: false,
-            });
-    }
-    let mut sessions = records.into_values().collect::<Vec<_>>();
-    sessions.truncate(crate::control_plane::MAX_CATALOG_SESSIONS);
-    let mut known_roots = sessions
-        .iter()
-        .filter_map(|session| session.root.as_deref())
-        .filter_map(|root| std::fs::canonicalize(root).ok())
-        .collect::<std::collections::HashSet<_>>();
-    known_roots.extend(configured_roots);
-    let discovery = config.discovery.sessions;
-    let roots = discovery
-        .roots
-        .iter()
-        .map(|root| crate::worktree::expand_tilde_absolute_path(root))
-        .filter(|root| root.is_dir())
-        .collect::<Vec<_>>();
-    let root_set = roots
-        .iter()
-        .filter_map(|root| std::fs::canonicalize(root).ok())
-        .collect::<std::collections::HashSet<_>>();
-    let mut candidates = if roots.is_empty() {
-        Vec::new()
-    } else {
-        crate::workspace_discovery::discover(crate::api::schema::WorkspaceCandidatesParams {
-            roots: roots
-                .iter()
-                .map(|root| root.to_string_lossy().into_owned())
-                .collect(),
-            max_depth: Some(discovery.max_depth),
-            limit: Some(crate::workspace_discovery::MAX_CANDIDATES),
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|candidate| {
-            let path = std::path::PathBuf::from(&candidate.path);
-            !root_set.contains(&path) && !known_roots.contains(&path)
-        })
-        .map(|candidate| SessionCandidate {
-            suggested_name: candidate.suggested_name,
-            root: candidate.path,
-        })
-        .collect()
-    };
-    candidates.truncate(crate::control_plane::MAX_CATALOG_SESSIONS);
-    Ok((sessions, candidates))
+    crate::host_query::session_catalog()
 }
 
 pub(crate) fn local_session_action(
@@ -668,87 +546,218 @@ pub(crate) fn local_session_action(
     action: HostRequest,
 ) -> Result<HostResult, String> {
     if session.connection != "local" {
-        return Err(remote_cold_unsupported("session mutation"));
+        return Err("local session action received a remote target".into());
     }
-    let target = crate::session::parse_target_name(&session.session)?;
-    match action {
-        HostRequest::SessionCreate {
-            session: name,
-            root,
-        } if name == session.session => {
-            let configured = crate::config::Config::load()
-                .config
-                .sessions
-                .get(&name)
-                .map(|value| value.root.clone());
-            let root = root
-                .as_deref()
-                .or(configured.as_deref())
-                .map(crate::session::resolve_root)
-                .transpose()?;
-            crate::session::create_session(target.as_deref(), root.as_deref())
-                .map(local_record)
-                .map(|session| HostResult::SessionCreated { session })
-                .map_err(|error| error.to_string())
+    let target_matches = match &action {
+        HostRequest::SessionCreate { session: name, .. }
+        | HostRequest::SessionStart { session: name }
+        | HostRequest::SessionInspect { session: name }
+        | HostRequest::SessionStop { session: name }
+        | HostRequest::SessionReset { session: name }
+        | HostRequest::SessionDelete { session: name } => name == &session.session,
+        _ => false,
+    };
+    if !target_matches {
+        return Err("session action target does not match selection".into());
+    }
+    crate::host_query::execute(action)
+}
+
+fn linked_session_inspect(
+    service: &ConnectionService,
+    session: &SessionRef,
+) -> Result<HostResult, String> {
+    use crate::protocol::axis_link_v1::generated::{
+        operation_arguments, operation_result, OperationArguments, OperationCode, ResourceSelector,
+    };
+
+    let serving_session = service
+        .default_session(&session.connection)
+        .map_err(|error| error.message)?;
+    let mut client = service
+        .runtime_api(&session.connection, &serving_session)
+        .map_err(|error| error.message)?;
+    let result = client
+        .request(
+            OperationCode::OperationSessionInspect,
+            OperationArguments {
+                value: Some(operation_arguments::Value::Selector(ResourceSelector {
+                    session_id: Some(session.session.clone()),
+                    ..Default::default()
+                })),
+            },
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(linked_session_error)?;
+    let Some(operation_result::Value::SessionInspect(inspect)) = result.value else {
+        return Err("session inspect returned an unexpected result".into());
+    };
+    crate::protocol::axis_link_v1::session_query::inspect_from_link(inspect, &session.connection)
+        .map(|session| HostResult::SessionInspected { session })
+}
+
+fn linked_session_error(
+    error: crate::protocol::axis_link_v1::automation_client::AutomationClientError,
+) -> String {
+    match error {
+        crate::protocol::axis_link_v1::automation_client::AutomationClientError::Remote(remote)
+            if remote.code
+                == crate::protocol::axis_link_v1::generated::ErrorCode::NotFound as i32 =>
+        {
+            "session not found".into()
         }
-        HostRequest::SessionStart { session: name } if name == session.session => {
-            crate::session::start_existing_session(target.as_deref())
-                .map(local_record)
-                .map(|session| HostResult::SessionStarted { session })
-                .map_err(|error| error.to_string())
-        }
-        HostRequest::SessionInspect { session: name } if name == session.session => {
-            if !crate::session::session_exists(target.as_deref()) {
-                return Err(format!("session {name} was not found"));
-            }
-            Ok(HostResult::SessionInspected {
-                session: local_record(crate::session::session_info(target.as_deref())),
-            })
-        }
-        HostRequest::SessionStop { session: name } if name == session.session => {
-            if !crate::session::session_exists(target.as_deref()) {
-                return Err(format!("session {name} was not found"));
-            }
-            let already_stopped = !crate::session::session_info(target.as_deref()).running;
-            if !already_stopped {
-                crate::session::stop_session(target.as_deref())
-                    .map_err(|error| error.to_string())?;
-            }
-            Ok(HostResult::SessionStopped {
-                session: local_reference(&name),
-                already_stopped,
-            })
-        }
-        HostRequest::SessionReset { session: name } if name == session.session => {
-            if !crate::session::session_exists(target.as_deref()) {
-                return Err(format!("session {name} was not found"));
-            }
-            let already_stopped = !crate::session::session_info(target.as_deref()).running;
-            if !already_stopped {
-                crate::session::stop_session(target.as_deref())
-                    .map_err(|error| error.to_string())?;
-            }
-            crate::persist::clear_for(target.as_deref()).map_err(|error| error.to_string())?;
-            Ok(HostResult::SessionReset {
-                session: local_reference(&name),
-                already_stopped,
-            })
-        }
-        HostRequest::SessionDelete { session: name } if name == session.session => {
-            let Some(_) = target else {
-                return Err("default session metadata cannot be deleted".into());
+        error => error.to_string(),
+    }
+}
+
+fn linked_session_mutation(
+    service: &ConnectionService,
+    session: &SessionRef,
+    action: HostRequest,
+) -> Result<HostResult, String> {
+    use crate::protocol::axis_link_v1::generated::{
+        operation_arguments, operation_result, OperationArguments, OperationCode, ResourceMutation,
+        ResourceSelector,
+    };
+
+    let before = match action {
+        HostRequest::SessionStop { .. }
+        | HostRequest::SessionReset { .. }
+        | HostRequest::SessionDelete { .. } => match linked_session_inspect(service, session) {
+            Ok(HostResult::SessionInspected { session }) => Some(session),
+            Ok(_) => return Err("session inspect returned an unexpected result".into()),
+            Err(error) if error == "session not found" => None,
+            Err(error) => return Err(error),
+        },
+        _ => None,
+    };
+    let (operation, mutation) = match &action {
+        HostRequest::SessionCreate { session, root } => (
+            OperationCode::OperationSessionCreate,
+            ResourceMutation {
+                name: Some(session.clone()),
+                root: root.clone(),
+                ..Default::default()
+            },
+        ),
+        HostRequest::SessionStart { session }
+        | HostRequest::SessionStop { session }
+        | HostRequest::SessionReset { session }
+        | HostRequest::SessionDelete { session } => {
+            let operation = match &action {
+                HostRequest::SessionStart { .. } => OperationCode::OperationSessionStart,
+                HostRequest::SessionStop { .. } => OperationCode::OperationSessionStop,
+                HostRequest::SessionReset { .. } => OperationCode::OperationSessionReset,
+                HostRequest::SessionDelete { .. } => OperationCode::OperationSessionDelete,
+                _ => unreachable!(),
             };
-            let absent = !crate::session::session_exists(target.as_deref());
-            if !absent {
-                crate::session::delete_session(&name)?;
-            }
-            Ok(HostResult::SessionDeleted {
-                session: local_reference(&name),
-                already_absent: absent,
-            })
+            (
+                operation,
+                ResourceMutation {
+                    target: Some(ResourceSelector {
+                        session_id: Some(session.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
         }
-        _ => Err("session action target does not match selection".into()),
+        _ => return Err("request is not a session mutation".into()),
+    };
+    let serving_session = service
+        .default_session(&session.connection)
+        .map_err(|error| error.message)?;
+    let mut client = service
+        .runtime_api(&session.connection, &serving_session)
+        .map_err(|error| error.message)?;
+    let result = client
+        .request(
+            operation,
+            OperationArguments {
+                value: Some(operation_arguments::Value::Mutation(mutation)),
+            },
+            std::time::Duration::from_secs(30),
+        )
+        .map_err(linked_session_error)?;
+    if !matches!(result.value, Some(operation_result::Value::Empty(_))) {
+        return Err("session mutation returned an unexpected result".into());
     }
+    match action {
+        HostRequest::SessionCreate { .. } => match linked_session_inspect(service, session)? {
+            HostResult::SessionInspected { session } => Ok(HostResult::SessionCreated { session }),
+            _ => Err("session inspect returned an unexpected result".into()),
+        },
+        HostRequest::SessionStart { .. } => match linked_session_inspect(service, session)? {
+            HostResult::SessionInspected { session } => Ok(HostResult::SessionStarted { session }),
+            _ => Err("session inspect returned an unexpected result".into()),
+        },
+        HostRequest::SessionStop { .. } => Ok(HostResult::SessionStopped {
+            session: session.clone(),
+            already_stopped: before.is_some_and(|session| !session.running),
+        }),
+        HostRequest::SessionReset { .. } => Ok(HostResult::SessionReset {
+            session: session.clone(),
+            already_stopped: before.is_some_and(|session| !session.running),
+        }),
+        HostRequest::SessionDelete { .. } => Ok(HostResult::SessionDeleted {
+            session: session.clone(),
+            already_absent: before.is_none(),
+        }),
+        _ => unreachable!(),
+    }
+}
+
+pub(crate) fn linked_session_catalog(
+    service: &ConnectionService,
+    connection: &str,
+) -> Result<
+    (
+        Vec<SessionRecord>,
+        Vec<SessionCandidate>,
+        HostCapabilities,
+        Vec<SessionRuntimeProjection>,
+        Vec<String>,
+    ),
+    String,
+> {
+    use crate::protocol::axis_link_v1::generated::{
+        operation_arguments, operation_result, EmptyArguments, OperationArguments, OperationCode,
+    };
+
+    let serving_session = service
+        .default_session(connection)
+        .map_err(|error| error.message)?;
+    let mut client = service
+        .runtime_api(connection, &serving_session)
+        .map_err(|error| error.message)?;
+    let empty = || OperationArguments {
+        value: Some(operation_arguments::Value::Empty(EmptyArguments {})),
+    };
+    let list = client
+        .request(
+            OperationCode::OperationSessionList,
+            empty(),
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(linked_session_error)?;
+    let Some(operation_result::Value::SessionList(list)) = list.value else {
+        return Err("session list returned an unexpected result".into());
+    };
+    let (sessions, candidates, capabilities) =
+        crate::protocol::axis_link_v1::session_query::list_from_link(list, connection)?;
+    let catalog = client
+        .request(
+            OperationCode::OperationSessionCatalog,
+            empty(),
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(linked_session_error)?;
+    let Some(operation_result::Value::SessionCatalog(catalog)) = catalog.value else {
+        return Err("session catalog returned an unexpected result".into());
+    };
+    let (projections, diagnostics) =
+        crate::protocol::axis_link_v1::session_query::catalog_from_link(catalog, connection)?;
+    Ok((sessions, candidates, capabilities, projections, diagnostics))
 }
 
 impl ControlPlaneClient {
@@ -757,17 +766,9 @@ impl ControlPlaneClient {
     }
 
     pub fn new(service: ConnectionService) -> Self {
-        Self::with_running_hook(service, Arc::new(UnwiredRunningSessionHook))
-    }
-
-    pub(crate) fn with_running_hook(
-        service: ConnectionService,
-        running: Arc<dyn RunningSessionHook>,
-    ) -> Self {
         Self {
             service,
             catalog: ControlPlaneCatalog::default(),
-            running,
         }
     }
 
@@ -775,40 +776,54 @@ impl ControlPlaneClient {
         &self.catalog
     }
 
-    pub fn refresh_sessions_only(&mut self) {
+    pub fn refresh_sessions_only(&mut self) -> Vec<String> {
         let previous = std::mem::take(&mut self.catalog);
+        let mut diagnostics = Vec::new();
         for connection in self.service.list() {
-            if connection.name != "local" {
-                // Cold remote host-wide discovery had only shell authority. Keep it
-                // visibly disconnected until phase 2 supplies Automation Link authority.
-                self.catalog.disconnect(&connection.name);
-                continue;
-            }
-            let Ok((sessions, candidates)) = local_session_catalog() else {
-                self.catalog.disconnect("local");
-                continue;
+            let result = if connection.name == "local" {
+                local_session_catalog().map(|(sessions, candidates)| {
+                    (
+                        sessions,
+                        candidates,
+                        HostCapabilities {
+                            host: vec!["inspect".into()],
+                            session: vec![
+                                "inspect".into(),
+                                "focus".into(),
+                                "start".into(),
+                                "stop".into(),
+                                "reset".into(),
+                            ],
+                        },
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                })
+            } else {
+                linked_session_catalog(&self.service, &connection.name)
             };
-            let capabilities = host_actions(&HostCapabilities {
-                host: vec!["inspect".into()],
-                session: vec![
-                    "inspect".into(),
-                    "focus".into(),
-                    "start".into(),
-                    "stop".into(),
-                    "reset".into(),
-                ],
-            });
-            self.catalog
-                .replace_connection("local", sessions.clone(), candidates, capabilities);
-            for session in sessions.into_iter().filter(|session| session.running) {
-                if let Ok(Some(snapshot)) = self.running.enrich(&session.reference) {
-                    if validate_session_catalog(std::slice::from_ref(&snapshot)).is_ok() {
-                        self.catalog.replace_projection(snapshot, capabilities);
-                    }
+            let (sessions, candidates, host, projections, query_diagnostics) = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    self.catalog.disconnect(&connection.name);
+                    diagnostics.push(format!("{}: {}", connection.name, error));
+                    continue;
                 }
+            };
+            let capabilities = host_actions(&host);
+            self.catalog
+                .replace_connection(&connection.name, sessions, candidates, capabilities);
+            for projection in projections {
+                self.catalog.replace_projection(projection, capabilities);
             }
+            diagnostics.extend(
+                query_diagnostics
+                    .into_iter()
+                    .map(|error| format!("{}: {}", connection.name, error)),
+            );
         }
         self.catalog.merge_stale_from(&previous);
+        diagnostics
     }
 
     pub fn execute_session_action(
@@ -830,8 +845,10 @@ impl ControlPlaneClient {
         }
         if session.connection == "local" {
             local_session_action(session, action)
+        } else if matches!(action, HostRequest::SessionInspect { .. }) {
+            linked_session_inspect(&self.service, session)
         } else {
-            self.running.mutate(session, action)
+            linked_session_mutation(&self.service, session, action)
         }
     }
 }
@@ -941,6 +958,19 @@ fn key_agent(id: &AgentRef) -> (&str, &str, &str, &str, &str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_lifecycle_error_detail_crosses_shared_cli_ui_boundary() {
+        let detail = "failed to launch managed axis server: permission denied";
+        let error = crate::protocol::axis_link_v1::automation_client::AutomationClientError::Remote(
+            crate::protocol::axis_link_v1::generated::Error {
+                code: crate::protocol::axis_link_v1::generated::ErrorCode::Unavailable as i32,
+                detail: detail.into(),
+            },
+        );
+
+        assert_eq!(linked_session_error(error), detail);
+    }
 
     fn capabilities() -> ControlPlaneCapabilities {
         ControlPlaneCapabilities {
@@ -1062,6 +1092,7 @@ mod tests {
     fn persisted_unconfigured_stopped_session_is_focusable_when_start_is_supported() {
         let mut record = session("saved");
         record.running = false;
+        record.root = Some("/work/saved".into());
         record.configured = false;
         let mut model = ControlPlaneCatalog::default();
         model.replace_connection("local", vec![record], Vec::new(), capabilities());
@@ -1070,9 +1101,23 @@ mod tests {
     }
 
     #[test]
+    fn persisted_stopped_session_without_saved_root_is_visible_but_not_activatable() {
+        let mut record = session("residue");
+        record.running = false;
+        record.root = None;
+        let mut model = ControlPlaneCatalog::default();
+        model.replace_connection("local", vec![record], Vec::new(), capabilities());
+
+        assert_eq!(model.sessions[0].id.session, "residue");
+        assert!(model.sessions[0].actions.inspect);
+        assert!(!model.sessions[0].actions.focus);
+    }
+
+    #[test]
     fn stopped_session_requires_start_capability_and_no_root_conflict() {
         let mut record = session("saved");
         record.running = false;
+        record.root = Some("/work/saved".into());
         let mut no_start = capabilities();
         no_start.session_start = false;
         let mut model = ControlPlaneCatalog::default();

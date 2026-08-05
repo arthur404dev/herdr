@@ -5,7 +5,7 @@ use std::fmt;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use super::carrier::{canonical_endpoint_path, LocalConnection};
 use super::client_runtime::{
@@ -28,6 +28,14 @@ pub enum AutomationEndpoint {
     Canonical,
     NamedSession(String),
     Explicit(PathBuf),
+}
+
+fn session_endpoint(session: String) -> AutomationEndpoint {
+    if session == crate::session::DEFAULT_SESSION_NAME {
+        AutomationEndpoint::Canonical
+    } else {
+        AutomationEndpoint::NamedSession(session)
+    }
 }
 
 impl AutomationEndpoint {
@@ -74,7 +82,11 @@ impl fmt::Display for AutomationClientError {
                 f,
                 "response request id {received} does not match pending request {expected}"
             ),
-            Self::Remote(error) => write!(f, "Axis Link error {:?}: {}", error.code, error.detail),
+            Self::Remote(error) if !error.detail.is_empty() => write!(f, "{}", error.detail),
+            Self::Remote(error) => match generated::ErrorCode::try_from(error.code) {
+                Ok(code) => write!(f, "Axis Link error {code:?}"),
+                Err(_) => write!(f, "Axis Link error Unknown"),
+            },
             Self::DeadlineExceeded => write!(f, "Axis Link request deadline exceeded"),
             Self::Closed => write!(f, "Axis Link connection closed"),
             Self::QueueFull => write!(f, "Axis Link subscription queue is full"),
@@ -115,22 +127,46 @@ impl AutomationClient {
     }
 
     pub fn connect_named(session: impl Into<String>) -> Result<Self, AutomationClientError> {
-        Self::connect_endpoint(AutomationEndpoint::NamedSession(session.into()))
+        Self::connect_endpoint(session_endpoint(session.into()))
+    }
+
+    pub fn connect_named_with_timeout(
+        session: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Self, AutomationClientError> {
+        Self::connect_endpoint_with_timeout(session_endpoint(session.into()), timeout)
     }
 
     pub fn connect_at(path: impl AsRef<Path>) -> Result<Self, AutomationClientError> {
         Self::connect_endpoint(AutomationEndpoint::Explicit(path.as_ref().to_path_buf()))
     }
 
+    pub fn connect_at_with_timeout(
+        path: impl AsRef<Path>,
+        timeout: Duration,
+    ) -> Result<Self, AutomationClientError> {
+        Self::connect_endpoint_with_timeout(
+            AutomationEndpoint::Explicit(path.as_ref().to_path_buf()),
+            timeout,
+        )
+    }
+
     pub fn connect_endpoint(endpoint: AutomationEndpoint) -> Result<Self, AutomationClientError> {
-        let identity = next_identity();
+        Self::connect_endpoint_with_timeout(endpoint, DEFAULT_TIMEOUT)
+    }
+
+    fn connect_endpoint_with_timeout(
+        endpoint: AutomationEndpoint,
+        timeout: Duration,
+    ) -> Result<Self, AutomationClientError> {
+        let identity = super::new_identity()?;
         let runtime = ClientLinkRuntime::new(
             identity,
             identity,
             Role::Automation,
             vec![PresentationEncoding::AnsiBytes],
         )?;
-        Self::activate(endpoint, runtime, identity, None)
+        Self::activate(endpoint, runtime, identity, None, timeout)
     }
 
     fn activate(
@@ -138,9 +174,10 @@ impl AutomationClient {
         mut runtime: ClientLinkRuntime,
         attachment_id: [u8; 16],
         reconnect: Option<generated::ReconnectProof>,
+        timeout: Duration,
     ) -> Result<Self, AutomationClientError> {
         let mut connection = LocalConnection::connect_at(&endpoint.path())?;
-        connection.set_read_timeout(Some(DEFAULT_TIMEOUT))?;
+        connection.set_read_timeout(Some(timeout))?;
         connection.write_envelope(&runtime.hello_envelope(reconnect))?;
         let envelope = connection
             .read_envelope()?
@@ -569,10 +606,15 @@ impl AutomationClient {
         if Instant::now() >= deadline {
             return Err(AutomationClientError::DeadlineExceeded);
         }
-        let attachment_id = next_identity();
+        let attachment_id = super::new_identity()?;
         let runtime = self.runtime.reconnect_runtime(attachment_id)?;
-        let replacement =
-            Self::activate(self.endpoint.clone(), runtime, attachment_id, Some(proof))?;
+        let replacement = Self::activate(
+            self.endpoint.clone(),
+            runtime,
+            attachment_id,
+            Some(proof),
+            DEFAULT_TIMEOUT,
+        )?;
         *self = replacement;
         Ok(())
     }
@@ -616,20 +658,6 @@ impl AutomationClient {
     }
 }
 
-fn next_identity() -> [u8; 16] {
-    let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let mut identity = nanos.to_be_bytes();
-    identity[8..].copy_from_slice(&(sequence ^ u64::from(std::process::id())).to_be_bytes());
-    if identity == [0; 16] {
-        identity[15] = 1;
-    }
-    identity
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::generated::{delta, operation_arguments, snapshot, ApiOperationArguments};
@@ -643,6 +671,18 @@ mod tests {
                 authority: None,
             })),
         }
+    }
+
+    #[test]
+    fn session_lifecycle_error_detail_is_actionable_for_cli_and_ui() {
+        let detail = "failed to launch managed axis server: permission denied";
+        let error = AutomationClientError::Remote(generated::Error {
+            code: generated::ErrorCode::Unavailable as i32,
+            detail: detail.into(),
+        });
+
+        assert_eq!(error.to_string(), detail);
+        assert!(!error.to_string().contains("Axis Link error 18:"));
     }
 
     #[test]
@@ -670,6 +710,42 @@ mod tests {
     }
 
     #[test]
+    fn link_api_call_parity_zero_deadline_fails_before_io() {
+        let runtime = ClientLinkRuntime::new(
+            [1; 16],
+            [2; 16],
+            Role::Automation,
+            vec![PresentationEncoding::AnsiBytes],
+        )
+        .unwrap();
+        let operation = OperationCode::OperationPing;
+        let mut client = AutomationClient {
+            endpoint: AutomationEndpoint::Canonical,
+            connection: None,
+            runtime,
+            attachment_id: [1; 16],
+            server_instance_id: [2; 16],
+            next_message_id: 2,
+            next_request_id: 1,
+            pending_updates: VecDeque::new(),
+            hello: generated::ServerHello {
+                granted_capabilities: vec![metadata(operation).unwrap().capability as i32],
+                ..Default::default()
+            },
+        };
+        assert!(matches!(
+            client.request(
+                operation,
+                arguments(generated::api_operation_arguments::Value::Ping(
+                    Default::default()
+                )),
+                Duration::ZERO,
+            ),
+            Err(AutomationClientError::DeadlineExceeded)
+        ));
+    }
+
+    #[test]
     fn endpoint_selection_has_no_legacy_socket_derivation() {
         assert_eq!(
             AutomationEndpoint::Canonical.path(),
@@ -687,7 +763,7 @@ mod tests {
     }
 
     #[test]
-    fn client_projection_accepts_contiguous_delta_and_resyncs_after_gap() {
+    fn link_automation_subscription_parity_client_projection_resyncs_after_gap() {
         let snapshot = generated::Snapshot {
             domain: Domain::Session as i32,
             revision: 2,

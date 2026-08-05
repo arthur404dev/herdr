@@ -11,16 +11,17 @@ use crate::protocol::axis_link_v1::stream::{StreamMessage, StreamPeer, DEFAULT_S
 use crate::server::client_transport::ServerStreamEvent;
 
 const MAX_STREAMS: usize = 64;
+const MAX_PENDING_DIALS: usize = MAX_STREAMS;
 const MAX_PENDING_PER_STREAM: usize = 1024 * 1024;
 const MAX_PENDING_TOTAL: usize = 8 * 1024 * 1024;
 const IO_CHUNK: usize = 16 * 1024;
 
 type Key = ([u8; 16], u64);
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct RelayIdentity {
     lineage: [u8; 16],
-    listener_id: Vec<u8>,
+    listener_id: [u8; 32],
     catalog_revision: u64,
     generation: u64,
 }
@@ -34,6 +35,8 @@ struct Relay {
     offset: u64,
     local_eof: bool,
     remote_eof: bool,
+    target_write_shutdown: bool,
+    complete_emitted: bool,
 }
 
 struct Dial {
@@ -50,7 +53,7 @@ pub(crate) struct PortRelay {
     pending_bytes: usize,
     failed_after_apply: Vec<Key>,
     pending_removals: Vec<Key>,
-    pending_dials: Vec<(SocketAddr, mpsc::Sender<io::Result<TcpStream>>)>,
+    pending_dials: Vec<(RelayIdentity, mpsc::Sender<io::Result<TcpStream>>)>,
 }
 
 pub(crate) enum RelayAction {
@@ -92,6 +95,11 @@ impl PortRelay {
                     catalog_revision = purpose.catalog_revision,
                     "port relay received stream open"
                 );
+                if !self.can_start_dial() {
+                    tracing::debug!(stream_id = key.1, "port relay dial admission limit reached");
+                    Self::abort(runtime, key, generated::ErrorCode::ResourceExhausted);
+                    return;
+                }
                 if direction != generated::StreamDirection::Bidirectional
                     || self.active_for_attachment(event.attachment_id) >= MAX_STREAMS
                     || runtime.attachment_role(event.attachment_id) != Ok(Role::FullApp)
@@ -134,23 +142,34 @@ impl PortRelay {
                         return;
                     }
                 };
-                let endpoint = match crate::server::link_runtime_state::resolve_port_listener(
-                    lineage,
-                    &purpose.listener_id,
-                    purpose.catalog_revision,
-                    generation,
-                ) {
-                    Ok(endpoint) => endpoint,
-                    Err(error) => {
-                        tracing::debug!(
-                            stream_id = key.1,
-                            ?error,
-                            "port relay listener revalidation failed"
-                        );
-                        Self::abort(runtime, key, generated::ErrorCode::FailedPrecondition);
-                        return;
-                    }
+                let Ok(listener_id) = purpose.listener_id.as_slice().try_into() else {
+                    Self::abort(runtime, key, generated::ErrorCode::FailedPrecondition);
+                    return;
                 };
+                let identity = RelayIdentity {
+                    lineage,
+                    listener_id,
+                    catalog_revision: purpose.catalog_revision,
+                    generation,
+                };
+                let endpoint =
+                    match crate::server::link_runtime_state::resolve_loopback_port_listener(
+                        identity.lineage,
+                        &identity.listener_id,
+                        identity.catalog_revision,
+                        identity.generation,
+                    ) {
+                        Ok(endpoint) => endpoint,
+                        Err(error) => {
+                            tracing::debug!(
+                                stream_id = key.1,
+                                ?error,
+                                "port relay listener revalidation failed"
+                            );
+                            Self::abort(runtime, key, generated::ErrorCode::FailedPrecondition);
+                            return;
+                        }
+                    };
                 tracing::debug!(
                     stream_id = key.1,
                     address = %endpoint.address,
@@ -158,18 +177,12 @@ impl PortRelay {
                     "port relay scheduling listener dial"
                 );
                 let (sender, receiver) = mpsc::channel();
-                self.pending_dials
-                    .push((SocketAddr::new(endpoint.address, endpoint.port), sender));
+                self.pending_dials.push((identity, sender));
                 self.dials.insert(
                     key,
                     Dial {
                         client_id: event.client_id,
-                        identity: RelayIdentity {
-                            lineage,
-                            listener_id: purpose.listener_id,
-                            catalog_revision: purpose.catalog_revision,
-                            generation,
-                        },
+                        identity,
                         initial_credit_bytes,
                         receiver,
                     },
@@ -223,15 +236,12 @@ impl PortRelay {
         for key in std::mem::take(&mut self.pending_removals) {
             self.remove(key);
         }
-        for (endpoint, sender) in std::mem::take(&mut self.pending_dials) {
-            std::thread::spawn(move || {
-                let result = TcpStream::connect_timeout(&endpoint, Duration::from_secs(2))
-                    .and_then(|socket| {
-                        socket.set_nonblocking(true)?;
-                        Ok(socket)
-                    });
-                let _ = sender.send(result);
-            });
+        for (identity, sender) in std::mem::take(&mut self.pending_dials) {
+            let _ = std::thread::Builder::new()
+                .name("axis-link-port-dial".into())
+                .spawn(move || {
+                    let _ = sender.send(dial_loopback_listener(identity));
+                });
         }
         let mut actions = Vec::new();
         let ready = self
@@ -269,6 +279,8 @@ impl PortRelay {
                             offset: 0,
                             local_eof: false,
                             remote_eof: false,
+                            target_write_shutdown: false,
+                            complete_emitted: false,
                         },
                     );
                     actions.push(RelayAction::Message {
@@ -292,9 +304,6 @@ impl PortRelay {
         for key in keys {
             let mut failed = None;
             if let Some(relay) = self.relays.get_mut(&key) {
-                if relay.remote_eof {
-                    let _ = relay.socket.shutdown(Shutdown::Write);
-                }
                 while !relay.pending.is_empty() {
                     let (a, b) = relay.pending.as_slices();
                     let bytes = if a.is_empty() { b } else { a };
@@ -318,6 +327,16 @@ impl PortRelay {
                             failed = Some(generated::ErrorCode::Unavailable);
                             break;
                         }
+                    }
+                }
+                if failed.is_none()
+                    && relay.remote_eof
+                    && relay.pending.is_empty()
+                    && !relay.target_write_shutdown
+                {
+                    match relay.socket.shutdown(Shutdown::Write) {
+                        Ok(()) => relay.target_write_shutdown = true,
+                        Err(_) => failed = Some(generated::ErrorCode::Unavailable),
                     }
                 }
                 if failed.is_none() && relay.credit > 0 && !relay.local_eof {
@@ -355,7 +374,14 @@ impl PortRelay {
                         Err(_) => failed = Some(generated::ErrorCode::Unavailable),
                     }
                 }
-                if failed.is_none() && relay.local_eof && relay.remote_eof {
+                if failed.is_none()
+                    && relay.local_eof
+                    && relay.remote_eof
+                    && relay.pending.is_empty()
+                    && relay.target_write_shutdown
+                    && !relay.complete_emitted
+                {
+                    relay.complete_emitted = true;
                     actions.push(RelayAction::Complete {
                         key,
                         client_id: relay.client_id,
@@ -444,7 +470,7 @@ impl PortRelay {
                     || runtime.attachment_role(key.0) != Ok(Role::FullApp)
                     || runtime.attachment_has_capability(key.0, Capability::PortMapLoopback)
                         != Ok(true)
-                    || crate::server::link_runtime_state::resolve_port_listener(
+                    || crate::server::link_runtime_state::resolve_loopback_port_listener(
                         identity.lineage,
                         &identity.listener_id,
                         identity.catalog_revision,
@@ -461,12 +487,51 @@ impl PortRelay {
         stale.into_iter().map(|(_, client_id)| client_id).collect()
     }
 
+    fn can_start_dial(&self) -> bool {
+        self.dials.len() < MAX_PENDING_DIALS
+    }
+
     fn active_for_attachment(&self, attachment: [u8; 16]) -> usize {
         self.relays
             .keys()
             .chain(self.dials.keys())
             .filter(|(id, _)| *id == attachment)
             .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_dial(&mut self, attachment: [u8; 16]) {
+        self.insert_test_dial_with_stream(attachment, 0);
+    }
+
+    #[cfg(test)]
+    fn insert_test_dial_with_stream(&mut self, attachment: [u8; 16], stream_id: u64) {
+        let (_sender, receiver) = mpsc::channel();
+        self.dials.insert(
+            (attachment, stream_id),
+            Dial {
+                client_id: 0,
+                identity: RelayIdentity {
+                    lineage: [0; 16],
+                    listener_id: [0; 32],
+                    catalog_revision: 0,
+                    generation: 0,
+                },
+                initial_credit_bytes: 0,
+                receiver,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_attachment_resource_count(&self, attachment: [u8; 16]) -> usize {
+        self.active_for_attachment(attachment)
+    }
+
+    pub(crate) fn remove_stream(&mut self, attachment: [u8; 16], stream_id: u64) {
+        self.pending_removals
+            .retain(|key| *key != (attachment, stream_id));
+        self.remove((attachment, stream_id));
     }
 
     pub(crate) fn remove_attachment(&mut self, attachment: [u8; 16]) {
@@ -510,6 +575,34 @@ impl PortRelay {
     }
 }
 
+/// Resolves immediately before connecting, then verifies that the connected
+/// endpoint still belongs to the same loopback listener identity.
+fn dial_loopback_listener(identity: RelayIdentity) -> io::Result<TcpStream> {
+    let endpoint = crate::server::link_runtime_state::resolve_loopback_port_listener(
+        identity.lineage,
+        &identity.listener_id,
+        identity.catalog_revision,
+        identity.generation,
+    )
+    .map_err(|_| io::Error::other("port relay listener is no longer loopback"))?;
+    let socket = TcpStream::connect_timeout(
+        &SocketAddr::new(endpoint.address, endpoint.port),
+        Duration::from_secs(2),
+    )?;
+    socket.set_nonblocking(true)?;
+    let current = crate::server::link_runtime_state::resolve_loopback_port_listener(
+        identity.lineage,
+        &identity.listener_id,
+        identity.catalog_revision,
+        identity.generation,
+    )
+    .map_err(|_| io::Error::other("port relay listener changed during dial"))?;
+    if current.address != endpoint.address || current.port != endpoint.port {
+        return Err(io::Error::other("port relay listener changed during dial"));
+    }
+    Ok(socket)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,7 +622,7 @@ mod tests {
             client_id,
             identity: RelayIdentity {
                 lineage: [1; 16],
-                listener_id: vec![2; 32],
+                listener_id: [2; 32],
                 catalog_revision: 1,
                 generation: 1,
             },
@@ -539,11 +632,60 @@ mod tests {
             offset: 0,
             local_eof: false,
             remote_eof: false,
+            target_write_shutdown: false,
+            complete_emitted: false,
         }
     }
 
     #[test]
-    fn socket_polling_does_not_require_the_runtime_mutex() {
+    fn link_port_relay_backpressure_removal_stale_dial_aborts_without_socket() {
+        let lineage = [96; 16];
+        let publish = generated::PortPublish {
+            port: 43211,
+            family: generated::IpFamily::V4 as i32,
+            bind_scope: generated::BindScope::Loopback as i32,
+            local_address: "127.0.0.1".into(),
+        };
+        let listener_id =
+            crate::server::link_runtime_state::publish_port(lineage, &publish).unwrap();
+        let catalog = crate::server::link_runtime_state::current_port_catalog(lineage);
+        let identity = RelayIdentity {
+            lineage,
+            listener_id,
+            catalog_revision: catalog.catalog_revision,
+            generation: catalog
+                .listeners
+                .iter()
+                .find(|record| record.listener_id == listener_id)
+                .unwrap()
+                .generation,
+        };
+        let (sender, receiver) = mpsc::channel();
+        crate::server::link_runtime_state::unpublish_port(lineage, &listener_id).unwrap();
+        sender.send(dial_loopback_listener(identity)).unwrap();
+
+        let key = ([7; 16], 1);
+        let mut owner = PortRelay::default();
+        owner.dials.insert(
+            key,
+            Dial {
+                client_id: 1,
+                identity,
+                initial_credit_bytes: 0,
+                receiver,
+            },
+        );
+        assert!(matches!(
+            owner.poll_io().as_slice(),
+            [RelayAction::Abort { key: actual, code: generated::ErrorCode::Unavailable, .. }]
+                if *actual == key
+        ));
+        assert!(owner.dials.is_empty());
+        assert!(owner.relays.is_empty());
+    }
+
+    #[test]
+    fn link_port_relay_backpressure_removal_socket_polling_is_lock_independent() {
         let runtime = std::sync::Arc::new(std::sync::Mutex::new(CanonicalRuntime::new(
             [1; 16],
             [2; 16],
@@ -587,7 +729,93 @@ mod tests {
     }
 
     #[test]
-    fn removal_rolls_back_aggregate_pending_bytes_once() {
+    fn pending_dial_limit_is_global_and_recovers() {
+        let mut owner = PortRelay::default();
+        for stream_id in 1..=MAX_PENDING_DIALS as u64 {
+            owner.insert_test_dial_with_stream([3; 16], stream_id);
+        }
+        assert_eq!(owner.dials.len(), MAX_PENDING_DIALS);
+        assert!(!owner.can_start_dial());
+        owner.remove(([3; 16], 1));
+        assert!(owner.can_start_dial());
+    }
+
+    #[test]
+    fn link_port_relay_backpressure_removal_defers_complete_until_backpressure_drains() {
+        let key = ([3; 16], 1);
+        let (mut socket, mut peer) = socket_pair();
+        let mut filler = Vec::new();
+        let chunk = [7; 8192];
+        let mut blocked = false;
+        for _ in 0..512 {
+            match socket.write(&chunk) {
+                Ok(count) => filler.extend_from_slice(&chunk[..count]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    blocked = true;
+                    break;
+                }
+                Err(error) => panic!("failed to fill socket buffer: {error}"),
+            }
+        }
+        assert!(blocked, "socket send buffer did not fill within bound");
+
+        let payload = b"backpressured client bytes".to_vec();
+        let mut owner = PortRelay::default();
+        let mut waiting = relay(1, socket, &payload);
+        waiting.local_eof = true;
+        waiting.remote_eof = true;
+        owner.pending_bytes = payload.len();
+        owner.relays.insert(key, waiting);
+
+        assert!(!owner
+            .poll_io()
+            .iter()
+            .any(|action| matches!(action, RelayAction::Complete { .. })));
+        assert!(!owner.relays[&key].pending.is_empty());
+        assert!(!owner.relays[&key].target_write_shutdown);
+
+        let mut received = Vec::new();
+        let mut completes = 0;
+        for _ in 0..4096 {
+            let mut buffer = [0; 8192];
+            match peer.read(&mut buffer) {
+                Ok(count) if count > 0 => received.extend_from_slice(&buffer[..count]),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("failed to drain socket peer: {error}"),
+            }
+            for action in owner.poll_io() {
+                if matches!(action, RelayAction::Complete { key: actual, .. } if actual == key) {
+                    completes += 1;
+                }
+            }
+            if completes == 1 {
+                break;
+            }
+        }
+        assert_eq!(completes, 1);
+        assert!(owner.relays[&key].pending.is_empty());
+        assert!(owner.relays[&key].target_write_shutdown);
+        assert_eq!(owner.pending_bytes, 0);
+        owner.remove(key);
+        assert_eq!(owner.pending_bytes, 0);
+
+        loop {
+            let mut buffer = [0; 8192];
+            match peer.read(&mut buffer) {
+                Ok(count) if count > 0 => received.extend_from_slice(&buffer[..count]),
+                Ok(0) => break,
+                Ok(_) => unreachable!(),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => panic!("failed to read target EOF: {error}"),
+            }
+        }
+        filler.extend_from_slice(&payload);
+        assert_eq!(received, filler);
+    }
+
+    #[test]
+    fn link_port_relay_backpressure_removal_releases_pending_credit_once() {
         let mut owner = PortRelay::default();
         let (socket, _) = socket_pair();
         owner
@@ -600,7 +828,32 @@ mod tests {
     }
 
     #[test]
-    fn attachment_disconnect_and_shutdown_close_all_owned_sockets() {
+    fn link_port_relay_backpressure_removal_discards_late_dial_result() {
+        let attachment = [3; 16];
+        let (sender, receiver) = mpsc::channel();
+        let mut owner = PortRelay::default();
+        owner.dials.insert(
+            (attachment, 1),
+            Dial {
+                client_id: 1,
+                identity: RelayIdentity {
+                    lineage: [0; 16],
+                    listener_id: [0; 32],
+                    catalog_revision: 0,
+                    generation: 0,
+                },
+                initial_credit_bytes: 0,
+                receiver,
+            },
+        );
+        owner.remove_attachment(attachment);
+        assert_eq!(owner.test_attachment_resource_count(attachment), 0);
+        assert!(sender.send(Err(io::Error::other("late dial"))).is_err());
+        assert!(owner.poll_io().is_empty());
+    }
+
+    #[test]
+    fn link_port_relay_backpressure_removal_disconnect_and_shutdown_close_owned_sockets() {
         let mut owner = PortRelay::default();
         for (attachment, stream_id) in [([3; 16], 1), ([3; 16], 2), ([4; 16], 1)] {
             let (socket, _) = socket_pair();

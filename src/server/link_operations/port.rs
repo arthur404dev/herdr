@@ -55,6 +55,7 @@ fn publish(
     server: &mut crate::server::headless::HeadlessServer,
     operation: ScheduledOperation,
 ) -> ServiceResult {
+    let key = operation.key;
     let Some(operation_arguments::Value::Port(arguments)) = operation.arguments.value else {
         return Err(generated::ErrorCode::InvalidArgument);
     };
@@ -70,6 +71,10 @@ fn publish(
     }
     let lineage = server.link_server_instance_id().map_err(runtime_error)?;
     let listener_id = crate::server::link_runtime_state::publish_port(lineage, &publish)?;
+    if let Err(error) = server.link_register_port_mapping(key, listener_id.to_vec()) {
+        let _ = crate::server::link_runtime_state::unpublish_port(lineage, &listener_id);
+        return Err(error);
+    }
     let mut mappings = crate::server::link_runtime_state::port_mappings(lineage);
     mappings.mappings.push(generated::PortMapping {
         listener_id: listener_id.to_vec(),
@@ -100,6 +105,7 @@ fn unpublish(
     };
     let lineage = server.link_server_instance_id().map_err(runtime_error)?;
     crate::server::link_runtime_state::unpublish_port(lineage, &listener_id)?;
+    server.link_forget_port_mapping(&listener_id);
     let mut mappings = crate::server::link_runtime_state::port_mappings(lineage);
     mappings
         .mappings

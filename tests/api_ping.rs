@@ -1,7 +1,7 @@
 mod support;
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -24,7 +24,6 @@ fn unique_test_dir() -> PathBuf {
 struct TestAxis {
     binary: PathBuf,
     socket: PathBuf,
-    legacy_socket: PathBuf,
     config_home: PathBuf,
     runtime_dir: PathBuf,
     _master: Box<dyn MasterPty + Send>,
@@ -46,7 +45,6 @@ impl TestAxis {
             .env("AXIS_SOCKET_PATH", &self.socket)
             .env("XDG_CONFIG_HOME", &self.config_home)
             .env("XDG_RUNTIME_DIR", &self.runtime_dir)
-            .env("AXIS_LEGACY_API_SOCKET_PATH", &self.legacy_socket)
             .output()
             .unwrap()
     }
@@ -77,7 +75,6 @@ impl TestAxis {
 fn spawn_axis(base: &Path, path_override: Option<&str>, shell: &str) -> TestAxis {
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
-    let legacy_socket = runtime_dir.join("axis.sock");
     let socket = runtime_dir.join("axis.link.sock");
     let binary = base.join("axis");
     fs::create_dir_all(config_home.join("axis-dev")).unwrap();
@@ -103,7 +100,6 @@ fn spawn_axis(base: &Path, path_override: Option<&str>, shell: &str) -> TestAxis
     command.env("XDG_CONFIG_HOME", &config_home);
     command.env("XDG_RUNTIME_DIR", &runtime_dir);
     command.env("AXIS_SOCKET_PATH", &socket);
-    command.env("AXIS_LEGACY_API_SOCKET_PATH", &legacy_socket);
     command.env_remove("AXIS_ENV");
     command.env("SHELL", shell);
     if let Some(path) = path_override {
@@ -114,7 +110,6 @@ fn spawn_axis(base: &Path, path_override: Option<&str>, shell: &str) -> TestAxis
     let axis = TestAxis {
         binary,
         socket,
-        legacy_socket,
         config_home,
         runtime_dir,
         _master: pair.master,
@@ -187,10 +182,10 @@ fn create_workspace(axis: &TestAxis, base: &Path) -> (String, String, String) {
 }
 
 #[test]
-fn external_cli_link_rejects_raw_json_and_has_no_json_api_socket() {
+fn link_api_call_parity_link_automation_subscription_parity_rejects_raw_json_and_has_no_json_api_socket(
+) {
     let base = unique_test_dir();
-    let axis = spawn_axis(&base, None, "/bin/sh");
-    let legacy = axis.legacy_socket.clone();
+    let mut axis = spawn_axis(&base, None, "/bin/sh");
     let mut stream = UnixStream::connect(&axis.socket).unwrap();
     stream
         .write_all(b"{\"id\":\"legacy\",\"method\":\"ping\",\"params\":{}}\n")
@@ -200,21 +195,108 @@ fn external_cli_link_rejects_raw_json_and_has_no_json_api_socket() {
         .unwrap();
     let mut response = [0; 256];
     let read = stream.read(&mut response);
+    match read {
+        Ok(0) => {}
+        Ok(bytes) => panic!("canonical Link accepted {bytes} bytes of newline JSON"),
+        Err(error) => assert!(
+            !matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock),
+            "canonical Link stalled while rejecting newline JSON: {error}"
+        ),
+    };
+    assert!(axis.json(&["link", "status", "--json"])["linkInspection"].is_object());
+    assert!(axis.json(&["link", "peers", "--json"])["linkPeers"].is_object());
+    assert!(axis.json(&["link", "doctor", "--json"])["linkDoctor"].is_object());
+
+    drop(stream);
+    axis.child.kill().unwrap();
+    axis.child.wait().unwrap();
     assert!(
-        matches!(read, Ok(0) | Err(_)),
-        "canonical Link accepted newline JSON: {read:?}"
+        !axis.command(&["workspace", "list"]).status.success(),
+        "request command must fail after the Link server stops"
     );
-    assert!(!legacy.exists(), "derived JSON API socket must not exist");
-    assert!(axis.json(&["link", "inspect"])["linkInspection"].is_object());
+    cleanup(axis, base);
+}
+
+#[test]
+fn canonical_link_transport_inventory() {
+    let status = Command::new("python3")
+        .args(["scripts/communication_inventory.py", "--check"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .status()
+        .expect("run canonical Link transport inventory");
+    assert!(
+        status.success(),
+        "canonical Link transport inventory failed"
+    );
+    let status = Command::new("python3")
+        .args(["-m", "unittest", "scripts.test_communication_inventory.CommunicationInventoryTests.test_recurrence_guards_reject_wire_framing_endpoint_and_gateway_regressions"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .status()
+        .expect("run canonical Link transport inventory recurrence tests");
+    assert!(
+        status.success(),
+        "canonical Link transport inventory recurrence tests failed"
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn link_automation_subscription_parity_waits_and_cancels_over_link() {
+    let base = unique_test_dir();
+    let axis = spawn_axis(&base, None, "/bin/sh");
+    let (_, _, pane) = create_workspace(&axis, &base);
+    axis.ok(&["pane", "run", &pane, "printf 'link-wait\n'"]);
+    assert!(axis
+        .command(&[
+            "wait",
+            "output",
+            &pane,
+            "--match",
+            "link-wait",
+            "--timeout",
+            "1000",
+        ])
+        .status
+        .success());
+    assert_eq!(
+        axis.command(&[
+            "wait",
+            "output",
+            &pane,
+            "--match",
+            "never-arrives",
+            "--timeout",
+            "25",
+        ])
+        .status
+        .code(),
+        Some(1)
+    );
+    assert!(axis.json(&["plugin", "list", "--json"])["pluginList"].is_object());
+    assert!(serde_json::from_slice::<serde_json::Value>(
+        &axis.command(&["api", "schema", "--json"]).stdout
+    )
+    .unwrap()
+    .is_object());
     cleanup(axis, base);
 }
 
 #[cfg(not(target_os = "macos"))]
 #[test]
-fn external_cli_link_workspace_tab_and_pane_lifecycle_and_output() {
+fn link_api_call_parity_workspace_tab_and_pane_lifecycle_and_output() {
     let base = unique_test_dir();
     let axis = spawn_axis(&base, None, "/bin/sh");
     let (workspace, first_tab, pane) = create_workspace(&axis, &base);
+    assert!(axis.json(&["workspace", "list"])["workspaceList"].is_object());
+    assert!(axis.json(&["api", "snapshot"])["sessionSnapshot"].is_object());
+    let missing = axis.command(&["workspace", "get", "workspace_missing"]);
+    assert!(!missing.status.success());
+    let missing: serde_json::Value = serde_json::from_slice(&missing.stderr).unwrap();
+    let error = missing["error"].as_object().expect("remote error object");
+    assert!(error["code"].is_null());
+    let message = error["message"].as_str().expect("remote error message");
+    assert!(!message.is_empty());
+    assert!(message.starts_with("Axis Link error"));
     axis.ok(&["pane", "run", &pane, "printf 'alpha beta gamma\\n'"]);
     let waited = axis.command(&["pane", "read", &pane, "--source", "recent", "--lines", "40"]);
     assert!(waited.status.success());
@@ -266,7 +348,7 @@ fn external_cli_link_workspace_tab_and_pane_lifecycle_and_output() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn external_cli_link_reports_pane_and_foreground_cwd() {
+fn link_api_call_parity_reports_pane_and_foreground_cwd() {
     let base = unique_test_dir();
     let foreground = base.join("foreground");
     let marker = base.join("ready");
@@ -303,7 +385,7 @@ fn external_cli_link_reports_pane_and_foreground_cwd() {
 
 #[cfg(not(target_os = "macos"))]
 #[test]
-fn external_cli_link_agent_detection_status_named_terminal_and_send() {
+fn link_api_call_parity_agent_detection_status_named_terminal_and_send() {
     let base = unique_test_dir();
     let bin = base.join("bin");
     fs::create_dir_all(&bin).unwrap();
@@ -318,6 +400,7 @@ fn external_cli_link_agent_detection_status_named_terminal_and_send() {
     );
     let axis = spawn_axis(&base, Some(&path), "/bin/sh");
     let (_, _, pane) = create_workspace(&axis, &base);
+    assert!(axis.json(&["agent", "list"])["agentList"].is_object());
     axis.ok(&["pane", "run", &pane, "pi"]);
     let detected = wait_json(
         &axis,
@@ -357,7 +440,7 @@ fn external_cli_link_agent_detection_status_named_terminal_and_send() {
 }
 
 #[test]
-fn external_cli_link_agent_authority_metadata_ttl_and_release() {
+fn link_api_call_parity_agent_authority_metadata_ttl_and_release() {
     let base = unique_test_dir();
     let axis = spawn_axis(&base, None, "/bin/sh");
     let (_, _, pane) = create_workspace(&axis, &base);

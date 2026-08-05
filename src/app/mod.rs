@@ -2268,11 +2268,19 @@ max_depth = 2
         std::env::temp_dir().join(unique).join("config.toml")
     }
 
-    fn restore_xdg_state_home(original: Option<std::ffi::OsString>) {
+    fn set_temp_config_path(name: &str) -> (std::path::PathBuf, Option<std::ffi::OsString>) {
+        let path = temp_config_path(name);
+        let original_xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
+        std::env::set_var("XDG_CONFIG_HOME", path.parent().unwrap());
+        (path, original_xdg_config_home)
+    }
+
+    fn restore_xdg_home(name: &str, original: Option<std::ffi::OsString>) {
         if let Some(value) = original {
-            std::env::set_var("XDG_STATE_HOME", value);
+            std::env::set_var(name, value);
         } else {
-            std::env::remove_var("XDG_STATE_HOME");
+            std::env::remove_var(name);
         }
     }
 
@@ -2698,8 +2706,8 @@ max_depth = 2
     #[test]
     fn startup_restores_preview_update_available_from_saved_notes() {
         let _guard = config_env_lock().lock().unwrap();
-        let path = temp_config_path("startup-preview-update-available");
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
+        let (path, original_xdg_config_home) =
+            set_temp_config_path("startup-preview-update-available");
 
         // Use a bogus far-future version so preview=true regardless of current binary version.
         crate::release_notes::save_pending("99.99.99", "### Changed\n- One").unwrap();
@@ -2710,14 +2718,14 @@ max_depth = 2
         assert!(app.state.latest_release_notes_available);
 
         std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
+        restore_xdg_home("XDG_CONFIG_HOME", original_xdg_config_home);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn startup_does_not_restore_update_available_from_older_saved_notes() {
         let _guard = config_env_lock().lock().unwrap();
-        let path = temp_config_path("startup-stale-update-notes");
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
+        let (path, original_xdg_config_home) = set_temp_config_path("startup-stale-update-notes");
 
         crate::release_notes::save_pending("0.4.9", "### Changed\n- One").unwrap();
 
@@ -2727,14 +2735,15 @@ max_depth = 2
         assert!(app.state.latest_release_notes_available);
 
         std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
+        restore_xdg_home("XDG_CONFIG_HOME", original_xdg_config_home);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn startup_keeps_pending_release_notes_available_without_auto_opening() {
         let _guard = config_env_lock().lock().unwrap();
-        let path = temp_config_path("startup-pending-release-notes-no-auto-open");
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
+        let (path, original_xdg_config_home) =
+            set_temp_config_path("startup-pending-release-notes-no-auto-open");
 
         crate::release_notes::save_pending(env!("CARGO_PKG_VERSION"), "### Changed\n- One")
             .unwrap();
@@ -2751,16 +2760,17 @@ max_depth = 2
         assert!(app.state.latest_release_notes_available);
 
         std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
+        restore_xdg_home("XDG_CONFIG_HOME", original_xdg_config_home);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn startup_still_auto_opens_unseen_product_announcement() {
         let _guard = config_env_lock().lock().unwrap();
-        let path = temp_config_path("startup-product-announcement-auto-open");
+        let (path, original_xdg_config_home) =
+            set_temp_config_path("startup-product-announcement-auto-open");
         let state_home = path.parent().unwrap().join("state");
         let original_xdg_state_home = std::env::var_os("XDG_STATE_HOME");
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
         std::env::set_var("XDG_STATE_HOME", &state_home);
 
         crate::release_notes::save_pending(env!("CARGO_PKG_VERSION"), "### Changed\n- One")
@@ -2794,7 +2804,8 @@ max_depth = 2
         assert!(app.state.release_notes.is_none());
 
         std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-        restore_xdg_state_home(original_xdg_state_home);
+        restore_xdg_home("XDG_CONFIG_HOME", original_xdg_config_home);
+        restore_xdg_home("XDG_STATE_HOME", original_xdg_state_home);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -5156,6 +5167,33 @@ last_pane = "prefix+tab"
             Some("feature/linear-302")
         );
     }
+    #[tokio::test]
+    async fn route_client_events_delivers_clipboard_image_path_to_plain_terminal() {
+        let mut app = test_app();
+        let mut workspace = Workspace::test_new("test");
+        let focused = workspace.focused_pane_id().unwrap();
+        let (runtime, mut rx) = TerminalRuntime::test_with_channel(80, 24);
+        workspace.tabs[0].runtimes.insert(focused, runtime);
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        app.route_client_events(
+            vec![crate::raw_input::RawInputEvent::Paste(
+                "/tmp/axis-clipboard-images-1000/client-7.png".into(),
+            )],
+            true,
+        );
+
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            bytes::Bytes::from_static(
+                b"/tmp/axis-clipboard-images-1000/client-7.png"
+            )
+        );
+    }
+
 
     #[test]
     fn route_client_input_closes_release_notes_modal() {

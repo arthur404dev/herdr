@@ -409,8 +409,8 @@ fn launch_session_with<T>(
     root: &Path,
     launch: impl FnOnce(Command) -> Result<T, StartSessionError>,
 ) -> Result<SessionInfo, StartSessionError> {
-    let exe =
-        std::env::current_exe().map_err(|err| StartSessionError::Internal(err.to_string()))?;
+    let exe = crate::platform::relaunch_executable()
+        .map_err(|err| StartSessionError::Internal(err.to_string()))?;
     let mut command = Command::new(exe);
     command
         .arg("--session")

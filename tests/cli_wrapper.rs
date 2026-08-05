@@ -166,6 +166,10 @@ fn app_dir_name() -> &'static str {
     }
 }
 
+fn config_dir_name() -> &'static str {
+    "axis"
+}
+
 fn named_session_socket(config_home: &Path, session: &str) -> PathBuf {
     config_home
         .join(app_dir_name())
@@ -179,11 +183,11 @@ fn spawn_named_server(
     runtime_dir: &Path,
     session: &str,
 ) -> SpawnedServerProcess {
-    fs::create_dir_all(config_home.join(app_dir_name())).unwrap();
+    fs::create_dir_all(config_home.join(config_dir_name())).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
     register_runtime_dir(runtime_dir);
     fs::write(
-        config_home.join(app_dir_name()).join("config.toml"),
+        config_home.join(config_dir_name()).join("config.toml"),
         "onboarding = false\n",
     )
     .unwrap();
@@ -303,11 +307,11 @@ fn spawn_axis_with_config(
     path_override: Option<&Path>,
     config_toml: &str,
 ) -> SpawnedAxis {
-    fs::create_dir_all(config_home.join(app_dir_name())).unwrap();
+    fs::create_dir_all(config_home.join(config_dir_name())).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
     register_runtime_dir(runtime_dir);
     fs::write(
-        config_home.join(app_dir_name()).join("config.toml"),
+        config_home.join(config_dir_name()).join("config.toml"),
         config_toml,
     )
     .unwrap();
@@ -1030,7 +1034,7 @@ fn named_sessions_use_separate_servers_and_workspace_state() {
 }
 
 #[test]
-fn integration_commands_run_locally_when_server_is_missing() {
+fn link_automation_subscription_parity_integration_commands_run_locally_when_server_is_missing() {
     let base = unique_test_dir();
     let home_dir = base.join("home");
     let extensions_dir = home_dir.join(".pi/agent/extensions");
@@ -2790,7 +2794,7 @@ fn pane_shell_gets_axis_socket_and_pane_env() {
 }
 
 #[test]
-fn wait_agent_status_exits_when_idle_status_matches() {
+fn link_automation_subscription_parity_wait_agent_status_exits_when_idle_status_matches() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -2859,7 +2863,7 @@ fn wait_agent_status_exits_when_idle_status_matches() {
 }
 
 #[test]
-fn plugin_link_list_unlink_cli_smoke_test() {
+fn link_automation_subscription_parity_plugin_link_list_unlink_cli_smoke_test() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");

@@ -578,11 +578,8 @@ fn build_inventory_map(inventory: &Value) -> Result<Value> {
         .collect::<Vec<_>>()
         .join("|");
     let control_operations = [
-        "OPERATION_CONNECTION_ADD",
         "OPERATION_SESSION_CREATE",
-        "OPERATION_SESSION_DEFAULT",
         "OPERATION_SESSION_DELETE",
-        "OPERATION_SESSION_REFRESH",
         "OPERATION_SESSION_RESET",
         "OPERATION_SESSION_START",
         "OPERATION_SESSION_STOP",
@@ -592,7 +589,7 @@ fn build_inventory_map(inventory: &Value) -> Result<Value> {
     let logical_surfaces: BTreeMap<&str, String> = BTreeMap::from([
         ("bootstrap_installer", "exception.bootstrap.AXIS_BOOTSTRAP/1".into()),
         ("control_plane", control_operations),
-        ("effects", "ClientEffect.browser_open|ClientEffect.clipboard|ClientEffect.window_title|ClientEffect.notification|ClientEffect.mouse_capture|ClientEffect.input_source|ClientEffect.sound_config".into()),
+        ("effects", "ClientEffect.browser_open|ClientEffect.clipboard|ClientEffect.window_title|ClientEffect.notification".into()),
         ("full_tui", "Envelope.presentation_baseline|Envelope.presentation_frame|Envelope.presentation_control|Envelope.input_batch".into()),
         ("pane_listener_projection", "Domain.DOMAIN_PORT_CATALOG|Snapshot.port_catalog|Delta.port_catalog".into()),
         ("platform_effect_helpers", "in_process.client_effect_runtime".into()),
@@ -667,6 +664,7 @@ fn source_target(entry: &Value) -> Result<String> {
         | "TRANSPORT_ONLY" => "axis.link.v1.carrier".into(),
         "BOOTSTRAP_EXCEPTION" => format!("exception.bootstrap.{primitive}"),
         "SERVER_HANDOFF_EXCEPTION" => format!("exception.server_handoff.{primitive}"),
+        "ADMINISTRATIVE_EXCEPTION" => format!("exception.administrative.{primitive}"),
         "IN_PROCESS_NO_BOUNDARY" => format!("in_process.{primitive}"),
         "DELETE" => bail!("deleted communication site remains in production inventory"),
         other => bail!("unknown source classification {other}"),
@@ -748,6 +746,7 @@ fn build_architecture_allowlist(inventory: &Value) -> Result<Value> {
         }
         if classification != "BOOTSTRAP_EXCEPTION"
             && classification != "SERVER_HANDOFF_EXCEPTION"
+            && classification != "ADMINISTRATIVE_EXCEPTION"
             && classification != "IN_PROCESS_NO_BOUNDARY"
             && target != "axis.link.v1.carrier"
         {
@@ -759,7 +758,7 @@ fn build_architecture_allowlist(inventory: &Value) -> Result<Value> {
         "deny_by_default":true,
         "site_count":sites.len(),
         "final_client_server_allowlist":["axis.link.v1.carrier"],
-        "exceptions":["finite bootstrap grammar", "server-server Unix descriptor handoff"],
+        "exceptions":["finite bootstrap grammar", "server-server Unix descriptor handoff", "finite administrative update filesystem and journal operations"],
         "sites":sites,
     }))
 }

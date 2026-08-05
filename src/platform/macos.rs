@@ -469,6 +469,10 @@ unsafe fn cf_string_to_string(value: CfStringRef) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub(crate) fn relaunch_executable() -> std::io::Result<PathBuf> {
+    std::env::current_exe()
+}
+
 pub(super) fn launch_managed_server_daemon_platform(
     mut command: Command,
     socket_path: &Path,

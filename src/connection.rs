@@ -238,9 +238,14 @@ impl ClientAttachment {
         #[cfg(windows)]
         {
             let _ = socket;
-            Err(ConnectionError {
-                code: "unsupported",
-                message: "typed client attachment is not supported on Windows".into(),
+            let launch =
+                crate::client::ClientLaunchContext::capture().map_err(|error| ConnectionError {
+                    code: "attach_failed",
+                    message: error.to_string(),
+                })?;
+            crate::client::run_client(launch).map_err(|error| ConnectionError {
+                code: "attach_failed",
+                message: error.to_string(),
             })
         }
     }
@@ -300,6 +305,17 @@ impl RuntimeApiClient {
         crate::protocol::axis_link_v1::automation_client::AutomationClientError,
     > {
         self.client.subscribe(domain, after_revision, timeout)
+    }
+
+    pub fn resync(
+        &mut self,
+        domain: crate::protocol::axis_link_v1::generated::Domain,
+        timeout: Duration,
+    ) -> Result<
+        crate::protocol::axis_link_v1::generated::Snapshot,
+        crate::protocol::axis_link_v1::automation_client::AutomationClientError,
+    > {
+        self.client.resync(domain, timeout)
     }
 
     pub fn next_update(
@@ -655,7 +671,7 @@ impl ConnectionService {
         &self,
         connection: ConnectionRecord,
         config: ConnectionConfig,
-        _timeout: Duration,
+        timeout: Duration,
         cancelled: Arc<AtomicBool>,
     ) -> ConnectionReadiness {
         if cancelled.load(Ordering::Relaxed) {
@@ -677,8 +693,9 @@ impl ConnectionService {
             Ok(remote) => remote,
             Err(error) => return failed(connection, "unavailable", error.to_string()),
         };
-        match crate::protocol::axis_link_v1::automation_client::AutomationClient::connect_at(
+        match crate::protocol::axis_link_v1::automation_client::AutomationClient::connect_at_with_timeout(
             &remote.socket,
+            timeout,
         ) {
             Ok(client) => ConnectionReadiness {
                 connection,

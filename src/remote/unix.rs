@@ -156,11 +156,7 @@ pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
     let session_name = crate::session::active_name()
         .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_string());
     let local_socket = local_forward_socket_path(&remote.target, &session_name);
-    let program = std::env::args()
-        .next()
-        .unwrap_or_else(|| "axis".to_string());
     let reattach_command = reattach_command(
-        &program,
         &remote.target,
         &session_name,
         remote.keybindings,
@@ -181,14 +177,13 @@ pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
     let SelectedTransportKind::OpenSsh(remote_ssh) = &transport.0 else {
         return Err(io::Error::other("--remote requires OpenSSH"));
     };
-    let prepared_remote = prepare_remote_axis(remote_ssh, &session_name, remote.live_handoff)?;
+    let prepared_remote = prepare_remote_axis(remote_ssh, &session_name)?;
     debug_assert!(transport.capabilities().long_lived_bridge);
     let _bridge = transport
         .open_bridge(BridgeRequest {
             axis: prepared_remote.remote_axis.shell_path,
             session: session_name.clone(),
             local_socket: local_socket.clone(),
-            require_running: false,
         })
         .map_err(io::Error::from)?;
 
@@ -232,12 +227,12 @@ pub(crate) fn prepare_named_connection(
     let transport = select_transport(connection, manage_ssh_config)?;
     let helper_axis = match &transport.0 {
         SelectedTransportKind::OpenSsh(ssh) => {
-            prepare_remote_axis(ssh, session_name, true)?
+            prepare_remote_axis(ssh, session_name)?
                 .remote_axis
                 .shell_path
         }
         SelectedTransportKind::NetBird(netbird) => {
-            prepare_remote_axis(netbird, session_name, true)?
+            prepare_remote_axis(netbird, session_name)?
                 .remote_axis
                 .shell_path
         }
@@ -247,7 +242,6 @@ pub(crate) fn prepare_named_connection(
             axis: helper_axis,
             session: session_name.into(),
             local_socket: local_socket.clone(),
-            require_running: false,
         })
         .map_err(io::Error::from)?;
     Ok(PreparedNamedConnection {
@@ -275,15 +269,16 @@ pub(crate) fn prepare_existing_named_connection(
     let local_socket = local_forward_socket_path(target, session_name);
     let transport = select_transport(connection, manage_ssh_config)?;
     let remote_axis = match &transport.0 {
-        SelectedTransportKind::OpenSsh(ssh) => find_existing_remote_axis(ssh)?,
-        SelectedTransportKind::NetBird(netbird) => find_existing_remote_axis(netbird)?,
+        SelectedTransportKind::OpenSsh(ssh) => find_existing_remote_axis(ssh, session_name)?,
+        SelectedTransportKind::NetBird(netbird) => {
+            find_existing_remote_axis(netbird, session_name)?
+        }
     };
     let bridge = transport
         .open_bridge(BridgeRequest {
             axis: remote_axis.shell_path,
             session: session_name.into(),
             local_socket: local_socket.clone(),
-            require_running: true,
         })
         .map_err(io::Error::from)?;
     Ok(PreparedNamedConnection {
@@ -300,16 +295,16 @@ pub(crate) fn run_remote_client_bridge(args: &[String]) -> io::Result<()> {
         ));
     }
 
+    eprintln!("axis-link-remote-client-bridge stage=endpoint_connect_start");
     let socket_path = crate::protocol::axis_link_v1::carrier::canonical_endpoint_path();
-    let stream = UnixStream::connect(&socket_path).map_err(|err| {
-        io::Error::new(
-            err.kind(),
-            format!(
-                "failed to connect to remote Axis client socket {}: {err}",
-                socket_path.display()
-            ),
-        )
+    let stream = UnixStream::connect(&socket_path).map_err(|error| {
+        eprintln!(
+            "axis-link-remote-client-bridge stage=endpoint_connect_failure error_kind={:?}",
+            error.kind()
+        );
+        io::Error::new(error.kind(), "remote Axis client socket connect failed")
     })?;
+    eprintln!("axis-link-remote-client-bridge stage=endpoint_connect_success");
 
     let mut stdout = io::stdout().lock();
     let mut socket_to_stdout = stream.try_clone()?;
@@ -317,15 +312,32 @@ pub(crate) fn run_remote_client_bridge(args: &[String]) -> io::Result<()> {
 
     let _upload = thread::spawn(move || {
         let mut stdin = io::stdin();
-        let _ = crate::protocol::axis_link_v1::carrier::bridge_unchanged(
-            &mut stdin,
-            &mut stdin_to_socket,
-        );
+        let _ = remote_bridge_pump("upload", &mut stdin, &mut stdin_to_socket);
         let _ = stdin_to_socket.shutdown(std::net::Shutdown::Write);
     });
 
-    crate::protocol::axis_link_v1::carrier::bridge_unchanged(&mut socket_to_stdout, &mut stdout)
-        .map(|_| ())
+    remote_bridge_pump("download", &mut socket_to_stdout, &mut stdout).map(|_| ())
+}
+
+fn remote_bridge_pump(
+    direction: &str,
+    source: &mut impl io::Read,
+    destination: &mut impl io::Write,
+) -> io::Result<u64> {
+    eprintln!("axis-link-remote-client-bridge stage={direction}_pump_start");
+    match crate::protocol::axis_link_v1::carrier::bridge_unchanged(source, destination) {
+        Ok(bytes) => {
+            eprintln!("axis-link-remote-client-bridge stage={direction}_pump_end bytes={bytes}");
+            Ok(bytes)
+        }
+        Err(error) => {
+            eprintln!(
+                "axis-link-remote-client-bridge stage={direction}_pump_end error_kind={:?}",
+                error.kind()
+            );
+            Err(error)
+        }
+    }
 }
 
 use super::bridge::*;
@@ -375,7 +387,9 @@ mod tests {
             program: PathBuf::from("ssh"),
         };
         let mut command = ssh.command();
-        command.arg("axis").args(BOOTSTRAP_PROBE_ARGS);
+        command
+            .arg(fixed_remote_launcher())
+            .args(BOOTSTRAP_PROBE_ARGS);
         assert_eq!(
             command
                 .get_args()
@@ -384,7 +398,7 @@ mod tests {
             vec![
                 "-T",
                 "peer",
-                "axis",
+                "axis-dev",
                 "__bootstrap",
                 "probe",
                 "--format",
@@ -396,6 +410,42 @@ mod tests {
                 .get_envs()
                 .all(|(name, _)| name != "AXIS_REMOTE_BINARY")
         }));
+    }
+
+    #[test]
+    fn bootstrap_command_scopes_the_selected_session() {
+        let dir = PathBuf::from("/dev/shm")
+            .join(format!("axis-bootstrap-session-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let program = dir.join("transport");
+        fs::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let output = run_bootstrap_command(
+            std::process::Command::new(&program),
+            "work",
+            &BOOTSTRAP_PROBE_ARGS,
+            None,
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "env",
+                "AXIS_SESSION=work",
+                fixed_remote_launcher(),
+                "__bootstrap",
+                "probe",
+                "--format",
+                "axis-bootstrap-v1",
+            ]
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -430,10 +480,12 @@ mod tests {
     impl RemoteBootstrapTransport for CompatibleTransport {
         fn run_bootstrap(
             &self,
+            session: &str,
             args: &[&str],
             payload: Option<&crate::update::RemoteBootstrapPayload>,
         ) -> io::Result<Output> {
             self.0.set(self.0.get() + 1);
+            assert_eq!(session, "work");
             assert_eq!(args, BOOTSTRAP_PROBE_ARGS);
             assert!(
                 payload.is_none(),
@@ -449,17 +501,20 @@ mod tests {
     #[test]
     fn compatible_peer_never_enters_bootstrap_install() {
         let transport = CompatibleTransport(std::cell::Cell::new(0));
-        let prepared = prepare_remote_axis(&transport, "default", false).unwrap();
-        assert_eq!(prepared.remote_axis.shell_path, "axis");
+        let prepared = prepare_remote_axis(&transport, "work").unwrap();
+        assert_eq!(prepared.remote_axis.shell_path, fixed_remote_launcher());
         assert_eq!(transport.0.get(), 1);
     }
 
     #[test]
-    fn remote_axis_is_fixed_launcher_only() {
-        assert_eq!(RemoteAxis::fixed().shell_path, "axis");
+    fn axis_dev_remote_launcher_is_fixed() {
+        assert_eq!(remote_launcher_for_development_mode(true), "axis-dev");
+        assert_eq!(remote_launcher_for_development_mode(false), "axis");
+        assert_eq!(fixed_remote_launcher(), "axis-dev");
+        assert_eq!(RemoteAxis::fixed().shell_path, "axis-dev");
         assert_eq!(
             remote_bridge_command(&RemoteAxis::fixed(), "work"),
-            "exec axis --session work remote-client-bridge"
+            "exec axis-dev --session work remote-client-bridge"
         );
     }
 

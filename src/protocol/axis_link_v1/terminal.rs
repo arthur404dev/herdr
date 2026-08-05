@@ -21,6 +21,7 @@ pub enum TerminalDispatch {
     },
     Observe {
         pane_id: String,
+        dimensions: Dimensions,
     },
     Takeover {
         pane_id: String,
@@ -60,6 +61,6 @@ fn valid_input_event(event: &InputEvent) -> bool {
     }
 }
 
-fn valid_dimensions(dimensions: &Dimensions) -> bool {
+pub(super) fn valid_dimensions(dimensions: &Dimensions) -> bool {
     dimensions.columns != 0 && dimensions.rows != 0
 }

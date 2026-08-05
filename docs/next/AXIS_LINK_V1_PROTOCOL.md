@@ -138,10 +138,10 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 
 | Artifact | SHA-256 |
 |---|---|
-| `proto/axis_link_v1.proto` | `7fcc99f5bb2cc4c3a49a0e01f0abdb5108411f8ed8b0ebadc51e25169e67d276` |
+| `proto/axis_link_v1.proto` | `7950a2e905dfce74f6b08e2352210c4af22e70ed06cd4335d46e3dfc62002979` |
 | `proto/axis_link_v1_api.proto` | `d991e8e8b64f2ae169c7a70650e21f6e0066a4b250fd386e8ef60b60adea9f9c` |
-| descriptor set | `2d261aa1903eaf0d5ae9f82b7df46442b57b4702cf736c37783a143afa4dd1cc` |
-| public JSON Schema | `302cc7c0a70c4162a13457ac702791426741a3a48766a8a4e8858b67fca9399a` |
+| descriptor set | `1a4b93dbb382dae9764c0cceca1e78118d63e153211f6fd6d84098dc26abe50e` |
+| public JSON Schema | `7d03a2239b04ce52657247170b077ecbe5e0d96a72a6a5aa808e614239582557` |
 
 ## Exact field-number and reservation table
 
@@ -1654,6 +1654,7 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.ResourceMutation` | `position` | 4 | optional | `int32` | `_position` |
 | `axis.link.v1.ResourceMutation` | `enabled` | 5 | optional | `bool` | `_enabled` |
 | `axis.link.v1.ResourceMutation` | `ownership_generation` | 6 | optional | `uint64` | `_ownership_generation` |
+| `axis.link.v1.ResourceMutation` | `root` | 32 | optional | `string` | `_root` |
 | `axis.link.v1.ResourceMutation` | **reserved** | 7..32 (end exclusive) | - | - | - |
 | `axis.link.v1.TextInput` | `target` | 1 | singular | `.axis.link.v1.ResourceSelector` | `-` |
 | `axis.link.v1.TextInput` | `text` | 2 | singular | `string` | `-` |
@@ -1784,8 +1785,7 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.EventSubscription` | **reserved** | 4..16 (end exclusive) | - | - | - |
 | `axis.link.v1.ConnectionSpec` | `name` | 1 | singular | `string` | `-` |
 | `axis.link.v1.ConnectionSpec` | `target` | 2 | singular | `string` | `-` |
-| `axis.link.v1.ConnectionSpec` | `auto_forward_ports` | 3 | singular | `bool` | `-` |
-| `axis.link.v1.ConnectionSpec` | **reserved** | 4..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ConnectionSpec` | **reserved** | 3..16 (end exclusive) | - | - | - |
 | `axis.link.v1.Cancel` | `request_id` | 1 | singular | `uint64` | `-` |
 | `axis.link.v1.Cancel` | **reserved** | 2..16 (end exclusive) | - | - | - |
 | `axis.link.v1.Response` | `request_id` | 1 | singular | `uint64` | `-` |
@@ -1811,7 +1811,6 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.OperationResult` | `clipboard_offer` | 16 | singular | `.axis.link.v1.ClipboardOffer` | `value` |
 | `axis.link.v1.OperationResult` | `staged_object` | 17 | singular | `.axis.link.v1.StagedObject` | `value` |
 | `axis.link.v1.OperationResult` | `update_transaction` | 18 | singular | `.axis.link.v1.UpdateTransaction` | `value` |
-| `axis.link.v1.OperationResult` | `reconnect_nonce` | 19 | singular | `.axis.link.v1.ReconnectNonceIssue` | `value` |
 | `axis.link.v1.OperationResult` | `link_peers` | 20 | singular | `.axis.link.v1.PeerCatalogState` | `value` |
 | `axis.link.v1.OperationResult` | `link_inspection` | 21 | singular | `.axis.link.v1.LinkInspection` | `value` |
 | `axis.link.v1.OperationResult` | `link_capabilities` | 22 | singular | `.axis.link.v1.CapabilityCatalog` | `value` |
@@ -1832,6 +1831,10 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.OperationResult` | `workspace_resources` | 37 | singular | `.axis.link.v1.WorkspaceResourcesResult` | `value` |
 | `axis.link.v1.OperationResult` | `worktree_list` | 38 | singular | `.axis.link.v1.WorktreeListResult` | `value` |
 | `axis.link.v1.OperationResult` | `api` | 39 | singular | `.axis.link.v1.ApiOperationResult` | `value` |
+| `axis.link.v1.OperationResult` | `session_list` | 64 | singular | `.axis.link.v1.HostSessionListResult` | `value` |
+| `axis.link.v1.OperationResult` | `session_catalog` | 65 | singular | `.axis.link.v1.HostSessionCatalogResult` | `value` |
+| `axis.link.v1.OperationResult` | `session_inspect` | 66 | singular | `.axis.link.v1.HostSessionInspectResult` | `value` |
+| `axis.link.v1.OperationResult` | **reserved** | 19..20 (end exclusive) | - | - | - |
 | `axis.link.v1.OperationResult` | **reserved** | 40..64 (end exclusive) | - | - | - |
 | `axis.link.v1.AgentRuleEvidence` | `contains` | 1 | repeated | `string` | `-` |
 | `axis.link.v1.AgentRuleEvidence` | `regex` | 2 | repeated | `string` | `-` |
@@ -1926,6 +1929,46 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.LinkDoctorReport` | `checks` | 2 | repeated | `string` | `-` |
 | `axis.link.v1.LinkDoctorReport` | `failures` | 3 | repeated | `.axis.link.v1.Error` | `-` |
 | `axis.link.v1.LinkDoctorReport` | **reserved** | 4..16 (end exclusive) | - | - | - |
+| `axis.link.v1.HostSessionRecord` | `session_id` | 1 | singular | `string` | `-` |
+| `axis.link.v1.HostSessionRecord` | `running` | 2 | singular | `bool` | `-` |
+| `axis.link.v1.HostSessionRecord` | `root` | 3 | optional | `string` | `_root` |
+| `axis.link.v1.HostSessionRecord` | `configured` | 4 | singular | `bool` | `-` |
+| `axis.link.v1.HostSessionRecord` | `root_conflict` | 5 | singular | `bool` | `-` |
+| `axis.link.v1.HostSessionRecord` | **reserved** | 6..16 (end exclusive) | - | - | - |
+| `axis.link.v1.HostSessionCandidate` | `suggested_name` | 1 | singular | `string` | `-` |
+| `axis.link.v1.HostSessionCandidate` | `root` | 2 | singular | `string` | `-` |
+| `axis.link.v1.HostSessionCandidate` | **reserved** | 3..16 (end exclusive) | - | - | - |
+| `axis.link.v1.HostSessionCapabilities` | `host` | 1 | repeated | `string` | `-` |
+| `axis.link.v1.HostSessionCapabilities` | `session` | 2 | repeated | `string` | `-` |
+| `axis.link.v1.HostSessionCapabilities` | **reserved** | 3..16 (end exclusive) | - | - | - |
+| `axis.link.v1.HostSessionListResult` | `sessions` | 1 | repeated | `.axis.link.v1.HostSessionRecord` | `-` |
+| `axis.link.v1.HostSessionListResult` | `candidates` | 2 | repeated | `.axis.link.v1.HostSessionCandidate` | `-` |
+| `axis.link.v1.HostSessionListResult` | `capabilities` | 3 | singular | `.axis.link.v1.HostSessionCapabilities` | `-` |
+| `axis.link.v1.HostSessionListResult` | **reserved** | 4..16 (end exclusive) | - | - | - |
+| `axis.link.v1.HostWorkspaceProjection` | `workspace_id` | 1 | singular | `string` | `-` |
+| `axis.link.v1.HostWorkspaceProjection` | `label` | 2 | singular | `string` | `-` |
+| `axis.link.v1.HostWorkspaceProjection` | `focused` | 3 | singular | `bool` | `-` |
+| `axis.link.v1.HostWorkspaceProjection` | `agent_status` | 4 | singular | `.axis.link.v1.ApiResultAgentStatus` | `-` |
+| `axis.link.v1.HostWorkspaceProjection` | **reserved** | 5..16 (end exclusive) | - | - | - |
+| `axis.link.v1.HostAgentProjection` | `agent_id` | 1 | singular | `string` | `-` |
+| `axis.link.v1.HostAgentProjection` | `workspace_id` | 2 | singular | `string` | `-` |
+| `axis.link.v1.HostAgentProjection` | `tab_id` | 3 | singular | `string` | `-` |
+| `axis.link.v1.HostAgentProjection` | `pane_id` | 4 | singular | `string` | `-` |
+| `axis.link.v1.HostAgentProjection` | `label` | 5 | singular | `string` | `-` |
+| `axis.link.v1.HostAgentProjection` | `agent_status` | 6 | singular | `.axis.link.v1.ApiResultAgentStatus` | `-` |
+| `axis.link.v1.HostAgentProjection` | **reserved** | 7..16 (end exclusive) | - | - | - |
+| `axis.link.v1.HostSessionProjection` | `session_id` | 1 | singular | `string` | `-` |
+| `axis.link.v1.HostSessionProjection` | `workspaces` | 2 | repeated | `.axis.link.v1.HostWorkspaceProjection` | `-` |
+| `axis.link.v1.HostSessionProjection` | `activities` | 3 | repeated | `.axis.link.v1.HostAgentProjection` | `-` |
+| `axis.link.v1.HostSessionProjection` | **reserved** | 4..16 (end exclusive) | - | - | - |
+| `axis.link.v1.HostSessionDiagnostic` | `session_id` | 1 | singular | `string` | `-` |
+| `axis.link.v1.HostSessionDiagnostic` | `detail` | 2 | singular | `string` | `-` |
+| `axis.link.v1.HostSessionDiagnostic` | **reserved** | 3..16 (end exclusive) | - | - | - |
+| `axis.link.v1.HostSessionCatalogResult` | `sessions` | 1 | repeated | `.axis.link.v1.HostSessionProjection` | `-` |
+| `axis.link.v1.HostSessionCatalogResult` | `diagnostics` | 2 | repeated | `.axis.link.v1.HostSessionDiagnostic` | `-` |
+| `axis.link.v1.HostSessionCatalogResult` | **reserved** | 3..16 (end exclusive) | - | - | - |
+| `axis.link.v1.HostSessionInspectResult` | `session` | 1 | singular | `.axis.link.v1.HostSessionRecord` | `-` |
+| `axis.link.v1.HostSessionInspectResult` | **reserved** | 2..16 (end exclusive) | - | - | - |
 | `axis.link.v1.TextResult` | `text` | 1 | singular | `string` | `-` |
 | `axis.link.v1.TextResult` | **reserved** | 2..16 (end exclusive) | - | - | - |
 | `axis.link.v1.BinaryResult` | `data` | 1 | singular | `bytes` | `-` |
@@ -2426,7 +2469,9 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.TerminalAttach` | `pane_id` | 1 | singular | `string` | `-` |
 | `axis.link.v1.TerminalAttach` | **reserved** | 2..16 (end exclusive) | - | - | - |
 | `axis.link.v1.TerminalObserve` | `pane_id` | 1 | singular | `string` | `-` |
+| `axis.link.v1.TerminalObserve` | `dimensions` | 16 | singular | `.axis.link.v1.Dimensions` | `-` |
 | `axis.link.v1.TerminalObserve` | **reserved** | 2..16 (end exclusive) | - | - | - |
+| `axis.link.v1.TerminalObserve` | **reserved** | 17..32 (end exclusive) | - | - | - |
 | `axis.link.v1.TerminalTakeover` | `pane_id` | 1 | singular | `string` | `-` |
 | `axis.link.v1.TerminalTakeover` | `expected_ownership_generation` | 2 | singular | `uint64` | `-` |
 | `axis.link.v1.TerminalTakeover` | **reserved** | 3..16 (end exclusive) | - | - | - |
@@ -2453,11 +2498,9 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.ClientEffect` | `clipboard` | 11 | singular | `.axis.link.v1.ClipboardRequest` | `effect` |
 | `axis.link.v1.ClientEffect` | `window_title` | 12 | singular | `.axis.link.v1.WindowTitle` | `effect` |
 | `axis.link.v1.ClientEffect` | `notification` | 13 | singular | `.axis.link.v1.Notification` | `effect` |
-| `axis.link.v1.ClientEffect` | `mouse_capture` | 14 | singular | `.axis.link.v1.MouseCapture` | `effect` |
-| `axis.link.v1.ClientEffect` | `input_source` | 15 | singular | `.axis.link.v1.InputSource` | `effect` |
-| `axis.link.v1.ClientEffect` | `sound_config` | 16 | singular | `.axis.link.v1.SoundConfig` | `effect` |
 | `axis.link.v1.ClientEffect` | **reserved** | 8..10 (end exclusive) | - | - | - |
-| `axis.link.v1.ClientEffect` | **reserved** | 17..32 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientEffect` | **reserved** | 14..18 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientEffect` | **reserved** | 18..32 (end exclusive) | - | - | - |
 | `axis.link.v1.ClientEffectResult` | `request_id` | 1 | singular | `uint64` | `-` |
 | `axis.link.v1.ClientEffectResult` | `success` | 2 | singular | `.axis.link.v1.EmptyResult` | `outcome` |
 | `axis.link.v1.ClientEffectResult` | `error` | 3 | singular | `.axis.link.v1.Error` | `outcome` |
@@ -2501,6 +2544,17 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.ControlPlaneSessionRef` | `connection` | 1 | singular | `string` | `-` |
 | `axis.link.v1.ControlPlaneSessionRef` | `session` | 2 | singular | `string` | `-` |
 | `axis.link.v1.ControlPlaneSessionRef` | **reserved** | 3..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ControlPlaneWorkspaceRef` | `connection` | 1 | singular | `string` | `-` |
+| `axis.link.v1.ControlPlaneWorkspaceRef` | `session` | 2 | singular | `string` | `-` |
+| `axis.link.v1.ControlPlaneWorkspaceRef` | `workspace_id` | 3 | singular | `string` | `-` |
+| `axis.link.v1.ControlPlaneWorkspaceRef` | **reserved** | 4..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ControlPlaneAgentRef` | `connection` | 1 | singular | `string` | `-` |
+| `axis.link.v1.ControlPlaneAgentRef` | `session` | 2 | singular | `string` | `-` |
+| `axis.link.v1.ControlPlaneAgentRef` | `workspace_id` | 3 | singular | `string` | `-` |
+| `axis.link.v1.ControlPlaneAgentRef` | `tab_id` | 4 | singular | `string` | `-` |
+| `axis.link.v1.ControlPlaneAgentRef` | `pane_id` | 5 | singular | `string` | `-` |
+| `axis.link.v1.ControlPlaneAgentRef` | `agent_id` | 6 | singular | `string` | `-` |
+| `axis.link.v1.ControlPlaneAgentRef` | **reserved** | 7..16 (end exclusive) | - | - | - |
 | `axis.link.v1.ClientControlActions` | `inspect` | 1 | singular | `bool` | `-` |
 | `axis.link.v1.ClientControlActions` | `focus` | 2 | singular | `bool` | `-` |
 | `axis.link.v1.ClientControlActions` | `stop` | 3 | singular | `bool` | `-` |
@@ -2521,10 +2575,26 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.ClientSessionCandidateView` | `suggested_name` | 2 | singular | `string` | `-` |
 | `axis.link.v1.ClientSessionCandidateView` | `root` | 3 | singular | `string` | `-` |
 | `axis.link.v1.ClientSessionCandidateView` | **reserved** | 4..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientWorkspaceView` | `id` | 1 | singular | `.axis.link.v1.ControlPlaneWorkspaceRef` | `-` |
+| `axis.link.v1.ClientWorkspaceView` | `label` | 2 | singular | `string` | `-` |
+| `axis.link.v1.ClientWorkspaceView` | `agent_status` | 3 | singular | `.axis.link.v1.ApiResultAgentStatus` | `-` |
+| `axis.link.v1.ClientWorkspaceView` | `freshness` | 4 | singular | `.axis.link.v1.ClientCatalogFreshness` | `-` |
+| `axis.link.v1.ClientWorkspaceView` | `actions` | 5 | singular | `.axis.link.v1.ClientControlActions` | `-` |
+| `axis.link.v1.ClientWorkspaceView` | **reserved** | 6..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientAgentView` | `id` | 1 | singular | `.axis.link.v1.ControlPlaneAgentRef` | `-` |
+| `axis.link.v1.ClientAgentView` | `label` | 2 | singular | `string` | `-` |
+| `axis.link.v1.ClientAgentView` | `context` | 3 | singular | `string` | `-` |
+| `axis.link.v1.ClientAgentView` | `state` | 4 | singular | `.axis.link.v1.ApiResultAgentStatus` | `-` |
+| `axis.link.v1.ClientAgentView` | `freshness` | 5 | singular | `.axis.link.v1.ClientCatalogFreshness` | `-` |
+| `axis.link.v1.ClientAgentView` | `actions` | 6 | singular | `.axis.link.v1.ClientControlActions` | `-` |
+| `axis.link.v1.ClientAgentView` | **reserved** | 7..16 (end exclusive) | - | - | - |
 | `axis.link.v1.ClientSessionCatalog` | `connections` | 1 | repeated | `.axis.link.v1.ClientConnectionView` | `-` |
 | `axis.link.v1.ClientSessionCatalog` | `sessions` | 2 | repeated | `.axis.link.v1.ClientSessionView` | `-` |
 | `axis.link.v1.ClientSessionCatalog` | `session_candidates` | 3 | repeated | `.axis.link.v1.ClientSessionCandidateView` | `-` |
-| `axis.link.v1.ClientSessionCatalog` | **reserved** | 4..16 (end exclusive) | - | - | - |
+| `axis.link.v1.ClientSessionCatalog` | `workspaces` | 4 | repeated | `.axis.link.v1.ClientWorkspaceView` | `-` |
+| `axis.link.v1.ClientSessionCatalog` | `agents` | 5 | repeated | `.axis.link.v1.ClientAgentView` | `-` |
+| `axis.link.v1.ClientSessionCatalog` | `runtime_snapshots` | 6 | repeated | `.axis.link.v1.ControlPlaneSessionRef` | `-` |
+| `axis.link.v1.ClientSessionCatalog` | **reserved** | 7..16 (end exclusive) | - | - | - |
 | `axis.link.v1.WindowTitle` | `title` | 1 | optional | `string` | `_title` |
 | `axis.link.v1.WindowTitle` | **reserved** | 2..16 (end exclusive) | - | - | - |
 | `axis.link.v1.Notification` | `title` | 1 | singular | `string` | `-` |
@@ -3235,15 +3305,11 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.OperationCode` | `OPERATION_CLIPBOARD_CONTENT_REQUEST_MEDIA` | 109 |
 | `axis.link.v1.OperationCode` | `OPERATION_UPDATE_STAGE` | 110 |
 | `axis.link.v1.OperationCode` | `OPERATION_UPDATE_ACTIVATE_REQUEST` | 111 |
-| `axis.link.v1.OperationCode` | `OPERATION_RECONNECT_NONCE_REQUEST` | 112 |
 | `axis.link.v1.OperationCode` | `OPERATION_SESSION_CREATE` | 120 |
-| `axis.link.v1.OperationCode` | `OPERATION_SESSION_DEFAULT` | 121 |
 | `axis.link.v1.OperationCode` | `OPERATION_SESSION_DELETE` | 122 |
-| `axis.link.v1.OperationCode` | `OPERATION_SESSION_REFRESH` | 123 |
 | `axis.link.v1.OperationCode` | `OPERATION_SESSION_RESET` | 124 |
 | `axis.link.v1.OperationCode` | `OPERATION_SESSION_START` | 125 |
 | `axis.link.v1.OperationCode` | `OPERATION_SESSION_STOP` | 126 |
-| `axis.link.v1.OperationCode` | `OPERATION_CONNECTION_ADD` | 127 |
 | `axis.link.v1.OperationCode` | `OPERATION_LINK_PEERS` | 130 |
 | `axis.link.v1.OperationCode` | `OPERATION_LINK_INSPECT` | 131 |
 | `axis.link.v1.OperationCode` | `OPERATION_LINK_CAPABILITIES` | 132 |
@@ -3251,10 +3317,15 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.OperationCode` | `OPERATION_LINK_STREAMS` | 134 |
 | `axis.link.v1.OperationCode` | `OPERATION_LINK_EVENTS` | 135 |
 | `axis.link.v1.OperationCode` | `OPERATION_LINK_DOCTOR` | 136 |
+| `axis.link.v1.OperationCode` | `OPERATION_SESSION_LIST` | 137 |
+| `axis.link.v1.OperationCode` | `OPERATION_SESSION_CATALOG` | 138 |
+| `axis.link.v1.OperationCode` | `OPERATION_SESSION_INSPECT` | 139 |
 | `axis.link.v1.OperationCode` | **reserved** | 94..=99 |
-| `axis.link.v1.OperationCode` | **reserved** | 113..=119 |
-| `axis.link.v1.OperationCode` | **reserved** | 128..=129 |
-| `axis.link.v1.OperationCode` | **reserved** | 137..=255 |
+| `axis.link.v1.OperationCode` | **reserved** | 112..=119 |
+| `axis.link.v1.OperationCode` | **reserved** | 121..=121 |
+| `axis.link.v1.OperationCode` | **reserved** | 123..=123 |
+| `axis.link.v1.OperationCode` | **reserved** | 127..=129 |
+| `axis.link.v1.OperationCode` | **reserved** | 140..=255 |
 | `axis.link.v1.Direction` | `DIRECTION_UNSPECIFIED` | 0 |
 | `axis.link.v1.Direction` | `DIRECTION_LEFT` | 1 |
 | `axis.link.v1.Direction` | `DIRECTION_RIGHT` | 2 |
@@ -3332,7 +3403,6 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.ResultCode` | `RESULT_CLIPBOARD_OFFER` | 102 |
 | `axis.link.v1.ResultCode` | `RESULT_STAGED_OBJECT` | 103 |
 | `axis.link.v1.ResultCode` | `RESULT_UPDATE_TRANSACTION` | 104 |
-| `axis.link.v1.ResultCode` | `RESULT_RECONNECT_NONCE` | 105 |
 | `axis.link.v1.ResultCode` | `RESULT_LINK_PEERS` | 110 |
 | `axis.link.v1.ResultCode` | `RESULT_LINK_INSPECT` | 111 |
 | `axis.link.v1.ResultCode` | `RESULT_LINK_CAPABILITIES` | 112 |
@@ -3340,9 +3410,12 @@ No runtime behavior, carrier, adapter, dispatcher, or production activation is p
 | `axis.link.v1.ResultCode` | `RESULT_LINK_STREAMS` | 114 |
 | `axis.link.v1.ResultCode` | `RESULT_LINK_EVENTS` | 115 |
 | `axis.link.v1.ResultCode` | `RESULT_LINK_DOCTOR` | 116 |
+| `axis.link.v1.ResultCode` | `RESULT_SESSION_LIST` | 117 |
+| `axis.link.v1.ResultCode` | `RESULT_SESSION_CATALOG` | 118 |
+| `axis.link.v1.ResultCode` | `RESULT_SESSION_INSPECT` | 119 |
 | `axis.link.v1.ResultCode` | **reserved** | 62..=99 |
-| `axis.link.v1.ResultCode` | **reserved** | 106..=109 |
-| `axis.link.v1.ResultCode` | **reserved** | 117..=255 |
+| `axis.link.v1.ResultCode` | **reserved** | 105..=109 |
+| `axis.link.v1.ResultCode` | **reserved** | 120..=255 |
 | `axis.link.v1.AgentDetectionState` | `AGENT_DETECTION_STATE_UNSPECIFIED` | 0 |
 | `axis.link.v1.AgentDetectionState` | `AGENT_DETECTION_STATE_IDLE` | 1 |
 | `axis.link.v1.AgentDetectionState` | `AGENT_DETECTION_STATE_WORKING` | 2 |
@@ -3394,9 +3467,9 @@ Argument variants are closed `OperationArguments` oneof arms and the listed fiel
 | `OPERATION_ATTENTION_CLEAR` | `AttentionClear` | `CAPABILITY_RUNTIME_MUTATE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `api`: `api.attention_clear` | `RESULT_ATTENTION_CLEARED` / `api.attention_cleared` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_ATTENTION` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
 | `OPERATION_ATTENTION_LIST` | `AttentionList` | `CAPABILITY_RUNTIME_QUERY` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `api`: `api.attention_list` | `RESULT_ATTENTION_LIST` / `api.attention_list` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_NOT_FOUND` | `DOMAIN_ATTENTION` | true | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
 | `OPERATION_ATTENTION_RAISE` | `AttentionRaise` | `CAPABILITY_RUNTIME_MUTATE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `api`: `api.attention_raise` | `RESULT_ATTENTION_RAISED` / `api.attention_raised` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_ATTENTION` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
-| `OPERATION_BROWSER_OPEN` | `BrowserOpen` | `CAPABILITY_BROWSER_OPEN` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `api`: `api.browser_open, api.authority.workspace_id, api.authority.pane_id, api.authority.ownership_generation, api.authority.target_attachment_id` | `RESULT_OK` / `api.ok` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 5000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
-| `OPERATION_CLIENT_WINDOW_TITLE_CLEAR` | `ClientWindowTitleClear` | `CAPABILITY_RUNTIME_MUTATE` | `ROLE_FULL_APP` | `api`: `api.client_window_title_clear` | `RESULT_CLIENT_WINDOW_TITLE` / `api.client_window_title` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
-| `OPERATION_CLIENT_WINDOW_TITLE_SET` | `ClientWindowTitleSet` | `CAPABILITY_RUNTIME_MUTATE` | `ROLE_FULL_APP` | `api`: `api.client_window_title_set` | `RESULT_CLIENT_WINDOW_TITLE` / `api.client_window_title` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
+| `OPERATION_BROWSER_OPEN` | `BrowserOpen` | `CAPABILITY_BROWSER_OPEN` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `api`: `api.browser_open, api.authority.workspace_id, api.authority.pane_id, api.authority.ownership_generation, api.authority.target_attachment_id` | `RESULT_OK` / `api.ok` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 5000 | `complete_or_abort_before_transfer` | before authorized foreground-owner client effect |
+| `OPERATION_CLIENT_WINDOW_TITLE_CLEAR` | `ClientWindowTitleClear` | `CAPABILITY_RUNTIME_MUTATE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `api`: `api.client_window_title_clear, api.authority.workspace_id, api.authority.pane_id, api.authority.ownership_generation, api.authority.target_attachment_id` | `RESULT_CLIENT_WINDOW_TITLE` / `api.client_window_title` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 30000 | `complete_or_abort_before_transfer` | before authorized foreground-owner client effect |
+| `OPERATION_CLIENT_WINDOW_TITLE_SET` | `ClientWindowTitleSet` | `CAPABILITY_RUNTIME_MUTATE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `api`: `api.client_window_title_set, api.authority.workspace_id, api.authority.pane_id, api.authority.ownership_generation, api.authority.target_attachment_id` | `RESULT_CLIENT_WINDOW_TITLE` / `api.client_window_title` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 30000 | `complete_or_abort_before_transfer` | before authorized foreground-owner client effect |
 | `OPERATION_EVENTS_SUBSCRIBE` | `EventsSubscribe` | `CAPABILITY_STATE_SUBSCRIBE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `api`: `api.events_subscribe` | `RESULT_SUBSCRIPTION_STARTED` / `api.subscription_started` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_LIFECYCLE` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
 | `OPERATION_EVENTS_WAIT` | `EventsWait` | `CAPABILITY_STATE_SUBSCRIBE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `api`: `api.events_wait` | `RESULT_WAIT_MATCHED` / `api.wait_matched` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_LIFECYCLE` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
 | `OPERATION_INTEGRATION_INSTALL` | `IntegrationInstall` | `CAPABILITY_RUNTIME_MUTATE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `api`: `api.integration_install` | `RESULT_INTEGRATION_INSTALL` / `api.integration_install` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_INTEGRATIONS` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
@@ -3404,7 +3477,7 @@ Argument variants are closed `OperationArguments` oneof arms and the listed fiel
 | `OPERATION_LAYOUT_APPLY` | `LayoutApply` | `CAPABILITY_RUNTIME_MUTATE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `api`: `api.layout_apply` | `RESULT_LAYOUT_APPLY` / `api.layout_apply` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_PANES` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
 | `OPERATION_LAYOUT_EXPORT` | `LayoutExport` | `CAPABILITY_RUNTIME_QUERY` | `ROLE_FULL_APP, ROLE_TERMINAL_CONTROL, ROLE_AUTOMATION` | `api`: `api.layout_export` | `RESULT_LAYOUT_EXPORT` / `api.layout_export` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_NOT_FOUND` | `DOMAIN_PANES` | true | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
 | `OPERATION_LAYOUT_SET_SPLIT_RATIO` | `LayoutSetSplitRatio` | `CAPABILITY_RUNTIME_MUTATE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `api`: `api.layout_set_split_ratio` | `RESULT_LAYOUT_SPLIT_RATIO_SET` / `api.layout_split_ratio_set` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_PANES` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
-| `OPERATION_NOTIFICATION_SHOW` | `NotificationShow` | `CAPABILITY_RUNTIME_MUTATE` | `ROLE_FULL_APP` | `api`: `api.notification_show` | `RESULT_NOTIFICATION_SHOW` / `api.notification_show` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
+| `OPERATION_NOTIFICATION_SHOW` | `NotificationShow` | `CAPABILITY_RUNTIME_MUTATE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `api`: `api.notification_show, api.authority.workspace_id, api.authority.pane_id, api.authority.ownership_generation, api.authority.target_attachment_id` | `RESULT_NOTIFICATION_SHOW` / `api.notification_show` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 30000 | `complete_or_abort_before_transfer` | before authorized foreground-owner client effect |
 | `OPERATION_PANE_CLEAR_AGENT_AUTHORITY` | `PaneClearAgentAuthority` | `CAPABILITY_RUNTIME_MUTATE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `api`: `api.pane_clear_agent_authority, api.authority.pane_id, api.authority.ownership_generation` | `RESULT_OK` / `api.ok` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_PANES` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
 | `OPERATION_PANE_CLOSE` | `PaneClose` | `CAPABILITY_RUNTIME_MUTATE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `api`: `api.pane_close` | `RESULT_OK` / `api.ok` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_PANES` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
 | `OPERATION_PANE_CURRENT` | `PaneCurrent` | `CAPABILITY_RUNTIME_QUERY` | `ROLE_FULL_APP, ROLE_TERMINAL_CONTROL, ROLE_AUTOMATION` | `api`: `api.pane_current` | `RESULT_PANE_CURRENT` / `api.pane_current` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_NOT_FOUND` | `DOMAIN_PANES` | true | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
@@ -3488,15 +3561,11 @@ Argument variants are closed `OperationArguments` oneof arms and the listed fiel
 | `OPERATION_CLIPBOARD_CONTENT_REQUEST_MEDIA` | `ClipboardContentRequestMedia` | `CAPABILITY_CLIPBOARD_READ_MEDIA` | `ROLE_FULL_APP` | `clipboard`: `clipboard.media_class, clipboard.object_id, clipboard.offer, clipboard.workspace_id, clipboard.pane_id, clipboard.ownership_generation, clipboard.target_attachment_id` | `RESULT_CLIPBOARD_OFFER` / `clipboard_offer` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_PRESENTATION_EFFECTS` | false | 30000 | `complete_or_abort_before_transfer` | before authorized foreground-owner client effect |
 | `OPERATION_UPDATE_STAGE` | `UpdateStage` | `CAPABILITY_UPDATE_STAGE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `update`: `update.staged_object_id, update.anti_rollback_sequence, update.channel` | `RESULT_STAGED_OBJECT` / `staged_object` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION, ERROR_CODE_BUSY, ERROR_CODE_INTEGRITY_FAILED, ERROR_CODE_WRONG_TARGET, ERROR_CODE_ROLLBACK_REJECTED` | `DOMAIN_UPDATE_STATUS` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
 | `OPERATION_UPDATE_ACTIVATE_REQUEST` | `UpdateActivateRequest` | `CAPABILITY_UPDATE_ACTIVATE_REQUEST` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `update`: `update.staged_object_id, update.anti_rollback_sequence, update.channel` | `RESULT_UPDATE_TRANSACTION` / `update_transaction` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION, ERROR_CODE_BUSY, ERROR_CODE_INTEGRITY_FAILED, ERROR_CODE_WRONG_TARGET, ERROR_CODE_ROLLBACK_REJECTED` | `DOMAIN_UPDATE_STATUS` | false | 30000 | `transfer` | before authoritative state mutation; queries commit at snapshot fence |
-| `OPERATION_RECONNECT_NONCE_REQUEST` | `ReconnectNonceRequest` | `CAPABILITY_SESSION_MANAGE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `empty`: `` | `RESULT_RECONNECT_NONCE` / `reconnect_nonce` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 5000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
-| `OPERATION_SESSION_CREATE` | `SessionCreate` | `CAPABILITY_SESSION_MANAGE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `mutation`: `mutation.name` | `RESULT_OK` / `empty` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
-| `OPERATION_SESSION_DEFAULT` | `SessionDefault` | `CAPABILITY_SESSION_MANAGE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `selector`: `` | `RESULT_OK` / `empty` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_NOT_FOUND` | `DOMAIN_SESSION` | true | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
+| `OPERATION_SESSION_CREATE` | `SessionCreate` | `CAPABILITY_SESSION_MANAGE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `mutation`: `mutation.name, mutation.root` | `RESULT_OK` / `empty` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
 | `OPERATION_SESSION_DELETE` | `SessionDelete` | `CAPABILITY_SESSION_MANAGE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `mutation`: `mutation.target.session_id` | `RESULT_OK` / `empty` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
-| `OPERATION_SESSION_REFRESH` | `SessionRefresh` | `CAPABILITY_SESSION_MANAGE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `mutation`: `mutation.target.session_id` | `RESULT_OK` / `empty` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
 | `OPERATION_SESSION_RESET` | `SessionReset` | `CAPABILITY_SESSION_MANAGE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `mutation`: `mutation.target.session_id` | `RESULT_OK` / `empty` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
 | `OPERATION_SESSION_START` | `SessionStart` | `CAPABILITY_SESSION_MANAGE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `mutation`: `mutation.target.session_id` | `RESULT_OK` / `empty` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
 | `OPERATION_SESSION_STOP` | `SessionStop` | `CAPABILITY_SESSION_MANAGE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `mutation`: `mutation.target.session_id` | `RESULT_OK` / `empty` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
-| `OPERATION_CONNECTION_ADD` | `ConnectionAdd` | `CAPABILITY_SESSION_MANAGE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `connection`: `connection.name, connection.target, connection.auto_forward_ports` | `RESULT_OK` / `empty` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND, ERROR_CODE_CONFLICT, ERROR_CODE_FAILED_PRECONDITION` | `DOMAIN_SESSION` | false | 30000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
 | `OPERATION_LINK_PEERS` | `LinkPeers` | `CAPABILITY_RUNTIME_QUERY` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `empty`: `` | `RESULT_LINK_PEERS` / `link_peers` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE` | `DOMAIN_PEER_CATALOG` | true | 30000 | `complete_or_abort_before_transfer` | at immutable observability snapshot fence |
 | `OPERATION_LINK_INSPECT` | `LinkInspect` | `CAPABILITY_RUNTIME_QUERY` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `empty`: `` | `RESULT_LINK_INSPECT` / `link_inspection` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE` | `DOMAIN_PEER_CATALOG` | true | 30000 | `complete_or_abort_before_transfer` | at immutable observability snapshot fence |
 | `OPERATION_LINK_CAPABILITIES` | `LinkCapabilities` | `CAPABILITY_RUNTIME_QUERY` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `empty`: `` | `RESULT_LINK_CAPABILITIES` / `link_capabilities` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE` | `DOMAIN_PEER_CATALOG` | true | 30000 | `complete_or_abort_before_transfer` | at immutable observability snapshot fence |
@@ -3504,6 +3573,9 @@ Argument variants are closed `OperationArguments` oneof arms and the listed fiel
 | `OPERATION_LINK_STREAMS` | `LinkStreams` | `CAPABILITY_RUNTIME_QUERY` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `empty`: `` | `RESULT_LINK_STREAMS` / `link_streams` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE` | `DOMAIN_PEER_CATALOG` | true | 30000 | `complete_or_abort_before_transfer` | at immutable observability snapshot fence |
 | `OPERATION_LINK_EVENTS` | `LinkEvents` | `CAPABILITY_RUNTIME_QUERY` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `empty`: `` | `RESULT_LINK_EVENTS` / `link_events` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE` | `DOMAIN_PEER_CATALOG` | true | 30000 | `complete_or_abort_before_transfer` | at immutable observability snapshot fence |
 | `OPERATION_LINK_DOCTOR` | `LinkDoctor` | `CAPABILITY_RUNTIME_QUERY` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `empty`: `` | `RESULT_LINK_DOCTOR` / `link_doctor` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE` | `DOMAIN_PEER_CATALOG` | true | 30000 | `complete_or_abort_before_transfer` | at immutable observability snapshot fence |
+| `OPERATION_SESSION_LIST` | `SessionList` | `CAPABILITY_SESSION_MANAGE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `empty`: `` | `RESULT_SESSION_LIST` / `session_list` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE` | `DOMAIN_SESSION` | true | 5000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
+| `OPERATION_SESSION_CATALOG` | `SessionCatalog` | `CAPABILITY_SESSION_MANAGE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `empty`: `` | `RESULT_SESSION_CATALOG` / `session_catalog` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE` | `DOMAIN_SESSION` | true | 5000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
+| `OPERATION_SESSION_INSPECT` | `SessionInspect` | `CAPABILITY_SESSION_MANAGE` | `ROLE_FULL_APP, ROLE_AUTOMATION` | `selector`: `selector.session_id` | `RESULT_SESSION_INSPECT` / `session_inspect` | `ERROR_CODE_CANCELLED, ERROR_CODE_DEADLINE_EXCEEDED, ERROR_CODE_PERMISSION_DENIED, ERROR_CODE_RESOURCE_EXHAUSTED, ERROR_CODE_INTERNAL, ERROR_CODE_UNAVAILABLE, ERROR_CODE_INVALID_ARGUMENT, ERROR_CODE_NOT_FOUND` | `DOMAIN_SESSION` | true | 5000 | `complete_or_abort_before_transfer` | before authoritative state mutation; queries commit at snapshot fence |
 
 ## Validation failure matrix
 
@@ -4271,6 +4343,7 @@ All arithmetic is checked and admission rejects before allocation. Defaults belo
 | `.axis.link.v1.ResourceSelector.cursor` | `String` | maxBytes=4096 |
 | `.axis.link.v1.ResourceMutation.name` | `String` | maxBytes=4096 |
 | `.axis.link.v1.ResourceMutation.destination_id` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ResourceMutation.root` | `String` | maxBytes=4096 |
 | `.axis.link.v1.TextInput.text` | `String` | maxBytes=4096 |
 | `.axis.link.v1.BinaryInput.data` | `Bytes` | maxBytes=65536 |
 | `.axis.link.v1.PaneInput.pane_id` | `String` | maxBytes=4096 |
@@ -4367,6 +4440,28 @@ All arithmetic is checked and admission rejects before allocation. Defaults belo
 | `.axis.link.v1.ObservabilityCatalog.events` | `Message repeated` | maxItems=64 |
 | `.axis.link.v1.LinkDoctorReport.checks` | `String repeated` | maxItems=64, maxBytes=4096 |
 | `.axis.link.v1.LinkDoctorReport.failures` | `Message repeated` | maxItems=64 |
+| `.axis.link.v1.HostSessionRecord.session_id` | `String` | maxBytes=4096 |
+| `.axis.link.v1.HostSessionRecord.root` | `String` | maxBytes=4096 |
+| `.axis.link.v1.HostSessionCandidate.suggested_name` | `String` | maxBytes=4096 |
+| `.axis.link.v1.HostSessionCandidate.root` | `String` | maxBytes=4096 |
+| `.axis.link.v1.HostSessionCapabilities.host` | `String repeated` | maxItems=64, maxBytes=4096 |
+| `.axis.link.v1.HostSessionCapabilities.session` | `String repeated` | maxItems=64, maxBytes=4096 |
+| `.axis.link.v1.HostSessionListResult.sessions` | `Message repeated` | maxItems=64 |
+| `.axis.link.v1.HostSessionListResult.candidates` | `Message repeated` | maxItems=64 |
+| `.axis.link.v1.HostWorkspaceProjection.workspace_id` | `String` | maxBytes=4096 |
+| `.axis.link.v1.HostWorkspaceProjection.label` | `String` | maxBytes=4096 |
+| `.axis.link.v1.HostAgentProjection.agent_id` | `String` | maxBytes=4096 |
+| `.axis.link.v1.HostAgentProjection.workspace_id` | `String` | maxBytes=4096 |
+| `.axis.link.v1.HostAgentProjection.tab_id` | `String` | maxBytes=4096 |
+| `.axis.link.v1.HostAgentProjection.pane_id` | `String` | maxBytes=4096 |
+| `.axis.link.v1.HostAgentProjection.label` | `String` | maxBytes=4096 |
+| `.axis.link.v1.HostSessionProjection.session_id` | `String` | maxBytes=4096 |
+| `.axis.link.v1.HostSessionProjection.workspaces` | `Message repeated` | maxItems=64 |
+| `.axis.link.v1.HostSessionProjection.activities` | `Message repeated` | maxItems=64 |
+| `.axis.link.v1.HostSessionDiagnostic.session_id` | `String` | maxBytes=4096 |
+| `.axis.link.v1.HostSessionDiagnostic.detail` | `String` | maxBytes=4096 |
+| `.axis.link.v1.HostSessionCatalogResult.sessions` | `Message repeated` | maxItems=64 |
+| `.axis.link.v1.HostSessionCatalogResult.diagnostics` | `Message repeated` | maxItems=64 |
 | `.axis.link.v1.TextResult.text` | `String` | maxBytes=4096 |
 | `.axis.link.v1.BinaryResult.data` | `Bytes` | maxBytes=1048576 |
 | `.axis.link.v1.ResourceRecord.id` | `String` | maxBytes=4096 |
@@ -4553,14 +4648,29 @@ All arithmetic is checked and admission rejects before allocation. Defaults belo
 | `.axis.link.v1.ClientControlPlaneAddConnection.target` | `String` | maxBytes=4096 |
 | `.axis.link.v1.ControlPlaneSessionRef.connection` | `String` | maxBytes=4096 |
 | `.axis.link.v1.ControlPlaneSessionRef.session` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ControlPlaneWorkspaceRef.connection` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ControlPlaneWorkspaceRef.session` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ControlPlaneWorkspaceRef.workspace_id` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ControlPlaneAgentRef.connection` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ControlPlaneAgentRef.session` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ControlPlaneAgentRef.workspace_id` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ControlPlaneAgentRef.tab_id` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ControlPlaneAgentRef.pane_id` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ControlPlaneAgentRef.agent_id` | `String` | maxBytes=4096 |
 | `.axis.link.v1.ClientConnectionView.id` | `String` | maxBytes=4096 |
 | `.axis.link.v1.ClientSessionView.root` | `String` | maxBytes=4096 |
 | `.axis.link.v1.ClientSessionCandidateView.connection` | `String` | maxBytes=4096 |
 | `.axis.link.v1.ClientSessionCandidateView.suggested_name` | `String` | maxBytes=4096 |
 | `.axis.link.v1.ClientSessionCandidateView.root` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ClientWorkspaceView.label` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ClientAgentView.label` | `String` | maxBytes=4096 |
+| `.axis.link.v1.ClientAgentView.context` | `String` | maxBytes=4096 |
 | `.axis.link.v1.ClientSessionCatalog.connections` | `Message repeated` | maxItems=4096 |
 | `.axis.link.v1.ClientSessionCatalog.sessions` | `Message repeated` | maxItems=4096 |
 | `.axis.link.v1.ClientSessionCatalog.session_candidates` | `Message repeated` | maxItems=4096 |
+| `.axis.link.v1.ClientSessionCatalog.workspaces` | `Message repeated` | maxItems=64 |
+| `.axis.link.v1.ClientSessionCatalog.agents` | `Message repeated` | maxItems=64 |
+| `.axis.link.v1.ClientSessionCatalog.runtime_snapshots` | `Message repeated` | maxItems=64 |
 | `.axis.link.v1.WindowTitle.title` | `String` | maxBytes=4096 |
 | `.axis.link.v1.Notification.title` | `String` | maxBytes=4096 |
 | `.axis.link.v1.Notification.body` | `String` | maxBytes=4096 |
@@ -4786,7 +4896,7 @@ The server is sole coordinator. FULL_APP/AUTOMATION may request but never dictat
 
 ## Architecture allowlist summary
 
-Deny by default: **true**. Reviewed physical sites: **246**. Final client/server allowlist contains only the Axis Link framed carrier. Bootstrap and server-server handoff are the only protocol exceptions; PTY/platform internals, in-process paths, and tests are separate categories. The exact checked list is `docs/next/schema/axis-link-v1-architecture-allowlist.json`.
+Deny by default: **true**. Reviewed physical sites: **247**. Final client/server allowlist contains only the Axis Link framed carrier. Bootstrap and server-server handoff are the only protocol exceptions; PTY/platform internals, in-process paths, and tests are separate categories. The exact checked list is `docs/next/schema/axis-link-v1-architecture-allowlist.json`.
 
 ## Complete current-surface migration matrix
 
@@ -5232,6 +5342,7 @@ Every inventory record is mapped; mappings are exact strings consumed by schema 
 | `source:src/ipc.rs:connect_local_stream:interprocess_socket:bc06387294d9:2` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
 | `source:src/kitty_graphics.rs:clear_all_host_graphics:framing_write:d3ff90eb8562:1` | `source_site` | `IN_PROCESS_NO_BOUNDARY` | `in_process.framing_write` |
 | `source:src/kitty_graphics.rs:paint_local_pane_graphics:framing_write:981445715cf7:1` | `source_site` | `IN_PROCESS_NO_BOUNDARY` | `in_process.framing_write` |
+| `source:src/main.rs:main:endpoint_env:0d186d459f85:1` | `source_site` | `IN_PROCESS_NO_BOUNDARY` | `in_process.endpoint_env` |
 | `source:src/main.rs:main:framing_write:59b9e7fc2fe8:1` | `source_site` | `IN_PROCESS_NO_BOUNDARY` | `in_process.framing_write` |
 | `source:src/main.rs:main:framing_write:5dcd1628655a:1` | `source_site` | `IN_PROCESS_NO_BOUNDARY` | `in_process.framing_write` |
 | `source:src/main.rs:main:framing_write:8eeb9c3e7ca4:1` | `source_site` | `IN_PROCESS_NO_BOUNDARY` | `in_process.framing_write` |
@@ -5278,7 +5389,6 @@ Every inventory record is mapped; mappings are exact strings consumed by schema 
 | `source:src/plugin_command.rs:command_for_program:process_spawn:ca78767147ed:1` | `source_site` | `IN_PROCESS_NO_BOUNDARY` | `in_process.process_spawn` |
 | `source:src/protocol/axis_link_v1/carrier.rs:accept:listener_accept:43889f0984ca:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
 | `source:src/protocol/axis_link_v1/carrier.rs:bridge_unchanged:framing_write:fb1a01d3368b:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/protocol/axis_link_v1/carrier.rs:spawn_tasks:framing_write:e55576538169:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
 | `source:src/protocol/axis_link_v1/carrier.rs:write_envelope:framing_write:e55576538169:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
 | `source:src/protocol/axis_link_v1/staging.rs:delete_finalized:filesystem_unlinkat:878f27027742:1` | `source_site` | `IN_PROCESS_NO_BOUNDARY` | `in_process.filesystem_unlinkat` |
 | `source:src/protocol/axis_link_v1/staging.rs:link_anonymous_payload:filesystem_linkat:bd256f29cd72:1` | `source_site` | `IN_PROCESS_NO_BOUNDARY` | `in_process.filesystem_linkat` |
@@ -5340,6 +5450,7 @@ Every inventory record is mapped; mappings are exact strings consumed by schema 
 | `source:src/remote/bridge.rs:impl_FnOnce:endpoint_env:24d7f35c05b9:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
 | `source:src/remote/bridge.rs:impl_FnOnce:process_spawn:e078c0ea21bd:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
 | `source:src/remote/bridge.rs:spawn_bridge_child:child_stdio:3474ab04e0d0:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
+| `source:src/remote/bridge.rs:spawn_bridge_child:child_stdio:7b2a892e1d4c:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
 | `source:src/remote/bridge.rs:spawn_bridge_child:child_stdio:e5ed18108d8e:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
 | `source:src/remote/bridge.rs:start:listener_accept:43889f0984ca:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
 | `source:src/remote/bridge.rs:start:unix_socket:60bab16295db:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
@@ -5369,38 +5480,38 @@ Every inventory record is mapped; mappings are exact strings consumed by schema 
 | `source:src/server/handoff.rs:spawn_handoff_import:process_spawn:5ed2b05bc206:1` | `source_site` | `SERVER_HANDOFF_EXCEPTION` | `exception.server_handoff.process_spawn` |
 | `source:src/server/handoff.rs:spawn_handoff_import_from_verified_path:process_spawn:f4d75e18e800:1` | `source_site` | `SERVER_HANDOFF_EXCEPTION` | `exception.server_handoff.process_spawn` |
 | `source:src/server/headless.rs:spawn_windows_client_accept_thread:listener_accept:43889f0984ca:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:append:framing_write:583f62adaf6e:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:append:framing_write:d3ff90eb8562:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:append:framing_write:e47ac492d592:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:2` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:copy_bounded_hash:framing_write:0484b0eb24a5:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:create_private_file:filesystem_openat:6a11196b1436:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:create_private_file:inherited_fd:13dd9b917e21:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:directory_names:filesystem_dirfd:388be43bbc9d:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:directory_names:filesystem_dirfd:7a26aa7c0d36:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:directory_names:filesystem_dirfd:c4778682cfd7:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:directory_names:filesystem_openat:65223e581624:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:impl_Read:framing_read:09cedc257c82:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:impl_Read:framing_write:d7cb09e1ed2a:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:link_named_noreplace:filesystem_linkat:483f0e9d8c8a:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:open_artifact_unverified:filesystem_openat:65f883efedf3:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:open_artifact_unverified:inherited_fd:13dd9b917e21:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:open_private_file:filesystem_openat:230cbf93bc51:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:open_private_file:inherited_fd:13dd9b917e21:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:open_private_file_unverified:filesystem_openat:bc35772a3813:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:open_private_file_unverified:inherited_fd:13dd9b917e21:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:open_source_artifact:inherited_fd:13dd9b917e21:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:open_update_root_with_creation:filesystem_mkdirat:8008e122d5de:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:open_update_root_with_creation:inherited_fd:13dd9b917e21:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:openat_directory:filesystem_openat:41b3528a17ae:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:openat_directory:inherited_fd:13dd9b917e21:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:persist_staged_index:framing_write:d3ff90eb8562:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:recover_journal:framing_read:0f263d3f436e:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:recover_journal:framing_read:112c306e5767:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:recover_journal:framing_read:74f9db44eb86:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:remove_named:filesystem_unlinkat:2ae797097bea:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
-| `source:src/server/update.rs:rename_named:filesystem_renameat:31bdb5b26d5f:1` | `source_site` | `TRANSPORT_ONLY` | `axis.link.v1.carrier` |
+| `source:src/server/update.rs:append:framing_write:583f62adaf6e:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.framing_write` |
+| `source:src/server/update.rs:append:framing_write:d3ff90eb8562:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.framing_write` |
+| `source:src/server/update.rs:append:framing_write:e47ac492d592:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.framing_write` |
+| `source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.framing_write` |
+| `source:src/server/update.rs:atomic_write:framing_write:de87b7a25d56:2` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.framing_write` |
+| `source:src/server/update.rs:copy_bounded_hash:framing_write:0484b0eb24a5:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.framing_write` |
+| `source:src/server/update.rs:create_private_file:filesystem_openat:6a11196b1436:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.filesystem_openat` |
+| `source:src/server/update.rs:create_private_file:inherited_fd:13dd9b917e21:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.inherited_fd` |
+| `source:src/server/update.rs:directory_names:filesystem_dirfd:388be43bbc9d:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.filesystem_dirfd` |
+| `source:src/server/update.rs:directory_names:filesystem_dirfd:7a26aa7c0d36:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.filesystem_dirfd` |
+| `source:src/server/update.rs:directory_names:filesystem_dirfd:c4778682cfd7:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.filesystem_dirfd` |
+| `source:src/server/update.rs:directory_names:filesystem_openat:65223e581624:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.filesystem_openat` |
+| `source:src/server/update.rs:impl_Read:framing_read:09cedc257c82:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.framing_read` |
+| `source:src/server/update.rs:impl_Read:framing_write:d7cb09e1ed2a:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.framing_write` |
+| `source:src/server/update.rs:link_named_noreplace:filesystem_linkat:483f0e9d8c8a:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.filesystem_linkat` |
+| `source:src/server/update.rs:open_artifact_unverified:filesystem_openat:65f883efedf3:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.filesystem_openat` |
+| `source:src/server/update.rs:open_artifact_unverified:inherited_fd:13dd9b917e21:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.inherited_fd` |
+| `source:src/server/update.rs:open_private_file:filesystem_openat:230cbf93bc51:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.filesystem_openat` |
+| `source:src/server/update.rs:open_private_file:inherited_fd:13dd9b917e21:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.inherited_fd` |
+| `source:src/server/update.rs:open_private_file_unverified:filesystem_openat:bc35772a3813:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.filesystem_openat` |
+| `source:src/server/update.rs:open_private_file_unverified:inherited_fd:13dd9b917e21:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.inherited_fd` |
+| `source:src/server/update.rs:open_source_artifact:inherited_fd:13dd9b917e21:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.inherited_fd` |
+| `source:src/server/update.rs:open_update_root_with_creation:filesystem_mkdirat:8008e122d5de:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.filesystem_mkdirat` |
+| `source:src/server/update.rs:open_update_root_with_creation:inherited_fd:13dd9b917e21:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.inherited_fd` |
+| `source:src/server/update.rs:openat_directory:filesystem_openat:41b3528a17ae:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.filesystem_openat` |
+| `source:src/server/update.rs:openat_directory:inherited_fd:13dd9b917e21:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.inherited_fd` |
+| `source:src/server/update.rs:persist_staged_index:framing_write:d3ff90eb8562:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.framing_write` |
+| `source:src/server/update.rs:recover_journal:framing_read:0f263d3f436e:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.framing_read` |
+| `source:src/server/update.rs:recover_journal:framing_read:112c306e5767:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.framing_read` |
+| `source:src/server/update.rs:recover_journal:framing_read:74f9db44eb86:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.framing_read` |
+| `source:src/server/update.rs:remove_named:filesystem_unlinkat:2ae797097bea:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.filesystem_unlinkat` |
+| `source:src/server/update.rs:rename_named:filesystem_renameat:31bdb5b26d5f:1` | `source_site` | `ADMINISTRATIVE_EXCEPTION` | `exception.administrative.filesystem_renameat` |
 | `source:src/session.rs:active_api_socket_path:endpoint_env:14d952511f85:1` | `source_site` | `IN_PROCESS_NO_BOUNDARY` | `in_process.endpoint_env` |
 | `source:src/session.rs:active_restart_after_update_guidance:endpoint_env:23327ca308bd:1` | `source_site` | `IN_PROCESS_NO_BOUNDARY` | `in_process.endpoint_env` |
 | `source:src/session.rs:active_restart_after_update_guidance:endpoint_env:5bf1022b2e68:1` | `source_site` | `IN_PROCESS_NO_BOUNDARY` | `in_process.endpoint_env` |
@@ -5429,8 +5540,8 @@ Every inventory record is mapped; mappings are exact strings consumed by schema 
 | `source:src/worktree.rs:local_branch_exists:process_spawn:16ac8e4591bf:1` | `source_site` | `IN_PROCESS_NO_BOUNDARY` | `in_process.process_spawn` |
 | `source:src/worktree.rs:run_worktree_command:process_spawn:f6ce5449a4fa:1` | `source_site` | `IN_PROCESS_NO_BOUNDARY` | `in_process.process_spawn` |
 | `surface:bootstrap_installer` | `logical_surface` | `BOOTSTRAP_EXCEPTION` | `exception.bootstrap.AXIS_BOOTSTRAP/1` |
-| `surface:control_plane` | `logical_surface` | `LINK_REQUEST` | `OperationCode.OPERATION_CONNECTION_ADD|OperationCode.OPERATION_SESSION_CREATE|OperationCode.OPERATION_SESSION_DEFAULT|OperationCode.OPERATION_SESSION_DELETE|OperationCode.OPERATION_SESSION_REFRESH|OperationCode.OPERATION_SESSION_RESET|OperationCode.OPERATION_SESSION_START|OperationCode.OPERATION_SESSION_STOP` |
-| `surface:effects` | `logical_surface` | `LINK_STATE` | `ClientEffect.browser_open|ClientEffect.clipboard|ClientEffect.window_title|ClientEffect.notification|ClientEffect.mouse_capture|ClientEffect.input_source|ClientEffect.sound_config` |
+| `surface:control_plane` | `logical_surface` | `LINK_REQUEST` | `OperationCode.OPERATION_SESSION_CREATE|OperationCode.OPERATION_SESSION_DELETE|OperationCode.OPERATION_SESSION_RESET|OperationCode.OPERATION_SESSION_START|OperationCode.OPERATION_SESSION_STOP` |
+| `surface:effects` | `logical_surface` | `LINK_STATE` | `ClientEffect.browser_open|ClientEffect.clipboard|ClientEffect.window_title|ClientEffect.notification` |
 | `surface:full_tui` | `logical_surface` | `LINK_PRESENTATION` | `Envelope.presentation_baseline|Envelope.presentation_frame|Envelope.presentation_control|Envelope.input_batch` |
 | `surface:pane_listener_projection` | `logical_surface` | `LINK_STREAM` | `Domain.DOMAIN_PORT_CATALOG|Snapshot.port_catalog|Delta.port_catalog` |
 | `surface:platform_effect_helpers` | `logical_surface` | `IN_PROCESS_NO_BOUNDARY` | `in_process.client_effect_runtime` |
@@ -5442,4 +5553,4 @@ Every inventory record is mapped; mappings are exact strings consumed by schema 
 | `surface:terminal_attach` | `logical_surface` | `LINK_CONTROL` | `PresentationControl.terminal_attach|PresentationControl.terminal_observe|PresentationControl.terminal_takeover` |
 | `surface:terminal_input_scroll_resize` | `logical_surface` | `LINK_STREAM` | `Envelope.input_batch|StreamOpen.terminal_input` |
 
-Matrix count: **647** records, **0** unmapped.
+Matrix count: **648** records, **0** unmapped.

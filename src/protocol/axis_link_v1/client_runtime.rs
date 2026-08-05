@@ -5,8 +5,11 @@ use std::time::{Duration, Instant};
 
 use prost::Message as _;
 
+#[cfg(test)]
+use super::attachment::platform_supported_capabilities;
+use super::attachment::{available_capabilities, current_link_platform, VerifiedPrincipal};
 use super::carrier::LocalConnection;
-use super::contract::StreamPurpose;
+use super::contract::{StreamPurpose, ROLE_DOMAINS};
 use super::generated::{
     self, envelope, presentation_control, Capability, ClientHello, Domain, Envelope, InputBatch,
     PresentationBaseline, PresentationControl, PresentationEncoding, Priority, ProductIdentity,
@@ -75,7 +78,7 @@ pub struct ClientPresentationState {
     pub sound_revision: String,
     pub sound_enabled: bool,
     pub sound_control_revision: u64,
-    pub window_title: Option<String>,
+    pub window_title: Option<Option<String>>,
     pub notifications: Vec<(String, String, String)>,
 }
 
@@ -214,52 +217,6 @@ pub enum ArtifactUploadResult {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ClientPlatform {
-    Linux,
-    Macos,
-    Windows,
-    Fallback,
-}
-
-fn current_client_platform() -> ClientPlatform {
-    if cfg!(target_os = "linux") {
-        ClientPlatform::Linux
-    } else if cfg!(target_os = "macos") {
-        ClientPlatform::Macos
-    } else if cfg!(windows) {
-        ClientPlatform::Windows
-    } else {
-        ClientPlatform::Fallback
-    }
-}
-
-fn platform_supported_capabilities(platform: ClientPlatform) -> Vec<i32> {
-    (Capability::TerminalRead as i32..=Capability::SessionManage as i32)
-        .filter(|value| {
-            let Ok(capability) = Capability::try_from(*value) else {
-                return false;
-            };
-            match platform {
-                ClientPlatform::Linux | ClientPlatform::Macos => true,
-                ClientPlatform::Windows => !matches!(
-                    capability,
-                    Capability::ClipboardReadMedia | Capability::ClipboardWriteMedia
-                ),
-                ClientPlatform::Fallback => !matches!(
-                    capability,
-                    Capability::ClipboardReadText
-                        | Capability::ClipboardReadMedia
-                        | Capability::ClipboardWriteText
-                        | Capability::ClipboardWriteMedia
-                        | Capability::BrowserOpen
-                ),
-            }
-        })
-        .chain(std::iter::once(Capability::ClientControlPlane as i32))
-        .collect()
-}
-
 pub struct ClientLinkRuntime {
     client_instance_id: [u8; 16],
     attachment_id: [u8; 16],
@@ -275,6 +232,7 @@ pub struct ClientLinkRuntime {
     next_client_message_id: u64,
     draining: bool,
     reconnect_issue: Option<(generated::ReconnectNonceIssue, Instant)>,
+    reconnect_result: Option<Result<(), String>>,
     drain_action: Option<DrainAction>,
     streams: StreamRegistry,
     port_purposes: BTreeMap<u64, generated::PortConnectPurpose>,
@@ -320,7 +278,11 @@ impl ClientLinkRuntime {
         {
             return Err(ClientRuntimeError::InvalidHandshake);
         }
-        let supported_capabilities = platform_supported_capabilities(current_client_platform());
+        let supported_capabilities = available_capabilities(
+            current_link_platform(),
+            super::update_manifest_verifier::production_update_manifest_verifier()
+                .has_configured_keys(),
+        );
         Ok(Self {
             client_instance_id,
             attachment_id,
@@ -339,6 +301,7 @@ impl ClientLinkRuntime {
             next_client_message_id: 1,
             draining: false,
             reconnect_issue: None,
+            reconnect_result: None,
             drain_action: None,
             streams: StreamRegistry::default(),
             port_purposes: BTreeMap::new(),
@@ -491,10 +454,18 @@ impl ClientLinkRuntime {
                 Err(ClientRuntimeError::ProtocolViolation)
             }
             envelope::Body::ReconnectNonceIssue(issue) => self.accept_reconnect_issue(issue),
-            envelope::Body::ReconnectResult(result) if !result.accepted => {
-                Err(ClientRuntimeError::InvalidReconnect)
+            envelope::Body::ReconnectResult(result) => {
+                self.reconnect_result = Some(if result.accepted {
+                    Ok(())
+                } else {
+                    Err(result
+                        .error
+                        .map(|error| error.detail)
+                        .filter(|detail| !detail.is_empty())
+                        .unwrap_or_else(|| "reconnect rejected".into()))
+                });
+                Ok(())
             }
-            envelope::Body::ReconnectResult(_) => Ok(()),
             envelope::Body::Drain(drain) => self.accept_drain(drain),
             envelope::Body::StreamOpen(value) => {
                 self.accept_stream(StreamMessage::Open(value), envelope.message_id)
@@ -624,6 +595,10 @@ impl ClientLinkRuntime {
 
     pub fn take_drain_action(&mut self) -> Option<DrainAction> {
         self.drain_action.take()
+    }
+
+    pub fn take_reconnect_result(&mut self) -> Option<Result<(), String>> {
+        self.reconnect_result.take()
     }
 
     pub fn reconnect_runtime(&self, attachment_id: [u8; 16]) -> Result<Self, ClientRuntimeError> {
@@ -2085,11 +2060,7 @@ impl ClientLinkRuntime {
         let required = match &value {
             Effect::BrowserOpen(_) => Capability::BrowserOpen,
             Effect::Clipboard(_) => capability,
-            Effect::WindowTitle(_)
-            | Effect::Notification(_)
-            | Effect::MouseCapture(_)
-            | Effect::InputSource(_)
-            | Effect::SoundConfig(_) => Capability::RuntimeMutate,
+            Effect::WindowTitle(_) | Effect::Notification(_) => Capability::RuntimeMutate,
         };
         if capability != required {
             return Err(ClientRuntimeError::PermissionDenied);
@@ -2125,19 +2096,7 @@ impl ClientLinkRuntime {
                 {
                     return Err(ClientRuntimeError::ProtocolViolation);
                 }
-                self.presentation_state.window_title = value.title;
-                self.queue_client_effect_result(request_id, Ok(()));
-            }
-            Effect::MouseCapture(value) => {
-                self.set_mouse_capture(value.enabled);
-                self.queue_client_effect_result(request_id, Ok(()));
-            }
-            Effect::InputSource(value) => {
-                self.set_input_source(value.name)?;
-                self.queue_client_effect_result(request_id, Ok(()));
-            }
-            Effect::SoundConfig(value) => {
-                self.set_sound_config(value.revision, value.enabled)?;
+                self.presentation_state.window_title = Some(value.title);
                 self.queue_client_effect_result(request_id, Ok(()));
             }
             Effect::Clipboard(request) => {
@@ -2400,17 +2359,41 @@ fn clipboard_error(code: generated::ErrorCode, detail: &str) -> generated::Error
     }
 }
 
-pub fn serve_initial_handshake<C: Clock + 'static>(
+#[derive(Clone, Debug)]
+pub(crate) struct InitialHandshake {
+    attachment_id: [u8; 16],
+    hello: ClientHello,
+}
+
+impl InitialHandshake {
+    pub(crate) fn attachment_id(&self) -> [u8; 16] {
+        self.attachment_id
+    }
+
+    pub(crate) fn requested_role(&self) -> Option<Role> {
+        Role::try_from(self.hello.requested_role).ok()
+    }
+
+    pub(crate) fn reconnect_present(&self) -> bool {
+        self.hello.reconnect.is_some()
+    }
+}
+
+/// Performs only the blocking transport read and wire validation for an initial hello.
+pub(crate) fn read_initial_handshake(
     connection: &mut LocalConnection,
-    runtime: &mut CanonicalRuntime<C>,
-    requested_domains: &[(Domain, u64)],
-    baseline: PresentationBaseline,
-    limits: generated::LinkLimits,
-) -> Result<[u8; 16], ClientRuntimeError> {
+) -> Result<InitialHandshake, ClientRuntimeError> {
     let envelope = connection
         .read_envelope()
         .map_err(|_| ClientRuntimeError::Transport)?
         .ok_or(ClientRuntimeError::InvalidHandshake)?;
+    initial_handshake_from_envelope(envelope)
+}
+
+/// Applies the canonical initial ClientHello wire validation to one decoded envelope.
+pub(crate) fn initial_handshake_from_envelope(
+    envelope: Envelope,
+) -> Result<InitialHandshake, ClientRuntimeError> {
     if envelope.protocol_major != 1
         || envelope.message_id != 1
         || envelope.attachment_id.len() != 16
@@ -2420,7 +2403,7 @@ pub fn serve_initial_handshake<C: Clock + 'static>(
     {
         return Err(ClientRuntimeError::InvalidHandshake);
     }
-    let attachment_id: [u8; 16] = envelope
+    let attachment_id = envelope
         .attachment_id
         .as_slice()
         .try_into()
@@ -2428,24 +2411,47 @@ pub fn serve_initial_handshake<C: Clock + 'static>(
     let Some(envelope::Body::ClientHello(hello)) = envelope.body else {
         return Err(ClientRuntimeError::InvalidHandshake);
     };
+    Ok(InitialHandshake {
+        attachment_id,
+        hello,
+    })
+}
+
+/// Performs the canonical runtime transition and returns the response for transport delivery.
+pub(crate) fn activate_initial_handshake<C: Clock + 'static>(
+    runtime: &mut CanonicalRuntime<C>,
+    handshake: &InitialHandshake,
+    principal: &VerifiedPrincipal,
+    requested_domains: &[(Domain, u64)],
+    baseline: PresentationBaseline,
+    limits: generated::LinkLimits,
+) -> Result<Envelope, ClientRuntimeError> {
+    let attachment_id = handshake.attachment_id;
     runtime
-        .admit_attachment(attachment_id, connection.verified_principal().clone())
+        .admit_attachment(attachment_id, principal.clone())
         .and_then(|_| {
-            runtime.negotiate_attachment(
-                attachment_id,
-                &hello,
-                connection.verified_principal(),
-                limits,
-            )
+            runtime.negotiate_attachment(attachment_id, &handshake.hello, principal, limits)
         })
         .map_err(runtime_error)?;
-    if let Some(proof) = hello.reconnect.as_ref() {
+    let role = runtime
+        .attachment_role(attachment_id)
+        .map_err(runtime_error)?;
+    let allowed_domains = ROLE_DOMAINS
+        .iter()
+        .find_map(|(candidate, domains)| (*candidate == role as i32).then_some(*domains))
+        .ok_or(ClientRuntimeError::PermissionDenied)?;
+    let requested_domains: Vec<_> = requested_domains
+        .iter()
+        .copied()
+        .filter(|(domain, _)| allowed_domains.contains(&(*domain as i32)))
+        .collect();
+    if let Some(proof) = handshake.hello.reconnect.as_ref() {
         runtime
-            .accept_reconnect_with_presentation(attachment_id, proof, requested_domains, baseline)
-            .map_err(runtime_error)?;
+            .accept_reconnect_with_presentation(attachment_id, proof, &requested_domains, baseline)
+            .map_err(reconnect_runtime_error)?;
     } else {
         runtime
-            .activate_attachment_with_presentation(attachment_id, requested_domains, baseline)
+            .activate_attachment_with_presentation(attachment_id, &requested_domains, baseline)
             .map_err(runtime_error)?;
     }
     let hello = runtime
@@ -2454,16 +2460,36 @@ pub fn serve_initial_handshake<C: Clock + 'static>(
     let (server_instance_id, _) = runtime
         .attachment_envelope_identity(attachment_id)
         .map_err(runtime_error)?;
+    Ok(Envelope {
+        protocol_major: 1,
+        protocol_minor: 0,
+        server_instance_id: server_instance_id.to_vec(),
+        attachment_id: attachment_id.to_vec(),
+        message_id: 1,
+        priority: Priority::ResponseState as i32,
+        body: Some(envelope::Body::ServerHello(hello)),
+    })
+}
+
+pub fn serve_initial_handshake<C: Clock + 'static>(
+    connection: &mut LocalConnection,
+    runtime: &mut CanonicalRuntime<C>,
+    requested_domains: &[(Domain, u64)],
+    baseline: PresentationBaseline,
+    limits: generated::LinkLimits,
+) -> Result<[u8; 16], ClientRuntimeError> {
+    let handshake = read_initial_handshake(connection)?;
+    let attachment_id = handshake.attachment_id();
+    let server_hello = activate_initial_handshake(
+        runtime,
+        &handshake,
+        connection.verified_principal(),
+        requested_domains,
+        baseline,
+        limits,
+    )?;
     connection
-        .write_envelope(&Envelope {
-            protocol_major: 1,
-            protocol_minor: 0,
-            server_instance_id: server_instance_id.to_vec(),
-            attachment_id: attachment_id.to_vec(),
-            message_id: 1,
-            priority: Priority::ResponseState as i32,
-            body: Some(envelope::Body::ServerHello(hello)),
-        })
+        .write_envelope(&server_hello)
         .map_err(|_| ClientRuntimeError::Transport)?;
     Ok(attachment_id)
 }
@@ -2490,6 +2516,15 @@ fn runtime_error(error: RuntimeError) -> ClientRuntimeError {
         RuntimeError::PermissionDenied => ClientRuntimeError::PermissionDenied,
         RuntimeError::BaselineRequired => ClientRuntimeError::BaselineRequired,
         _ => ClientRuntimeError::ProtocolViolation,
+    }
+}
+
+fn reconnect_runtime_error(error: RuntimeError) -> ClientRuntimeError {
+    match error {
+        RuntimeError::InvalidArgument
+        | RuntimeError::FailedPrecondition
+        | RuntimeError::NotFound => ClientRuntimeError::InvalidReconnect,
+        _ => runtime_error(error),
     }
 }
 
@@ -2571,6 +2606,18 @@ mod tests {
         assert_eq!(product.protocol_minor_max, 0);
     }
 
+    #[test]
+    fn reconnect_runtime_error_keeps_reconnect_rejections_typed() {
+        assert_eq!(
+            reconnect_runtime_error(RuntimeError::InvalidArgument),
+            ClientRuntimeError::InvalidReconnect
+        );
+        assert_eq!(
+            reconnect_runtime_error(RuntimeError::PermissionDenied),
+            ClientRuntimeError::PermissionDenied
+        );
+    }
+
     fn baseline(sequence: u64) -> PresentationBaseline {
         PresentationBaseline {
             sequence,
@@ -2600,32 +2647,103 @@ mod tests {
     }
 
     #[test]
-    fn windows_client_hello_omits_only_clipboard_media() {
-        let windows = platform_supported_capabilities(ClientPlatform::Windows);
-        let other = platform_supported_capabilities(ClientPlatform::Linux);
-        assert!(!windows.contains(&(Capability::ClipboardReadMedia as i32)));
-        assert!(!windows.contains(&(Capability::ClipboardWriteMedia as i32)));
+    fn production_zero_key_vs_reviewed_test_key_capability_matrix_is_truthful() {
+        let windows =
+            platform_supported_capabilities(super::super::attachment::LinkPlatform::Windows);
+        let production = super::super::attachment::available_capabilities(
+            super::super::attachment::LinkPlatform::Linux,
+            false,
+        );
+        let reviewed = super::super::attachment::available_capabilities(
+            super::super::attachment::LinkPlatform::Linux,
+            true,
+        );
+        for capability in [
+            Capability::ClipboardReadMedia,
+            Capability::ClipboardWriteMedia,
+            Capability::ArtifactReceive,
+        ] {
+            assert!(!windows.contains(&(capability as i32)), "{capability:?}");
+            assert!(production.contains(&(capability as i32)), "{capability:?}");
+            assert!(reviewed.contains(&(capability as i32)), "{capability:?}");
+        }
+        for capability in [Capability::UpdateStage, Capability::UpdateActivateRequest] {
+            assert!(!windows.contains(&(capability as i32)), "{capability:?}");
+            assert!(!production.contains(&(capability as i32)), "{capability:?}");
+            assert!(reviewed.contains(&(capability as i32)), "{capability:?}");
+        }
         assert!(windows.contains(&(Capability::ClipboardReadText as i32)));
         assert!(windows.contains(&(Capability::ClipboardWriteText as i32)));
-        assert!(windows.contains(&(Capability::ArtifactReceive as i32)));
-        assert!(other.contains(&(Capability::ClipboardReadMedia as i32)));
-        assert!(other.contains(&(Capability::ClipboardWriteMedia as i32)));
     }
 
     #[test]
     fn fallback_client_omits_unsupported_host_effects() {
-        let fallback = platform_supported_capabilities(ClientPlatform::Fallback);
+        let fallback =
+            platform_supported_capabilities(super::super::attachment::LinkPlatform::Unsupported);
         for capability in [
             Capability::ClipboardReadText,
             Capability::ClipboardReadMedia,
             Capability::ClipboardWriteText,
             Capability::ClipboardWriteMedia,
             Capability::BrowserOpen,
+            Capability::ArtifactReceive,
+            Capability::UpdateStage,
+            Capability::UpdateActivateRequest,
         ] {
             assert!(!fallback.contains(&(capability as i32)));
         }
         assert!(fallback.contains(&(Capability::TerminalRead as i32)));
-        assert!(fallback.contains(&(Capability::ArtifactReceive as i32)));
+    }
+
+    #[test]
+    fn split_initial_handshake_reads_before_runtime_activation() {
+        let path = std::env::temp_dir().join(format!(
+            "axis-link-split-handshake-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let endpoint = super::super::carrier::LocalEndpoint::bind_at(path.clone()).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut connection = endpoint.accept().unwrap();
+            let handshake = read_initial_handshake(&mut connection).unwrap();
+            let attachment = handshake.attachment_id();
+            let mut runtime = CanonicalRuntime::new_for_session(
+                [1; 16],
+                [2; 16],
+                "test".into(),
+                ManualClock::default(),
+            )
+            .unwrap();
+            let server_hello = activate_initial_handshake(
+                &mut runtime,
+                &handshake,
+                connection.verified_principal(),
+                &[(Domain::Session, 0)],
+                baseline(1),
+                production_limits(),
+            )
+            .unwrap();
+            assert_eq!(server_hello.attachment_id, attachment);
+            assert!(matches!(
+                server_hello.body,
+                Some(envelope::Body::ServerHello(_))
+            ));
+            connection.write_envelope(&server_hello).unwrap();
+        });
+
+        let mut connection = LocalConnection::connect_at(&path).unwrap();
+        let mut client = hello_for(Role::FullApp, [9; 16]);
+        connection
+            .write_envelope(&client.hello_envelope(None))
+            .unwrap();
+        assert!(matches!(
+            connection.read_envelope().unwrap().unwrap().body,
+            Some(envelope::Body::ServerHello(_))
+        ));
+        server.join().unwrap();
     }
 
     #[test]
@@ -2672,6 +2790,481 @@ mod tests {
         assert!(!client.presentation.baseline_required());
         assert_eq!(client.presentation.frame_sequence(), 1);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn link_full_app_product_parity_reconnect_proof_local_carrier() {
+        use super::super::attachment::{LifecycleError, RandomSource};
+        use super::super::carrier::LocalEndpoint;
+        use super::super::state::TargetOwnership;
+        use super::super::terminal::TerminalDispatch;
+        use crate::protocol::axis_link_v1::generated::{
+            presentation_baseline, presentation_frame, snapshot, InputEvent, PaneCatalogState,
+            PaneRectangle, PaneState, PresentationFrame, RawInput, SessionState, TabCatalogState,
+            TabState, WorkspaceCatalogState, WorkspaceState,
+        };
+
+        struct Rng;
+        impl RandomSource for Rng {
+            fn fill(&mut self, bytes: &mut [u8]) -> Result<(), LifecycleError> {
+                bytes.fill(0xa5);
+                Ok(())
+            }
+        }
+
+        fn install_product_state(runtime: &mut CanonicalRuntime<ManualClock>) {
+            runtime
+                .install_initial_snapshots(vec![
+                    generated::Snapshot {
+                        domain: Domain::Session as i32,
+                        revision: 1,
+                        complete: true,
+                        value: Some(snapshot::Value::Session(SessionState {
+                            session_id: "session".into(),
+                            name: "product parity".into(),
+                            focused_workspace_id: Some("workspace".into()),
+                            ownership_generation: 7,
+                        })),
+                    },
+                    generated::Snapshot {
+                        domain: Domain::Workspaces as i32,
+                        revision: 1,
+                        complete: true,
+                        value: Some(snapshot::Value::Workspaces(WorkspaceCatalogState {
+                            workspaces: vec![WorkspaceState {
+                                workspace_id: "workspace".into(),
+                                name: "product parity".into(),
+                                pinned: false,
+                                focused_tab_id: Some("tab".into()),
+                                lifecycle: "running".into(),
+                                ownership_generation: 7,
+                            }],
+                            worktrees: vec![],
+                        })),
+                    },
+                    generated::Snapshot {
+                        domain: Domain::Tabs as i32,
+                        revision: 1,
+                        complete: true,
+                        value: Some(snapshot::Value::Tabs(TabCatalogState {
+                            tabs: vec![TabState {
+                                tab_id: "tab".into(),
+                                workspace_id: "workspace".into(),
+                                name: "product parity".into(),
+                                focused_pane_id: Some("pane".into()),
+                                position: 0,
+                            }],
+                        })),
+                    },
+                    generated::Snapshot {
+                        domain: Domain::Panes as i32,
+                        revision: 1,
+                        complete: true,
+                        value: Some(snapshot::Value::Panes(PaneCatalogState {
+                            panes: vec![PaneState {
+                                pane_id: "pane".into(),
+                                tab_id: "tab".into(),
+                                workspace_id: "workspace".into(),
+                                name: "product parity".into(),
+                                dimensions: Some(generated::Dimensions {
+                                    columns: 80,
+                                    rows: 24,
+                                    pixel_width: 800,
+                                    pixel_height: 480,
+                                }),
+                                ownership_generation: 7,
+                                outer_rectangle: Some(PaneRectangle {
+                                    x: 0,
+                                    y: 0,
+                                    width: 80,
+                                    height: 24,
+                                }),
+                                layout_order: 0,
+                                focused: true,
+                                layout_ownership_generation: 7,
+                                content_rectangle: Some(PaneRectangle {
+                                    x: 0,
+                                    y: 0,
+                                    width: 80,
+                                    height: 24,
+                                }),
+                                ..Default::default()
+                            }],
+                        })),
+                    },
+                    generated::Snapshot {
+                        domain: Domain::Terminals as i32,
+                        revision: 1,
+                        complete: true,
+                        value: Some(snapshot::Value::Terminals(Default::default())),
+                    },
+                    generated::Snapshot {
+                        domain: Domain::PortCatalog as i32,
+                        revision: 1,
+                        complete: true,
+                        value: Some(snapshot::Value::PortCatalog(Default::default())),
+                    },
+                ])
+                .unwrap();
+        }
+
+        fn product_baseline(sequence: u64) -> PresentationBaseline {
+            PresentationBaseline {
+                sequence,
+                dimensions: Some(generated::Dimensions {
+                    columns: 80,
+                    rows: 24,
+                    pixel_width: 800,
+                    pixel_height: 480,
+                }),
+                encoding: PresentationEncoding::AnsiBytes as i32,
+                content: Some(presentation_baseline::Content::Ansi(vec![b' '; 80 * 24])),
+                graphics: vec![],
+            }
+        }
+
+        fn socket_path(label: &str) -> std::path::PathBuf {
+            std::env::temp_dir().join(format!(
+                "axis-link-{label}-{}-{}.sock",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ))
+        }
+
+        let requested_domains = [
+            (Domain::Session, 0),
+            (Domain::Workspaces, 0),
+            (Domain::Tabs, 0),
+            (Domain::Panes, 0),
+        ];
+        let old_server = [0x11; 16];
+        let old_process = [0x12; 16];
+        let new_server = [0x21; 16];
+        let new_process = [0x22; 16];
+        let old_attachment = [0x31; 16];
+        let new_attachment = [0x32; 16];
+        let replay_attachment = [0x33; 16];
+        let mut old_runtime = CanonicalRuntime::new_for_session(
+            old_server,
+            old_process,
+            "session".into(),
+            ManualClock::default(),
+        )
+        .unwrap();
+        install_product_state(&mut old_runtime);
+
+        let old_endpoint = LocalEndpoint::bind_at(socket_path("reconnect-old")).unwrap();
+        let mut old_client_connection = LocalConnection::connect_at(old_endpoint.path()).unwrap();
+        old_client_connection
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+        let mut old_server_connection = old_endpoint.accept().unwrap();
+        let mut client = ClientLinkRuntime::new(
+            old_attachment,
+            old_attachment,
+            Role::FullApp,
+            vec![PresentationEncoding::AnsiBytes],
+        )
+        .unwrap();
+        let first_hello = client.hello_envelope(None);
+        old_client_connection.write_envelope(&first_hello).unwrap();
+        assert_eq!(
+            serve_initial_handshake(
+                &mut old_server_connection,
+                &mut old_runtime,
+                &requested_domains,
+                product_baseline(1),
+                production_limits(),
+            )
+            .unwrap(),
+            old_attachment
+        );
+        assert_eq!(
+            flush_server_outbound(&mut old_server_connection, &mut old_runtime, old_attachment)
+                .unwrap(),
+            5
+        );
+
+        let mut old_server_hellos = 0;
+        let mut old_baselines = 0;
+        for _ in 0..32 {
+            let envelope = old_client_connection.read_envelope().unwrap().unwrap();
+            old_server_hellos += usize::from(matches!(
+                envelope.body,
+                Some(envelope::Body::ServerHello(_))
+            ));
+            old_baselines += usize::from(matches!(
+                envelope.body,
+                Some(envelope::Body::PresentationBaseline(PresentationBaseline {
+                    sequence: 1,
+                    ..
+                }))
+            ));
+            client.accept_server_envelope(envelope).unwrap();
+            if !client.presentation.baseline_required()
+                && client.runtime_state.value(Domain::Session).is_some()
+                && client.runtime_state.value(Domain::Panes).is_some()
+            {
+                break;
+            }
+        }
+        assert_eq!((old_server_hellos, old_baselines), (1, 1));
+        let snapshot::Value::Panes(old_panes) = client.runtime_state.value(Domain::Panes).unwrap()
+        else {
+            panic!("old pane projection")
+        };
+        assert!(matches!(old_panes.panes.as_slice(), [pane]
+            if pane.pane_id == "pane" && pane.workspace_id == "workspace"
+                && pane.dimensions.as_ref().is_some_and(|size| (size.columns, size.rows) == (80, 24))));
+        let principal = old_server_connection.verified_principal().clone();
+        old_runtime
+            .set_target_ownership(TargetOwnership {
+                workspace_id: "workspace".into(),
+                pane_id: "pane".into(),
+                generation: 7,
+                principal: principal.clone(),
+                active_attachment_id: old_attachment,
+                foreground: true,
+            })
+            .unwrap();
+
+        let transfer = old_runtime
+            .prepare_transferable_reconnect_drain(
+                old_attachment,
+                new_server.to_vec(),
+                "context".into(),
+                1_000,
+                &mut Rng,
+            )
+            .unwrap();
+        assert_eq!(
+            flush_server_outbound(&mut old_server_connection, &mut old_runtime, old_attachment)
+                .unwrap(),
+            2
+        );
+        for _ in 0..2 {
+            client
+                .accept_server_envelope(old_client_connection.read_envelope().unwrap().unwrap())
+                .unwrap();
+        }
+        let Some(DrainAction::Reconnect { proof, deadline }) = client.take_drain_action() else {
+            panic!("typed reconnect nonce plus Drain must request reconnect")
+        };
+        assert_eq!(proof.nonce, transfer.issue.as_ref().unwrap().nonce);
+        assert!(deadline > Instant::now());
+        assert!(matches!(
+            client
+                .take_stream_outbound()
+                .and_then(|envelope| envelope.body),
+            Some(envelope::Body::DrainReady(_))
+        ));
+        assert!(old_runtime.writer_dequeue(old_attachment).is_none());
+
+        drop(old_server_connection);
+        drop(old_client_connection);
+        drop(old_endpoint);
+
+        let mut replacement = CanonicalRuntime::new_for_session(
+            new_server,
+            new_process,
+            "session".into(),
+            ManualClock::default(),
+        )
+        .unwrap();
+        install_product_state(&mut replacement);
+        replacement
+            .set_target_ownership(TargetOwnership {
+                workspace_id: "workspace".into(),
+                pane_id: "pane".into(),
+                generation: 7,
+                principal: principal.clone(),
+                active_attachment_id: old_attachment,
+                foreground: true,
+            })
+            .unwrap();
+        // Restored identity is ownership metadata only; no old carrier runtime is installed.
+        replacement
+            .install_transferable_reconnect_nonces(&[transfer], &new_server, "context")
+            .unwrap();
+
+        let replacement_endpoint = LocalEndpoint::bind_at(socket_path("reconnect-new")).unwrap();
+        let mut reconnect_connection =
+            LocalConnection::connect_at(replacement_endpoint.path()).unwrap();
+        reconnect_connection
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+        let mut replacement_connection = replacement_endpoint.accept().unwrap();
+        let mut reconnect_client = client.reconnect_runtime(new_attachment).unwrap();
+        assert_ne!(reconnect_client.client_instance_id(), new_attachment);
+        reconnect_connection
+            .write_envelope(&reconnect_client.hello_envelope(Some(proof.clone())))
+            .unwrap();
+        assert_eq!(
+            serve_initial_handshake(
+                &mut replacement_connection,
+                &mut replacement,
+                &requested_domains,
+                product_baseline(1),
+                production_limits(),
+            )
+            .unwrap(),
+            new_attachment
+        );
+        assert_eq!(
+            flush_server_outbound(
+                &mut replacement_connection,
+                &mut replacement,
+                new_attachment
+            )
+            .unwrap(),
+            5
+        );
+
+        let mut new_server_hellos = 0;
+        let mut new_baselines = 0;
+        for _ in 0..32 {
+            let envelope = reconnect_connection.read_envelope().unwrap().unwrap();
+            new_server_hellos += usize::from(matches!(
+                &envelope.body,
+                Some(envelope::Body::ServerHello(hello))
+                    if hello.process_epoch == new_process && hello.session_id == "session"
+            ));
+            new_baselines += usize::from(matches!(
+                envelope.body,
+                Some(envelope::Body::PresentationBaseline(PresentationBaseline {
+                    sequence: 1,
+                    ..
+                }))
+            ));
+            reconnect_client.accept_server_envelope(envelope).unwrap();
+            if !reconnect_client.presentation.baseline_required()
+                && reconnect_client
+                    .runtime_state
+                    .value(Domain::Session)
+                    .is_some()
+                && reconnect_client
+                    .runtime_state
+                    .value(Domain::Panes)
+                    .is_some()
+            {
+                break;
+            }
+        }
+        assert_eq!((new_server_hellos, new_baselines), (1, 1));
+        let ownership = replacement
+            .target_ownership_for_test("workspace", "pane")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ownership.active_attachment_id, new_attachment);
+        assert_eq!(ownership.generation, 8);
+        assert!(ownership.foreground);
+        assert!(!replacement.attachment_is_open(old_attachment));
+        assert_eq!(replacement.aggregate_usage(), (0, 0, 0));
+        assert!(replacement.writer_dequeue(old_attachment).is_none());
+        assert!(reconnect_client.take_stream_outbound().is_none());
+        assert!(reconnect_client.take_host_effect().is_none());
+
+        let marker = b"reconnect-product-parity".to_vec();
+        reconnect_connection
+            .write_envelope(
+                &reconnect_client
+                    .input_batch(
+                        "pane".into(),
+                        ownership.generation,
+                        vec![InputEvent {
+                            event: Some(input_event::Event::Raw(RawInput {
+                                data: marker.clone(),
+                            })),
+                        }],
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+        let input_envelope = replacement_connection.read_envelope().unwrap().unwrap();
+        replacement
+            .validate_client_envelope(new_attachment, &input_envelope)
+            .unwrap();
+        let Some(envelope::Body::InputBatch(batch)) = input_envelope.body else {
+            panic!("typed marker input batch")
+        };
+        assert_eq!(
+            replacement
+                .dispatch_input_batch(new_attachment, batch)
+                .unwrap(),
+            TerminalDispatch::Input {
+                pane_id: "pane".into(),
+                ownership_generation: 8,
+                events: vec![InputEvent {
+                    event: Some(input_event::Event::Raw(RawInput { data: marker })),
+                }],
+            }
+        );
+        replacement
+            .publish_presentation_frame(
+                new_attachment,
+                PresentationFrame {
+                    sequence: 2,
+                    baseline_sequence: 1,
+                    dimensions: product_baseline(1).dimensions,
+                    encoding: PresentationEncoding::AnsiBytes as i32,
+                    content: Some(presentation_frame::Content::Ansi(vec![b'R'; 80 * 24])),
+                    graphics: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            flush_server_outbound(
+                &mut replacement_connection,
+                &mut replacement,
+                new_attachment
+            )
+            .unwrap(),
+            1
+        );
+        let frame = reconnect_connection.read_envelope().unwrap().unwrap();
+        assert!(matches!(
+            frame.body,
+            Some(envelope::Body::PresentationFrame(_))
+        ));
+        reconnect_client.accept_server_envelope(frame).unwrap();
+        assert_eq!(reconnect_client.presentation.frame_sequence(), 2);
+
+        let mut replay_connection =
+            LocalConnection::connect_at(replacement_endpoint.path()).unwrap();
+        replay_connection
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+        let mut replay_server_connection = replacement_endpoint.accept().unwrap();
+        let mut replay_client = client.reconnect_runtime(replay_attachment).unwrap();
+        replay_connection
+            .write_envelope(&replay_client.hello_envelope(Some(proof)))
+            .unwrap();
+        assert_eq!(
+            serve_initial_handshake(
+                &mut replay_server_connection,
+                &mut replacement,
+                &requested_domains,
+                product_baseline(1),
+                production_limits(),
+            ),
+            Err(ClientRuntimeError::InvalidReconnect)
+        );
+        assert!(replacement.writer_dequeue(replay_attachment).is_none());
+        assert_eq!(
+            replacement
+                .target_ownership_for_test("workspace", "pane")
+                .unwrap()
+                .unwrap()
+                .active_attachment_id,
+            new_attachment
+        );
+        assert_ne!(
+            (old_server, old_process, old_attachment),
+            (new_server, new_process, new_attachment)
+        );
     }
 
     fn control_envelope(attachment: [u8; 16], message_id: u64, body: envelope::Body) -> Envelope {
@@ -2999,13 +3592,14 @@ mod tests {
     }
 
     #[test]
-    fn host_effects_are_authorized_bounded_and_completed_exactly_once() {
+    fn full_host_effect_matrix_is_authorized_and_completed_exactly_once() {
         let attachment = [30; 16];
         let mut client = hello_for(Role::FullApp, attachment);
         install_effect_target(&mut client);
         client.granted_capabilities.extend([
             Capability::RuntimeMutate as i32,
             Capability::BrowserOpen as i32,
+            Capability::ClipboardWriteText as i32,
         ]);
 
         client
@@ -3019,8 +3613,8 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(
-            client.presentation_state.window_title.as_deref(),
-            Some("Axis")
+            client.presentation_state.window_title.take(),
+            Some(Some("Axis".into()))
         );
         assert!(matches!(
             client.take_stream_outbound().and_then(|value| value.body),
@@ -3034,6 +3628,24 @@ mod tests {
                 attachment,
                 2,
                 Capability::RuntimeMutate,
+                generated::client_effect::Effect::WindowTitle(generated::WindowTitle {
+                    title: None,
+                }),
+            ))
+            .unwrap();
+        assert_eq!(client.presentation_state.window_title.take(), Some(None));
+        assert!(matches!(
+            client.take_stream_outbound().and_then(|value| value.body),
+            Some(envelope::Body::ClientEffectResult(
+                generated::ClientEffectResult { request_id: 2, .. }
+            ))
+        ));
+
+        client
+            .accept_server_envelope(client_effect_envelope(
+                attachment,
+                3,
+                Capability::RuntimeMutate,
                 generated::client_effect::Effect::Notification(generated::Notification {
                     title: "Ready".into(),
                     body: "pane ready".into(),
@@ -3043,18 +3655,72 @@ mod tests {
             .unwrap();
         assert!(matches!(
             client.take_host_effect(),
-            Some(ClientHostEffect::Notification { request_id: 2, .. })
+            Some(ClientHostEffect::Notification { request_id: 3, .. })
         ));
-        assert!(client.complete_host_effect(2, Ok(())));
-        assert!(!client.complete_host_effect(2, Ok(())));
-        assert!(!client.complete_host_effect(999, Ok(())));
+        assert!(client.complete_host_effect(3, Ok(())));
+        assert!(!client.complete_host_effect(3, Ok(())));
         assert!(matches!(
             client.take_stream_outbound().and_then(|value| value.body),
             Some(envelope::Body::ClientEffectResult(
-                generated::ClientEffectResult { request_id: 2, .. }
+                generated::ClientEffectResult { request_id: 3, .. }
             ))
         ));
-        assert!(client.take_stream_outbound().is_none());
+
+        client
+            .accept_server_envelope(client_effect_envelope(
+                attachment,
+                4,
+                Capability::BrowserOpen,
+                generated::client_effect::Effect::BrowserOpen(generated::BrowserTarget {
+                    url: "https://example.invalid".into(),
+                    workspace_id: "workspace".into(),
+                    pane_id: "pane".into(),
+                    ownership_generation: 1,
+                    target_attachment_id: attachment.to_vec(),
+                }),
+            ))
+            .unwrap();
+        assert!(matches!(
+            client.take_host_effect(),
+            Some(ClientHostEffect::BrowserOpen { request_id: 4, .. })
+        ));
+        assert!(client.complete_host_effect(4, Ok(())));
+        assert!(!client.complete_host_effect(4, Ok(())));
+
+        client
+            .accept_server_envelope(client_effect_envelope(
+                attachment,
+                5,
+                Capability::ClipboardWriteText,
+                generated::client_effect::Effect::Clipboard(generated::ClipboardRequest {
+                    media_class: generated::ClipboardMediaClass::Text as i32,
+                    offer: Some(generated::ClipboardOffer {
+                        text: Some("copied".into()),
+                        ..Default::default()
+                    }),
+                    workspace_id: "workspace".into(),
+                    pane_id: "pane".into(),
+                    ownership_generation: 1,
+                    target_attachment_id: attachment.to_vec(),
+                    ..Default::default()
+                }),
+            ))
+            .unwrap();
+        assert!(matches!(
+            client.take_host_effect(),
+            Some(ClientHostEffect::Clipboard { request_id: 5, .. })
+        ));
+        assert!(client.complete_clipboard_effect(5, Ok(None)));
+        assert!(!client.complete_clipboard_effect(5, Ok(None)));
+        assert!(!client.complete_host_effect(999, Ok(())));
+
+        let completed = std::iter::from_fn(|| client.take_stream_outbound())
+            .filter_map(|value| match value.body {
+                Some(envelope::Body::ClientEffectResult(result)) => Some(result.request_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(completed, vec![4, 5]);
 
         for request_id in 10..10 + MAX_CLIENT_HOST_EFFECTS as u64 {
             client
@@ -3382,7 +4048,7 @@ mod tests {
     }
 
     #[test]
-    fn host_presentation_controls_track_changes_idempotently_and_validate_bounds() {
+    fn link_client_effect_owner_correlation_sound_control_is_direct() {
         let mut client = hello_for(Role::FullApp, [31; 16]);
         client
             .apply_presentation_control(PresentationControl {
@@ -3797,14 +4463,26 @@ mod tests {
                     PresentationControl {
                         control: Some(presentation_control::Control::TerminalObserve(
                             generated::TerminalObserve {
-                                pane_id: "pane".into()
+                                pane_id: "pane".into(),
+                                dimensions: Some(generated::Dimensions {
+                                    columns: 80,
+                                    rows: 24,
+                                    pixel_width: 0,
+                                    pixel_height: 0,
+                                }),
                             },
                         )),
                     },
                 )
                 .unwrap(),
             TerminalDispatch::Observe {
-                pane_id: "pane".into()
+                pane_id: "pane".into(),
+                dimensions: generated::Dimensions {
+                    columns: 80,
+                    rows: 24,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
             }
         );
         assert_eq!(
@@ -3847,7 +4525,7 @@ mod tests {
     }
 
     #[test]
-    fn port_stream_is_credit_bounded_and_reports_half_close_release_and_abort() {
+    fn link_port_relay_backpressure_removal_credit_and_dual_half_close() {
         let mut client = hello_for(Role::FullApp, [39; 16]);
         client
             .granted_capabilities

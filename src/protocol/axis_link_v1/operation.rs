@@ -96,9 +96,11 @@ pub enum ResultKind {
     Plugin,
     PortCatalog,
     PortMappings,
-    ReconnectNonce,
     Resources,
     Session,
+    SessionCatalog,
+    SessionInspect,
+    SessionList,
     StagedObject,
     Tab,
     Text,
@@ -153,7 +155,7 @@ pub struct OperationMetadata {
     pub mutation: MutationPolicy,
 }
 
-pub const OPERATION_COUNT: usize = 121;
+pub const OPERATION_COUNT: usize = 120;
 pub static OPERATIONS: [OperationMetadata; OPERATION_COUNT] = [
     OperationMetadata {
         operation: OperationCode::OperationAgentExplain,
@@ -309,7 +311,7 @@ pub static OPERATIONS: [OperationMetadata; OPERATION_COUNT] = [
         idempotent: false,
         max_deadline_ms: 5000,
         mutation: MutationPolicy::Forbidden,
-        commit: CommitSemantics::StateOrSnapshotFence,
+        commit: CommitSemantics::ForegroundOwnerClientEffect,
     },
     OperationMetadata {
         operation: OperationCode::OperationClientWindowTitleClear,
@@ -318,11 +320,11 @@ pub static OPERATIONS: [OperationMetadata; OPERATION_COUNT] = [
         result: ResultKind::Api,
         capability: Capability::RuntimeMutate,
         domain: Domain::Session,
-        roles: &[Role::FullApp],
+        roles: &[Role::FullApp, Role::Automation],
         idempotent: false,
         max_deadline_ms: 30000,
-        mutation: MutationPolicy::Required,
-        commit: CommitSemantics::StateOrSnapshotFence,
+        mutation: MutationPolicy::Forbidden,
+        commit: CommitSemantics::ForegroundOwnerClientEffect,
     },
     OperationMetadata {
         operation: OperationCode::OperationClientWindowTitleSet,
@@ -331,11 +333,11 @@ pub static OPERATIONS: [OperationMetadata; OPERATION_COUNT] = [
         result: ResultKind::Api,
         capability: Capability::RuntimeMutate,
         domain: Domain::Session,
-        roles: &[Role::FullApp],
+        roles: &[Role::FullApp, Role::Automation],
         idempotent: false,
         max_deadline_ms: 30000,
-        mutation: MutationPolicy::Required,
-        commit: CommitSemantics::StateOrSnapshotFence,
+        mutation: MutationPolicy::Forbidden,
+        commit: CommitSemantics::ForegroundOwnerClientEffect,
     },
     OperationMetadata {
         operation: OperationCode::OperationEventsSubscribe,
@@ -435,11 +437,11 @@ pub static OPERATIONS: [OperationMetadata; OPERATION_COUNT] = [
         result: ResultKind::Api,
         capability: Capability::RuntimeMutate,
         domain: Domain::Session,
-        roles: &[Role::FullApp],
+        roles: &[Role::FullApp, Role::Automation],
         idempotent: false,
         max_deadline_ms: 30000,
-        mutation: MutationPolicy::Required,
-        commit: CommitSemantics::StateOrSnapshotFence,
+        mutation: MutationPolicy::Forbidden,
+        commit: CommitSemantics::ForegroundOwnerClientEffect,
     },
     OperationMetadata {
         operation: OperationCode::OperationPaneClearAgentAuthority,
@@ -1531,19 +1533,6 @@ pub static OPERATIONS: [OperationMetadata; OPERATION_COUNT] = [
         commit: CommitSemantics::StateOrSnapshotFence,
     },
     OperationMetadata {
-        operation: OperationCode::OperationReconnectNonceRequest,
-        argument: ArgumentKind::Empty,
-        result_code: ResultCode::ResultReconnectNonce,
-        result: ResultKind::ReconnectNonce,
-        capability: Capability::SessionManage,
-        domain: Domain::Session,
-        roles: &[Role::FullApp, Role::Automation],
-        idempotent: false,
-        max_deadline_ms: 5000,
-        mutation: MutationPolicy::Forbidden,
-        commit: CommitSemantics::StateOrSnapshotFence,
-    },
-    OperationMetadata {
         operation: OperationCode::OperationSessionCreate,
         argument: ArgumentKind::Mutation,
         result_code: ResultCode::ResultOk,
@@ -1553,20 +1542,7 @@ pub static OPERATIONS: [OperationMetadata; OPERATION_COUNT] = [
         roles: &[Role::FullApp, Role::Automation],
         idempotent: false,
         max_deadline_ms: 30000,
-        mutation: MutationPolicy::Forbidden,
-        commit: CommitSemantics::StateOrSnapshotFence,
-    },
-    OperationMetadata {
-        operation: OperationCode::OperationSessionDefault,
-        argument: ArgumentKind::Selector,
-        result_code: ResultCode::ResultOk,
-        result: ResultKind::Empty,
-        capability: Capability::SessionManage,
-        domain: Domain::Session,
-        roles: &[Role::FullApp, Role::Automation],
-        idempotent: true,
-        max_deadline_ms: 30000,
-        mutation: MutationPolicy::Forbidden,
+        mutation: MutationPolicy::Required,
         commit: CommitSemantics::StateOrSnapshotFence,
     },
     OperationMetadata {
@@ -1579,20 +1555,7 @@ pub static OPERATIONS: [OperationMetadata; OPERATION_COUNT] = [
         roles: &[Role::FullApp, Role::Automation],
         idempotent: false,
         max_deadline_ms: 30000,
-        mutation: MutationPolicy::Forbidden,
-        commit: CommitSemantics::StateOrSnapshotFence,
-    },
-    OperationMetadata {
-        operation: OperationCode::OperationSessionRefresh,
-        argument: ArgumentKind::Mutation,
-        result_code: ResultCode::ResultOk,
-        result: ResultKind::Empty,
-        capability: Capability::SessionManage,
-        domain: Domain::Session,
-        roles: &[Role::FullApp, Role::Automation],
-        idempotent: false,
-        max_deadline_ms: 30000,
-        mutation: MutationPolicy::Forbidden,
+        mutation: MutationPolicy::Required,
         commit: CommitSemantics::StateOrSnapshotFence,
     },
     OperationMetadata {
@@ -1605,7 +1568,7 @@ pub static OPERATIONS: [OperationMetadata; OPERATION_COUNT] = [
         roles: &[Role::FullApp, Role::Automation],
         idempotent: false,
         max_deadline_ms: 30000,
-        mutation: MutationPolicy::Forbidden,
+        mutation: MutationPolicy::Required,
         commit: CommitSemantics::StateOrSnapshotFence,
     },
     OperationMetadata {
@@ -1618,7 +1581,7 @@ pub static OPERATIONS: [OperationMetadata; OPERATION_COUNT] = [
         roles: &[Role::FullApp, Role::Automation],
         idempotent: false,
         max_deadline_ms: 30000,
-        mutation: MutationPolicy::Forbidden,
+        mutation: MutationPolicy::Required,
         commit: CommitSemantics::StateOrSnapshotFence,
     },
     OperationMetadata {
@@ -1631,20 +1594,7 @@ pub static OPERATIONS: [OperationMetadata; OPERATION_COUNT] = [
         roles: &[Role::FullApp, Role::Automation],
         idempotent: false,
         max_deadline_ms: 30000,
-        mutation: MutationPolicy::Forbidden,
-        commit: CommitSemantics::StateOrSnapshotFence,
-    },
-    OperationMetadata {
-        operation: OperationCode::OperationConnectionAdd,
-        argument: ArgumentKind::Connection,
-        result_code: ResultCode::ResultOk,
-        result: ResultKind::Empty,
-        capability: Capability::SessionManage,
-        domain: Domain::Session,
-        roles: &[Role::FullApp, Role::Automation],
-        idempotent: false,
-        max_deadline_ms: 30000,
-        mutation: MutationPolicy::Forbidden,
+        mutation: MutationPolicy::Required,
         commit: CommitSemantics::StateOrSnapshotFence,
     },
     OperationMetadata {
@@ -1737,6 +1687,45 @@ pub static OPERATIONS: [OperationMetadata; OPERATION_COUNT] = [
         max_deadline_ms: 30000,
         mutation: MutationPolicy::Forbidden,
         commit: CommitSemantics::ImmutableObservabilitySnapshotFence,
+    },
+    OperationMetadata {
+        operation: OperationCode::OperationSessionList,
+        argument: ArgumentKind::Empty,
+        result_code: ResultCode::ResultSessionList,
+        result: ResultKind::SessionList,
+        capability: Capability::SessionManage,
+        domain: Domain::Session,
+        roles: &[Role::FullApp, Role::Automation],
+        idempotent: true,
+        max_deadline_ms: 5000,
+        mutation: MutationPolicy::Forbidden,
+        commit: CommitSemantics::StateOrSnapshotFence,
+    },
+    OperationMetadata {
+        operation: OperationCode::OperationSessionCatalog,
+        argument: ArgumentKind::Empty,
+        result_code: ResultCode::ResultSessionCatalog,
+        result: ResultKind::SessionCatalog,
+        capability: Capability::SessionManage,
+        domain: Domain::Session,
+        roles: &[Role::FullApp, Role::Automation],
+        idempotent: true,
+        max_deadline_ms: 5000,
+        mutation: MutationPolicy::Forbidden,
+        commit: CommitSemantics::StateOrSnapshotFence,
+    },
+    OperationMetadata {
+        operation: OperationCode::OperationSessionInspect,
+        argument: ArgumentKind::Selector,
+        result_code: ResultCode::ResultSessionInspect,
+        result: ResultKind::SessionInspect,
+        capability: Capability::SessionManage,
+        domain: Domain::Session,
+        roles: &[Role::FullApp, Role::Automation],
+        idempotent: true,
+        max_deadline_ms: 5000,
+        mutation: MutationPolicy::Forbidden,
+        commit: CommitSemantics::StateOrSnapshotFence,
     },
 ];
 
@@ -1848,22 +1837,21 @@ pub const fn metadata(operation: OperationCode) -> Option<&'static OperationMeta
         OperationCode::OperationClipboardContentRequestMedia => 102,
         OperationCode::OperationUpdateStage => 103,
         OperationCode::OperationUpdateActivateRequest => 104,
-        OperationCode::OperationReconnectNonceRequest => 105,
-        OperationCode::OperationSessionCreate => 106,
-        OperationCode::OperationSessionDefault => 107,
-        OperationCode::OperationSessionDelete => 108,
-        OperationCode::OperationSessionRefresh => 109,
-        OperationCode::OperationSessionReset => 110,
-        OperationCode::OperationSessionStart => 111,
-        OperationCode::OperationSessionStop => 112,
-        OperationCode::OperationConnectionAdd => 113,
-        OperationCode::OperationLinkPeers => 114,
-        OperationCode::OperationLinkInspect => 115,
-        OperationCode::OperationLinkCapabilities => 116,
-        OperationCode::OperationLinkDomains => 117,
-        OperationCode::OperationLinkStreams => 118,
-        OperationCode::OperationLinkEvents => 119,
-        OperationCode::OperationLinkDoctor => 120,
+        OperationCode::OperationSessionCreate => 105,
+        OperationCode::OperationSessionDelete => 106,
+        OperationCode::OperationSessionReset => 107,
+        OperationCode::OperationSessionStart => 108,
+        OperationCode::OperationSessionStop => 109,
+        OperationCode::OperationLinkPeers => 110,
+        OperationCode::OperationLinkInspect => 111,
+        OperationCode::OperationLinkCapabilities => 112,
+        OperationCode::OperationLinkDomains => 113,
+        OperationCode::OperationLinkStreams => 114,
+        OperationCode::OperationLinkEvents => 115,
+        OperationCode::OperationLinkDoctor => 116,
+        OperationCode::OperationSessionList => 117,
+        OperationCode::OperationSessionCatalog => 118,
+        OperationCode::OperationSessionInspect => 119,
     };
     Some(&OPERATIONS[index])
 }
@@ -1969,9 +1957,11 @@ impl ResultKind {
             Self::Plugin => "plugin",
             Self::PortCatalog => "port_catalog",
             Self::PortMappings => "port_mappings",
-            Self::ReconnectNonce => "reconnect_nonce",
             Self::Resources => "resources",
             Self::Session => "session",
+            Self::SessionCatalog => "session_catalog",
+            Self::SessionInspect => "session_inspect",
+            Self::SessionList => "session_list",
             Self::StagedObject => "staged_object",
             Self::Tab => "tab",
             Self::Text => "text",
@@ -2018,9 +2008,11 @@ impl ResultKind {
                 | (Self::Plugin, Some(Value::Plugin(_)))
                 | (Self::PortCatalog, Some(Value::PortCatalog(_)))
                 | (Self::PortMappings, Some(Value::PortMappings(_)))
-                | (Self::ReconnectNonce, Some(Value::ReconnectNonce(_)))
                 | (Self::Resources, Some(Value::Resources(_)))
                 | (Self::Session, Some(Value::Session(_)))
+                | (Self::SessionCatalog, Some(Value::SessionCatalog(_)))
+                | (Self::SessionInspect, Some(Value::SessionInspect(_)))
+                | (Self::SessionList, Some(Value::SessionList(_)))
                 | (Self::StagedObject, Some(Value::StagedObject(_)))
                 | (Self::Tab, Some(Value::Tab(_)))
                 | (Self::Text, Some(Value::Text(_)))
@@ -2563,8 +2555,13 @@ pub fn validate_arguments(
             .iter()
             .all(|field| metadata.argument_fields().contains(field))
         || !required.all.iter().all(|field| {
-            (metadata.operation == OperationCode::OperationBrowserOpen
-                && *field == "api.authority.target_attachment_id")
+            (matches!(
+                metadata.operation,
+                OperationCode::OperationBrowserOpen
+                    | OperationCode::OperationClientWindowTitleClear
+                    | OperationCode::OperationClientWindowTitleSet
+                    | OperationCode::OperationNotificationShow
+            ) && *field == "api.authority.target_attachment_id")
                 || present.contains(field)
         })
         || !required.any.is_empty() && !required.any.iter().any(|field| present.contains(field))
@@ -2609,6 +2606,7 @@ fn present_fields(value: &operation_arguments::Value) -> Vec<&'static str> {
                 value.ownership_generation.is_some(),
                 "mutation.ownership_generation"
             );
+            push_present!(fields, value.root.is_some(), "mutation.root");
         }
         Value::PaneInput(value) => {
             push_present!(fields, !value.pane_id.is_empty(), "pane_input.pane_id");
@@ -2819,11 +2817,6 @@ fn present_fields(value: &operation_arguments::Value) -> Vec<&'static str> {
         Value::Connection(value) => {
             push_present!(fields, !value.name.is_empty(), "connection.name");
             push_present!(fields, !value.target.is_empty(), "connection.target");
-            push_present!(
-                fields,
-                value.auto_forward_ports,
-                "connection.auto_forward_ports"
-            );
         }
         Value::WorkspaceCandidates(value) => {
             push_present!(

@@ -13,6 +13,9 @@ class CommunicationInventoryTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         shutil.copytree(inventory.ROOT / "src", self.root / "src")
+        shutil.copytree(inventory.ROOT / "scripts", self.root / "scripts")
+        # src includes the production integration assets and manifests; copy proto separately for wire regressions.
+        shutil.copytree(inventory.ROOT / "proto", self.root / "proto")
         for name in ("Cargo.toml", "Cargo.lock"):
             shutil.copy2(inventory.ROOT / name, self.root / name)
 
@@ -113,6 +116,46 @@ class CommunicationInventoryTests(unittest.TestCase):
         bridge = (inventory.ROOT / "src/remote/transport.rs").read_text()
         self.assertNotIn("gateway:", bridge)
 
+    def test_recurrence_guards_reject_wire_framing_endpoint_and_gateway_regressions(self):
+        (self.root / "scripts/legacy-endpoint.sh").write_text("AXIS_CLIENT_SOCKET_PATH=/tmp/axis.sock\n")
+        with self.assertRaisesRegex(ValueError, "legacy endpoint or gateway forwarding remains"):
+            inventory.validate(self.data, self.root)
+        (self.root / "scripts/legacy-endpoint.sh").unlink()
+        (self.root / "scripts/test_legacy_endpoint.sh").write_text("AXIS_CLIENT_SOCKET_PATH=/tmp/axis.sock\n")
+        with self.assertRaisesRegex(ValueError, "legacy endpoint or gateway forwarding remains"):
+            inventory.validate(self.data, self.root)
+        (self.root / "scripts/test_legacy_endpoint.sh").unlink()
+
+        boundary = self.root / "src/server/client_transport.rs"
+        for source in (
+            "serde_json::to_writer(std::io::sink(), &());",
+            "serde_json::from_slice::<()>(b\"\");",
+            "let _: &dyn std::io::BufRead = &reader;",
+            "let _ = std::io::BufReader::new(reader);",
+            "reader.read_line(&mut String::new());",
+            "reader.read_until(b'\\n', &mut Vec::new());",
+            "reader.read_to_end(&mut Vec::new());",
+            "reader.read_to_string(&mut String::new());",
+            "reader.lines();",
+            "read_message(&mut reader);",
+            "write_message(&mut writer);",
+            "bincode::decode_from_slice(bytes, config);",
+        ):
+            boundary.write_text(boundary.read_text() + f"\nfn rogue_framing() {{ {source} }}\n")
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "legacy framing remains at Link boundary"):
+                inventory.validate(self.data, self.root)
+            boundary.write_text(boundary.read_text().rsplit("\nfn rogue_framing()", 1)[0] + "\n")
+
+        proto = self.root / "proto/axis_link_v1.proto"
+        proto.write_text(proto.read_text() + "\n// auto_forward_ports\n")
+        with self.assertRaisesRegex(ValueError, "Link wire compatibility payload remains"):
+            inventory.validate(self.data, self.root)
+        proto.write_text(proto.read_text().replace("\n// auto_forward_ports\n", "\n"))
+
+        (self.root / "scripts/legacy-gateway.sh").write_text("ssh -L 9000:localhost:9000 host\n")
+        with self.assertRaisesRegex(ValueError, "legacy endpoint or gateway forwarding remains"):
+            inventory.validate(self.data, self.root)
+
     def test_bincode_dependency_is_rejected(self):
         cargo = self.root / "Cargo.toml"
         cargo.write_text(cargo.read_text() + '\nbincode = "2"\n')
@@ -158,6 +201,32 @@ class CommunicationInventoryTests(unittest.TestCase):
                 or "spawn_windows_client_accept_thread" in key
             )
         )
+
+    def test_administrative_exception_is_closed_and_seed_cannot_bless_new_site(self):
+        entries = self.data["entries"]
+        actual = {
+            key for key, entry in entries.items()
+            if entry.get("kind") == "source_site"
+            and entry.get("classification") == "ADMINISTRATIVE_EXCEPTION"
+        }
+        self.assertEqual(actual, inventory.ADMINISTRATIVE_SITE_IDS)
+
+        changed = copy.deepcopy(self.data)
+        changed["entries"][next(iter(actual))]["reason"] = "changed"
+        with self.assertRaisesRegex(ValueError, "administrative exception metadata mismatch"):
+            inventory.validate(changed, self.root)
+
+        path = self.root / "src/server/update.rs"
+        path.write_text(path.read_text() + "\nfn rogue_update_site(writer: &mut impl Write) { let _ = writer.write_all(b\"x\"); }\n")
+        discovered = inventory.source_sites(self.root)
+        baseline = inventory.source_sites(inventory.ROOT)
+        added = next(key for key in discovered if key not in baseline)
+        manifested = copy.deepcopy(self.data)
+        manifested["entries"][added] = {**discovered[added], **inventory.ADMINISTRATIVE_FIELDS}
+        with self.assertRaisesRegex(ValueError, "exact administrative exception IDs mismatch"):
+            inventory.validate(manifested, self.root)
+        with self.assertRaisesRegex(ValueError, "unclassified production sites"):
+            inventory.seed(self.root)
 
     def test_release_and_preview_builds_require_cutover_guard(self):
         justfile = (inventory.ROOT / "justfile").read_text()
@@ -384,7 +453,7 @@ mod outer {
         with self.assertRaisesRegex(ValueError,"finite exception allowlist mismatch"): inventory.validate(data,self.root)
         source=[(k,e) for k,e in self.data["entries"].items() if e["kind"]=="source_site"]
         allowed={k for g in self.data["exception_grammar"].values() for k in g["site_ids"]}
-        expected={k for k,e in source if e["classification"] in {"BOOTSTRAP_EXCEPTION","SERVER_HANDOFF_EXCEPTION"} or e["category"] in {"pty_internal","test_only"}}
+        expected={k for k,e in source if e["classification"] in {"BOOTSTRAP_EXCEPTION","SERVER_HANDOFF_EXCEPTION","ADMINISTRATIVE_EXCEPTION"} or e["category"] in {"pty_internal","test_only"}}
         self.assertEqual(expected,allowed)
 
     def test_test_only_boundary_is_exact_not_path_heuristic(self):

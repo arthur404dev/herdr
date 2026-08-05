@@ -56,7 +56,7 @@ pub(super) fn dispatch(
         }
         _ => return complete(Err(generated::ErrorCode::InvalidArgument)),
     }
-    OperationDispatch::Deferred(DeferredOperation { response })
+    OperationDispatch::Deferred(DeferredOperation::Worktree(response))
 }
 
 pub(crate) fn complete_response(response: DeferredWorktreeResponse) -> ServiceResult {

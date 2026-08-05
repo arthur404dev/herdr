@@ -234,12 +234,12 @@ fn named_attach_selects_openssh_and_netbird_without_authentication() {
         (
             "ssh",
             "ssh",
-            "-T ssh.example axis __bootstrap probe --format axis-bootstrap-v1",
+            "-T ssh.example axis-dev __bootstrap probe --format axis-bootstrap-v1",
         ),
         (
             "mesh",
             "netbird",
-            "ssh mesh.example axis __bootstrap probe --format axis-bootstrap-v1",
+            "ssh mesh.example axis-dev __bootstrap probe --format axis-bootstrap-v1",
         ),
     ] {
         let output = run(&dir, CONFIG, &["attach", name, "--session", "override"]);

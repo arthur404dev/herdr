@@ -48,8 +48,8 @@ const fn legacy_operation_required_fields(operation: OperationCode) -> RequiredF
         | OperationCode::OperationWorktreeList
         | OperationCode::OperationPortList
         | OperationCode::OperationPortMappings
-        | OperationCode::OperationReconnectNonceRequest
-        | OperationCode::OperationSessionDefault
+        | OperationCode::OperationSessionList
+        | OperationCode::OperationSessionCatalog
         | OperationCode::OperationLinkPeers
         | OperationCode::OperationLinkInspect
         | OperationCode::OperationLinkCapabilities
@@ -183,7 +183,8 @@ const fn legacy_operation_required_fields(operation: OperationCode) -> RequiredF
             all: &["plugin.plugin_id", "plugin.pane_id"],
             any: &[],
         },
-        OperationCode::OperationSessionSnapshot => RequiredFields {
+        OperationCode::OperationSessionSnapshot
+        | OperationCode::OperationSessionInspect => RequiredFields {
             all: &["selector.session_id"],
             any: &[],
         },
@@ -302,15 +303,10 @@ const fn legacy_operation_required_fields(operation: OperationCode) -> RequiredF
             any: &[],
         },
         OperationCode::OperationSessionDelete
-        | OperationCode::OperationSessionRefresh
         | OperationCode::OperationSessionReset
         | OperationCode::OperationSessionStart
         | OperationCode::OperationSessionStop => RequiredFields {
             all: &["mutation.target.session_id"],
-            any: &[],
-        },
-        OperationCode::OperationConnectionAdd => RequiredFields {
-            all: &["connection.name", "connection.target"],
             any: &[],
         },
     }

@@ -8397,6 +8397,34 @@
       },
       "type": "object"
     },
+    "axis.link.v1.ClientAgentView": {
+      "additionalProperties": false,
+      "properties": {
+        "actions": {
+          "$ref": "#/$defs/axis.link.v1.ClientControlActions"
+        },
+        "context": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "freshness": {
+          "$ref": "#/$defs/axis.link.v1.ClientCatalogFreshness"
+        },
+        "id": {
+          "$ref": "#/$defs/axis.link.v1.ControlPlaneAgentRef"
+        },
+        "label": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "state": {
+          "$ref": "#/$defs/axis.link.v1.ApiResultAgentStatus"
+        }
+      },
+      "type": "object"
+    },
     "axis.link.v1.ClientCatalogFreshness": {
       "enum": [
         "CLIENT_CATALOG_FRESHNESS_UNSPECIFIED",
@@ -8654,21 +8682,6 @@
               "required": [
                 "notification"
               ]
-            },
-            {
-              "required": [
-                "mouseCapture"
-              ]
-            },
-            {
-              "required": [
-                "inputSource"
-              ]
-            },
-            {
-              "required": [
-                "soundConfig"
-              ]
             }
           ]
         }
@@ -8682,12 +8695,6 @@
         },
         "initiatingPrincipal": {
           "$ref": "#/$defs/axis.link.v1.TransportPrincipal"
-        },
-        "inputSource": {
-          "$ref": "#/$defs/axis.link.v1.InputSource"
-        },
-        "mouseCapture": {
-          "$ref": "#/$defs/axis.link.v1.MouseCapture"
         },
         "notification": {
           "$ref": "#/$defs/axis.link.v1.Notification"
@@ -8707,9 +8714,6 @@
         },
         "requiredCapability": {
           "$ref": "#/$defs/axis.link.v1.Capability"
-        },
-        "soundConfig": {
-          "$ref": "#/$defs/axis.link.v1.SoundConfig"
         },
         "targetAttachmentId": {
           "contentEncoding": "base64",
@@ -8847,12 +8851,26 @@
     "axis.link.v1.ClientSessionCatalog": {
       "additionalProperties": false,
       "properties": {
+        "agents": {
+          "items": {
+            "$ref": "#/$defs/axis.link.v1.ClientAgentView"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
         "connections": {
           "items": {
             "$ref": "#/$defs/axis.link.v1.ClientConnectionView",
             "maxItems": 4096
           },
           "maxItems": 4096,
+          "type": "array"
+        },
+        "runtimeSnapshots": {
+          "items": {
+            "$ref": "#/$defs/axis.link.v1.ControlPlaneSessionRef"
+          },
+          "maxItems": 64,
           "type": "array"
         },
         "sessionCandidates": {
@@ -8869,6 +8887,13 @@
             "maxItems": 4096
           },
           "maxItems": 4096,
+          "type": "array"
+        },
+        "workspaces": {
+          "items": {
+            "$ref": "#/$defs/axis.link.v1.ClientWorkspaceView"
+          },
+          "maxItems": 64,
           "type": "array"
         }
       },
@@ -8899,6 +8924,29 @@
         },
         "running": {
           "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.ClientWorkspaceView": {
+      "additionalProperties": false,
+      "properties": {
+        "actions": {
+          "$ref": "#/$defs/axis.link.v1.ClientControlActions"
+        },
+        "agentStatus": {
+          "$ref": "#/$defs/axis.link.v1.ApiResultAgentStatus"
+        },
+        "freshness": {
+          "$ref": "#/$defs/axis.link.v1.ClientCatalogFreshness"
+        },
+        "id": {
+          "$ref": "#/$defs/axis.link.v1.ControlPlaneWorkspaceRef"
+        },
+        "label": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
         }
       },
       "type": "object"
@@ -9068,15 +9116,48 @@
     "axis.link.v1.ConnectionSpec": {
       "additionalProperties": false,
       "properties": {
-        "autoForwardPorts": {
-          "type": "boolean"
-        },
         "name": {
           "maxLength": 4096,
           "type": "string",
           "x-axis-maxBytes": 4096
         },
         "target": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.ControlPlaneAgentRef": {
+      "additionalProperties": false,
+      "properties": {
+        "agentId": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "connection": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "paneId": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "session": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "tabId": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "workspaceId": {
           "maxLength": 4096,
           "type": "string",
           "x-axis-maxBytes": 4096
@@ -9093,6 +9174,27 @@
           "x-axis-maxBytes": 4096
         },
         "session": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.ControlPlaneWorkspaceRef": {
+      "additionalProperties": false,
+      "properties": {
+        "connection": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "session": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "workspaceId": {
           "maxLength": 4096,
           "type": "string",
           "x-axis-maxBytes": 4096
@@ -10300,6 +10402,220 @@
       },
       "type": "object"
     },
+    "axis.link.v1.HostAgentProjection": {
+      "additionalProperties": false,
+      "properties": {
+        "agentId": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "agentStatus": {
+          "$ref": "#/$defs/axis.link.v1.ApiResultAgentStatus"
+        },
+        "label": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "paneId": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "tabId": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "workspaceId": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.HostSessionCandidate": {
+      "additionalProperties": false,
+      "properties": {
+        "root": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "suggestedName": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.HostSessionCapabilities": {
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "items": {
+            "maxLength": 4096,
+            "type": "string",
+            "x-axis-maxBytes": 4096
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "session": {
+          "items": {
+            "maxLength": 4096,
+            "type": "string",
+            "x-axis-maxBytes": 4096
+          },
+          "maxItems": 64,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.HostSessionCatalogResult": {
+      "additionalProperties": false,
+      "properties": {
+        "diagnostics": {
+          "items": {
+            "$ref": "#/$defs/axis.link.v1.HostSessionDiagnostic"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "sessions": {
+          "items": {
+            "$ref": "#/$defs/axis.link.v1.HostSessionProjection"
+          },
+          "maxItems": 64,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.HostSessionDiagnostic": {
+      "additionalProperties": false,
+      "properties": {
+        "detail": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "sessionId": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.HostSessionInspectResult": {
+      "additionalProperties": false,
+      "properties": {
+        "session": {
+          "$ref": "#/$defs/axis.link.v1.HostSessionRecord"
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.HostSessionListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "candidates": {
+          "items": {
+            "$ref": "#/$defs/axis.link.v1.HostSessionCandidate"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/axis.link.v1.HostSessionCapabilities"
+        },
+        "sessions": {
+          "items": {
+            "$ref": "#/$defs/axis.link.v1.HostSessionRecord"
+          },
+          "maxItems": 64,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.HostSessionProjection": {
+      "additionalProperties": false,
+      "properties": {
+        "activities": {
+          "items": {
+            "$ref": "#/$defs/axis.link.v1.HostAgentProjection"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "sessionId": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "workspaces": {
+          "items": {
+            "$ref": "#/$defs/axis.link.v1.HostWorkspaceProjection"
+          },
+          "maxItems": 64,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.HostSessionRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "configured": {
+          "type": "boolean"
+        },
+        "root": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "rootConflict": {
+          "type": "boolean"
+        },
+        "running": {
+          "type": "boolean"
+        },
+        "sessionId": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        }
+      },
+      "type": "object"
+    },
+    "axis.link.v1.HostWorkspaceProjection": {
+      "additionalProperties": false,
+      "properties": {
+        "agentStatus": {
+          "$ref": "#/$defs/axis.link.v1.ApiResultAgentStatus"
+        },
+        "focused": {
+          "type": "boolean"
+        },
+        "label": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
+        "workspaceId": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        }
+      },
+      "type": "object"
+    },
     "axis.link.v1.InputBatch": {
       "additionalProperties": false,
       "properties": {
@@ -11284,22 +11600,21 @@
         "OPERATION_CLIPBOARD_CONTENT_REQUEST_MEDIA",
         "OPERATION_UPDATE_STAGE",
         "OPERATION_UPDATE_ACTIVATE_REQUEST",
-        "OPERATION_RECONNECT_NONCE_REQUEST",
         "OPERATION_SESSION_CREATE",
-        "OPERATION_SESSION_DEFAULT",
         "OPERATION_SESSION_DELETE",
-        "OPERATION_SESSION_REFRESH",
         "OPERATION_SESSION_RESET",
         "OPERATION_SESSION_START",
         "OPERATION_SESSION_STOP",
-        "OPERATION_CONNECTION_ADD",
         "OPERATION_LINK_PEERS",
         "OPERATION_LINK_INSPECT",
         "OPERATION_LINK_CAPABILITIES",
         "OPERATION_LINK_DOMAINS",
         "OPERATION_LINK_STREAMS",
         "OPERATION_LINK_EVENTS",
-        "OPERATION_LINK_DOCTOR"
+        "OPERATION_LINK_DOCTOR",
+        "OPERATION_SESSION_LIST",
+        "OPERATION_SESSION_CATALOG",
+        "OPERATION_SESSION_INSPECT"
       ],
       "type": "string"
     },
@@ -11391,11 +11706,6 @@
             {
               "required": [
                 "updateTransaction"
-              ]
-            },
-            {
-              "required": [
-                "reconnectNonce"
               ]
             },
             {
@@ -11497,6 +11807,21 @@
               "required": [
                 "api"
               ]
+            },
+            {
+              "required": [
+                "sessionList"
+              ]
+            },
+            {
+              "required": [
+                "sessionCatalog"
+              ]
+            },
+            {
+              "required": [
+                "sessionInspect"
+              ]
             }
           ]
         }
@@ -11580,9 +11905,6 @@
         "portMappings": {
           "$ref": "#/$defs/axis.link.v1.PortMappingState"
         },
-        "reconnectNonce": {
-          "$ref": "#/$defs/axis.link.v1.ReconnectNonceIssue"
-        },
         "resource": {
           "$ref": "#/$defs/axis.link.v1.ResourceRecord"
         },
@@ -11591,6 +11913,15 @@
         },
         "session": {
           "$ref": "#/$defs/axis.link.v1.SessionState"
+        },
+        "sessionCatalog": {
+          "$ref": "#/$defs/axis.link.v1.HostSessionCatalogResult"
+        },
+        "sessionInspect": {
+          "$ref": "#/$defs/axis.link.v1.HostSessionInspectResult"
+        },
+        "sessionList": {
+          "$ref": "#/$defs/axis.link.v1.HostSessionListResult"
         },
         "stagedObject": {
           "$ref": "#/$defs/axis.link.v1.StagedObject"
@@ -13234,6 +13565,11 @@
           "minimum": -2147483648,
           "type": "integer"
         },
+        "root": {
+          "maxLength": 4096,
+          "type": "string",
+          "x-axis-maxBytes": 4096
+        },
         "target": {
           "$ref": "#/$defs/axis.link.v1.ResourceSelector"
         }
@@ -13489,14 +13825,16 @@
         "RESULT_CLIPBOARD_OFFER",
         "RESULT_STAGED_OBJECT",
         "RESULT_UPDATE_TRANSACTION",
-        "RESULT_RECONNECT_NONCE",
         "RESULT_LINK_PEERS",
         "RESULT_LINK_INSPECT",
         "RESULT_LINK_CAPABILITIES",
         "RESULT_LINK_DOMAINS",
         "RESULT_LINK_STREAMS",
         "RESULT_LINK_EVENTS",
-        "RESULT_LINK_DOCTOR"
+        "RESULT_LINK_DOCTOR",
+        "RESULT_SESSION_LIST",
+        "RESULT_SESSION_CATALOG",
+        "RESULT_SESSION_INSPECT"
       ],
       "type": "string"
     },
@@ -14277,6 +14615,9 @@
     "axis.link.v1.TerminalObserve": {
       "additionalProperties": false,
       "properties": {
+        "dimensions": {
+          "$ref": "#/$defs/axis.link.v1.Dimensions"
+        },
         "paneId": {
           "maxLength": 4096,
           "type": "string",

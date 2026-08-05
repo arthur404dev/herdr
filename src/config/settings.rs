@@ -3104,6 +3104,7 @@ mod tests {
             theme,
             terminal,
             session,
+            development: _,
             sessions,
             discovery,
             update,

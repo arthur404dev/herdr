@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc, Mutex, MutexGuard,
+    mpsc, Arc, Condvar, Mutex, MutexGuard,
 };
+use std::time::Instant;
 
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -91,6 +92,93 @@ pub enum StateDelivery {
     Snapshot(Snapshot),
     Delta(Delta),
     Resync(generated::ResyncRequired),
+}
+
+const MAX_EVENT_WAIT_UPDATES: usize = 64;
+
+#[derive(Default)]
+struct EventWaitQueueState {
+    updates: VecDeque<Delta>,
+    terminal: Option<generated::ErrorCode>,
+}
+
+#[derive(Default)]
+struct EventWaitQueue {
+    state: Mutex<EventWaitQueueState>,
+    ready: Condvar,
+}
+
+impl EventWaitQueue {
+    fn push(&self, delta: Delta) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.terminal.is_some() {
+            return;
+        }
+        if state.updates.len() == MAX_EVENT_WAIT_UPDATES {
+            state.terminal = Some(generated::ErrorCode::ResourceExhausted);
+        } else {
+            state.updates.push_back(delta);
+        }
+        self.ready.notify_one();
+    }
+
+    fn close(&self, error: generated::ErrorCode) {
+        if let Ok(mut state) = self.state.lock() {
+            state.terminal.get_or_insert(error);
+            self.ready.notify_one();
+        }
+    }
+}
+
+pub(crate) struct EventWaitReceiver(Arc<EventWaitQueue>);
+
+impl EventWaitReceiver {
+    pub(crate) fn recv_until(&self, deadline: Instant) -> Result<Delta, generated::ErrorCode> {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .map_err(|_| generated::ErrorCode::Unavailable)?;
+        loop {
+            if let Some(update) = state.updates.pop_front() {
+                return Ok(update);
+            }
+            if let Some(error) = state.terminal {
+                return Err(error);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(generated::ErrorCode::DeadlineExceeded);
+            }
+            let (next, timed_out) = self
+                .0
+                .ready
+                .wait_timeout(state, remaining)
+                .map_err(|_| generated::ErrorCode::Unavailable)?;
+            state = next;
+            if timed_out.timed_out() && state.updates.is_empty() && state.terminal.is_none() {
+                return Err(generated::ErrorCode::DeadlineExceeded);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_new() -> Self {
+        Self(Arc::new(EventWaitQueue::default()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_push(&self, delta: Delta) {
+        self.0.push(delta);
+    }
+}
+
+struct PendingEventWait {
+    domain: Domain,
+    after_revision: u64,
+    queue: Arc<EventWaitQueue>,
 }
 
 #[derive(Clone, Debug)]
@@ -435,7 +523,12 @@ impl AttachmentRuntime {
     }
 
     fn writer_dequeue(&mut self) -> Option<Vec<u8>> {
-        self.scheduler.pop().map(|item| item.bytes)
+        let item = self.scheduler.pop()?;
+        let mut envelope = Envelope::decode(item.bytes.as_slice()).ok()?;
+        // Priority scheduling reorders queued classes, so wire sequence belongs to delivery order.
+        envelope.message_id = self.sequences.next_outbound;
+        self.sequences.next_outbound = self.sequences.next_outbound.saturating_add(1);
+        Some(envelope.encode_to_vec())
     }
 
     #[cfg(test)]
@@ -891,6 +984,7 @@ struct RuntimeServices<C: Clock> {
     handlers: OperationHandlers,
     pending_requests: BTreeMap<([u8; 16], u64), PendingRequest>,
     scheduled_operations: BTreeMap<OperationKey, ScheduledRequest>,
+    pending_event_waits: BTreeMap<OperationKey, PendingEventWait>,
     pending_client_effects: BTreeMap<OperationKey, PendingClientEffect>,
     client_effect_correlations: BTreeMap<([u8; 16], u64), OperationKey>,
     pending_server_client_effects: BTreeMap<OperationKey, PendingServerClientEffect>,
@@ -972,13 +1066,17 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
             audit: audit.clone(),
             operation_services: operation_services.clone(),
         };
-        let attachments = AttachmentManager::new_for_session(
+        let update_manifest_verifier = production_update_manifest_verifier();
+        let mut attachments = AttachmentManager::new_for_session(
             server_instance_id,
             process_epoch,
             logical_session_id,
             provider,
         )
         .map_err(RuntimeError::from_lifecycle)?;
+        attachments
+            .set_update_operations_enabled(update_manifest_verifier.has_configured_keys())
+            .map_err(RuntimeError::from_lifecycle)?;
         Ok(Self {
             state: state.clone(),
             services: RuntimeServices {
@@ -992,6 +1090,7 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
                 handlers: OperationHandlers,
                 pending_requests: BTreeMap::new(),
                 scheduled_operations: BTreeMap::new(),
+                pending_event_waits: BTreeMap::new(),
                 pending_client_effects: BTreeMap::new(),
                 client_effect_correlations: BTreeMap::new(),
                 pending_server_client_effects: BTreeMap::new(),
@@ -1013,7 +1112,7 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
                 finalized_clipboard_pastes: VecDeque::new(),
                 pending_artifacts: BTreeMap::new(),
                 finalized_artifacts: BTreeMap::new(),
-                update_manifest_verifier: production_update_manifest_verifier(),
+                update_manifest_verifier,
                 stream_storage: default_stream_storage(),
             },
         })
@@ -1095,6 +1194,7 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
             .negotiated()
             .ok_or(RuntimeError::FailedPrecondition)?;
         let binding = ReconnectBinding {
+            issuer_attachment_id: attachment_id,
             principal: negotiated.principal.clone(),
             client_instance_id: negotiated.client_instance_id,
             role: negotiated.role,
@@ -1221,8 +1321,12 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
                 .as_slice()
                 .try_into()
                 .map_err(|_| RuntimeError::InvalidArgument)?;
-            if transfer.issuer_attachment_id.len() != 16
-                || transfer.issuer_attachment_id.iter().all(|byte| *byte == 0)
+            let issuer_attachment_id = transfer
+                .issuer_attachment_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| RuntimeError::InvalidArgument)?;
+            if issuer_attachment_id == [0; 16]
                 || issue.role != generated::Role::FullApp as i32
                 || issue.session_id != self.services.attachments.logical_session_id()
                 || issue.destination_server_lineage != expected_lineage
@@ -1237,6 +1341,7 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
                     issue.ttl_ms,
                     now_ms,
                     ReconnectBinding {
+                        issuer_attachment_id,
                         principal,
                         client_instance_id,
                         role: issue.role,
@@ -1247,6 +1352,10 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
                 )
                 .map_err(RuntimeError::from_lifecycle)?;
         }
+        tracing::info!(
+            transfer_count = transfers.len(),
+            "Axis Link handoff reconnect transfers installed"
+        );
         Ok(())
     }
 
@@ -1263,13 +1372,13 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
     ) -> Result<(), RuntimeError> {
         super::presentation::validate_baseline(&baseline)
             .map_err(RuntimeError::from_presentation)?;
-        let predecessors = self.services.attachments.identity_peers(&attachment_id);
         let principal = self
             .services
             .attachments
             .verified_principal(&attachment_id)
             .ok_or(RuntimeError::PermissionDenied)?;
-        self.services
+        let binding = self
+            .services
             .attachments
             .accept_registered_reconnect(
                 attachment_id,
@@ -1278,10 +1387,24 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
                 requested,
             )
             .map_err(RuntimeError::from_lifecycle)?;
+        let predecessors = self
+            .services
+            .attachments
+            .identity_peers(&attachment_id)
+            .into_iter()
+            .chain(std::iter::once(binding.issuer_attachment_id))
+            .filter(|predecessor| *predecessor != attachment_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
         self.state
             .lock()?
             .transfer_attachment_ownership(&predecessors, attachment_id, principal);
-        for predecessor in predecessors {
+        let live_predecessors = predecessors
+            .into_iter()
+            .filter(|predecessor| self.services.attachment_runtime.contains_key(predecessor))
+            .collect::<Vec<_>>();
+        for predecessor in live_predecessors {
             self.services.disconnect(predecessor);
         }
         if let Err(error) = self
@@ -1327,6 +1450,17 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
             return Err(error);
         }
         Ok(())
+    }
+
+    pub(crate) fn attachment_is_open(&self, attachment_id: [u8; 16]) -> bool {
+        self.services
+            .attachment_runtime
+            .contains_key(&attachment_id)
+            && self
+                .services
+                .attachments
+                .attachment(&attachment_id)
+                .is_some_and(|attachment| attachment.state != generated::AttachmentState::Closed)
     }
 
     pub fn attachment_envelope_identity(
@@ -1482,6 +1616,17 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
             .cloned())
     }
 
+    pub(crate) fn release_attachment_ownership(
+        &mut self,
+        attachment_id: [u8; 16],
+    ) -> Result<bool, RuntimeError> {
+        Ok(self
+            .state
+            .lock()?
+            .release_attachment_ownership(attachment_id)
+            != 0)
+    }
+
     pub(crate) fn claim_focused_target_if_available(
         &mut self,
         attachment_id: [u8; 16],
@@ -1517,7 +1662,8 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
         if self.attachment_role(attachment_id)? != Role::FullApp {
             return Ok(None);
         }
-        let Some((workspace_id, pane_id, _)) = self.focused_input_target()? else {
+        let Some((workspace_id, pane_id, projected_generation)) = self.focused_input_target()?
+        else {
             return Ok(None);
         };
         let state = self.state.lock()?;
@@ -1526,7 +1672,7 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
             .filter(|ownership| {
                 ownership.foreground && ownership.active_attachment_id == attachment_id
             })
-            .map(|ownership| (workspace_id, pane_id, ownership.generation)))
+            .map(|_| (workspace_id, pane_id, projected_generation)))
     }
 
     pub(crate) fn workspace_owner_attachment(
@@ -1614,6 +1760,10 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
         {
             return Err(RuntimeError::FailedPrecondition);
         }
+        self.services
+            .attachments
+            .set_update_operations_enabled(verifier.has_configured_keys())
+            .map_err(RuntimeError::from_lifecycle)?;
         self.services.update_manifest_verifier = verifier;
         Ok(())
     }
@@ -1891,6 +2041,22 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
         attachment_id: [u8; 16],
         batch: generated::InputBatch,
     ) -> Result<super::terminal::TerminalDispatch, RuntimeError> {
+        if batch.pane_id == super::terminal::app_input_target(&attachment_id) {
+            if batch.ownership_generation != 1
+                || !super::terminal::valid_input_events(&batch.events)
+            {
+                return Err(RuntimeError::InvalidArgument);
+            }
+            self.require_active_capability(attachment_id, Capability::TerminalInput)?;
+            if self.attachment_role(attachment_id)? != Role::FullApp {
+                return Err(RuntimeError::PermissionDenied);
+            }
+            return Ok(super::terminal::TerminalDispatch::Input {
+                pane_id: batch.pane_id,
+                ownership_generation: 1,
+                events: batch.events,
+            });
+        }
         if !super::terminal::valid_pane_id(&batch.pane_id)
             || batch.ownership_generation == 0
             || !super::terminal::valid_input_events(&batch.events)
@@ -1938,6 +2104,12 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
         match control.control.ok_or(RuntimeError::InvalidArgument)? {
             Control::TerminalObserve(value) => {
                 self.require_active_capability(attachment_id, Capability::TerminalRead)?;
+                let Some(dimensions) = value.dimensions else {
+                    return Err(RuntimeError::InvalidArgument);
+                };
+                if !super::terminal::valid_dimensions(&dimensions) {
+                    return Err(RuntimeError::InvalidArgument);
+                }
                 if !super::terminal::valid_pane_id(&value.pane_id)
                     || self
                         .state
@@ -1949,6 +2121,7 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
                 }
                 Ok(super::terminal::TerminalDispatch::Observe {
                     pane_id: value.pane_id,
+                    dimensions,
                 })
             }
             Control::TerminalAttach(value) => {
@@ -2138,6 +2311,13 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
         self.services.complete_operation(key, result)
     }
 
+    pub(crate) fn register_port_mapping(&mut self, key: OperationKey) -> Result<(), RuntimeError> {
+        self.services
+            .attachments
+            .register_port(key.attachment_id, key.request_id)
+            .map_err(RuntimeError::from_lifecycle)
+    }
+
     pub fn begin_client_effect(
         &mut self,
         key: OperationKey,
@@ -2147,21 +2327,33 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
         self.services.begin_client_effect(key, effect, success)
     }
 
-    pub(crate) fn browser_effect_target(
+    pub(crate) fn begin_event_wait(
+        &mut self,
+        key: OperationKey,
+        domain: Domain,
+    ) -> Result<(Snapshot, EventWaitReceiver), generated::ErrorCode> {
+        self.services.begin_event_wait(key, domain)
+    }
+
+    pub(crate) fn owner_effect_target(
         &self,
         key: OperationKey,
         workspace_id: &str,
         pane_id: &str,
         ownership_generation: u64,
         explicit_target: Option<[u8; 16]>,
-    ) -> Result<([u8; 16], u64), generated::ErrorCode> {
-        self.services.browser_effect_target(
+    ) -> Result<Option<([u8; 16], u64)>, generated::ErrorCode> {
+        self.services.owner_effect_target(
             key,
             workspace_id,
             pane_id,
             ownership_generation,
             explicit_target,
         )
+    }
+
+    pub(crate) fn pending_client_effect_target(&self, key: OperationKey) -> Option<[u8; 16]> {
+        self.services.pending_client_effect_target(key)
     }
 
     pub fn begin_server_client_effect(
@@ -2196,6 +2388,11 @@ impl<C: Clock + 'static> CanonicalRuntime<C> {
 
     pub fn poll_timers(&mut self) -> usize {
         self.services.poll_timers()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_pending_attachment_cleanup_for_test(&mut self) {
+        self.services.attachments.tick(u64::MAX);
     }
 
     /// Sole writer dequeue hook; accounting remains in OutboundScheduler until this call.
@@ -2307,6 +2504,13 @@ fn port_stream_dispatch(
 }
 
 impl<C: Clock> RuntimeServices<C> {
+    fn available_capabilities(&self) -> Vec<i32> {
+        super::attachment::available_capabilities(
+            super::attachment::current_link_platform(),
+            self.attachments.update_operations_enabled(),
+        )
+    }
+
     pub fn activate_attachment(
         &mut self,
         attachment_id: [u8; 16],
@@ -2994,6 +3198,11 @@ impl<C: Clock> RuntimeServices<C> {
             PublishOutcome::Delta(delta) => {
                 let domain =
                     Domain::try_from(delta.domain).map_err(|_| RuntimeError::InvalidArgument)?;
+                for wait in self.pending_event_waits.values() {
+                    if wait.domain == domain && delta.revision > wait.after_revision {
+                        wait.queue.push(delta.as_ref().clone());
+                    }
+                }
                 for runtime in self.attachment_runtime.values_mut() {
                     if let std::collections::btree_map::Entry::Occupied(mut subscription) =
                         runtime.subscription_cursors.entry(domain)
@@ -3007,6 +3216,9 @@ impl<C: Clock> RuntimeServices<C> {
                 }
             }
             PublishOutcome::InstanceRotated { server_instance_id } => {
+                for (_, wait) in std::mem::take(&mut self.pending_event_waits) {
+                    wait.queue.close(generated::ErrorCode::FailedPrecondition);
+                }
                 let deliveries = self
                     .requests
                     .lock()
@@ -3470,6 +3682,24 @@ impl<C: Clock> RuntimeServices<C> {
         if let StreamMessage::Open(open) = &message {
             // Stream ID zero remains an envelope-level fatal violation and must reach the registry.
             if stream_id != 0 {
+                let purpose = match PurposeSpec::from_open(open) {
+                    Ok(purpose) => purpose,
+                    Err(code) => {
+                        let queued = self.queue_stream_terminal(
+                            attachment_id,
+                            StreamMessage::Abort(super::stream::abort(stream_id, code)).into_body(),
+                            None,
+                        )?;
+                        return Ok(StreamDispatch {
+                            effect: StreamEffect::None,
+                            outbound_queued: usize::from(queued),
+                            finalized: None,
+                            port: None,
+                        });
+                    }
+                };
+                let direction = generated::StreamDirection::try_from(open.direction)
+                    .map_err(|_| RuntimeError::InvalidArgument)?;
                 if let Err(error) = self.attachments.authorize_stream_admission(attachment_id) {
                     let queued = self.queue_stream_terminal(
                         attachment_id,
@@ -3493,25 +3723,6 @@ impl<C: Clock> RuntimeServices<C> {
                     .map_err(RuntimeError::from_lifecycle)?
                     .contains_id(stream_id);
                 if !duplicate {
-                    let purpose = match PurposeSpec::from_open(open) {
-                        Ok(purpose) => purpose,
-                        Err(code) => {
-                            let queued = self.queue_stream_terminal(
-                                attachment_id,
-                                StreamMessage::Abort(super::stream::abort(stream_id, code))
-                                    .into_body(),
-                                None,
-                            )?;
-                            return Ok(StreamDispatch {
-                                effect: StreamEffect::None,
-                                outbound_queued: usize::from(queued),
-                                finalized: None,
-                                port: None,
-                            });
-                        }
-                    };
-                    let direction = generated::StreamDirection::try_from(open.direction)
-                        .map_err(|_| RuntimeError::InvalidArgument)?;
                     if let Err(error) = self.attachments.authorize_stream(
                         attachment_id,
                         purpose.policy.purpose,
@@ -4054,9 +4265,14 @@ impl<C: Clock> RuntimeServices<C> {
                 | super::update_manifest_verifier::UpdateManifestVerificationError::NonCanonicalManifest => {
                     generated::ErrorCode::InvalidArgument
                 }
-                super::update_manifest_verifier::UpdateManifestVerificationError::PolicyMismatch
-                | super::update_manifest_verifier::UpdateManifestVerificationError::Rollback => {
+                super::update_manifest_verifier::UpdateManifestVerificationError::PolicyMismatch => {
                     generated::ErrorCode::FailedPrecondition
+                }
+                super::update_manifest_verifier::UpdateManifestVerificationError::WrongTarget => {
+                    generated::ErrorCode::WrongTarget
+                }
+                super::update_manifest_verifier::UpdateManifestVerificationError::Rollback => {
+                    generated::ErrorCode::RollbackRejected
                 }
                 _ => generated::ErrorCode::IntegrityFailed,
             })?;
@@ -4541,7 +4757,7 @@ impl CancellationToken {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
 }
@@ -4602,6 +4818,7 @@ pub struct RuntimeMutation {
 pub struct ServiceCompletion {
     pub result: generated::OperationResult,
     pub mutation: Option<RuntimeMutation>,
+    error: Option<generated::Error>,
     scheduled: Option<OperationKey>,
     owner_reconciled: bool,
 }
@@ -4610,6 +4827,27 @@ impl ServiceCompletion {
         Self {
             result,
             mutation: None,
+            error: None,
+            scheduled: None,
+            owner_reconciled: false,
+        }
+    }
+
+    pub fn detailed_error(code: generated::ErrorCode, mut detail: String) -> Self {
+        if detail.len() > MAX_CLIENT_EFFECT_ERROR_DETAIL_BYTES {
+            let mut end = MAX_CLIENT_EFFECT_ERROR_DETAIL_BYTES;
+            while !detail.is_char_boundary(end) {
+                end -= 1;
+            }
+            detail.truncate(end);
+        }
+        Self {
+            result: generated::OperationResult::default(),
+            mutation: None,
+            error: Some(generated::Error {
+                code: code as i32,
+                detail,
+            }),
             scheduled: None,
             owner_reconciled: false,
         }
@@ -4619,6 +4857,7 @@ impl ServiceCompletion {
         Self {
             result: generated::OperationResult::default(),
             mutation: None,
+            error: None,
             scheduled: Some(key),
             owner_reconciled: false,
         }
@@ -4686,9 +4925,6 @@ struct PendingClientEffect {
 enum ServerClientEffectKind {
     Browser,
     WindowTitle,
-    Mouse,
-    InputSource,
-    Sound,
     Notification,
     Clipboard,
 }
@@ -4710,9 +4946,6 @@ fn server_client_effect_kind(
     use generated::client_effect::Effect;
     Some(match effect {
         Effect::WindowTitle(_) => (ServerClientEffectKind::WindowTitle, true),
-        Effect::MouseCapture(_) => (ServerClientEffectKind::Mouse, true),
-        Effect::InputSource(_) => (ServerClientEffectKind::InputSource, true),
-        Effect::SoundConfig(_) => (ServerClientEffectKind::Sound, true),
         Effect::Notification(_) => (ServerClientEffectKind::Notification, false),
         Effect::Clipboard(_) => (ServerClientEffectKind::Clipboard, false),
         Effect::BrowserOpen(_) => (ServerClientEffectKind::Browser, false),
@@ -4743,9 +4976,6 @@ fn server_client_effect_capability_matches(
                 && safe_client_effect_text(&value.title, false)
                 && safe_client_effect_text(&value.body, true)
                 && safe_client_effect_text(&value.level, true)
-        }
-        Effect::MouseCapture(_) | Effect::InputSource(_) | Effect::SoundConfig(_) => {
-            capability == Capability::RuntimeMutate
         }
         Effect::Clipboard(request) => {
             let operation = match capability {
@@ -5816,29 +6046,35 @@ impl<C: Clock> RuntimeServices<C> {
         Ok(request_id)
     }
 
-    fn browser_effect_target(
+    fn owner_effect_target(
         &self,
         key: OperationKey,
         workspace_id: &str,
         pane_id: &str,
         ownership_generation: u64,
         explicit_target: Option<[u8; 16]>,
-    ) -> Result<([u8; 16], u64), generated::ErrorCode> {
+    ) -> Result<Option<([u8; 16], u64)>, generated::ErrorCode> {
         self.validate_scheduled_operation(key)?;
         let scheduled = self
             .scheduled_operations
             .get(&key)
             .ok_or(generated::ErrorCode::Cancelled)?;
-        if scheduled.operation != OperationCode::OperationBrowserOpen {
+        if !matches!(
+            scheduled.operation,
+            OperationCode::OperationBrowserOpen
+                | OperationCode::OperationClientWindowTitleSet
+                | OperationCode::OperationClientWindowTitleClear
+                | OperationCode::OperationNotificationShow
+        ) {
             return Err(generated::ErrorCode::PermissionDenied);
         }
         let state = self
             .state
             .lock()
             .map_err(|_| generated::ErrorCode::Unavailable)?;
-        let ownership = state
-            .target_ownership(workspace_id, pane_id)
-            .ok_or(generated::ErrorCode::PermissionDenied)?;
+        let Some(ownership) = state.target_ownership(workspace_id, pane_id) else {
+            return Ok(None);
+        };
         let projected_generation = state
             .pane_state(pane_id)
             .map(|pane| pane.ownership_generation)
@@ -5847,15 +6083,17 @@ impl<C: Clock> RuntimeServices<C> {
             && ownership_generation != projected_generation)
             || explicit_target.is_some_and(|target| target != ownership.active_attachment_id)
             || ownership.principal != scheduled.context.authority.principal
-            || !ownership.foreground
         {
             return Err(generated::ErrorCode::PermissionDenied);
         }
+        if !ownership.foreground {
+            return Ok(None);
+        }
         self.require_full_app_effect_target(
             ownership.active_attachment_id,
-            Capability::BrowserOpen,
+            scheduled.context.metadata.capability,
         )?;
-        Ok((ownership.active_attachment_id, projected_generation))
+        Ok(Some((ownership.active_attachment_id, projected_generation)))
     }
 
     fn require_full_app_effect_target(
@@ -5921,6 +6159,50 @@ impl<C: Clock> RuntimeServices<C> {
             .ok_or(generated::ErrorCode::ResourceExhausted)
     }
 
+    pub fn pending_client_effect_target(&self, key: OperationKey) -> Option<[u8; 16]> {
+        self.pending_client_effects
+            .get(&key)
+            .map(|pending| pending.target_attachment_id)
+    }
+
+    fn begin_event_wait(
+        &mut self,
+        key: OperationKey,
+        domain: Domain,
+    ) -> Result<(Snapshot, EventWaitReceiver), generated::ErrorCode> {
+        self.validate_scheduled_operation(key)?;
+        let scheduled = self
+            .scheduled_operations
+            .get(&key)
+            .ok_or(generated::ErrorCode::Cancelled)?;
+        if scheduled.operation != OperationCode::OperationEventsWait
+            || domain == Domain::Unspecified
+            || !scheduled.context.authority.domains.contains(&domain)
+            || self.pending_event_waits.contains_key(&key)
+        {
+            return Err(generated::ErrorCode::PermissionDenied);
+        }
+        if self.pending_event_waits.len() >= MAX_ACTIVE_REQUESTS {
+            return Err(generated::ErrorCode::ResourceExhausted);
+        }
+        let snapshot = self
+            .state
+            .lock()
+            .map_err(|_| generated::ErrorCode::Unavailable)?
+            .snapshot(domain)
+            .map_err(|_| generated::ErrorCode::InvalidArgument)?;
+        let queue = Arc::new(EventWaitQueue::default());
+        self.pending_event_waits.insert(
+            key,
+            PendingEventWait {
+                domain,
+                after_revision: snapshot.revision,
+                queue: Arc::clone(&queue),
+            },
+        );
+        Ok((snapshot, EventWaitReceiver(queue)))
+    }
+
     pub fn begin_client_effect(
         &mut self,
         key: OperationKey,
@@ -5969,7 +6251,13 @@ impl<C: Clock> RuntimeServices<C> {
             }
             _ => true,
         };
-        let browser = operation == OperationCode::OperationBrowserOpen;
+        let owner_routed = matches!(
+            operation,
+            OperationCode::OperationBrowserOpen
+                | OperationCode::OperationClientWindowTitleSet
+                | OperationCode::OperationClientWindowTitleClear
+                | OperationCode::OperationNotificationShow
+        );
         if required != scheduled.context.metadata.capability
             || !scheduled.context.authority.capabilities.contains(&required)
             || effect.initiating_principal.as_ref()
@@ -5977,7 +6265,7 @@ impl<C: Clock> RuntimeServices<C> {
             || !effect_matches_operation
             || !clipboard_valid
             || self.pending_client_effects.contains_key(&key)
-            || (!browser
+            || (!owner_routed
                 && (target != key.attachment_id
                     || target != scheduled.context.authority.attachment_id
                     || scheduled.context.authority.role != Role::FullApp))
@@ -6326,42 +6614,50 @@ impl<C: Clock> RuntimeServices<C> {
         }
         let deliveries = match completion {
             Ok(completion) => {
-                let Some(meta) = metadata(prepared.operation) else {
-                    self.release_pending(prepared.attachment_id, prepared.request_id);
-                    return 0;
-                };
-                if !validate_result(meta, &completion.result) {
-                    self.fail_request(
+                if let Some(error) = completion.error {
+                    self.fail_request_with_detail(
                         prepared.attachment_id,
                         prepared.request_id,
-                        generated::ErrorCode::Internal,
+                        error,
                     )
                 } else {
-                    match self.commit_completion(
-                        &prepared.context,
-                        completion.mutation,
-                        completion.owner_reconciled,
-                    ) {
-                        Ok(()) => {
-                            if let Some(context) = prepared.sensitive_audit.clone() {
-                                self.audit_for(
-                                    Some(prepared.attachment_id),
-                                    RuntimeAudit::SensitiveEffect {
-                                        request_id: prepared.request_id,
-                                        operation: prepared.operation,
-                                        context,
-                                        outcome: SensitiveAuditOutcome::Succeeded,
-                                    },
-                                );
+                    let Some(meta) = metadata(prepared.operation) else {
+                        self.release_pending(prepared.attachment_id, prepared.request_id);
+                        return 0;
+                    };
+                    if !validate_result(meta, &completion.result) {
+                        self.fail_request(
+                            prepared.attachment_id,
+                            prepared.request_id,
+                            generated::ErrorCode::Internal,
+                        )
+                    } else {
+                        match self.commit_completion(
+                            &prepared.context,
+                            completion.mutation,
+                            completion.owner_reconciled,
+                        ) {
+                            Ok(()) => {
+                                if let Some(context) = prepared.sensitive_audit.clone() {
+                                    self.audit_for(
+                                        Some(prepared.attachment_id),
+                                        RuntimeAudit::SensitiveEffect {
+                                            request_id: prepared.request_id,
+                                            operation: prepared.operation,
+                                            context,
+                                            outcome: SensitiveAuditOutcome::Succeeded,
+                                        },
+                                    );
+                                }
+                                self.finish_request(
+                                    prepared.attachment_id,
+                                    prepared.request_id,
+                                    completion.result,
+                                )
                             }
-                            self.finish_request(
-                                prepared.attachment_id,
-                                prepared.request_id,
-                                completion.result,
-                            )
-                        }
-                        Err(HandlerFailure(code)) => {
-                            self.fail_request(prepared.attachment_id, prepared.request_id, code)
+                            Err(HandlerFailure(code)) => {
+                                self.fail_request(prepared.attachment_id, prepared.request_id, code)
+                            }
                         }
                     }
                 }
@@ -6370,6 +6666,21 @@ impl<C: Clock> RuntimeServices<C> {
         };
         self.release_pending(prepared.attachment_id, prepared.request_id);
         self.enqueue_terminal_deliveries(deliveries)
+    }
+
+    fn fail_request_with_detail(
+        &mut self,
+        attachment_id: [u8; 16],
+        request_id: u64,
+        error: generated::Error,
+    ) -> Vec<Delivery> {
+        let deliveries = self
+            .requests
+            .lock()
+            .map(|mut requests| requests.fail_with_detail(attachment_id, request_id, error))
+            .unwrap_or_default();
+        self.release_deliveries(&deliveries);
+        deliveries
     }
 
     fn commit_completion(
@@ -6459,6 +6770,15 @@ impl<C: Clock> RuntimeServices<C> {
             attachment_id,
             request_id,
         };
+        if let Some(wait) = self.pending_event_waits.remove(&key) {
+            let error = self
+                .pending_requests
+                .get(&(attachment_id, request_id))
+                .is_some_and(|pending| pending.cancellation.is_cancelled())
+                .then_some(generated::ErrorCode::Cancelled)
+                .unwrap_or(generated::ErrorCode::Unavailable);
+            wait.queue.close(error);
+        }
         if let Some(pending) = self.pending_client_effects.remove(&key) {
             self.client_effect_correlations
                 .remove(&(pending.target_attachment_id, pending.effect_request_id));
@@ -6604,6 +6924,21 @@ impl<C: Clock> RuntimeServices<C> {
     }
 
     fn remove_attachment_runtime_index(&mut self, attachment_id: [u8; 16]) {
+        self.release_inactive_graphics(attachment_id);
+        self.ready_graphics
+            .retain(|(candidate, _)| *candidate != attachment_id);
+        let targeted = self
+            .pending_client_effects
+            .iter()
+            .filter_map(|(key, pending)| {
+                (key.attachment_id == attachment_id
+                    || pending.target_attachment_id == attachment_id)
+                    .then_some(*key)
+            })
+            .collect::<Vec<_>>();
+        for key in targeted {
+            self.complete_operation(key, Err(generated::ErrorCode::Unavailable));
+        }
         self.pending_server_client_effects
             .retain(|key, _| key.attachment_id != attachment_id);
         self.deferred_server_client_effects
@@ -6823,7 +7158,7 @@ fn query_completion<C: Clock>(
         }
         (ResultKind::LinkCapabilities, _) => {
             ResultValue::LinkCapabilities(generated::CapabilityCatalog {
-                supported: (1..=15).collect(),
+                supported: services.available_capabilities(),
                 granted: context
                     .authority
                     .capabilities
@@ -7341,6 +7676,7 @@ fn mutation_completion(
             value,
             change,
         }),
+        error: None,
         scheduled: None,
         owner_reconciled: false,
     })
@@ -7771,6 +8107,18 @@ mod tests {
     };
     use std::thread;
 
+    #[test]
+    fn session_lifecycle_error_detail_is_bounded_on_utf8_boundary() {
+        let completion = ServiceCompletion::detailed_error(
+            generated::ErrorCode::Unavailable,
+            "é".repeat(MAX_CLIENT_EFFECT_ERROR_DETAIL_BYTES),
+        );
+        let detail = completion.error.expect("typed error").detail;
+
+        assert!(!detail.is_empty());
+        assert!(detail.len() <= MAX_CLIENT_EFFECT_ERROR_DETAIL_BYTES);
+    }
+
     #[derive(Default)]
     struct ExportingMemoryStorage {
         open: BTreeMap<String, Vec<u8>>,
@@ -7890,6 +8238,11 @@ mod tests {
         }
     }
 
+    fn reviewed_test_verifier() -> UpdateManifestVerifier {
+        let key = SigningKey::from_bytes(&[42; 32]);
+        UpdateManifestVerifier::new([("release".into(), key.verifying_key().to_bytes())]).unwrap()
+    }
+
     fn runtime_with(
         role: Role,
         id: [u8; 16],
@@ -7897,6 +8250,9 @@ mod tests {
     ) -> (CanonicalRuntime<ManualClock>, ManualClock) {
         let clock = ManualClock::default();
         let mut runtime = CanonicalRuntime::new([1; 16], [2; 16], clock.clone());
+        runtime
+            .install_update_manifest_verifier(reviewed_test_verifier())
+            .unwrap();
         let verified = VerifiedPrincipal::test_unix(1000);
         runtime
             .services
@@ -7926,6 +8282,69 @@ mod tests {
             })
             .unwrap();
         (runtime, clock)
+    }
+
+    #[test]
+    fn production_zero_key_vs_reviewed_test_key_capability_matrix_is_truthful() {
+        for (reviewed_keys, expected) in [(false, false), (true, true)] {
+            let id = [if reviewed_keys { 3 } else { 4 }; 16];
+            let mut runtime = CanonicalRuntime::new([1; 16], [2; 16], ManualClock::default());
+            if reviewed_keys {
+                runtime
+                    .install_update_manifest_verifier(reviewed_test_verifier())
+                    .unwrap();
+            }
+            assert_eq!(
+                runtime
+                    .services
+                    .update_manifest_verifier
+                    .has_configured_keys(),
+                reviewed_keys
+            );
+            let verified = VerifiedPrincipal::test_unix(1000);
+            runtime.admit_attachment(id, verified.clone()).unwrap();
+            runtime
+                .negotiate_attachment(
+                    id,
+                    &hello(Role::FullApp, id[0]),
+                    &verified,
+                    generated::LinkLimits::default(),
+                )
+                .unwrap();
+            runtime.activate_attachment(id, &[]).unwrap();
+
+            let hello = runtime
+                .server_hello(id, generated::ProductIdentity::default())
+                .unwrap();
+            let diagnostic = runtime.services.available_capabilities();
+            for (capability, operation) in [
+                (Capability::UpdateStage, OperationCode::OperationUpdateStage),
+                (
+                    Capability::UpdateActivateRequest,
+                    OperationCode::OperationUpdateActivateRequest,
+                ),
+            ] {
+                assert_eq!(
+                    hello.granted_capabilities.contains(&(capability as i32)),
+                    expected,
+                    "reviewed_keys={reviewed_keys} capability={capability:?}"
+                );
+                assert_eq!(
+                    diagnostic.contains(&(capability as i32)),
+                    expected,
+                    "reviewed_keys={reviewed_keys} diagnostic={capability:?}"
+                );
+                assert_eq!(
+                    runtime
+                        .services
+                        .attachments
+                        .authorize_operation(id, operation)
+                        .is_ok(),
+                    expected,
+                    "reviewed_keys={reviewed_keys} operation={operation:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -8168,6 +8587,31 @@ mod tests {
     }
 
     #[test]
+    fn full_app_input_dispatch_does_not_require_pane_ownership() {
+        let id = [95; 16];
+        let (mut runtime, _) = runtime_with(Role::FullApp, id, 95);
+        let input = generated::InputBatch {
+            pane_id: crate::protocol::axis_link_v1::terminal::app_input_target(&id),
+            ownership_generation: 1,
+            events: vec![generated::InputEvent {
+                event: Some(generated::input_event::Event::Raw(generated::RawInput {
+                    data: b"enter".to_vec(),
+                })),
+            }],
+        };
+
+        assert!(matches!(
+            runtime.dispatch_input_batch(id, input),
+            Ok(
+                crate::protocol::axis_link_v1::terminal::TerminalDispatch::Input {
+                    ownership_generation: 1,
+                    ..
+                }
+            )
+        ));
+    }
+
+    #[test]
     fn automation_pane_input_claims_arbitrary_unowned_target() {
         let id = [95; 16];
         let (mut runtime, _) = runtime_with(Role::Automation, id, 95);
@@ -8330,6 +8774,43 @@ mod tests {
     }
 
     #[test]
+    fn writer_assigns_monotonic_ids_after_priority_scheduling() {
+        let id = [89; 16];
+        let (mut runtime, _) = runtime_with(Role::FullApp, id, 89);
+        while runtime.writer_dequeue(id).is_some() {}
+        let GraphicsPresentation::Baseline(baseline) = graphics_baseline("first") else {
+            unreachable!()
+        };
+        runtime.publish_presentation_baseline(id, baseline).unwrap();
+        runtime
+            .publish_outbound_body(
+                id,
+                envelope::Body::PresentationControl(generated::PresentationControl {
+                    control: Some(generated::presentation_control::Control::KeybindingConfig(
+                        generated::KeybindingConfig {
+                            revision: "session-switch".into(),
+                        },
+                    )),
+                }),
+            )
+            .unwrap();
+
+        let first =
+            generated::Envelope::decode(runtime.writer_dequeue(id).unwrap().as_slice()).unwrap();
+        let second =
+            generated::Envelope::decode(runtime.writer_dequeue(id).unwrap().as_slice()).unwrap();
+        assert!(matches!(
+            first.body,
+            Some(envelope::Body::PresentationControl(_))
+        ));
+        assert!(matches!(
+            second.body,
+            Some(envelope::Body::PresentationBaseline(_))
+        ));
+        assert!(first.message_id < second.message_id);
+    }
+
+    #[test]
     fn reconnect_drain_quiesces_presentation_pressure_before_monotonic_control() {
         let id = [90; 16];
         let (mut runtime, _) = runtime_with(Role::FullApp, id, 90);
@@ -8476,11 +8957,12 @@ mod tests {
             .unwrap();
         let first = [10; 16];
         provisional(&mut runtime, first, reconnect.clone());
-        runtime
+        let binding = runtime
             .services
             .attachments
             .accept_registered_reconnect(first, &reconnect, clock.now_ms(), &[])
             .unwrap();
+        assert_eq!(binding.issuer_attachment_id, [4; 16]);
 
         let replay = [11; 16];
         provisional(&mut runtime, replay, reconnect.clone());
@@ -8536,6 +9018,9 @@ mod tests {
             },
             |value: &mut generated::TransferableReconnectNonce| {
                 value.principal = Some(TransportPrincipal::unix(2000).proto())
+            },
+            |value: &mut generated::TransferableReconnectNonce| {
+                value.issuer_attachment_id = vec![0; 16]
             },
         ] {
             let mut wrong = transfer();
@@ -8876,7 +9361,7 @@ mod tests {
     }
 
     #[test]
-    fn graphics_role_denial_and_failed_admission_do_not_leak_accounting() {
+    fn link_full_app_mouse_graphics_graphics_bounds_cleanup() {
         let observer = [76; 16];
         let (mut denied, _) = runtime_with(Role::TerminalObserve, observer, 76);
         assert_eq!(
@@ -8930,14 +9415,15 @@ mod tests {
     }
 
     #[test]
-    fn control_scheduling_stays_ahead_of_graphics_pressure() {
+    fn link_full_app_mouse_graphics_control_scheduling_stays_ahead_of_graphics_pressure() {
         let id = [78; 16];
         let (mut runtime, _) = runtime_with(Role::FullApp, id, 78);
         while runtime.writer_dequeue(id).is_some() {}
+        // Stream has weight 2; four credited chunks exceed that bound.
         let stream_id = runtime
             .publish_graphics(
                 id,
-                vec![graphics_blob("pressure", vec![1; MAX_STREAM_DATA * 2])],
+                vec![graphics_blob("pressure", vec![1; MAX_STREAM_DATA * 4])],
                 graphics_baseline("pressure"),
             )
             .unwrap()[0];
@@ -8953,20 +9439,49 @@ mod tests {
                 }),
             )
             .unwrap();
+        let scheduler = &mut runtime
+            .services
+            .attachment_runtime
+            .get_mut(&id)
+            .unwrap()
+            .scheduler;
+        for class in [
+            QueueClass::Control,
+            QueueClass::ResponseState,
+            QueueClass::Stream,
+            QueueClass::Presentation,
+        ] {
+            scheduler.remove_class(class);
+        }
+        for _ in 0..4 {
+            runtime.services.pump_ready_graphics(id).unwrap();
+        }
         runtime
             .publish_outbound_body(id, envelope::Body::Ping(generated::Ping::default()))
             .unwrap();
         let mut ping_seen = false;
-        for _ in 0..8 {
-            if matches!(
-                dequeue_envelope(&mut runtime, id).body,
-                Some(envelope::Body::Ping(_))
-            ) {
-                ping_seen = true;
-                break;
+        for _ in 0..=2 {
+            match dequeue_envelope(&mut runtime, id).body {
+                Some(envelope::Body::StreamData(_)) => {}
+                Some(envelope::Body::Ping(_)) => {
+                    ping_seen = true;
+                    break;
+                }
+                other => panic!("expected graphics data or Ping, got {other:?}"),
             }
         }
-        assert!(ping_seen, "control must run within one weighted round");
+        assert!(
+            ping_seen,
+            "Ping must follow at most two weighted graphics dequeues"
+        );
+        assert!(
+            runtime.services.attachment_runtime[&id]
+                .scheduler
+                .reliable_usage()
+                .0
+                > 0,
+            "graphics data remains queued when Ping is selected"
+        );
     }
 
     fn argument(kind: ArgumentKind, operation: OperationCode) -> operation_arguments::Value {
@@ -9055,11 +9570,15 @@ mod tests {
             ResultKind::Plugin => operation_result::Value::Plugin(Default::default()),
             ResultKind::PortCatalog => operation_result::Value::PortCatalog(Default::default()),
             ResultKind::PortMappings => operation_result::Value::PortMappings(Default::default()),
-            ResultKind::ReconnectNonce => {
-                operation_result::Value::ReconnectNonce(Default::default())
-            }
             ResultKind::Resources => operation_result::Value::Resources(Default::default()),
             ResultKind::Session => operation_result::Value::Session(Default::default()),
+            ResultKind::SessionCatalog => {
+                operation_result::Value::SessionCatalog(Default::default())
+            }
+            ResultKind::SessionInspect => {
+                operation_result::Value::SessionInspect(Default::default())
+            }
+            ResultKind::SessionList => operation_result::Value::SessionList(Default::default()),
             ResultKind::StagedObject => operation_result::Value::StagedObject(Default::default()),
             ResultKind::Tab => operation_result::Value::Tab(Default::default()),
             ResultKind::Text => operation_result::Value::Text(Default::default()),
@@ -9168,6 +9687,42 @@ mod tests {
             pane_id: Some("pane".into()),
             ownership_generation: Some(1),
             target_attachment_id: Some(id),
+        });
+        generated::OperationArguments {
+            value: Some(operation_arguments::Value::Api(api)),
+        }
+    }
+
+    fn owner_effect_arguments(
+        operation: OperationCode,
+        target_attachment_id: Option<Vec<u8>>,
+    ) -> generated::OperationArguments {
+        use generated::api_operation_arguments::Value;
+
+        let mut api = default_api_arguments(operation);
+        api.value = Some(match operation {
+            OperationCode::OperationClientWindowTitleSet => {
+                Value::ClientWindowTitleSet(generated::ApiRequestClientWindowTitleSetParams {
+                    title: Some("title".into()),
+                })
+            }
+            OperationCode::OperationClientWindowTitleClear => {
+                Value::ClientWindowTitleClear(generated::ApiRequestEmptyParams {})
+            }
+            OperationCode::OperationNotificationShow => {
+                Value::NotificationShow(generated::ApiRequestNotificationShowParams {
+                    title: Some("notice".into()),
+                    ..Default::default()
+                })
+            }
+            _ => panic!("not an owner-routed effect"),
+        });
+        api.authority = Some(generated::ApiOperationAuthority {
+            workspace_id: Some("workspace".into()),
+            pane_id: Some("pane".into()),
+            ownership_generation: Some(7),
+            target_attachment_id,
+            ..Default::default()
         });
         generated::OperationArguments {
             value: Some(operation_arguments::Value::Api(api)),
@@ -9356,8 +9911,8 @@ mod tests {
     }
 
     #[test]
-    fn registry_is_exactly_the_ratified_121_operations_and_descriptor() {
-        assert_eq!(OPERATION_COUNT, 121);
+    fn registry_is_exactly_the_ratified_120_operations_and_descriptor() {
+        assert_eq!(OPERATION_COUNT, 120);
         let contract: serde_json::Value =
             serde_json::from_str(include_str!("../../../proto/axis_link_v1_contract.json"))
                 .unwrap();
@@ -10109,6 +10664,106 @@ mod tests {
     }
 
     #[test]
+    fn temporal_wait_cancel_and_deadline_release_resources_exactly_once() {
+        struct Scheduled;
+        impl OperationService for Scheduled {
+            fn handle_events_wait(
+                &self,
+                context: &RequestContext,
+                _: generated::ApiOperationArguments,
+            ) -> ServiceResult {
+                Ok(ServiceCompletion::scheduled(OperationKey {
+                    attachment_id: context.authority.attachment_id,
+                    request_id: context.request_id,
+                }))
+            }
+        }
+
+        let id = [49; 16];
+        let (mut runtime, clock) = runtime_with(Role::FullApp, id, 49);
+        runtime.register_operation_service(Arc::new(Scheduled));
+        let wait_request = |request_id| {
+            let mut request = request(OperationCode::OperationEventsWait, request_id);
+            request.arguments = Some(generated::OperationArguments {
+                value: Some(operation_arguments::Value::Api(
+                    generated::ApiOperationArguments {
+                        value: Some(generated::api_operation_arguments::Value::EventsWait(
+                            generated::ApiRequestEventsWaitParams {
+                                match_event: Some(generated::ApiRequestEventMatch {
+                                    value: Some(
+                                        generated::api_request_event_match::Value::PaneExited(
+                                            generated::ApiRequestEventMatchPaneExited {
+                                                pane_id: Some("pane".into()),
+                                            },
+                                        ),
+                                    ),
+                                }),
+                                timeout_ms: Some(30_000),
+                            },
+                        )),
+                        authority: None,
+                    },
+                )),
+            });
+            request
+        };
+
+        let first = OperationKey {
+            attachment_id: id,
+            request_id: 1,
+        };
+        assert_eq!(
+            runtime.handle_request(id, wait_request(1)),
+            RequestDispatch::Pending
+        );
+        let (_, cancelled_receiver) = runtime.begin_event_wait(first, Domain::Panes).unwrap();
+        assert_eq!(runtime.services.pending_event_waits.len(), 1);
+        assert_eq!(runtime.cancel_request(id, 1), 1);
+        assert!(runtime.services.pending_event_waits.is_empty());
+        assert_eq!(
+            cancelled_receiver.recv_until(Instant::now() + std::time::Duration::from_secs(1)),
+            Err(generated::ErrorCode::Cancelled)
+        );
+        let cancelled = dequeue_responses(&mut runtime, id);
+        assert!(matches!(
+            cancelled.as_slice(),
+            [Delivery { response, .. }]
+                if error_code(response) == generated::ErrorCode::Cancelled
+        ));
+        assert_eq!(runtime.cancel_request(id, 1), 0);
+        assert!(dequeue_responses(&mut runtime, id).is_empty());
+
+        let second = OperationKey {
+            attachment_id: id,
+            request_id: 2,
+        };
+        assert_eq!(
+            runtime.handle_request(id, wait_request(2)),
+            RequestDispatch::Pending
+        );
+        let (_, deadline_receiver) = runtime.begin_event_wait(second, Domain::Panes).unwrap();
+        assert_eq!(runtime.services.pending_event_waits.len(), 1);
+        clock.advance(30_000);
+        assert_eq!(runtime.poll_timers(), 1);
+        assert!(runtime.services.pending_event_waits.is_empty());
+        assert_eq!(
+            deadline_receiver.recv_until(Instant::now() + std::time::Duration::from_secs(1)),
+            Err(generated::ErrorCode::Cancelled)
+        );
+        let expired = dequeue_responses(&mut runtime, id);
+        assert!(matches!(
+            expired.as_slice(),
+            [Delivery { response, .. }]
+                if error_code(response) == generated::ErrorCode::DeadlineExceeded
+        ));
+        assert_eq!(
+            runtime.complete_operation(second, Err(generated::ErrorCode::Internal)),
+            0
+        );
+        assert!(dequeue_responses(&mut runtime, id).is_empty());
+    }
+
+    #[test]
     fn clipboard_effect_results_require_the_exact_offer_class_and_capability() {
         let text = generated::ClipboardOffer {
             text: Some(String::new()),
@@ -10152,6 +10807,169 @@ mod tests {
             Capability::ClipboardReadText,
             &media
         ));
+    }
+
+    #[test]
+    fn owner_routed_title_and_notification_report_no_exact_foreground_owner() {
+        struct Scheduled;
+        impl OperationService for Scheduled {
+            fn handle_operation(
+                &self,
+                context: &RequestContext,
+                _: OperationCode,
+                _: generated::OperationArguments,
+            ) -> ServiceDispatch {
+                Ok(ServiceCompletion::scheduled(OperationKey {
+                    attachment_id: context.authority.attachment_id,
+                    request_id: context.request_id,
+                }))
+            }
+        }
+
+        let id = [48; 16];
+        let (mut runtime, _) = runtime_with(Role::FullApp, id, 48);
+        install_focused_target(&mut runtime, true);
+        runtime.register_operation_service(Arc::new(Scheduled));
+
+        let title_key = OperationKey {
+            attachment_id: id,
+            request_id: 1,
+        };
+        let mut title = request(OperationCode::OperationClientWindowTitleSet, 1);
+        title.arguments = Some(owner_effect_arguments(
+            OperationCode::OperationClientWindowTitleSet,
+            None,
+        ));
+        assert_eq!(runtime.handle_request(id, title), RequestDispatch::Pending);
+        assert_eq!(
+            runtime.owner_effect_target(title_key, "workspace", "pane", 7, None),
+            Ok(None)
+        );
+        assert_eq!(
+            runtime.complete_operation(title_key, Err(generated::ErrorCode::PermissionDenied)),
+            1
+        );
+        let _ = dequeue_responses(&mut runtime, id);
+
+        runtime
+            .set_target_ownership(TargetOwnership {
+                workspace_id: "workspace".into(),
+                pane_id: "pane".into(),
+                generation: 7,
+                principal: VerifiedPrincipal::test_unix(1000),
+                active_attachment_id: id,
+                foreground: false,
+            })
+            .unwrap();
+        let notification_key = OperationKey {
+            attachment_id: id,
+            request_id: 2,
+        };
+        let mut notification = request(OperationCode::OperationNotificationShow, 2);
+        notification.arguments = Some(owner_effect_arguments(
+            OperationCode::OperationNotificationShow,
+            Some(id.to_vec()),
+        ));
+        assert_eq!(
+            runtime.handle_request(id, notification),
+            RequestDispatch::Pending
+        );
+        assert_eq!(
+            runtime.owner_effect_target(notification_key, "workspace", "pane", 7, Some(id)),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn title_and_notification_succeed_only_after_exact_client_effect_completion() {
+        struct Scheduled;
+        impl OperationService for Scheduled {
+            fn handle_operation(
+                &self,
+                context: &RequestContext,
+                _: OperationCode,
+                _: generated::OperationArguments,
+            ) -> ServiceDispatch {
+                Ok(ServiceCompletion::scheduled(OperationKey {
+                    attachment_id: context.authority.attachment_id,
+                    request_id: context.request_id,
+                }))
+            }
+        }
+
+        let id = [47; 16];
+        let other = [49; 16];
+        let principal = VerifiedPrincipal::test_unix(1000);
+        let (mut runtime, _) = runtime_with(Role::FullApp, id, 47);
+        install_focused_target(&mut runtime, true);
+        runtime
+            .set_target_ownership(TargetOwnership {
+                workspace_id: "workspace".into(),
+                pane_id: "pane".into(),
+                generation: 7,
+                principal: principal.clone(),
+                active_attachment_id: id,
+                foreground: true,
+            })
+            .unwrap();
+        runtime.register_operation_service(Arc::new(Scheduled));
+
+        for (request_id, operation, effect) in [
+            (
+                1,
+                OperationCode::OperationClientWindowTitleSet,
+                generated::client_effect::Effect::WindowTitle(generated::WindowTitle {
+                    title: Some("title".into()),
+                }),
+            ),
+            (
+                2,
+                OperationCode::OperationNotificationShow,
+                generated::client_effect::Effect::Notification(generated::Notification {
+                    title: "notice".into(),
+                    body: String::new(),
+                    level: "none".into(),
+                }),
+            ),
+        ] {
+            let key = OperationKey {
+                attachment_id: id,
+                request_id,
+            };
+            let mut request = request(operation, request_id);
+            request.arguments = Some(owner_effect_arguments(operation, Some(id.to_vec())));
+            assert_eq!(
+                runtime.handle_request(id, request),
+                RequestDispatch::Pending
+            );
+            runtime
+                .begin_client_effect(
+                    key,
+                    generated::ClientEffect {
+                        request_id,
+                        initiating_principal: Some(principal.proto()),
+                        workspace_id: "workspace".into(),
+                        pane_id: "pane".into(),
+                        ownership_generation: 7,
+                        target_attachment_id: id.to_vec(),
+                        required_capability: Capability::RuntimeMutate as i32,
+                        effect: Some(effect),
+                    },
+                    ServiceCompletion::result(result(operation)),
+                )
+                .unwrap();
+            assert!(dequeue_responses(&mut runtime, id).is_empty());
+            let completion = generated::ClientEffectResult {
+                request_id,
+                outcome: Some(generated::client_effect_result::Outcome::Success(
+                    generated::EmptyResult {},
+                )),
+            };
+            assert_eq!(runtime.complete_client_effect(other, completion.clone()), 0);
+            assert!(dequeue_responses(&mut runtime, id).is_empty());
+            assert_eq!(runtime.complete_client_effect(id, completion), 1);
+            assert_eq!(dequeue_responses(&mut runtime, id).len(), 1);
+        }
     }
 
     #[test]
@@ -10293,7 +11111,7 @@ mod tests {
     }
 
     #[test]
-    fn automation_browser_effect_routes_to_exact_full_app_owner() {
+    fn link_client_effect_owner_correlation() {
         struct Scheduled;
         impl OperationService for Scheduled {
             fn handle_browser_open(
@@ -10388,8 +11206,8 @@ mod tests {
             2
         );
         assert_eq!(
-            runtime.browser_effect_target(key, "workspace", "pane", 2, None),
-            Ok((owner, 7))
+            runtime.owner_effect_target(key, "workspace", "pane", 2, None),
+            Ok(Some((owner, 7)))
         );
 
         let effect = generated::ClientEffect {
@@ -10402,7 +11220,7 @@ mod tests {
             required_capability: Capability::BrowserOpen as i32,
             effect: Some(generated::client_effect::Effect::BrowserOpen(
                 generated::BrowserTarget {
-                    url: "https://example.invalid".into(),
+                    url: "http://127.0.0.1/owner?canary=redacted#fragment".into(),
                     workspace_id: "workspace".into(),
                     pane_id: "pane".into(),
                     ownership_generation: 7,
@@ -10431,21 +11249,85 @@ mod tests {
             .unwrap();
         assert_eq!(outbound.target_attachment_id, owner);
         assert_ne!(outbound.request_id, key.request_id);
-        let result = generated::ClientEffectResult {
+        let completion = generated::ClientEffectResult {
             request_id: outbound.request_id,
             outcome: Some(generated::client_effect_result::Outcome::Success(
                 generated::EmptyResult {},
             )),
         };
-        assert_eq!(runtime.complete_client_effect(requester, result.clone()), 0);
-        assert_eq!(runtime.complete_client_effect(owner, result.clone()), 1);
-        assert_eq!(runtime.complete_client_effect(owner, result), 0);
+        assert_eq!(
+            runtime.complete_client_effect(requester, completion.clone()),
+            0
+        );
+        assert_eq!(runtime.complete_client_effect(owner, completion.clone()), 1);
+        assert_eq!(runtime.complete_client_effect(owner, completion), 0);
         assert_eq!(dequeue_responses(&mut runtime, requester).len(), 1);
         assert!(runtime.services.client_effect_correlations.is_empty());
+        let diagnostics = runtime
+            .services
+            .audit
+            .lock()
+            .unwrap()
+            .iter()
+            .map(observability_event)
+            .collect::<Vec<_>>();
+        assert!(!format!("{diagnostics:?}").contains("canary=redacted"));
+
+        let mut retry = request(OperationCode::OperationBrowserOpen, 2);
+        retry.arguments = Some(browser_arguments(Vec::new()));
+        if let Some(operation_arguments::Value::Api(arguments)) = retry
+            .arguments
+            .as_mut()
+            .and_then(|value| value.value.as_mut())
+        {
+            let authority = arguments.authority.as_mut().unwrap();
+            authority.target_attachment_id = None;
+            authority.ownership_generation = Some(2);
+        }
+        assert_eq!(
+            runtime.handle_request(requester, retry),
+            RequestDispatch::Pending
+        );
+        runtime
+            .begin_client_effect(
+                OperationKey {
+                    attachment_id: requester,
+                    request_id: 2,
+                },
+                generated::ClientEffect {
+                    request_id: 2,
+                    initiating_principal: Some(principal.proto()),
+                    workspace_id: "workspace".into(),
+                    pane_id: "pane".into(),
+                    ownership_generation: 7,
+                    target_attachment_id: owner.to_vec(),
+                    required_capability: Capability::BrowserOpen as i32,
+                    effect: Some(generated::client_effect::Effect::BrowserOpen(
+                        generated::BrowserTarget {
+                            url: "https://example.invalid".into(),
+                            workspace_id: "workspace".into(),
+                            pane_id: "pane".into(),
+                            ownership_generation: 7,
+                            target_attachment_id: owner.to_vec(),
+                        },
+                    )),
+                },
+                ServiceCompletion::result(result(OperationCode::OperationBrowserOpen)),
+            )
+            .unwrap();
+        runtime.services.hard_close_without_drain(owner);
+        let disconnected = dequeue_responses(&mut runtime, requester);
+        assert!(matches!(
+            disconnected.as_slice(),
+            [Delivery { response, .. }]
+                if matches!(response.outcome,
+                    Some(generated::response::Outcome::Error(ref error))
+                        if error.code == generated::ErrorCode::Unavailable as i32)
+        ));
     }
 
     #[test]
-    fn server_client_effect_is_authoritative_collision_safe_and_exact_once() {
+    fn link_client_effect_owner_correlation_title_once() {
         let id = [44; 16];
         let other = [45; 16];
         let (mut runtime, _) = runtime_with(Role::FullApp, id, 44);
@@ -10538,7 +11420,7 @@ mod tests {
     }
 
     #[test]
-    fn server_clipboard_effect_derives_inner_authority_and_rejects_wrong_capability() {
+    fn link_client_effect_owner_correlation_notification_validation() {
         let id = [46; 16];
         let (mut runtime, _) = runtime_with(Role::FullApp, id, 46);
         install_focused_target(&mut runtime, true);
@@ -11447,6 +12329,29 @@ mod tests {
                 "wrong argument arm accepted for {}",
                 metadata.operation.as_str_name()
             );
+
+            let mut wrong_code = result(metadata.operation);
+            wrong_code.code = generated::ResultCode::ResultUnspecified as i32;
+            assert!(
+                !validate_result(metadata, &wrong_code),
+                "wrong result code accepted for {}",
+                metadata.operation.as_str_name()
+            );
+            let wrong_value = generated::OperationResult {
+                code: metadata.result_code as i32,
+                value: Some(if metadata.result == ResultKind::Empty {
+                    operation_result::Value::Text(generated::TextResult {
+                        text: "wrong".into(),
+                    })
+                } else {
+                    operation_result::Value::Empty(Default::default())
+                }),
+            };
+            assert!(
+                !validate_result(metadata, &wrong_value),
+                "wrong result arm accepted for {}",
+                metadata.operation.as_str_name()
+            );
         }
 
         let id = [26; 16];
@@ -11773,6 +12678,7 @@ mod tests {
                         value: value(Domain::Agents, 2),
                         change: change(Domain::Agents, 2),
                     }),
+                    error: None,
                     scheduled: None,
                     owner_reconciled: false,
                 })
@@ -11810,6 +12716,7 @@ mod tests {
                 Ok(ServiceCompletion {
                     result: result(OperationCode::OperationAgentFocus),
                     mutation: Some(mutation),
+                    error: None,
                     scheduled: None,
                     owner_reconciled: false,
                 })
@@ -12567,9 +13474,21 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_bounds_release_exactly_once_and_timer_closes_slow_consumer() {
+    fn link_runtime_deadline_cleanup() {
         let id = [25; 16];
         let (mut runtime, clock) = runtime_with(Role::FullApp, id, 25);
+        let healthy = [26; 16];
+        let verified = VerifiedPrincipal::test_unix(1000);
+        runtime.admit_attachment(healthy, verified.clone()).unwrap();
+        runtime
+            .negotiate_attachment(
+                healthy,
+                &hello(Role::FullApp, 26),
+                &verified,
+                generated::LinkLimits::default(),
+            )
+            .unwrap();
+        runtime.activate_attachment(healthy, &[]).unwrap();
         runtime.services.reserve_inbound(id, 10).unwrap();
         runtime.services.release_inbound(id, 10).unwrap();
         runtime.reserve_stream_bytes(id, 10).unwrap();
@@ -12591,6 +13510,22 @@ mod tests {
         assert_eq!(runtime.services.aggregate_usage(), (0, 10, 1));
         runtime.services.release_staged_object(id, "one").unwrap();
         assert_eq!(runtime.services.aggregate_usage(), (0, 0, 0));
+
+        let graphics_bytes = 17;
+        let graphics_stream = runtime
+            .publish_graphics(
+                id,
+                vec![graphics_blob("deadline-cleanup", vec![7; graphics_bytes])],
+                graphics_baseline("deadline-cleanup"),
+            )
+            .unwrap()[0];
+        runtime
+            .services
+            .credit_graphics(id, graphics_stream, 1)
+            .unwrap();
+        assert_eq!(runtime.services.aggregate_usage().0, graphics_bytes);
+        assert_eq!(runtime.services.pending_graphics.len(), 1);
+        assert_eq!(runtime.services.ready_graphics.len(), 1);
 
         let runtime_attachment = runtime.services.attachment_runtime.get_mut(&id).unwrap();
         runtime_attachment.drain_state();
@@ -12614,6 +13549,13 @@ mod tests {
         clock.advance(30_000);
         runtime.services.poll_timers();
         assert!(!runtime.services.attachment_runtime.contains_key(&id));
+        assert_eq!(runtime.services.aggregate_usage().0, 0);
+        assert!(runtime.services.pending_graphics.is_empty());
+        assert!(runtime.services.ready_graphics.is_empty());
+        runtime.services.poll_timers();
+        assert_eq!(runtime.services.aggregate_usage().0, 0);
+        assert_eq!(runtime.attachment_role(healthy), Ok(Role::FullApp));
+        assert!(runtime.claim_or_owned_target(healthy, "pane").is_ok());
 
         let hard_close_id = [46; 16];
         let (mut hard_close, _) = runtime_with(Role::FullApp, hard_close_id, 46);
@@ -13058,6 +14000,121 @@ mod tests {
     }
 
     #[test]
+    fn link_client_reconnect_cleanup_aborts_old_resources_and_starts_fresh_attachment() {
+        struct Scheduled;
+        impl OperationService for Scheduled {
+            fn handle_browser_open(
+                &self,
+                context: &RequestContext,
+                _: generated::ApiOperationArguments,
+            ) -> ServiceResult {
+                Ok(ServiceCompletion::scheduled(OperationKey {
+                    attachment_id: context.authority.attachment_id,
+                    request_id: context.request_id,
+                }))
+            }
+        }
+
+        let old = [61; 16];
+        let fresh = [62; 16];
+        let (mut runtime, _) = runtime_with(Role::FullApp, old, 61);
+        runtime.register_operation_service(Arc::new(Scheduled));
+        runtime.subscribe_state(old, Domain::Session).unwrap();
+        let mut pending = request(OperationCode::OperationBrowserOpen, 1);
+        pending.arguments = Some(browser_arguments(old.to_vec()));
+        assert_eq!(
+            runtime.handle_request(old, pending),
+            RequestDispatch::Pending
+        );
+        let principal = runtime
+            .services
+            .attachments
+            .verified_principal(&old)
+            .unwrap()
+            .proto();
+        runtime
+            .begin_client_effect(
+                OperationKey {
+                    attachment_id: old,
+                    request_id: 1,
+                },
+                generated::ClientEffect {
+                    request_id: 1,
+                    initiating_principal: Some(principal),
+                    workspace_id: "workspace".into(),
+                    pane_id: "pane".into(),
+                    ownership_generation: 1,
+                    target_attachment_id: old.to_vec(),
+                    required_capability: Capability::BrowserOpen as i32,
+                    effect: Some(generated::client_effect::Effect::BrowserOpen(
+                        generated::BrowserTarget {
+                            url: "https://example.invalid".into(),
+                            workspace_id: "workspace".into(),
+                            pane_id: "pane".into(),
+                            ownership_generation: 1,
+                            target_attachment_id: old.to_vec(),
+                        },
+                    )),
+                },
+                ServiceCompletion::result(result(OperationCode::OperationBrowserOpen)),
+            )
+            .unwrap();
+        runtime
+            .stream_message(
+                old,
+                StreamPeer::Local,
+                StreamMessage::Open(generated::StreamOpen {
+                    stream_id: 7,
+                    direction: generated::StreamDirection::ServerToClient as i32,
+                    initial_credit_bytes: 0,
+                    purpose: Some(generated::stream_open::Purpose::GraphicsBlob(
+                        graphics_blob("reconnect-cleanup", vec![1]).purpose,
+                    )),
+                }),
+            )
+            .unwrap();
+        assert!(runtime.services.attachment_runtime[&old]
+            .subscription_cursors
+            .contains_key(&Domain::Session));
+        assert_eq!(runtime.services.pending_client_effects.len(), 1);
+        assert!(runtime
+            .services
+            .attachments
+            .streams(old)
+            .unwrap()
+            .record(7)
+            .is_some());
+
+        runtime.abort_attachment_streams(old).unwrap();
+        runtime.disconnect(old);
+        assert!(!runtime.services.attachment_runtime.contains_key(&old));
+        assert!(runtime.services.pending_client_effects.is_empty());
+        assert!(runtime.services.client_effect_correlations.is_empty());
+        assert_eq!(
+            runtime.services.requests.lock().unwrap().active_count(old),
+            0
+        );
+
+        let verified = VerifiedPrincipal::test_unix(1000);
+        let hello = hello(Role::FullApp, 62);
+        assert!(hello.reconnect.is_none());
+        runtime.admit_attachment(fresh, verified.clone()).unwrap();
+        runtime
+            .negotiate_attachment(fresh, &hello, &verified, generated::LinkLimits::default())
+            .unwrap();
+        runtime.activate_attachment(fresh, &[]).unwrap();
+        assert!(runtime.services.attachment_runtime.contains_key(&fresh));
+        assert_eq!(runtime.aggregate_usage(), (0, 0, 0));
+        assert!(runtime
+            .services
+            .attachments
+            .streams(fresh)
+            .unwrap()
+            .record(7)
+            .is_none());
+    }
+
+    #[test]
     fn staged_object_and_server_quotas_are_exact_and_reusable() {
         let first = [63; 16];
         let (mut runtime, _) = runtime_with(Role::FullApp, first, 63);
@@ -13390,7 +14447,7 @@ mod tests {
             Some(generated::envelope::Body::StreamAbort(generated::StreamAbort {
                 error: Some(generated::Error { code, .. }),
                 ..
-            })) if code == generated::ErrorCode::Unavailable as i32
+            })) if code == generated::ErrorCode::InvalidArgument as i32
         ));
 
         let streaming_id = [71; 16];
@@ -13628,7 +14685,7 @@ mod tests {
     }
 
     #[test]
-    fn port_dispatch_preserves_canonical_purpose_offsets_and_half_close_peers() {
+    fn link_port_relay_backpressure_removal_exact_bytes_and_dual_half_close() {
         use generated::stream_open::Purpose;
         let id = [74; 16];
         let (mut runtime, _) = runtime_with(Role::FullApp, id, 74);

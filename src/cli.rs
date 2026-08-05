@@ -59,6 +59,50 @@ pub enum CommandOutcome {
     NotCli,
 }
 
+pub(crate) fn extract_connection_args(
+    args: &[String],
+) -> Result<(Vec<String>, Option<String>), String> {
+    let mut cleaned = Vec::with_capacity(args.len());
+    let mut connection = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--" {
+            cleaned.extend_from_slice(&args[index..]);
+            break;
+        }
+        let value = if arg == "--connection" {
+            let value = args
+                .get(index + 1)
+                .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                .ok_or("missing value for --connection")?;
+            index += 2;
+            Some(value.clone())
+        } else if let Some(value) = arg.strip_prefix("--connection=") {
+            if value.is_empty() || value.starts_with('-') {
+                return Err("missing value for --connection".into());
+            }
+            index += 1;
+            Some(value.to_owned())
+        } else {
+            cleaned.push(arg.clone());
+            index += 1;
+            None
+        };
+        if let Some(value) = value {
+            if connection.replace(value).is_some() {
+                return Err("--connection can only be specified once".into());
+            }
+        }
+    }
+    if cleaned.get(1).is_some_and(|command| command == "session") {
+        if let Some(connection) = &connection {
+            cleaned.extend(["--connection".into(), connection.clone()]);
+        }
+    }
+    Ok((cleaned, connection))
+}
+
 pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
     let Some(command) = args.get(1).map(|arg| arg.as_str()) else {
         return Ok(CommandOutcome::NotCli);
@@ -541,13 +585,18 @@ fn terminal_title(args: &[String]) -> std::io::Result<i32> {
                 eprintln!("usage: axis terminal title set <title>");
                 return Ok(2);
             }
-            print_api_operation(
+            let Some(authority) = current_pane_authority()? else {
+                eprintln!("axis terminal title must run inside an Axis pane");
+                return Ok(1);
+            };
+            print_api_operation_with_authority(
                 OperationCode::OperationClientWindowTitleSet,
                 api_operation_arguments::Value::ClientWindowTitleSet(
                     crate::protocol::axis_link_v1::generated::ApiRequestClientWindowTitleSetParams {
                         title: Some(args[1].clone()),
                     },
                 ),
+                Some(authority),
             )
         }
         Some("clear") => {
@@ -555,9 +604,14 @@ fn terminal_title(args: &[String]) -> std::io::Result<i32> {
                 eprintln!("usage: axis terminal title clear");
                 return Ok(2);
             }
-            print_api_operation(
+            let Some(authority) = current_pane_authority()? else {
+                eprintln!("axis terminal title must run inside an Axis pane");
+                return Ok(1);
+            };
+            print_api_operation_with_authority(
                 OperationCode::OperationClientWindowTitleClear,
                 api_operation_arguments::Value::ClientWindowTitleClear(Default::default()),
+                Some(authority),
             )
         }
         Some("help" | "--help" | "-h") => {
@@ -992,6 +1046,14 @@ pub(super) fn pane_authority(pane_id: &str) -> std::io::Result<ApiOperationAutho
     pane_authority_with_client(&mut client, pane_id)
 }
 
+fn current_pane_authority() -> std::io::Result<Option<ApiOperationAuthority>> {
+    let pane_id = match std::env::var(crate::integration::AXIS_PANE_ID_ENV_VAR) {
+        Ok(value) if !value.trim().is_empty() => value,
+        _ => return Ok(None),
+    };
+    pane_authority(&pane_id).map(Some)
+}
+
 fn pane_authority_with_client(
     client: &mut ApiClient,
     pane_id: &str,
@@ -1109,6 +1171,17 @@ pub(super) fn print_api_operation(
     value: api_operation_arguments::Value,
 ) -> std::io::Result<i32> {
     print_operation(operation, api_operation_arguments(value))
+}
+
+fn print_api_operation_with_authority(
+    operation: OperationCode,
+    value: api_operation_arguments::Value,
+    authority: Option<ApiOperationAuthority>,
+) -> std::io::Result<i32> {
+    print_operation(
+        operation,
+        api_operation_arguments_with_authority(value, authority),
+    )
 }
 
 pub(super) fn print_authorized_api_operation(
@@ -1327,6 +1400,67 @@ mod tests {
             super::channel_set_install_action(None),
             super::ChannelSetInstallAction::RunSelfUpdate
         );
+    }
+
+    #[test]
+    fn global_connection_route_is_removed_for_link_clients_and_preserved_for_session_cli() {
+        assert_eq!(
+            super::extract_connection_args(&[
+                "axis".into(),
+                "--connection".into(),
+                "mesh".into(),
+                "workspace".into(),
+                "list".into(),
+            ]),
+            Ok((
+                vec!["axis".into(), "workspace".into(), "list".into()],
+                Some("mesh".into())
+            ))
+        );
+        assert_eq!(
+            super::extract_connection_args(&[
+                "axis".into(),
+                "session".into(),
+                "list".into(),
+                "--connection=mesh".into(),
+            ]),
+            Ok((
+                vec![
+                    "axis".into(),
+                    "session".into(),
+                    "list".into(),
+                    "--connection".into(),
+                    "mesh".into(),
+                ],
+                Some("mesh".into())
+            ))
+        );
+        let (session, route) = super::extract_connection_args(&[
+            "axis".into(),
+            "--connection".into(),
+            "mesh".into(),
+            "session".into(),
+            "inspect".into(),
+            "work".into(),
+        ])
+        .unwrap();
+        assert_eq!(route.as_deref(), Some("mesh"));
+        assert_eq!(
+            session
+                .iter()
+                .filter(|argument| argument.as_str() == "--connection")
+                .count(),
+            1
+        );
+        assert!(super::extract_connection_args(&[
+            "axis".into(),
+            "--connection".into(),
+            "one".into(),
+            "workspace".into(),
+            "list".into(),
+            "--connection=two".into(),
+        ])
+        .is_err());
     }
 
     #[test]

@@ -25,9 +25,7 @@ fn default_show_on_startup() -> bool {
 }
 
 pub fn pending_path() -> PathBuf {
-    let mut path = crate::config::config_path();
-    path.set_file_name(PENDING_RELEASE_NOTES_PATH);
-    path
+    crate::config::config_dir().join(PENDING_RELEASE_NOTES_PATH)
 }
 
 pub fn save_pending(version: &str, body: &str) -> std::io::Result<()> {

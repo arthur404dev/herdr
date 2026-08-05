@@ -60,26 +60,6 @@ fn error_code(output: &Output) -> String {
 }
 
 #[test]
-fn remote_cold_session_management_is_intentionally_unsupported() {
-    let temp = Temp::new();
-    for args in [
-        vec!["list", "--connection", "host", "--json"],
-        vec!["create", "host/work", "--json"],
-        vec!["inspect", "work", "--connection", "host", "--json"],
-        vec!["stop", "host/work", "--json"],
-        vec!["reset", "host/work", "--force", "--json"],
-        vec!["delete", "host/work", "--force", "--json"],
-        vec!["list", "--connection", "mesh", "--json"],
-    ] {
-        let output = run(&temp, &args);
-        assert_eq!(output.status.code(), Some(1), "{args:?}");
-        assert!(output.stdout.is_empty());
-        assert_eq!(error_code(&output), "unsupported", "{args:?}");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("Automation Link"));
-    }
-}
-
-#[test]
 fn destructive_confirmation_and_unsafe_names_fail_before_session_access() {
     let temp = Temp::new();
     for args in [

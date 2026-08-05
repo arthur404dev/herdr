@@ -41,6 +41,10 @@ pub(crate) fn install_server_shutdown_handler(
     .map_err(std::io::Error::other)
 }
 
+pub(crate) fn relaunch_executable() -> std::io::Result<std::path::PathBuf> {
+    std::env::current_exe()
+}
+
 pub(super) fn launch_managed_server_daemon_platform(
     _command: Command,
     _socket_path: &std::path::Path,

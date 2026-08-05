@@ -75,6 +75,7 @@ pub enum UpdateManifestVerificationError {
     InvalidStructure,
     NonCanonicalManifest,
     PolicyMismatch,
+    WrongTarget,
     ArtifactMismatch,
     Rollback,
     InvalidSignature,
@@ -132,6 +133,10 @@ pub struct UpdateManifestVerifier {
 }
 
 impl UpdateManifestVerifier {
+    pub(crate) fn has_configured_keys(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
     pub fn from_key_policies(
         policies: impl IntoIterator<Item = UpdateManifestKeyPolicy>,
     ) -> Result<Self, UpdateManifestVerificationError> {
@@ -307,14 +312,54 @@ impl UpdateManifestVerifier {
     }
 }
 
+pub(crate) fn configured_update_manifest_verifier(
+    policies: &[ConfiguredUpdateManifestKeyPolicy],
+) -> Result<UpdateManifestVerifier, UpdateManifestVerificationError> {
+    if policies.iter().any(|policy| {
+        let admitted = match policy.initial_state {
+            ConfiguredUpdateManifestKeyState::Owned {
+                admitted_at_sequence,
+            } => admitted_at_sequence,
+            ConfiguredUpdateManifestKeyState::Candidate {
+                admissible_at_sequence,
+            } => admissible_at_sequence,
+        };
+        policy
+            .retire_at_sequence
+            .is_some_and(|retirement| retirement <= admitted)
+    }) {
+        return Err(UpdateManifestVerificationError::InvalidStructure);
+    }
+    UpdateManifestVerifier::from_key_policies(policies.iter().map(|configured| {
+        UpdateManifestKeyPolicy {
+            key_id: configured.key_id.clone(),
+            verifying_key: configured.verifying_key,
+            channel: configured.channel,
+            state: match configured.initial_state {
+                ConfiguredUpdateManifestKeyState::Owned {
+                    admitted_at_sequence,
+                } => UpdateManifestKeyState::Owned {
+                    admitted_at_sequence,
+                    pending_retirement_sequence: configured.retire_at_sequence,
+                },
+                ConfiguredUpdateManifestKeyState::Candidate {
+                    admissible_at_sequence,
+                } => UpdateManifestKeyState::Candidate {
+                    admissible_at_sequence,
+                },
+            },
+        }
+    }))
+}
+
 /// Fail closed until release configuration supplies explicit public key policy records.
 pub fn production_update_key_policies() -> Vec<ConfiguredUpdateManifestKeyPolicy> {
     Vec::new()
 }
 
 pub fn production_update_manifest_verifier() -> UpdateManifestVerifier {
-    UpdateManifestVerifier::from_key_policies([])
-        .expect("an empty key policy set is structurally valid")
+    configured_update_manifest_verifier(&production_update_key_policies())
+        .expect("production update key policies must be structurally valid")
 }
 
 fn signature_message(manifest: &[u8]) -> Result<Vec<u8>, UpdateManifestVerificationError> {
@@ -398,10 +443,16 @@ fn validate_policy(
         || policy.target_arch == TargetArch::Unspecified
         || !valid_target(policy.target_triple)
         || policy.protocol_major == 0
-        || manifest.channel != policy.expected_channel as i32
-        || manifest.target_triple != policy.target_triple
+    {
+        return Err(UpdateManifestVerificationError::PolicyMismatch);
+    }
+    if manifest.target_triple != policy.target_triple
         || manifest.target_os != policy.target_os as i32
         || manifest.target_arch != policy.target_arch as i32
+    {
+        return Err(UpdateManifestVerificationError::WrongTarget);
+    }
+    if manifest.channel != policy.expected_channel as i32
         || policy.now_unix_seconds < manifest.created_unix_seconds
         || policy.now_unix_seconds >= manifest.expires_unix_seconds
         || policy.protocol_major < manifest.protocol_major_min
@@ -765,6 +816,40 @@ mod tests {
             verifier(&[("a", KEY_A)]).verify(&valid, "object", ARTIFACT, &invalid),
             Err(UpdateManifestVerificationError::PolicyMismatch)
         );
+
+        let mut wrong_protocol = manifest("a");
+        wrong_protocol.protocol_major_min = 2;
+        wrong_protocol.protocol_major_max = 2;
+        assert_eq!(
+            verifier(&[("a", KEY_A)]).verify(
+                &signed(&wrong_protocol, &[("a", KEY_A)]),
+                "object",
+                ARTIFACT,
+                &policy(),
+            ),
+            Err(UpdateManifestVerificationError::PolicyMismatch)
+        );
+    }
+
+    #[test]
+    fn target_triple_os_and_arch_mismatches_are_attributable() {
+        for mutate in 0..3 {
+            let mut wrong = manifest("a");
+            match mutate {
+                0 => wrong.target_triple = "aarch64-unknown-linux-gnu".into(),
+                1 => wrong.target_os = TargetOs::Macos as i32,
+                _ => wrong.target_arch = TargetArch::Aarch64 as i32,
+            }
+            assert_eq!(
+                verifier(&[("a", KEY_A)]).verify(
+                    &signed(&wrong, &[("a", KEY_A)]),
+                    "object",
+                    ARTIFACT,
+                    &policy(),
+                ),
+                Err(UpdateManifestVerificationError::WrongTarget)
+            );
+        }
     }
 
     #[test]
@@ -795,11 +880,16 @@ mod tests {
 
     #[test]
     fn authenticates_signature_before_artifact_comparison() {
-        let mut bad_signature = signed(&manifest("a"), &[("a", KEY_A)]);
+        let valid = signed(&manifest("a"), &[("a", KEY_A)]);
+        let mut bad_signature = valid.clone();
         bad_signature.signatures[0].signature[0] ^= 1;
         assert_eq!(
             verifier(&[("a", KEY_A)]).verify(&bad_signature, "object", b"wrong", &policy()),
             Err(UpdateManifestVerificationError::InvalidSignature)
+        );
+        assert_eq!(
+            verifier(&[("a", KEY_A)]).verify(&valid, "object", b"wrong", &policy()),
+            Err(UpdateManifestVerificationError::ArtifactMismatch)
         );
     }
 
@@ -833,6 +923,23 @@ mod tests {
                 &policy(),
             )
         );
+    }
+
+    #[test]
+    fn configured_policy_rejects_impossible_retirement() {
+        let invalid = ConfiguredUpdateManifestKeyPolicy {
+            key_id: "release".into(),
+            verifying_key: SigningKey::from_bytes(&KEY_A).verifying_key().to_bytes(),
+            channel: UpdateChannel::Stable,
+            initial_state: ConfiguredUpdateManifestKeyState::Owned {
+                admitted_at_sequence: 11,
+            },
+            retire_at_sequence: Some(11),
+        };
+        assert!(matches!(
+            configured_update_manifest_verifier(&[invalid]),
+            Err(UpdateManifestVerificationError::InvalidStructure)
+        ));
     }
 
     #[test]

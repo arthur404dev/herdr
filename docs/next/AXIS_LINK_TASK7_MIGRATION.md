@@ -9,7 +9,7 @@ This checked artifact closes every method from the retired newline-delimited JSO
 | Local session list/create/start/stopped reset/delete/default/refresh | LOCAL_IN_PROCESS | Filesystem and process orchestration; no protocol call | These operations can run before a session endpoint exists. |
 | Running-session status/inspect/stop/reset/handoff | SELECTED_SESSION_LINK | Fixed operations against the explicitly selected session endpoint | Runtime authority belongs to that session. |
 | Remote selected running session | SELECTED_SESSION_LINK | Transparent carrier transports Axis Link bytes | The carrier does not reinterpret operations or errors. |
-| Remote cold host-wide list/stopped inspect/create-root/start-with-no-server | REMOVED | Rejected; no JSON, stdin, shell, or schema fallback | A one-socket-per-session architecture has no cold host-wide runtime authority. |
+| Remote host-wide session list/inspect/create/start/stop/reset/delete | HOST_SESSION_LINK | Typed Automation Link operations through the configured default session authority | The fixed launcher may start an absent default authority; no shell, JSON, or stdin protocol is used. |
 | `src/client/legacy.rs`, `src/server/legacy_client_transport.rs` | DELETED | Legacy TUI transport was physically removed at the atomic cutover | Axis Link is the only runtime client/server path. |
 
 ## All 93 retired JSON methods

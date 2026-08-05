@@ -577,15 +577,11 @@ enum OperationCode {
   OPERATION_CLIPBOARD_CONTENT_REQUEST_MEDIA = 109;
   OPERATION_UPDATE_STAGE = 110;
   OPERATION_UPDATE_ACTIVATE_REQUEST = 111;
-  OPERATION_RECONNECT_NONCE_REQUEST = 112;
   OPERATION_SESSION_CREATE = 120;
-  OPERATION_SESSION_DEFAULT = 121;
   OPERATION_SESSION_DELETE = 122;
-  OPERATION_SESSION_REFRESH = 123;
   OPERATION_SESSION_RESET = 124;
   OPERATION_SESSION_START = 125;
   OPERATION_SESSION_STOP = 126;
-  OPERATION_CONNECTION_ADD = 127;
   OPERATION_LINK_PEERS = 130;
   OPERATION_LINK_INSPECT = 131;
   OPERATION_LINK_CAPABILITIES = 132;
@@ -593,10 +589,13 @@ enum OperationCode {
   OPERATION_LINK_STREAMS = 134;
   OPERATION_LINK_EVENTS = 135;
   OPERATION_LINK_DOCTOR = 136;
+  OPERATION_SESSION_LIST = 137;
+  OPERATION_SESSION_CATALOG = 138;
+  OPERATION_SESSION_INSPECT = 139;
   reserved 94 to 99;
-  reserved 113 to 119;
-  reserved 128 to 129;
-  reserved 137 to 255;
+  reserved 112 to 119;
+  reserved 121, 123, 127 to 129;
+  reserved 140 to 255;
 }
 
 message Request {
@@ -668,6 +667,7 @@ message ResourceMutation {
   optional bool enabled = 5;
   optional uint64 ownership_generation = 6;
   reserved 7 to 31;
+  optional string root = 32;
 }
 
 message TextInput {
@@ -905,8 +905,7 @@ message EventSubscription {
 message ConnectionSpec {
   string name = 1;
   string target = 2;
-  bool auto_forward_ports = 3;
-  reserved 4 to 15;
+  reserved 3 to 15;
 }
 
 message Cancel {
@@ -992,7 +991,6 @@ enum ResultCode {
   RESULT_CLIPBOARD_OFFER = 102;
   RESULT_STAGED_OBJECT = 103;
   RESULT_UPDATE_TRANSACTION = 104;
-  RESULT_RECONNECT_NONCE = 105;
   RESULT_LINK_PEERS = 110;
   RESULT_LINK_INSPECT = 111;
   RESULT_LINK_CAPABILITIES = 112;
@@ -1000,9 +998,12 @@ enum ResultCode {
   RESULT_LINK_STREAMS = 114;
   RESULT_LINK_EVENTS = 115;
   RESULT_LINK_DOCTOR = 116;
+  RESULT_SESSION_LIST = 117;
+  RESULT_SESSION_CATALOG = 118;
+  RESULT_SESSION_INSPECT = 119;
   reserved 62 to 99;
-  reserved 106 to 109;
-  reserved 117 to 255;
+  reserved 105 to 109;
+  reserved 120 to 255;
 }
 
 message OperationResult {
@@ -1025,7 +1026,6 @@ message OperationResult {
     ClipboardOffer clipboard_offer = 16;
     StagedObject staged_object = 17;
     UpdateTransaction update_transaction = 18;
-    ReconnectNonceIssue reconnect_nonce = 19;
     PeerCatalogState link_peers = 20;
     LinkInspection link_inspection = 21;
     CapabilityCatalog link_capabilities = 22;
@@ -1046,8 +1046,11 @@ message OperationResult {
     WorkspaceResourcesResult workspace_resources = 37;
     WorktreeListResult worktree_list = 38;
     ApiOperationResult api = 39;
+    HostSessionListResult session_list = 64;
+    HostSessionCatalogResult session_catalog = 65;
+    HostSessionInspectResult session_inspect = 66;
   }
-  reserved 40 to 63;
+  reserved 19, 40 to 63;
 }
 
 message EmptyResult {}
@@ -1184,6 +1187,67 @@ message LinkDoctorReport {
   repeated string checks = 2;
   repeated Error failures = 3;
   reserved 4 to 15;
+}
+
+message HostSessionRecord {
+  string session_id = 1;
+  bool running = 2;
+  optional string root = 3;
+  bool configured = 4;
+  bool root_conflict = 5;
+  reserved 6 to 15;
+}
+message HostSessionCandidate {
+  string suggested_name = 1;
+  string root = 2;
+  reserved 3 to 15;
+}
+message HostSessionCapabilities {
+  repeated string host = 1;
+  repeated string session = 2;
+  reserved 3 to 15;
+}
+message HostSessionListResult {
+  repeated HostSessionRecord sessions = 1;
+  repeated HostSessionCandidate candidates = 2;
+  HostSessionCapabilities capabilities = 3;
+  reserved 4 to 15;
+}
+message HostWorkspaceProjection {
+  string workspace_id = 1;
+  string label = 2;
+  bool focused = 3;
+  ApiResultAgentStatus agent_status = 4;
+  reserved 5 to 15;
+}
+message HostAgentProjection {
+  string agent_id = 1;
+  string workspace_id = 2;
+  string tab_id = 3;
+  string pane_id = 4;
+  string label = 5;
+  ApiResultAgentStatus agent_status = 6;
+  reserved 7 to 15;
+}
+message HostSessionProjection {
+  string session_id = 1;
+  repeated HostWorkspaceProjection workspaces = 2;
+  repeated HostAgentProjection activities = 3;
+  reserved 4 to 15;
+}
+message HostSessionDiagnostic {
+  string session_id = 1;
+  string detail = 2;
+  reserved 3 to 15;
+}
+message HostSessionCatalogResult {
+  repeated HostSessionProjection sessions = 1;
+  repeated HostSessionDiagnostic diagnostics = 2;
+  reserved 3 to 15;
+}
+message HostSessionInspectResult {
+  HostSessionRecord session = 1;
+  reserved 2 to 15;
 }
 
 message TextResult {
@@ -1842,7 +1906,7 @@ message PresentationControl {
   reserved 9 to 31;
 }
 message TerminalAttach { string pane_id = 1; reserved 2 to 15; }
-message TerminalObserve { string pane_id = 1; reserved 2 to 15; }
+message TerminalObserve { string pane_id = 1; reserved 2 to 15; Dimensions dimensions = 16; reserved 17 to 31; }
 message TerminalTakeover { string pane_id = 1; uint64 expected_ownership_generation = 2; reserved 3 to 15; }
 message ScrollAttach { string pane_id = 1; bool attached = 2; reserved 3 to 15; }
 message MouseCapture { bool enabled = 1; reserved 2 to 15; }
@@ -1863,12 +1927,10 @@ message ClientEffect {
     ClipboardRequest clipboard = 11;
     WindowTitle window_title = 12;
     Notification notification = 13;
-    MouseCapture mouse_capture = 14;
-    InputSource input_source = 15;
-    SoundConfig sound_config = 16;
   }
   reserved 8 to 9;
-  reserved 17 to 31;
+  reserved 14 to 17;
+  reserved 18 to 31;
 }
 message ClientEffectResult {
   uint64 request_id = 1;
@@ -1935,6 +1997,21 @@ message ControlPlaneSessionRef {
   string session = 2;
   reserved 3 to 15;
 }
+message ControlPlaneWorkspaceRef {
+  string connection = 1;
+  string session = 2;
+  string workspace_id = 3;
+  reserved 4 to 15;
+}
+message ControlPlaneAgentRef {
+  string connection = 1;
+  string session = 2;
+  string workspace_id = 3;
+  string tab_id = 4;
+  string pane_id = 5;
+  string agent_id = 6;
+  reserved 7 to 15;
+}
 enum ClientRemoteTransport {
   CLIENT_REMOTE_TRANSPORT_UNSPECIFIED = 0;
   CLIENT_REMOTE_TRANSPORT_OPENSSH = 1;
@@ -1976,11 +2053,31 @@ message ClientSessionCandidateView {
   string root = 3;
   reserved 4 to 15;
 }
+message ClientWorkspaceView {
+  ControlPlaneWorkspaceRef id = 1;
+  string label = 2;
+  ApiResultAgentStatus agent_status = 3;
+  ClientCatalogFreshness freshness = 4;
+  ClientControlActions actions = 5;
+  reserved 6 to 15;
+}
+message ClientAgentView {
+  ControlPlaneAgentRef id = 1;
+  string label = 2;
+  string context = 3;
+  ApiResultAgentStatus state = 4;
+  ClientCatalogFreshness freshness = 5;
+  ClientControlActions actions = 6;
+  reserved 7 to 15;
+}
 message ClientSessionCatalog {
   repeated ClientConnectionView connections = 1;
   repeated ClientSessionView sessions = 2;
   repeated ClientSessionCandidateView session_candidates = 3;
-  reserved 4 to 15;
+  repeated ClientWorkspaceView workspaces = 4;
+  repeated ClientAgentView agents = 5;
+  repeated ControlPlaneSessionRef runtime_snapshots = 6;
+  reserved 7 to 15;
 }
 
 message WindowTitle { optional string title = 1; reserved 2 to 15; }

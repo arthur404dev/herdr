@@ -18,12 +18,15 @@ pub(super) fn run_link_command(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn parse_operation(args: &[String]) -> Option<OperationCode> {
-    if args.len() != 1 {
-        return None;
-    }
-    Some(match args[0].as_str() {
+    let command = match args {
+        [command] => command,
+        [command, flag] if flag == "--json" => command,
+        [flag, command] if flag == "--json" => command,
+        _ => return None,
+    };
+    Some(match command.as_str() {
         "peers" => OperationCode::OperationLinkPeers,
-        "inspect" => OperationCode::OperationLinkInspect,
+        "inspect" | "status" => OperationCode::OperationLinkInspect,
         "capabilities" => OperationCode::OperationLinkCapabilities,
         "domains" => OperationCode::OperationLinkDomains,
         "streams" => OperationCode::OperationLinkStreams,
@@ -35,7 +38,9 @@ fn parse_operation(args: &[String]) -> Option<OperationCode> {
 
 fn print_help() {
     eprintln!("axis link commands:");
-    eprintln!("  axis link peers|inspect|capabilities|domains|streams|events|doctor");
+    eprintln!(
+        "  axis link peers|inspect|status|capabilities|domains|streams|events|doctor [--json]"
+    );
 }
 
 #[cfg(test)]
@@ -47,6 +52,7 @@ mod tests {
         let cases = [
             ("peers", OperationCode::OperationLinkPeers),
             ("inspect", OperationCode::OperationLinkInspect),
+            ("status", OperationCode::OperationLinkInspect),
             ("capabilities", OperationCode::OperationLinkCapabilities),
             ("domains", OperationCode::OperationLinkDomains),
             ("streams", OperationCode::OperationLinkStreams),
@@ -56,6 +62,14 @@ mod tests {
         for (command, expected) in cases {
             assert_eq!(parse_operation(&[command.into()]), Some(expected));
         }
+        assert_eq!(
+            parse_operation(&["peers".into(), "--json".into()]),
+            Some(OperationCode::OperationLinkPeers)
+        );
+        assert_eq!(
+            parse_operation(&["--json".into(), "status".into()]),
+            Some(OperationCode::OperationLinkInspect)
+        );
         assert_eq!(parse_operation(&["arbitrary".into()]), None);
         assert_eq!(parse_operation(&["peers".into(), "extra".into()]), None);
     }

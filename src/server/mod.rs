@@ -1,7 +1,7 @@
 pub mod autodetect;
-#[cfg(unix)]
 pub(crate) mod client_accept;
 pub(crate) mod client_transport;
+pub(crate) mod clipboard_image;
 pub(crate) mod clients;
 #[cfg(unix)]
 pub(crate) mod handoff;

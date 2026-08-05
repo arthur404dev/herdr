@@ -1083,7 +1083,7 @@
       "domain": "DOMAIN_SESSION",
       "idempotent": false,
       "deadline_ms": 5000,
-      "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
+      "commit_point": "before authorized foreground-owner client effect",
       "mutation_policy": "forbidden",
       "roles": [
         "ROLE_FULL_APP",
@@ -1136,13 +1136,18 @@
       "domain": "DOMAIN_SESSION",
       "idempotent": false,
       "deadline_ms": 30000,
-      "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
-      "mutation_policy": "required",
+      "commit_point": "before authorized foreground-owner client effect",
+      "mutation_policy": "forbidden",
       "roles": [
-        "ROLE_FULL_APP"
+        "ROLE_FULL_APP",
+        "ROLE_AUTOMATION"
       ],
       "argument_fields": [
-        "api.client_window_title_clear"
+        "api.client_window_title_clear",
+        "api.authority.workspace_id",
+        "api.authority.pane_id",
+        "api.authority.ownership_generation",
+        "api.authority.target_attachment_id"
       ],
       "result_value": "api",
       "allowed_errors": [
@@ -1178,13 +1183,18 @@
       "domain": "DOMAIN_SESSION",
       "idempotent": false,
       "deadline_ms": 30000,
-      "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
-      "mutation_policy": "required",
+      "commit_point": "before authorized foreground-owner client effect",
+      "mutation_policy": "forbidden",
       "roles": [
-        "ROLE_FULL_APP"
+        "ROLE_FULL_APP",
+        "ROLE_AUTOMATION"
       ],
       "argument_fields": [
-        "api.client_window_title_set"
+        "api.client_window_title_set",
+        "api.authority.workspace_id",
+        "api.authority.pane_id",
+        "api.authority.ownership_generation",
+        "api.authority.target_attachment_id"
       ],
       "result_value": "api",
       "allowed_errors": [
@@ -1559,13 +1569,18 @@
       "domain": "DOMAIN_SESSION",
       "idempotent": false,
       "deadline_ms": 30000,
-      "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
-      "mutation_policy": "required",
+      "commit_point": "before authorized foreground-owner client effect",
+      "mutation_policy": "forbidden",
       "roles": [
-        "ROLE_FULL_APP"
+        "ROLE_FULL_APP",
+        "ROLE_AUTOMATION"
       ],
       "argument_fields": [
-        "api.notification_show"
+        "api.notification_show",
+        "api.authority.workspace_id",
+        "api.authority.pane_id",
+        "api.authority.ownership_generation",
+        "api.authority.target_attachment_id"
       ],
       "result_value": "api",
       "allowed_errors": [
@@ -5502,45 +5517,6 @@
       }
     },
     {
-      "name": "OPERATION_RECONNECT_NONCE_REQUEST",
-      "inventory_item": "ReconnectNonceRequest",
-      "capability": "CAPABILITY_SESSION_MANAGE",
-      "arguments": "empty",
-      "result": "RESULT_RECONNECT_NONCE",
-      "domain": "DOMAIN_SESSION",
-      "idempotent": false,
-      "deadline_ms": 5000,
-      "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
-      "mutation_policy": "forbidden",
-      "roles": [
-        "ROLE_FULL_APP",
-        "ROLE_AUTOMATION"
-      ],
-      "argument_fields": [],
-      "result_value": "reconnect_nonce",
-      "allowed_errors": [
-        "ERROR_CODE_CANCELLED",
-        "ERROR_CODE_DEADLINE_EXCEEDED",
-        "ERROR_CODE_PERMISSION_DENIED",
-        "ERROR_CODE_RESOURCE_EXHAUSTED",
-        "ERROR_CODE_INTERNAL",
-        "ERROR_CODE_UNAVAILABLE",
-        "ERROR_CODE_INVALID_ARGUMENT",
-        "ERROR_CODE_NOT_FOUND",
-        "ERROR_CODE_CONFLICT",
-        "ERROR_CODE_FAILED_PRECONDITION"
-      ],
-      "handoff": "complete_or_abort_before_transfer",
-      "schema_audit": {
-        "status": "PASS",
-        "legacy_method": null,
-        "legacy_params_type": null,
-        "legacy_params_fields": [],
-        "legacy_required_params_fields": [],
-        "finding": "Native Link-only operation; closed argument/result/domain contract is authoritative."
-      }
-    },
-    {
       "name": "OPERATION_SESSION_CREATE",
       "inventory_item": "SessionCreate",
       "capability": "CAPABILITY_SESSION_MANAGE",
@@ -5550,14 +5526,15 @@
       "idempotent": false,
       "deadline_ms": 30000,
       "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
-      "mutation_policy": "forbidden",
+      "mutation_policy": "required",
       "roles": [
         "ROLE_FULL_APP",
         "ROLE_AUTOMATION"
       ],
       "argument_fields": [
-        "mutation.name"
-      ],
+        "mutation.name",
+      "mutation.root"
+    ],
       "result_value": "empty",
       "allowed_errors": [
         "ERROR_CODE_CANCELLED",
@@ -5570,42 +5547,6 @@
         "ERROR_CODE_NOT_FOUND",
         "ERROR_CODE_CONFLICT",
         "ERROR_CODE_FAILED_PRECONDITION"
-      ],
-      "handoff": "complete_or_abort_before_transfer",
-      "schema_audit": {
-        "status": "PASS",
-        "legacy_method": null,
-        "legacy_params_type": null,
-        "legacy_params_fields": [],
-        "legacy_required_params_fields": [],
-        "finding": "Native Link-only operation; closed argument/result/domain contract is authoritative."
-      }
-    },
-    {
-      "name": "OPERATION_SESSION_DEFAULT",
-      "inventory_item": "SessionDefault",
-      "capability": "CAPABILITY_SESSION_MANAGE",
-      "arguments": "selector",
-      "result": "RESULT_OK",
-      "domain": "DOMAIN_SESSION",
-      "idempotent": true,
-      "deadline_ms": 30000,
-      "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
-      "mutation_policy": "forbidden",
-      "roles": [
-        "ROLE_FULL_APP",
-        "ROLE_AUTOMATION"
-      ],
-      "argument_fields": [],
-      "result_value": "empty",
-      "allowed_errors": [
-        "ERROR_CODE_CANCELLED",
-        "ERROR_CODE_DEADLINE_EXCEEDED",
-        "ERROR_CODE_PERMISSION_DENIED",
-        "ERROR_CODE_RESOURCE_EXHAUSTED",
-        "ERROR_CODE_INTERNAL",
-        "ERROR_CODE_UNAVAILABLE",
-        "ERROR_CODE_NOT_FOUND"
       ],
       "handoff": "complete_or_abort_before_transfer",
       "schema_audit": {
@@ -5627,48 +5568,7 @@
       "idempotent": false,
       "deadline_ms": 30000,
       "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
-      "mutation_policy": "forbidden",
-      "roles": [
-        "ROLE_FULL_APP",
-        "ROLE_AUTOMATION"
-      ],
-      "argument_fields": [
-        "mutation.target.session_id"
-      ],
-      "result_value": "empty",
-      "allowed_errors": [
-        "ERROR_CODE_CANCELLED",
-        "ERROR_CODE_DEADLINE_EXCEEDED",
-        "ERROR_CODE_PERMISSION_DENIED",
-        "ERROR_CODE_RESOURCE_EXHAUSTED",
-        "ERROR_CODE_INTERNAL",
-        "ERROR_CODE_UNAVAILABLE",
-        "ERROR_CODE_INVALID_ARGUMENT",
-        "ERROR_CODE_NOT_FOUND",
-        "ERROR_CODE_CONFLICT",
-        "ERROR_CODE_FAILED_PRECONDITION"
-      ],
-      "handoff": "complete_or_abort_before_transfer",
-      "schema_audit": {
-        "status": "PASS",
-        "legacy_method": null,
-        "legacy_params_type": null,
-        "legacy_params_fields": [],
-        "legacy_required_params_fields": [],
-        "finding": "Native Link-only operation; closed argument/result/domain contract is authoritative."
-      }
-    },
-    {
-      "name": "OPERATION_SESSION_REFRESH",
-      "inventory_item": "SessionRefresh",
-      "capability": "CAPABILITY_SESSION_MANAGE",
-      "arguments": "mutation",
-      "result": "RESULT_OK",
-      "domain": "DOMAIN_SESSION",
-      "idempotent": false,
-      "deadline_ms": 30000,
-      "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
-      "mutation_policy": "forbidden",
+      "mutation_policy": "required",
       "roles": [
         "ROLE_FULL_APP",
         "ROLE_AUTOMATION"
@@ -5709,7 +5609,7 @@
       "idempotent": false,
       "deadline_ms": 30000,
       "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
-      "mutation_policy": "forbidden",
+      "mutation_policy": "required",
       "roles": [
         "ROLE_FULL_APP",
         "ROLE_AUTOMATION"
@@ -5750,7 +5650,7 @@
       "idempotent": false,
       "deadline_ms": 30000,
       "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
-      "mutation_policy": "forbidden",
+      "mutation_policy": "required",
       "roles": [
         "ROLE_FULL_APP",
         "ROLE_AUTOMATION"
@@ -5791,56 +5691,13 @@
       "idempotent": false,
       "deadline_ms": 30000,
       "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
-      "mutation_policy": "forbidden",
+      "mutation_policy": "required",
       "roles": [
         "ROLE_FULL_APP",
         "ROLE_AUTOMATION"
       ],
       "argument_fields": [
         "mutation.target.session_id"
-      ],
-      "result_value": "empty",
-      "allowed_errors": [
-        "ERROR_CODE_CANCELLED",
-        "ERROR_CODE_DEADLINE_EXCEEDED",
-        "ERROR_CODE_PERMISSION_DENIED",
-        "ERROR_CODE_RESOURCE_EXHAUSTED",
-        "ERROR_CODE_INTERNAL",
-        "ERROR_CODE_UNAVAILABLE",
-        "ERROR_CODE_INVALID_ARGUMENT",
-        "ERROR_CODE_NOT_FOUND",
-        "ERROR_CODE_CONFLICT",
-        "ERROR_CODE_FAILED_PRECONDITION"
-      ],
-      "handoff": "complete_or_abort_before_transfer",
-      "schema_audit": {
-        "status": "PASS",
-        "legacy_method": null,
-        "legacy_params_type": null,
-        "legacy_params_fields": [],
-        "legacy_required_params_fields": [],
-        "finding": "Native Link-only operation; closed argument/result/domain contract is authoritative."
-      }
-    },
-    {
-      "name": "OPERATION_CONNECTION_ADD",
-      "inventory_item": "ConnectionAdd",
-      "capability": "CAPABILITY_SESSION_MANAGE",
-      "arguments": "connection",
-      "result": "RESULT_OK",
-      "domain": "DOMAIN_SESSION",
-      "idempotent": false,
-      "deadline_ms": 30000,
-      "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
-      "mutation_policy": "forbidden",
-      "roles": [
-        "ROLE_FULL_APP",
-        "ROLE_AUTOMATION"
-      ],
-      "argument_fields": [
-        "connection.name",
-        "connection.target",
-        "connection.auto_forward_ports"
       ],
       "result_value": "empty",
       "allowed_errors": [
@@ -6108,6 +5965,81 @@
         "legacy_params_fields": [],
         "legacy_required_params_fields": [],
         "finding": "Native Link-only operation; closed argument/result/domain contract is authoritative."
+      }
+    },
+    {
+      "name": "OPERATION_SESSION_LIST",
+      "inventory_item": "SessionList",
+      "capability": "CAPABILITY_SESSION_MANAGE",
+      "arguments": "empty",
+      "result": "RESULT_SESSION_LIST",
+      "domain": "DOMAIN_SESSION",
+      "idempotent": true,
+      "deadline_ms": 5000,
+      "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
+      "mutation_policy": "forbidden",
+      "roles": ["ROLE_FULL_APP", "ROLE_AUTOMATION"],
+      "argument_fields": [],
+      "result_value": "session_list",
+      "allowed_errors": ["ERROR_CODE_CANCELLED", "ERROR_CODE_DEADLINE_EXCEEDED", "ERROR_CODE_PERMISSION_DENIED", "ERROR_CODE_RESOURCE_EXHAUSTED", "ERROR_CODE_INTERNAL", "ERROR_CODE_UNAVAILABLE"],
+      "handoff": "complete_or_abort_before_transfer",
+      "schema_audit": {
+        "status": "PASS",
+        "legacy_method": null,
+        "legacy_params_type": null,
+        "legacy_params_fields": [],
+        "legacy_required_params_fields": [],
+        "finding": "Link-native bounded host session query."
+      }
+    },
+    {
+      "name": "OPERATION_SESSION_CATALOG",
+      "inventory_item": "SessionCatalog",
+      "capability": "CAPABILITY_SESSION_MANAGE",
+      "arguments": "empty",
+      "result": "RESULT_SESSION_CATALOG",
+      "domain": "DOMAIN_SESSION",
+      "idempotent": true,
+      "deadline_ms": 5000,
+      "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
+      "mutation_policy": "forbidden",
+      "roles": ["ROLE_FULL_APP", "ROLE_AUTOMATION"],
+      "argument_fields": [],
+      "result_value": "session_catalog",
+      "allowed_errors": ["ERROR_CODE_CANCELLED", "ERROR_CODE_DEADLINE_EXCEEDED", "ERROR_CODE_PERMISSION_DENIED", "ERROR_CODE_RESOURCE_EXHAUSTED", "ERROR_CODE_INTERNAL", "ERROR_CODE_UNAVAILABLE"],
+      "handoff": "complete_or_abort_before_transfer",
+      "schema_audit": {
+        "status": "PASS",
+        "legacy_method": null,
+        "legacy_params_type": null,
+        "legacy_params_fields": [],
+        "legacy_required_params_fields": [],
+        "finding": "Link-native bounded host runtime catalog query."
+      }
+    },
+    {
+      "name": "OPERATION_SESSION_INSPECT",
+      "inventory_item": "SessionInspect",
+      "capability": "CAPABILITY_SESSION_MANAGE",
+      "arguments": "selector",
+      "result": "RESULT_SESSION_INSPECT",
+      "domain": "DOMAIN_SESSION",
+      "idempotent": true,
+      "deadline_ms": 5000,
+      "commit_point": "before authoritative state mutation; queries commit at snapshot fence",
+      "mutation_policy": "forbidden",
+      "roles": ["ROLE_FULL_APP", "ROLE_AUTOMATION"],
+      "argument_fields": ["selector.session_id"],
+      "result_value": "session_inspect",
+      "allowed_errors": ["ERROR_CODE_CANCELLED", "ERROR_CODE_DEADLINE_EXCEEDED", "ERROR_CODE_PERMISSION_DENIED", "ERROR_CODE_RESOURCE_EXHAUSTED", "ERROR_CODE_INTERNAL", "ERROR_CODE_UNAVAILABLE", "ERROR_CODE_INVALID_ARGUMENT", "ERROR_CODE_NOT_FOUND"],
+      "handoff": "complete_or_abort_before_transfer",
+      "schema_audit": {
+        "status": "PASS",
+        "legacy_method": null,
+        "legacy_params_type": null,
+        "legacy_params_fields": [],
+        "legacy_required_params_fields": [],
+        "finding": "Link-native host session inspect query."
       }
     }
   ],
@@ -7478,7 +7410,7 @@
   ],
   "operation_schema_audit": {
     "source": "docs/next/api/axis-api.schema.json plus docs/next/communication-inventory.json supporting declarations",
-    "operation_count": 121,
+    "operation_count": 120,
     "legacy_operation_count": 93,
     "corrected_operations": [
       "OPERATION_AGENT_EXPLAIN",

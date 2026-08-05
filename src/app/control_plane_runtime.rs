@@ -90,7 +90,16 @@ impl RealControlPlaneJobExecutor {
     }
 
     fn refresh(&mut self, error: Option<String>) -> ControlPlaneJobResult {
-        self.client.refresh_sessions_only();
+        let diagnostics = self.client.refresh_sessions_only();
+        let error = error.or_else(|| {
+            (!diagnostics.is_empty()).then(|| {
+                diagnostics
+                    .join("; ")
+                    .chars()
+                    .take(4096)
+                    .collect::<String>()
+            })
+        });
         ControlPlaneJobResult {
             generation: 0,
             kind: ControlPlaneResultKind::Snapshot,
@@ -1053,7 +1062,6 @@ impl App {
                 }
             }
         }
-        self.state.control_plane.pending_client_request_id = None;
         self.state.control_plane.queued_client_operation = None;
         self.state.mode = Mode::Terminal;
     }

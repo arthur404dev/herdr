@@ -580,6 +580,7 @@ pub(super) fn wait_for_managed_daemon_attestation(
     }
 }
 
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn wait_for_managed_daemon_socket(socket_path: &std::path::Path) -> std::io::Result<()> {
     let deadline = std::time::Instant::now() + MANAGED_DAEMON_ATTESTATION_TIMEOUT;
     while std::time::Instant::now() < deadline {

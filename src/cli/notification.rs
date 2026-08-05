@@ -51,12 +51,20 @@ fn notification_show(args: &[String]) -> std::io::Result<i32> {
         NotificationShowSound::Done => ApiRequestNotificationShowSound::Done,
         NotificationShowSound::Request => ApiRequestNotificationShowSound::Request,
     };
+    let pane_id = match std::env::var(crate::integration::AXIS_PANE_ID_ENV_VAR) {
+        Ok(value) if !value.trim().is_empty() => value,
+        _ => {
+            eprintln!("axis notification show must run inside an Axis pane");
+            return Ok(1);
+        }
+    };
+    let authority = super::pane_authority(&pane_id)?;
     let mut client = crate::api::client::ApiClient::connect().map_err(std::io::Error::other)?;
     match client.request(
         OperationCode::OperationNotificationShow,
         OperationArguments {
             value: Some(operation_arguments::Value::Api(ApiOperationArguments {
-                authority: None,
+                authority: Some(authority),
                 value: Some(api_operation_arguments::Value::NotificationShow(
                     ApiRequestNotificationShowParams {
                         title: Some(params.title),

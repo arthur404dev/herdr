@@ -7,6 +7,11 @@ pub(super) fn command() -> Command {
         .disable_version_flag(true)
         .arg(help_flag())
         .arg(flag("no-session").help("Run monolithically without server/client session mode"))
+        .arg(
+            option("connection", "NAME")
+                .global(true)
+                .help("Use a configured local or remote connection"),
+        )
         .arg(option("session", "NAME").help("Use or create a named persistent session"))
         .arg(option("remote", "TARGET").help("Attach through SSH to a remote Axis server"))
         .arg(
@@ -276,44 +281,34 @@ fn session_command() -> Command {
     let target = || required("name", "NAME").help("Session name or connection/session");
     Command::new("session")
         .about("Manage local and remote sessions")
-        .subcommand(
-            Command::new("list")
-                .about("List sessions")
-                .arg(option("connection", "NAME"))
-                .arg(json_flag()),
-        )
+        .subcommand(Command::new("list").about("List sessions").arg(json_flag()))
         .subcommand(
             Command::new("create")
                 .about("Create a session")
                 .arg(target())
-                .arg(option("connection", "NAME"))
                 .arg(json_flag()),
         )
         .subcommand(
             Command::new("inspect")
                 .about("Inspect a session")
                 .arg(target())
-                .arg(option("connection", "NAME"))
                 .arg(json_flag()),
         )
         .subcommand(
             Command::new("attach")
                 .about("Attach to a session")
-                .arg(target())
-                .arg(option("connection", "NAME")),
+                .arg(target()),
         )
         .subcommand(
             Command::new("stop")
                 .about("Stop a session")
                 .arg(target())
-                .arg(option("connection", "NAME"))
                 .arg(json_flag()),
         )
         .subcommand(
             Command::new("reset")
                 .about("Stop a session and clear its saved runtime state")
                 .arg(target())
-                .arg(option("connection", "NAME"))
                 .arg(flag("force"))
                 .arg(json_flag()),
         )
@@ -321,7 +316,6 @@ fn session_command() -> Command {
             Command::new("delete")
                 .about("Delete a session")
                 .arg(target())
-                .arg(option("connection", "NAME"))
                 .arg(flag("force"))
                 .arg(json_flag()),
         )

@@ -14,7 +14,6 @@ pub(crate) struct BridgeRequest {
     pub(crate) axis: String,
     pub(crate) session: String,
     pub(crate) local_socket: PathBuf,
-    pub(crate) require_running: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

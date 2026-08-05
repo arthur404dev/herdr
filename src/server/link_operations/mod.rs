@@ -35,8 +35,20 @@ pub(crate) struct ScheduledOperation {
     pub arguments: generated::OperationArguments,
 }
 
-pub(crate) struct DeferredOperation {
-    pub response: std::sync::mpsc::Receiver<crate::events::DeferredWorktreeResponse>,
+pub(crate) enum DeferredOperation {
+    Worktree(std::sync::mpsc::Receiver<crate::events::DeferredWorktreeResponse>),
+    Link(std::sync::mpsc::Receiver<ServiceResult>),
+}
+
+impl DeferredOperation {
+    pub(crate) fn try_recv(&self) -> Result<ServiceResult, std::sync::mpsc::TryRecvError> {
+        match self {
+            Self::Worktree(response) => response
+                .try_recv()
+                .map(worktree_deferred::complete_response),
+            Self::Link(response) => response.try_recv(),
+        }
+    }
 }
 
 pub(crate) enum OperationDispatch {
@@ -110,7 +122,7 @@ pub(crate) fn dispatch(
     } else if workspace_core::handles(code) {
         OperationDispatch::Complete(Box::new(workspace_core::dispatch(server, operation)))
     } else if session::handles(code) {
-        OperationDispatch::Complete(Box::new(session::dispatch(server, operation)))
+        session::dispatch(server, operation)
     } else if port::handles(code) {
         OperationDispatch::Complete(Box::new(port::dispatch(server, operation)))
     } else if update::handles(code) {

@@ -56,7 +56,6 @@ fn client_effect(
         client_effect::Effect,
     };
 
-    let attachment_id = operation.context.authority.attachment_id;
     let Some(argument_value) = operation.arguments.value.clone() else {
         return OperationDispatch::Complete(Box::new(Err(generated::ErrorCode::InvalidArgument)));
     };
@@ -66,48 +65,22 @@ fn client_effect(
     let operation_arguments::Value::Api(arguments) = &argument_value else {
         return OperationDispatch::Complete(Box::new(Err(generated::ErrorCode::InvalidArgument)));
     };
-    let derived = || server.client_effect_target(attachment_id);
     let built = match (operation.operation, arguments.value.as_ref()) {
         (OperationCode::OperationBrowserOpen, Some(ApiValue::BrowserOpen(params))) => {
             let url = match browser_url(params) {
                 Ok(url) => url,
                 Err(error) => return OperationDispatch::Complete(Box::new(Err(error))),
             };
-            let Some(authority) = arguments.authority.as_ref() else {
-                return OperationDispatch::Complete(Box::new(Err(
-                    generated::ErrorCode::InvalidArgument,
-                )));
-            };
-            let (Some(workspace_id), Some(pane_id), Some(generation)) = (
-                authority.workspace_id.clone(),
-                authority.pane_id.clone(),
-                authority.ownership_generation,
-            ) else {
-                return OperationDispatch::Complete(Box::new(Err(
-                    generated::ErrorCode::InvalidArgument,
-                )));
-            };
-            let explicit_target = match authority.target_attachment_id.as_deref() {
-                Some(id) => match <[u8; 16]>::try_from(id) {
-                    Ok(target) => Some(target),
-                    Err(_) => {
+            let (workspace_id, pane_id, projected_generation, target) =
+                match owner_effect_target(server, &operation, arguments) {
+                    Ok(Some(target)) => target,
+                    Ok(None) => {
                         return OperationDispatch::Complete(Box::new(Err(
-                            generated::ErrorCode::InvalidArgument,
-                        )));
+                            generated::ErrorCode::PermissionDenied,
+                        )))
                     }
-                },
-                None => None,
-            };
-            let (target, projected_generation) = match server.browser_effect_target(
-                operation.key,
-                &workspace_id,
-                &pane_id,
-                generation,
-                explicit_target,
-            ) {
-                Ok(target) => target,
-                Err(error) => return OperationDispatch::Complete(Box::new(Err(error))),
-            };
+                    Err(error) => return OperationDispatch::Complete(Box::new(Err(error))),
+                };
             (
                 workspace_id.clone(),
                 pane_id.clone(),
@@ -132,10 +105,12 @@ fn client_effect(
                     generated::ErrorCode::InvalidArgument,
                 )));
             };
-            let (workspace_id, pane_id, generation) = match derived() {
-                Ok(target) => target,
-                Err(error) => return OperationDispatch::Complete(Box::new(Err(error))),
-            };
+            let (workspace_id, pane_id, generation, target) =
+                match owner_effect_target(server, &operation, arguments) {
+                    Ok(Some(target)) => target,
+                    Ok(None) => return no_foreground_client(operation),
+                    Err(error) => return OperationDispatch::Complete(Box::new(Err(error))),
+                };
             (
                 workspace_id,
                 pane_id,
@@ -145,17 +120,19 @@ fn client_effect(
                     changed: Some(true),
                     reason: Some(generated::ApiResultClientWindowTitleReason::Set as i32),
                 }),
-                attachment_id,
+                target,
             )
         }
         (
             OperationCode::OperationClientWindowTitleClear,
             Some(ApiValue::ClientWindowTitleClear(_)),
         ) => {
-            let (workspace_id, pane_id, generation) = match derived() {
-                Ok(target) => target,
-                Err(error) => return OperationDispatch::Complete(Box::new(Err(error))),
-            };
+            let (workspace_id, pane_id, generation, target) =
+                match owner_effect_target(server, &operation, arguments) {
+                    Ok(Some(target)) => target,
+                    Ok(None) => return no_foreground_client(operation),
+                    Err(error) => return OperationDispatch::Complete(Box::new(Err(error))),
+                };
             (
                 workspace_id,
                 pane_id,
@@ -165,7 +142,7 @@ fn client_effect(
                     changed: Some(true),
                     reason: Some(generated::ApiResultClientWindowTitleReason::Cleared as i32),
                 }),
-                attachment_id,
+                target,
             )
         }
         (OperationCode::OperationNotificationShow, Some(ApiValue::NotificationShow(params))) => {
@@ -174,10 +151,12 @@ fn client_effect(
                     generated::ErrorCode::InvalidArgument,
                 )));
             };
-            let (workspace_id, pane_id, generation) = match derived() {
-                Ok(target) => target,
-                Err(error) => return OperationDispatch::Complete(Box::new(Err(error))),
-            };
+            let (workspace_id, pane_id, generation, target) =
+                match owner_effect_target(server, &operation, arguments) {
+                    Ok(Some(target)) => target,
+                    Ok(None) => return no_foreground_client(operation),
+                    Err(error) => return OperationDispatch::Complete(Box::new(Err(error))),
+                };
             let level = params
                 .sound
                 .and_then(|value| generated::ApiRequestNotificationShowSound::try_from(value).ok())
@@ -196,7 +175,7 @@ fn client_effect(
                     shown: Some(true),
                     reason: Some(generated::ApiResultNotificationShowReason::Shown as i32),
                 }),
-                attachment_id,
+                target,
             )
         }
         _ => {
@@ -235,6 +214,83 @@ fn client_effect(
         Ok(()) => OperationDispatch::AwaitingClientEffect,
         Err(error) => OperationDispatch::Complete(Box::new(Err(error))),
     }
+}
+
+fn no_foreground_client(operation: ScheduledOperation) -> OperationDispatch {
+    let Some(value) = no_foreground_client_value(operation.operation) else {
+        return OperationDispatch::Complete(Box::new(Err(generated::ErrorCode::PermissionDenied)));
+    };
+    OperationDispatch::Complete(Box::new(Ok(ServiceCompletion::result(
+        generated::OperationResult {
+            code: operation.context.metadata.result_code as i32,
+            value: Some(operation_result::Value::Api(
+                generated::ApiOperationResult { value: Some(value) },
+            )),
+        },
+    ))))
+}
+
+fn no_foreground_client_value(
+    operation: OperationCode,
+) -> Option<generated::api_operation_result::Value> {
+    use generated::api_operation_result::Value;
+
+    Some(match operation {
+        OperationCode::OperationClientWindowTitleSet
+        | OperationCode::OperationClientWindowTitleClear => {
+            Value::ClientWindowTitle(generated::ApiResultResponseClientWindowTitle {
+                changed: Some(false),
+                reason: Some(
+                    generated::ApiResultClientWindowTitleReason::NoForegroundClient as i32,
+                ),
+            })
+        }
+        OperationCode::OperationNotificationShow => {
+            Value::NotificationShow(generated::ApiResultResponseNotificationShow {
+                shown: Some(false),
+                reason: Some(generated::ApiResultNotificationShowReason::NoForegroundClient as i32),
+            })
+        }
+        _ => return None,
+    })
+}
+
+fn owner_effect_target(
+    server: &crate::server::headless::HeadlessServer,
+    operation: &ScheduledOperation,
+    arguments: &generated::ApiOperationArguments,
+) -> Result<Option<(String, String, u64, [u8; 16])>, generated::ErrorCode> {
+    let authority = arguments
+        .authority
+        .as_ref()
+        .ok_or(generated::ErrorCode::InvalidArgument)?;
+    let workspace_id = authority
+        .workspace_id
+        .clone()
+        .ok_or(generated::ErrorCode::InvalidArgument)?;
+    let pane_id = authority
+        .pane_id
+        .clone()
+        .ok_or(generated::ErrorCode::InvalidArgument)?;
+    let generation = authority
+        .ownership_generation
+        .ok_or(generated::ErrorCode::InvalidArgument)?;
+    let explicit_target = authority
+        .target_attachment_id
+        .as_deref()
+        .map(<[u8; 16]>::try_from)
+        .transpose()
+        .map_err(|_| generated::ErrorCode::InvalidArgument)?;
+    let target = server.owner_effect_target(
+        operation.key,
+        &workspace_id,
+        &pane_id,
+        generation,
+        explicit_target,
+    )?;
+    Ok(target.map(|(target, projected_generation)| {
+        (workspace_id, pane_id, projected_generation, target)
+    }))
 }
 
 fn browser_url(
@@ -391,5 +447,49 @@ mod tests {
             assert!(handles(operation));
         }
         assert!(!handles(OperationCode::OperationPaneList));
+    }
+
+    #[test]
+    fn link_client_effect_owner_correlation_rejects_invalid_browser_url() {
+        assert_eq!(
+            browser_url(&generated::ApiRequestBrowserOpenParams {
+                url: Some("file:///not-a-browser-target".into()),
+                ..Default::default()
+            }),
+            Err(generated::ErrorCode::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn no_foreground_owner_results_are_truthful_for_title_and_notification() {
+        for operation in [
+            OperationCode::OperationClientWindowTitleSet,
+            OperationCode::OperationClientWindowTitleClear,
+        ] {
+            assert!(matches!(
+                no_foreground_client_value(operation),
+                Some(generated::api_operation_result::Value::ClientWindowTitle(
+                    generated::ApiResultResponseClientWindowTitle {
+                        changed: Some(false),
+                        reason: Some(reason),
+                    }
+                )) if reason
+                    == generated::ApiResultClientWindowTitleReason::NoForegroundClient as i32
+            ));
+        }
+        assert!(matches!(
+            no_foreground_client_value(OperationCode::OperationNotificationShow),
+            Some(generated::api_operation_result::Value::NotificationShow(
+                generated::ApiResultResponseNotificationShow {
+                    shown: Some(false),
+                    reason: Some(reason),
+                }
+            )) if reason
+                == generated::ApiResultNotificationShowReason::NoForegroundClient as i32
+        ));
+        assert_eq!(
+            no_foreground_client_value(OperationCode::OperationBrowserOpen),
+            None
+        );
     }
 }

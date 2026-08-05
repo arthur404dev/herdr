@@ -28,18 +28,18 @@ AXIS_BUILD_COMMIT="$commit" \
 cargo build --release --locked --bin axis
 
 mkdir -p "$output_dir"
-tmp="$output_dir/axis.tmp.$$"
+tmp="$output_dir/axis-dev.tmp.$$"
 cp "$repo_root/target/release/axis" "$tmp"
 chmod 0755 "$tmp"
-mv -f "$tmp" "$output_dir/axis"
+mv -f "$tmp" "$output_dir/axis-dev"
 
 if command -v sha256sum >/dev/null 2>&1; then
-    sha256="$(sha256sum "$output_dir/axis" | cut -d' ' -f1)"
+    sha256="$(sha256sum "$output_dir/axis-dev" | cut -d' ' -f1)"
 else
-    sha256="$(shasum -a 256 "$output_dir/axis" | cut -d' ' -f1)"
+    sha256="$(shasum -a 256 "$output_dir/axis-dev" | cut -d' ' -f1)"
 fi
 
 printf 'AXIS_DEV_BUILD_ID=%s\n' "$build_id"
-printf 'AXIS_DEV_BUILD_VERSION=%s\n' "$("$output_dir/axis" --version)"
-printf 'AXIS_DEV_BUILD_PATH=%s\n' "$output_dir/axis"
+printf 'AXIS_DEV_BUILD_VERSION=%s\n' "$("$output_dir/axis-dev" --version)"
+printf 'AXIS_DEV_BUILD_PATH=%s\n' "$output_dir/axis-dev"
 printf 'AXIS_DEV_BUILD_SHA256=%s\n' "$sha256"

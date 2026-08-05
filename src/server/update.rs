@@ -22,8 +22,9 @@ use crate::protocol::axis_link_v1::generated::{
     UpdateJournalEvent, UpdateJournalRecord, UpdatePhase, UpdateStatusState, UpdateTransaction,
 };
 use crate::protocol::axis_link_v1::update_manifest_verifier::{
-    ConfiguredUpdateManifestKeyPolicy, ConfiguredUpdateManifestKeyState, UpdateManifestKeyPolicy,
-    UpdateManifestKeyState, UpdateManifestVerifier,
+    configured_update_manifest_verifier, ConfiguredUpdateManifestKeyPolicy,
+    ConfiguredUpdateManifestKeyState, UpdateManifestKeyPolicy, UpdateManifestKeyState,
+    UpdateManifestVerifier,
 };
 
 const FORMAT_VERSION: u32 = 1;
@@ -1582,36 +1583,11 @@ impl UpdateCoordinator {
 }
 
 fn validate_configured_key_policies(policies: &[ConfiguredUpdateManifestKeyPolicy]) -> Result<()> {
-    let mut ids = std::collections::BTreeSet::new();
-    for policy in policies {
-        let admitted = match policy.initial_state {
-            ConfiguredUpdateManifestKeyState::Owned {
-                admitted_at_sequence,
-            } => admitted_at_sequence,
-            ConfiguredUpdateManifestKeyState::Candidate {
-                admissible_at_sequence,
-            } => admissible_at_sequence,
-        };
-        if policy.key_id.is_empty()
-            || !ids.insert(policy.key_id.as_str())
-            || policy.channel == UpdateChannel::Unspecified
-            || admitted == 0
-            || policy
-                .retire_at_sequence
-                .is_some_and(|retirement| retirement <= admitted)
-            || matches!(
-                policy.initial_state,
-                ConfiguredUpdateManifestKeyState::Candidate { .. }
-            ) && policy
-                .retire_at_sequence
-                .is_some_and(|retirement| retirement <= admitted)
-        {
-            return Err(UpdateError::CorruptJournal(
-                "ambiguous or impossible configured release key policy",
-            ));
-        }
-    }
-    Ok(())
+    configured_update_manifest_verifier(policies)
+        .map(|_| ())
+        .map_err(|_| {
+            UpdateError::CorruptJournal("ambiguous or impossible configured release key policy")
+        })
 }
 
 fn initial_effective_key_states(
@@ -3451,7 +3427,7 @@ fn garbage_collect_staged(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
+    use ed25519_dalek::{Signer, SigningKey};
     use std::fs::OpenOptions;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -4275,6 +4251,119 @@ mod tests {
                 &digest,
             )
             .expect("import sequence");
+    }
+
+    #[test]
+    fn signed_first_install_owns_and_survives_restart() {
+        use crate::protocol::axis_link_v1::generated::{
+            TargetArch, TargetOs, UpdateManifest, UpdateSignature,
+        };
+        use crate::protocol::axis_link_v1::update_manifest_verifier::UpdateManifestPolicy;
+
+        let root = TestRoot::new();
+        let owner = [6; 16];
+        let bytes = b"signed first release";
+        let input = source(&root, "signed-first", bytes);
+        let signing_key = SigningKey::from_bytes(&[41; 32]);
+        let policies = vec![ConfiguredUpdateManifestKeyPolicy {
+            key_id: "release".into(),
+            verifying_key: signing_key.verifying_key().to_bytes(),
+            channel: UpdateChannel::Stable,
+            initial_state: ConfiguredUpdateManifestKeyState::Owned {
+                admitted_at_sequence: 1,
+            },
+            retire_at_sequence: None,
+        }];
+        let manifest = UpdateManifest {
+            format_version: 1,
+            key_id: "release".into(),
+            channel: UpdateChannel::Stable as i32,
+            version: "0.8.28".into(),
+            build_id: "test-build".into(),
+            protocol_major_min: 1,
+            protocol_major_max: 1,
+            protocol_minor_max: 0,
+            target_triple: "x86_64-unknown-linux-gnu".into(),
+            size: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).to_vec(),
+            created_unix_seconds: 100,
+            expires_unix_seconds: 200,
+            anti_rollback_sequence: 1,
+            target_os: TargetOs::Linux as i32,
+            target_arch: TargetArch::X8664 as i32,
+        };
+        let manifest_protobuf = manifest.encode_to_vec();
+        let mut signature_message = b"AXIS-UPDATE-MANIFEST-V1\0".to_vec();
+        signature_message.extend_from_slice(&(manifest_protobuf.len() as u32).to_be_bytes());
+        signature_message.extend_from_slice(&manifest_protobuf);
+        let signed = SignedUpdateManifest {
+            signatures: vec![UpdateSignature {
+                key_id: "release".into(),
+                signature: signing_key.sign(&signature_message).to_bytes().to_vec(),
+            }],
+            manifest_protobuf,
+        };
+
+        let mut coordinator =
+            UpdateCoordinator::open_with_key_policies_for_test(&root.0, policies.clone()).unwrap();
+        let identity = coordinator
+            .manifest_verifier()
+            .unwrap()
+            .verify_metadata(
+                &signed,
+                "signed-first",
+                bytes.len() as u64,
+                Sha256::digest(bytes).as_slice(),
+                &UpdateManifestPolicy {
+                    now_unix_seconds: 150,
+                    expected_channel: UpdateChannel::Stable,
+                    target_triple: "x86_64-unknown-linux-gnu",
+                    target_os: TargetOs::Linux,
+                    target_arch: TargetArch::X8664,
+                    protocol_major: 1,
+                    protocol_minor: 0,
+                    highest_activated_sequence: 0,
+                },
+            )
+            .unwrap();
+        coordinator
+            .import_verified_artifact(
+                &input,
+                "signed-first".into(),
+                &owner,
+                signed,
+                identity,
+                bytes.len() as u64,
+                &Sha256::digest(bytes),
+            )
+            .unwrap();
+        let transaction = "0123456789abcdef0123456789abcdef";
+        coordinator
+            .prepare_initial_activation(transaction.into(), &owner, "signed-first", 7)
+            .unwrap();
+        coordinator
+            .commit_initial_activation_pointer(transaction)
+            .unwrap();
+        coordinator
+            .finish_activation_owned(transaction, true, true)
+            .unwrap();
+        drop(coordinator);
+
+        let coordinator =
+            UpdateCoordinator::open_with_key_policies_for_test(&root.0, policies).unwrap();
+        assert_eq!(
+            coordinator
+                .active_artifact()
+                .unwrap()
+                .unwrap()
+                .identity
+                .object_id,
+            "signed-first"
+        );
+        assert_eq!(
+            coordinator.status().activated_sequences[0].highest_sequence,
+            1
+        );
     }
 
     #[test]

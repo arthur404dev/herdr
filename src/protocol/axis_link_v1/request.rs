@@ -466,6 +466,22 @@ impl RequestEngine {
         request_id: u64,
         code: generated::ErrorCode,
     ) -> Vec<Delivery> {
+        self.fail_with_detail(
+            attachment_id,
+            request_id,
+            Error {
+                code: code as i32,
+                detail: String::new(),
+            },
+        )
+    }
+
+    pub fn fail_with_detail(
+        &mut self,
+        attachment_id: [u8; 16],
+        request_id: u64,
+        mut error: Error,
+    ) -> Vec<Delivery> {
         let now_ms = self.clock.now_ms();
         let Some(active) = self
             .attachments
@@ -475,10 +491,22 @@ impl RequestEngine {
             self.audit(attachment_id, request_id, AuditKind::LateHandlerResult);
             return Vec::new();
         };
-        let code = metadata(active.operation)
-            .filter(|metadata| metadata.allowed_errors().contains(&code))
-            .map_or(generated::ErrorCode::Internal, |_| code);
-        let mut response = raw_error_response(request_id, code);
+        let code = generated::ErrorCode::try_from(error.code)
+            .ok()
+            .filter(|code| {
+                metadata(active.operation)
+                    .is_some_and(|metadata| metadata.allowed_errors().contains(code))
+            })
+            .unwrap_or(generated::ErrorCode::Internal);
+        error.code = code as i32;
+        if code == generated::ErrorCode::Internal {
+            error.detail.clear();
+        }
+        let mut response = Response {
+            request_id,
+            committed: false,
+            outcome: Some(response::Outcome::Error(error)),
+        };
         response.committed = active.committed;
         self.complete(attachment_id, response, now_ms)
     }

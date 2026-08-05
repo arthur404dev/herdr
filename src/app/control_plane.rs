@@ -436,7 +436,6 @@ pub(crate) struct ControlPlaneState {
     pub loading: bool,
     pub client_epoch: u64,
     pub next_client_request_id: u64,
-    pub pending_client_request_id: Option<u64>,
     pub queued_client_operation: Option<crate::protocol::ClientControlPlaneOperation>,
     pub next_client_poll: Option<std::time::Instant>,
     pub reconnect_epoch: u64,
@@ -518,7 +517,6 @@ impl ControlPlaneState {
         self.show_help = false;
         self.loading = true;
         self.client_epoch = self.client_epoch.wrapping_add(1);
-        self.pending_client_request_id = None;
         self.queued_client_operation = None;
         self.next_client_poll = None;
         if self.reconnect_retry_target.is_none() {

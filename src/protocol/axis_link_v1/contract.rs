@@ -673,31 +673,13 @@ pub static OPERATIONS: &[OperationGrant] = &[
         roles: &[1, 4],
     },
     OperationGrant {
-        operation: 112,
-        capability: 15,
-        domain: 1,
-        roles: &[1, 4],
-    },
-    OperationGrant {
         operation: 120,
         capability: 15,
         domain: 1,
         roles: &[1, 4],
     },
     OperationGrant {
-        operation: 121,
-        capability: 15,
-        domain: 1,
-        roles: &[1, 4],
-    },
-    OperationGrant {
         operation: 122,
-        capability: 15,
-        domain: 1,
-        roles: &[1, 4],
-    },
-    OperationGrant {
-        operation: 123,
         capability: 15,
         domain: 1,
         roles: &[1, 4],
@@ -716,12 +698,6 @@ pub static OPERATIONS: &[OperationGrant] = &[
     },
     OperationGrant {
         operation: 126,
-        capability: 15,
-        domain: 1,
-        roles: &[1, 4],
-    },
-    OperationGrant {
-        operation: 127,
         capability: 15,
         domain: 1,
         roles: &[1, 4],

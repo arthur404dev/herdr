@@ -32,8 +32,8 @@ const fn legacy_operation_argument_fields(operation: OperationCode) -> &'static 
         | OperationCode::OperationServerStop
         | OperationCode::OperationPortList
         | OperationCode::OperationPortMappings
-        | OperationCode::OperationReconnectNonceRequest
-        | OperationCode::OperationSessionDefault
+        | OperationCode::OperationSessionList
+        | OperationCode::OperationSessionCatalog
         | OperationCode::OperationLinkPeers
         | OperationCode::OperationLinkInspect
         | OperationCode::OperationLinkCapabilities
@@ -118,14 +118,16 @@ const fn legacy_operation_argument_fields(operation: OperationCode) -> &'static 
         | OperationCode::OperationPluginPaneOpen
             => &["plugin.plugin_id", "plugin.pane_id"],
         OperationCode::OperationSessionSnapshot
+        | OperationCode::OperationSessionInspect
             => &["selector.session_id"],
         OperationCode::OperationTabClose
         | OperationCode::OperationTabFocus
             => &["mutation.target.tab_id"],
         OperationCode::OperationTabCreate
         | OperationCode::OperationWorkspaceCreate
-        | OperationCode::OperationSessionCreate
             => &["mutation.name"],
+        OperationCode::OperationSessionCreate
+            => &["mutation.name", "mutation.root"],
         OperationCode::OperationTabGet
             => &["selector.tab_id"],
         OperationCode::OperationTabMove
@@ -173,13 +175,10 @@ const fn legacy_operation_argument_fields(operation: OperationCode) -> &'static 
         | OperationCode::OperationUpdateActivateRequest
             => &["update.staged_object_id", "update.anti_rollback_sequence", "update.channel"],
         OperationCode::OperationSessionDelete
-        | OperationCode::OperationSessionRefresh
         | OperationCode::OperationSessionReset
         | OperationCode::OperationSessionStart
         | OperationCode::OperationSessionStop
             => &["mutation.target.session_id"],
-        OperationCode::OperationConnectionAdd
-            => &["connection.name", "connection.target", "connection.auto_forward_ports"],
     }
 }
 
@@ -215,8 +214,9 @@ pub const fn operation_allowed_errors(operation: OperationCode) -> &'static [Err
         | OperationCode::OperationWorktreeList
         | OperationCode::OperationPortList
         | OperationCode::OperationPortMappings
-        | OperationCode::OperationSessionDefault
             => &[ErrorCode::Cancelled, ErrorCode::DeadlineExceeded, ErrorCode::PermissionDenied, ErrorCode::ResourceExhausted, ErrorCode::Internal, ErrorCode::Unavailable, ErrorCode::NotFound],
+        OperationCode::OperationSessionList | OperationCode::OperationSessionCatalog =>
+            &[ErrorCode::Cancelled, ErrorCode::DeadlineExceeded, ErrorCode::PermissionDenied, ErrorCode::ResourceExhausted, ErrorCode::Internal, ErrorCode::Unavailable],
         OperationCode::OperationAgentFocus
         | OperationCode::OperationAgentRename
         | OperationCode::OperationAgentSend
@@ -291,15 +291,14 @@ pub const fn operation_allowed_errors(operation: OperationCode) -> &'static [Err
         | OperationCode::OperationClipboardWriteMedia
         | OperationCode::OperationClipboardContentRequestText
         | OperationCode::OperationClipboardContentRequestMedia
-        | OperationCode::OperationReconnectNonceRequest
         | OperationCode::OperationSessionCreate
         | OperationCode::OperationSessionDelete
-        | OperationCode::OperationSessionRefresh
         | OperationCode::OperationSessionReset
         | OperationCode::OperationSessionStart
         | OperationCode::OperationSessionStop
-        | OperationCode::OperationConnectionAdd
             => &[ErrorCode::Cancelled, ErrorCode::DeadlineExceeded, ErrorCode::PermissionDenied, ErrorCode::ResourceExhausted, ErrorCode::Internal, ErrorCode::Unavailable, ErrorCode::InvalidArgument, ErrorCode::NotFound, ErrorCode::Conflict, ErrorCode::FailedPrecondition],
+        OperationCode::OperationSessionInspect =>
+            &[ErrorCode::Cancelled, ErrorCode::DeadlineExceeded, ErrorCode::PermissionDenied, ErrorCode::ResourceExhausted, ErrorCode::Internal, ErrorCode::Unavailable, ErrorCode::InvalidArgument, ErrorCode::NotFound],
         OperationCode::OperationUpdateStage
         | OperationCode::OperationUpdateActivateRequest
             => &[ErrorCode::Cancelled, ErrorCode::DeadlineExceeded, ErrorCode::PermissionDenied, ErrorCode::ResourceExhausted, ErrorCode::Internal, ErrorCode::Unavailable, ErrorCode::InvalidArgument, ErrorCode::NotFound, ErrorCode::Conflict, ErrorCode::FailedPrecondition, ErrorCode::Busy, ErrorCode::IntegrityFailed, ErrorCode::WrongTarget, ErrorCode::RollbackRejected],
@@ -420,15 +419,11 @@ pub const fn operation_handoff(operation: OperationCode) -> HandoffPolicy {
         | OperationCode::OperationClipboardContentRequestText
         | OperationCode::OperationClipboardContentRequestMedia
         | OperationCode::OperationUpdateStage
-        | OperationCode::OperationReconnectNonceRequest
         | OperationCode::OperationSessionCreate
-        | OperationCode::OperationSessionDefault
         | OperationCode::OperationSessionDelete
-        | OperationCode::OperationSessionRefresh
         | OperationCode::OperationSessionReset
         | OperationCode::OperationSessionStart
         | OperationCode::OperationSessionStop
-        | OperationCode::OperationConnectionAdd
         | OperationCode::OperationLinkPeers
         | OperationCode::OperationLinkInspect
         | OperationCode::OperationLinkCapabilities
@@ -436,6 +431,9 @@ pub const fn operation_handoff(operation: OperationCode) -> HandoffPolicy {
         | OperationCode::OperationLinkStreams
         | OperationCode::OperationLinkEvents
         | OperationCode::OperationLinkDoctor
+        | OperationCode::OperationSessionList
+        | OperationCode::OperationSessionCatalog
+        | OperationCode::OperationSessionInspect
             => HandoffPolicy::CompleteOrAbortBeforeTransfer,
         OperationCode::OperationServerLiveHandoff
         | OperationCode::OperationUpdateActivateRequest

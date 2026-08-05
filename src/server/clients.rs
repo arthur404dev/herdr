@@ -35,8 +35,8 @@ pub(crate) type RenderTarget = (
     ClientConnectionMode,
 );
 
-/// Client-local presentation state retained as test-only compatibility evidence during cutover.
-#[allow(dead_code)]
+/// Client-local presentation state projected into the canonical App only while that client is
+/// processing input or rendering. Pane/process/runtime facts remain server-owned and shared.
 pub(crate) struct ClientSurfaceState {
     pub(crate) active_workspace_id: Option<String>,
     pub(crate) selected_workspace_id: Option<String>,
@@ -70,6 +70,7 @@ pub(crate) struct ClientSurfaceState {
     pub(crate) navigator: NavigatorState,
     pub(crate) copy_mode: Option<CopyModeState>,
     pub(crate) workspace_scroll: usize,
+    pub(crate) explorer_scroll: usize,
     pub(crate) agent_panel_scroll: usize,
     pub(crate) tab_scroll: usize,
     pub(crate) tab_scroll_follow_active: bool,
@@ -91,6 +92,15 @@ pub(crate) struct ClientSurfaceState {
     pub(crate) toast: Option<ToastNotification>,
     pub(crate) settings: SettingsState,
     pub(crate) view: ViewState,
+    pub(crate) last_sidebar_divider_click: Option<Instant>,
+    pub(crate) last_sidebar_section_divider_click: Option<Instant>,
+    pub(crate) last_pane_click: Option<crate::app::PaneClickState>,
+    pub(crate) toast_deadline: Option<Instant>,
+    pub(crate) copy_feedback_deadline: Option<Instant>,
+    pub(crate) selection_autoscroll_deadline: Option<Instant>,
+    pub(crate) selection_highlight_clear_deadline: Option<Instant>,
+    pub(crate) suppressed_repeat_keys:
+        std::collections::HashSet<(crossterm::event::KeyCode, crossterm::event::KeyModifiers)>,
 }
 
 impl ClientSurfaceState {
@@ -131,6 +141,7 @@ impl ClientSurfaceState {
             navigator: state.navigator.clone(),
             copy_mode: state.copy_mode,
             workspace_scroll: state.workspace_scroll,
+            explorer_scroll: state.explorer_scroll,
             agent_panel_scroll: state.agent_panel_scroll,
             tab_scroll: state.tab_scroll,
             tab_scroll_follow_active: state.tab_scroll_follow_active,
@@ -152,6 +163,14 @@ impl ClientSurfaceState {
             toast: state.toast.clone(),
             settings: state.settings.clone(),
             view: state.view.clone(),
+            last_sidebar_divider_click: None,
+            last_sidebar_section_divider_click: None,
+            last_pane_click: None,
+            toast_deadline: None,
+            copy_feedback_deadline: None,
+            selection_autoscroll_deadline: None,
+            selection_highlight_clear_deadline: None,
+            suppressed_repeat_keys: std::collections::HashSet::new(),
         }
     }
 
@@ -189,6 +208,7 @@ impl ClientSurfaceState {
             navigator: NavigatorState::default(),
             copy_mode: None,
             workspace_scroll: 0,
+            explorer_scroll: 0,
             agent_panel_scroll: 0,
             tab_scroll: 0,
             tab_scroll_follow_active: true,
@@ -210,6 +230,14 @@ impl ClientSurfaceState {
             toast: None,
             settings: SettingsState::default(),
             view: ViewState::default(),
+            last_sidebar_divider_click: None,
+            last_sidebar_section_divider_click: None,
+            last_pane_click: None,
+            toast_deadline: None,
+            copy_feedback_deadline: None,
+            selection_autoscroll_deadline: None,
+            selection_highlight_clear_deadline: None,
+            suppressed_repeat_keys: std::collections::HashSet::new(),
         }
     }
 
@@ -217,8 +245,18 @@ impl ClientSurfaceState {
         self.active_workspace_id.as_deref()
     }
 
-    // Test-only characterization helper; production Link paths never call state swapping.
-    #[allow(dead_code)]
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        [
+            self.toast_deadline,
+            self.copy_feedback_deadline,
+            self.selection_autoscroll_deadline,
+            self.selection_highlight_clear_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     pub(crate) fn swap_with_app_state(&mut self, state: &mut crate::app::state::AppState) {
         let app_active_workspace_id = state
             .active
@@ -315,6 +353,7 @@ impl ClientSurfaceState {
         std::mem::swap(&mut self.navigator, &mut state.navigator);
         std::mem::swap(&mut self.copy_mode, &mut state.copy_mode);
         std::mem::swap(&mut self.workspace_scroll, &mut state.workspace_scroll);
+        std::mem::swap(&mut self.explorer_scroll, &mut state.explorer_scroll);
         std::mem::swap(&mut self.agent_panel_scroll, &mut state.agent_panel_scroll);
         std::mem::swap(&mut self.tab_scroll, &mut state.tab_scroll);
         std::mem::swap(
@@ -358,6 +397,36 @@ impl ClientSurfaceState {
         std::mem::swap(&mut self.settings, &mut state.settings);
         std::mem::swap(&mut self.view, &mut state.view);
     }
+
+    pub(crate) fn swap_with_app(&mut self, app: &mut crate::app::App) {
+        self.swap_with_app_state(&mut app.state);
+        std::mem::swap(
+            &mut self.last_sidebar_divider_click,
+            &mut app.last_sidebar_divider_click,
+        );
+        std::mem::swap(
+            &mut self.last_sidebar_section_divider_click,
+            &mut app.last_sidebar_section_divider_click,
+        );
+        std::mem::swap(&mut self.last_pane_click, &mut app.last_pane_click);
+        std::mem::swap(&mut self.toast_deadline, &mut app.toast_deadline);
+        std::mem::swap(
+            &mut self.copy_feedback_deadline,
+            &mut app.copy_feedback_deadline,
+        );
+        std::mem::swap(
+            &mut self.selection_autoscroll_deadline,
+            &mut app.selection_autoscroll_deadline,
+        );
+        std::mem::swap(
+            &mut self.selection_highlight_clear_deadline,
+            &mut app.selection_highlight_clear_deadline,
+        );
+        std::mem::swap(
+            &mut self.suppressed_repeat_keys,
+            &mut app.suppressed_repeat_keys,
+        );
+    }
 }
 
 /// A connected client tracked by the server.
@@ -400,6 +469,8 @@ pub(crate) struct ClientConnection {
     pub(crate) render_pending: bool,
     /// Last host mouse capture mode sent to this client.
     pub(crate) host_mouse_capture_active: Option<bool>,
+    /// Last prefix input-source mode sent to this client.
+    pub(crate) host_prefix_input_source_active: Option<bool>,
     /// Receiver-owned files staged from canonical clipboard blob streams.
     pub(crate) staged_clipboard_files: Vec<StagedClipboardFile>,
     /// Channels for sending encoded Axis Link output to the client writer task.
@@ -468,6 +539,7 @@ impl ClientConnection {
             pending_graphics: None,
             render_pending: false,
             host_mouse_capture_active: None,
+            host_prefix_input_source_active: None,
             staged_clipboard_files: Vec::new(),
             writer,
         }

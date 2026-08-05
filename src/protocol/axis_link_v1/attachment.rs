@@ -20,6 +20,79 @@ pub const RECONNECT_TTL: Duration = Duration::from_secs(30);
 pub const MAX_RECONNECT_NONCES: usize = MAX_CLIENTS * 4;
 const MAX_PRODUCT_IDENTITY_FIELD_BYTES: usize = 4_096;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LinkPlatform {
+    Linux,
+    Macos,
+    Windows,
+    Unsupported,
+}
+
+pub(super) const fn current_link_platform() -> LinkPlatform {
+    if cfg!(target_os = "linux") {
+        LinkPlatform::Linux
+    } else if cfg!(target_os = "macos") {
+        LinkPlatform::Macos
+    } else if cfg!(windows) {
+        LinkPlatform::Windows
+    } else {
+        LinkPlatform::Unsupported
+    }
+}
+
+fn capability_supported_on_platform(capability: Capability, platform: LinkPlatform) -> bool {
+    match platform {
+        LinkPlatform::Linux | LinkPlatform::Macos => true,
+        LinkPlatform::Windows => !matches!(
+            capability,
+            Capability::ClipboardReadMedia
+                | Capability::ClipboardWriteMedia
+                | Capability::ArtifactReceive
+                | Capability::UpdateStage
+                | Capability::UpdateActivateRequest
+        ),
+        LinkPlatform::Unsupported => !matches!(
+            capability,
+            Capability::ClipboardReadText
+                | Capability::ClipboardReadMedia
+                | Capability::ClipboardWriteText
+                | Capability::ClipboardWriteMedia
+                | Capability::BrowserOpen
+                | Capability::ArtifactReceive
+                | Capability::UpdateStage
+                | Capability::UpdateActivateRequest
+        ),
+    }
+}
+
+pub(super) fn platform_supported_capabilities(platform: LinkPlatform) -> Vec<i32> {
+    available_capabilities(platform, true)
+}
+
+pub(super) fn available_capabilities(
+    platform: LinkPlatform,
+    update_operations_enabled: bool,
+) -> Vec<i32> {
+    let mut capabilities = ROLE_CAPABILITIES
+        .iter()
+        .flat_map(|(_, capabilities)| capabilities.iter().copied())
+        .filter(|value| {
+            Capability::try_from(*value).is_ok_and(|capability| {
+                capability_supported_on_platform(capability, platform)
+                    && (update_operations_enabled
+                        || !matches!(
+                            capability,
+                            Capability::UpdateStage | Capability::UpdateActivateRequest
+                        ))
+            })
+        })
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    capabilities.sort_unstable();
+    capabilities
+}
+
 pub(crate) mod principal_verifier_seal {
     pub trait Sealed {}
 }
@@ -161,6 +234,119 @@ impl LifecycleError {
                 | Self::UnsupportedVersion
                 | Self::ReconnectRejected
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReconnectCheck {
+    NotChecked,
+    Passed,
+    Failed,
+}
+impl ReconnectCheck {
+    const fn from_bool(value: bool) -> Self {
+        if value {
+            Self::Passed
+        } else {
+            Self::Failed
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotChecked => "not_checked",
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReconnectBindingLookup {
+    InvalidNonceLength,
+    StoreUnavailable,
+    MissingKey,
+    ExpiredRecord,
+    Found,
+    Provided,
+}
+impl ReconnectBindingLookup {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidNonceLength => "invalid_nonce_length",
+            Self::StoreUnavailable => "store_unavailable",
+            Self::MissingKey => "missing_key",
+            Self::ExpiredRecord => "expired_record",
+            Self::Found => "found",
+            Self::Provided => "provided",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReconnectActivation {
+    NotAttempted,
+    Accepted,
+    Rejected(LifecycleError),
+}
+impl ReconnectActivation {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotAttempted => "not_attempted",
+            Self::Accepted => "accepted",
+            Self::Rejected(LifecycleError::WrongState) => "wrong_state",
+            Self::Rejected(LifecycleError::ProtocolViolation) => "protocol_violation",
+            Self::Rejected(LifecycleError::InvalidHello) => "invalid_hello",
+            Self::Rejected(LifecycleError::UnsupportedVersion) => "unsupported_version",
+            Self::Rejected(LifecycleError::PermissionDenied) => "permission_denied",
+            Self::Rejected(LifecycleError::FailedPrecondition) => "failed_precondition",
+            Self::Rejected(LifecycleError::Unavailable) => "unavailable",
+            Self::Rejected(LifecycleError::ReconnectRejected) => "reconnect_rejected",
+            Self::Rejected(LifecycleError::ResourceExhausted) => "resource_exhausted",
+            Self::Rejected(LifecycleError::SnapshotIncomplete) => "snapshot_incomplete",
+            Self::Rejected(LifecycleError::CleanupFailed) => "cleanup_failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ReconnectAcceptanceEvent {
+    binding_lookup: ReconnectBindingLookup,
+    provisional: ReconnectCheck,
+    identity_match: ReconnectCheck,
+    nonce_consumed: ReconnectCheck,
+    session_match: ReconnectCheck,
+    destination_lineage_match: ReconnectCheck,
+    target_context_match: ReconnectCheck,
+    activation: ReconnectActivation,
+}
+impl ReconnectAcceptanceEvent {
+    const fn new(binding_lookup: ReconnectBindingLookup) -> Self {
+        Self {
+            binding_lookup,
+            provisional: ReconnectCheck::NotChecked,
+            identity_match: ReconnectCheck::NotChecked,
+            nonce_consumed: ReconnectCheck::NotChecked,
+            session_match: ReconnectCheck::NotChecked,
+            destination_lineage_match: ReconnectCheck::NotChecked,
+            target_context_match: ReconnectCheck::NotChecked,
+            activation: ReconnectActivation::NotAttempted,
+        }
+    }
+
+    fn log(self) {
+        tracing::info!(
+            event = "axis_link_reconnect_acceptance",
+            binding_lookup = self.binding_lookup.as_str(),
+            provisional = self.provisional.as_str(),
+            identity_match = self.identity_match.as_str(),
+            nonce_consumed = self.nonce_consumed.as_str(),
+            session_match = self.session_match.as_str(),
+            destination_lineage_match = self.destination_lineage_match.as_str(),
+            target_context_match = self.target_context_match.as_str(),
+            activation = self.activation.as_str(),
+            "Axis Link reconnect acceptance"
+        );
     }
 }
 
@@ -427,7 +613,8 @@ impl Attachment {
         if supported.len() != hello.supported_capabilities.len() {
             return Err(LifecycleError::InvalidHello);
         }
-        let capabilities = platform_capabilities(allowed, &supported, cfg!(windows));
+        let capabilities =
+            granted_platform_capabilities(allowed, &supported, current_link_platform());
         let domains = role_values(ROLE_DOMAINS, role as i32)
             .unwrap_or_default()
             .iter()
@@ -575,17 +762,18 @@ fn role_values<'a>(rows: &'a [(i32, &'a [i32])], role: i32) -> Option<&'a [i32]>
     rows.iter().find(|r| r.0 == role).map(|r| r.1)
 }
 
-fn platform_capabilities(allowed: &[i32], supported: &HashSet<i32>, windows: bool) -> HashSet<i32> {
+fn granted_platform_capabilities(
+    allowed: &[i32],
+    supported: &HashSet<i32>,
+    platform: LinkPlatform,
+) -> HashSet<i32> {
     allowed
         .iter()
         .copied()
         .filter(|value| supported.contains(value))
         .filter(|value| {
-            !windows
-                || !matches!(
-                    Capability::try_from(*value),
-                    Ok(Capability::ClipboardReadMedia | Capability::ClipboardWriteMedia)
-                )
+            Capability::try_from(*value)
+                .is_ok_and(|capability| capability_supported_on_platform(capability, platform))
         })
         .collect()
 }
@@ -637,6 +825,7 @@ pub struct AttachmentManager {
     principals: HashMap<[u8; 16], TransportPrincipal>,
     client_identities: HashMap<ClientIdentity, std::collections::BTreeSet<[u8; 16]>>,
     identity_by_attachment: HashMap<[u8; 16], ClientIdentity>,
+    update_operations_enabled: bool,
     provider: Box<dyn AxisLinkProvider>,
     pending_cleanup: HashMap<[u8; 16], PendingCleanup>,
     forced_cleanup: Vec<ForcedCleanup>,
@@ -680,12 +869,34 @@ impl AttachmentManager {
             principals: HashMap::new(),
             client_identities: HashMap::new(),
             identity_by_attachment: HashMap::new(),
+            update_operations_enabled: false,
             provider: Box::new(provider),
             pending_cleanup: HashMap::new(),
             forced_cleanup: Vec::new(),
             nonces: ReconnectNonces::default(),
         })
     }
+
+    pub(super) fn set_update_operations_enabled(
+        &mut self,
+        enabled: bool,
+    ) -> Result<(), LifecycleError> {
+        if enabled != self.update_operations_enabled
+            && self
+                .attachments
+                .values()
+                .any(|attachment| attachment.negotiated().is_some())
+        {
+            return Err(LifecycleError::WrongState);
+        }
+        self.update_operations_enabled = enabled;
+        Ok(())
+    }
+
+    pub(super) fn update_operations_enabled(&self) -> bool {
+        self.update_operations_enabled
+    }
+
     pub fn admit(
         &mut self,
         attachment_id: [u8; 16],
@@ -755,6 +966,15 @@ impl AttachmentManager {
                 return Err(LifecycleError::PermissionDenied);
             }
             attachment.negotiate(hello, principal, limits)?;
+            if !self.update_operations_enabled {
+                let capabilities = &mut attachment
+                    .negotiated
+                    .as_mut()
+                    .ok_or(LifecycleError::ProtocolViolation)?
+                    .capabilities;
+                capabilities.remove(&(Capability::UpdateStage as i32));
+                capabilities.remove(&(Capability::UpdateActivateRequest as i32));
+            }
             if hello.reconnect.is_some() {
                 attachment.finish_negotiation(true)?;
             }
@@ -1064,21 +1284,34 @@ impl AttachmentManager {
         )
     }
 
-    pub fn accept_registered_reconnect(
+    pub(crate) fn accept_registered_reconnect(
         &mut self,
         attachment_id: [u8; 16],
         proof: &generated::ReconnectProof,
         now_ms: u64,
         requested: &[(generated::Domain, u64)],
-    ) -> Result<&Attachment, LifecycleError> {
-        let binding = match self.nonces.binding(&proof.nonce, now_ms) {
+    ) -> Result<ReconnectBinding, LifecycleError> {
+        let lookup = self.nonces.lookup_binding(&proof.nonce, now_ms);
+        let binding_lookup = lookup.category();
+        let binding = match lookup.into_result() {
             Ok(binding) => binding,
             Err(error) => {
+                let mut event = ReconnectAcceptanceEvent::new(binding_lookup);
                 self.close(attachment_id);
+                event.activation = ReconnectActivation::Rejected(error);
+                event.log();
                 return Err(error);
             }
         };
-        self.accept_reconnect(attachment_id, proof, now_ms, &binding, requested)
+        self.accept_reconnect_observed(
+            attachment_id,
+            proof,
+            now_ms,
+            &binding,
+            requested,
+            ReconnectAcceptanceEvent::new(ReconnectBindingLookup::Found),
+        )?;
+        Ok(binding)
     }
 
     pub fn accept_reconnect(
@@ -1089,14 +1322,38 @@ impl AttachmentManager {
         binding: &ReconnectBinding,
         requested: &[(generated::Domain, u64)],
     ) -> Result<&Attachment, LifecycleError> {
-        if self
+        self.accept_reconnect_observed(
+            attachment_id,
+            proof,
+            now_ms,
+            binding,
+            requested,
+            ReconnectAcceptanceEvent::new(ReconnectBindingLookup::Provided),
+        )
+    }
+
+    fn accept_reconnect_observed(
+        &mut self,
+        attachment_id: [u8; 16],
+        proof: &generated::ReconnectProof,
+        now_ms: u64,
+        binding: &ReconnectBinding,
+        requested: &[(generated::Domain, u64)],
+        mut event: ReconnectAcceptanceEvent,
+    ) -> Result<&Attachment, LifecycleError> {
+        let provisional = self
             .attachments
             .get(&attachment_id)
-            .is_none_or(|attachment| attachment.state != AttachmentState::Provisional)
-        {
-            self.close(attachment_id);
-            return Err(LifecycleError::ProtocolViolation);
+            .is_some_and(|attachment| attachment.state == AttachmentState::Provisional);
+        event.provisional = ReconnectCheck::from_bool(provisional);
+        if !provisional {
+            return self.reject_reconnect_observed(
+                attachment_id,
+                &mut event,
+                LifecycleError::ProtocolViolation,
+            );
         }
+
         let identity_matches = self
             .attachments
             .get(&attachment_id)
@@ -1106,16 +1363,80 @@ impl AttachmentManager {
                     && negotiated.client_instance_id == binding.client_instance_id
                     && negotiated.role == binding.role
             });
-        if !identity_matches
-            || self.nonces.consume(&proof.nonce, now_ms, binding).is_err()
-            || proof.session_id != binding.session_id
-            || proof.destination_server_lineage != binding.destination_server_lineage
-            || proof.target_context_id != binding.target_context_id
-        {
-            self.close(attachment_id);
-            return Err(LifecycleError::ReconnectRejected);
+        event.identity_match = ReconnectCheck::from_bool(identity_matches);
+        if !identity_matches {
+            return self.reject_reconnect_observed(
+                attachment_id,
+                &mut event,
+                LifecycleError::ReconnectRejected,
+            );
         }
-        self.activate_attachment(attachment_id, requested)
+
+        let nonce_consumed = self.nonces.consume(&proof.nonce, now_ms, binding).is_ok();
+        event.nonce_consumed = ReconnectCheck::from_bool(nonce_consumed);
+        if !nonce_consumed {
+            return self.reject_reconnect_observed(
+                attachment_id,
+                &mut event,
+                LifecycleError::ReconnectRejected,
+            );
+        }
+
+        let session_matches = proof.session_id == binding.session_id;
+        event.session_match = ReconnectCheck::from_bool(session_matches);
+        if !session_matches {
+            return self.reject_reconnect_observed(
+                attachment_id,
+                &mut event,
+                LifecycleError::ReconnectRejected,
+            );
+        }
+
+        let destination_lineage_matches =
+            proof.destination_server_lineage == binding.destination_server_lineage;
+        event.destination_lineage_match = ReconnectCheck::from_bool(destination_lineage_matches);
+        if !destination_lineage_matches {
+            return self.reject_reconnect_observed(
+                attachment_id,
+                &mut event,
+                LifecycleError::ReconnectRejected,
+            );
+        }
+
+        let target_context_matches = proof.target_context_id == binding.target_context_id;
+        event.target_context_match = ReconnectCheck::from_bool(target_context_matches);
+        if !target_context_matches {
+            return self.reject_reconnect_observed(
+                attachment_id,
+                &mut event,
+                LifecycleError::ReconnectRejected,
+            );
+        }
+
+        match self.activate_attachment(attachment_id, requested) {
+            Ok(attachment) => {
+                event.activation = ReconnectActivation::Accepted;
+                event.log();
+                Ok(attachment)
+            }
+            Err(error) => {
+                event.activation = ReconnectActivation::Rejected(error);
+                event.log();
+                Err(error)
+            }
+        }
+    }
+
+    fn reject_reconnect_observed(
+        &mut self,
+        attachment_id: [u8; 16],
+        event: &mut ReconnectAcceptanceEvent,
+        error: LifecycleError,
+    ) -> Result<&Attachment, LifecycleError> {
+        self.close(attachment_id);
+        event.activation = ReconnectActivation::Rejected(error);
+        event.log();
+        Err(error)
     }
     pub fn reject_reconnect(&mut self, attachment_id: [u8; 16]) -> Result<(), LifecycleError> {
         let provisional = self
@@ -1200,6 +1521,7 @@ impl AttachmentManager {
                 .negotiated()
                 .ok_or(LifecycleError::ProtocolViolation)?;
             bindings.push(ReconnectBinding {
+                issuer_attachment_id: *id,
                 principal: negotiated.principal.clone(),
                 client_instance_id: negotiated.client_instance_id,
                 role: negotiated.role,
@@ -1330,6 +1652,7 @@ impl AttachmentManager {
                 NonceRecord {
                     binding: ticket.binding.clone(),
                     expires_ms: ticket.expires_ms,
+                    provenance: NonceProvenance::Transferred,
                 },
             )
         }));
@@ -1366,15 +1689,14 @@ impl AttachmentManager {
         };
         attachment.state = AttachmentState::Closed;
         if let Some(identity) = self.identity_by_attachment.remove(&attachment_id) {
+            self.nonces
+                .invalidate_local_issuer_identity(attachment_id, &identity);
             if let Some(owners) = self.client_identities.get_mut(&identity) {
                 owners.remove(&attachment_id);
                 if owners.is_empty() {
                     self.client_identities.remove(&identity);
                 }
             }
-        }
-        if let Some(negotiated) = attachment.negotiated() {
-            self.nonces.invalidate_principal(&negotiated.principal);
         }
         let report = attachment.resources.cleanup_with(
             &mut attachment.streams,
@@ -1766,6 +2088,7 @@ pub trait RandomSource {
 }
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ReconnectBinding {
+    pub(crate) issuer_attachment_id: [u8; 16],
     pub principal: TransportPrincipal,
     pub client_instance_id: [u8; 16],
     pub role: i32,
@@ -1785,11 +2108,47 @@ impl fmt::Debug for ReconnectNonce {
         f.write_str("ReconnectNonce([REDACTED])")
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NonceProvenance {
+    LocalIssuer,
+    Transferred,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct NonceRecord {
     binding: ReconnectBinding,
     expires_ms: u64,
+    provenance: NonceProvenance,
 }
+enum ReconnectNonceLookup {
+    InvalidNonceLength,
+    StoreUnavailable,
+    MissingKey,
+    ExpiredRecord,
+    Found(ReconnectBinding),
+}
+impl ReconnectNonceLookup {
+    const fn category(&self) -> ReconnectBindingLookup {
+        match self {
+            Self::InvalidNonceLength => ReconnectBindingLookup::InvalidNonceLength,
+            Self::StoreUnavailable => ReconnectBindingLookup::StoreUnavailable,
+            Self::MissingKey => ReconnectBindingLookup::MissingKey,
+            Self::ExpiredRecord => ReconnectBindingLookup::ExpiredRecord,
+            Self::Found(_) => ReconnectBindingLookup::Found,
+        }
+    }
+
+    fn into_result(self) -> Result<ReconnectBinding, LifecycleError> {
+        match self {
+            Self::Found(binding) => Ok(binding),
+            Self::InvalidNonceLength
+            | Self::StoreUnavailable
+            | Self::MissingKey
+            | Self::ExpiredRecord => Err(LifecycleError::ReconnectRejected),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ReconnectNonces {
     records: Mutex<HashMap<[u8; 32], NonceRecord>>,
@@ -1821,6 +2180,7 @@ impl ReconnectNonces {
             NonceRecord {
                 binding,
                 expires_ms: now_ms.saturating_add(RECONNECT_TTL.as_millis() as u64),
+                provenance: NonceProvenance::LocalIssuer,
             },
         );
         Ok(ReconnectNonce(nonce))
@@ -1843,23 +2203,31 @@ impl ReconnectNonces {
             NonceRecord {
                 binding,
                 expires_ms,
+                provenance: NonceProvenance::Transferred,
             },
         );
         Ok(())
     }
-    pub fn binding(&self, nonce: &[u8], now_ms: u64) -> Result<ReconnectBinding, LifecycleError> {
-        let key: [u8; 32] = nonce
-            .try_into()
-            .map_err(|_| LifecycleError::ReconnectRejected)?;
-        let records = self
-            .records
-            .lock()
-            .map_err(|_| LifecycleError::ReconnectRejected)?;
-        let record = records.get(&key).ok_or(LifecycleError::ReconnectRejected)?;
+    fn lookup_binding(&self, nonce: &[u8], now_ms: u64) -> ReconnectNonceLookup {
+        let key: [u8; RECONNECT_NONCE_BYTES] = match nonce.try_into() {
+            Ok(key) => key,
+            Err(_) => return ReconnectNonceLookup::InvalidNonceLength,
+        };
+        let records = match self.records.lock() {
+            Ok(records) => records,
+            Err(_) => return ReconnectNonceLookup::StoreUnavailable,
+        };
+        let Some(record) = records.get(&key) else {
+            return ReconnectNonceLookup::MissingKey;
+        };
         if now_ms >= record.expires_ms {
-            return Err(LifecycleError::ReconnectRejected);
+            return ReconnectNonceLookup::ExpiredRecord;
         }
-        Ok(record.binding.clone())
+        ReconnectNonceLookup::Found(record.binding.clone())
+    }
+
+    pub fn binding(&self, nonce: &[u8], now_ms: u64) -> Result<ReconnectBinding, LifecycleError> {
+        self.lookup_binding(nonce, now_ms).into_result()
     }
 
     pub fn consume(
@@ -1888,9 +2256,20 @@ impl ReconnectNonces {
             records.retain(|_, r| now_ms < r.expires_ms);
         }
     }
-    pub fn invalidate_principal(&self, principal: &TransportPrincipal) {
+    fn invalidate_local_issuer_identity(
+        &self,
+        issuer_attachment_id: [u8; 16],
+        identity: &ClientIdentity,
+    ) {
         if let Ok(mut records) = self.records.lock() {
-            records.retain(|_, record| &record.binding.principal != principal);
+            records.retain(|_, record| {
+                record.provenance != NonceProvenance::LocalIssuer
+                    || record.binding.issuer_attachment_id != issuer_attachment_id
+                    || record.binding.principal != identity.principal
+                    || record.binding.client_instance_id != identity.client_instance_id
+                    || record.binding.role != identity.role
+                    || record.binding.session_id != identity.session_id
+            });
         }
     }
     pub fn invalidate_replacement(&self, destination_server_lineage: &[u8]) {
@@ -2020,19 +2399,91 @@ mod tests {
     }
 
     #[test]
-    fn windows_platform_filter_omits_only_clipboard_media() {
-        let supported = (Capability::TerminalRead as i32..=Capability::SessionManage as i32)
-            .chain(std::iter::once(Capability::ClientControlPlane as i32))
+    fn role_capability_operation_direction_platform_matrix_is_exact() {
+        let platforms = [
+            LinkPlatform::Linux,
+            LinkPlatform::Macos,
+            LinkPlatform::Windows,
+            LinkPlatform::Unsupported,
+        ];
+        let roles = [
+            Role::FullApp,
+            Role::TerminalControl,
+            Role::TerminalObserve,
+            Role::Automation,
+        ];
+        let purposes = [
+            StreamPurpose::PortConnect,
+            StreamPurpose::ClipboardBlob,
+            StreamPurpose::FileObject,
+            StreamPurpose::Artifact,
+            StreamPurpose::GraphicsBlob,
+            StreamPurpose::TerminalInput,
+            StreamPurpose::TerminalOutput,
+            StreamPurpose::EventFeed,
+        ];
+        let directions = [
+            StreamDirection::Unspecified,
+            StreamDirection::Bidirectional,
+            StreamDirection::ClientToServer,
+            StreamDirection::ServerToClient,
+        ];
+        let supported = ROLE_CAPABILITIES
+            .iter()
+            .flat_map(|(_, capabilities)| capabilities.iter().copied())
             .collect::<HashSet<_>>();
-        let allowed = role_values(ROLE_CAPABILITIES, Role::FullApp as i32).unwrap();
-        let windows = platform_capabilities(allowed, &supported, true);
-        let other = platform_capabilities(allowed, &supported, false);
-        assert!(!windows.contains(&(Capability::ClipboardReadMedia as i32)));
-        assert!(!windows.contains(&(Capability::ClipboardWriteMedia as i32)));
-        assert!(windows.contains(&(Capability::ClipboardReadText as i32)));
-        assert!(windows.contains(&(Capability::ClipboardWriteText as i32)));
-        assert!(windows.contains(&(Capability::ArtifactReceive as i32)));
-        assert_eq!(other, allowed.iter().copied().collect());
+
+        for platform in platforms {
+            let platform_supported = platform_supported_capabilities(platform)
+                .into_iter()
+                .collect::<HashSet<_>>();
+            for role in roles {
+                let allowed = role_values(ROLE_CAPABILITIES, role as i32).unwrap();
+                let granted = granted_platform_capabilities(allowed, &supported, platform);
+                assert_eq!(
+                    granted,
+                    allowed
+                        .iter()
+                        .copied()
+                        .filter(|capability| platform_supported.contains(capability))
+                        .collect(),
+                    "platform={platform:?} role={role:?}"
+                );
+
+                let mut attachment = attachment(role, false);
+                attachment.negotiated.as_mut().unwrap().capabilities = granted.clone();
+                for operation in super::super::operation::OPERATIONS {
+                    let expected = operation.roles.contains(&role)
+                        && granted.contains(&(operation.capability as i32))
+                        && attachment
+                            .negotiated()
+                            .unwrap()
+                            .domains
+                            .contains(&(operation.domain as i32));
+                    assert_eq!(
+                        attachment.authorize_operation(operation.operation).is_ok(),
+                        expected,
+                        "platform={platform:?} role={role:?} operation={:?}",
+                        operation.operation
+                    );
+                }
+                for purpose in purposes {
+                    for direction in directions {
+                        let expected = STREAMS.iter().any(|row| {
+                            row.purpose == purpose
+                                && row.direction == direction as i32
+                                && row.roles.contains(&(role as i32))
+                                && granted.contains(&row.capability)
+                        });
+                        assert_eq!(
+                            attachment.authorize_stream(purpose, direction).is_ok(),
+                            expected,
+                            "platform={platform:?} role={role:?} purpose={purpose:?} direction={direction:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn attachment(role: Role, reconnect: bool) -> Attachment {
@@ -2049,6 +2500,7 @@ mod tests {
     }
     fn binding() -> ReconnectBinding {
         ReconnectBinding {
+            issuer_attachment_id: [1; 16],
             principal: TransportPrincipal::unix(1000),
             client_instance_id: [7; 16],
             role: Role::FullApp as i32,
@@ -2442,7 +2894,7 @@ mod tests {
     }
 
     #[test]
-    fn manager_activation_is_atomic_exactly_once_and_cleanup_is_observable() {
+    fn link_automation_subscription_parity_disconnect_cleanup_unsubscribes_once() {
         let (mut manager, provider, id) = manager(false);
         assert_eq!(
             manager.attachment(&id).unwrap().state,
@@ -2553,6 +3005,313 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_identity_mismatch_preserves_nonce_until_successful_single_use() {
+        let (mut manager, _, source) = manager(false);
+        manager.activate_attachment(source, &[]).unwrap();
+        let binding = binding();
+        let nonce = manager
+            .issue_nonce(source, &mut FakeRng(1), 0, binding.clone())
+            .unwrap()
+            .expose_for_encrypted_control();
+        let proof = generated::ReconnectProof {
+            nonce: nonce.to_vec(),
+            session_id: binding.session_id.clone(),
+            destination_server_lineage: binding.destination_server_lineage.clone(),
+            target_context_id: binding.target_context_id.clone(),
+        };
+        let provisional = |manager: &mut AttachmentManager,
+                           id: [u8; 16],
+                           evidence: VerifiedPrincipal,
+                           client_instance_id: [u8; 16]| {
+            manager.admit(id, evidence.clone()).unwrap();
+            let mut hello = hello(Role::FullApp);
+            hello.client_instance_id = client_instance_id.to_vec();
+            hello.reconnect = Some(Default::default());
+            manager
+                .client_hello(id, &hello, &evidence, Default::default())
+                .unwrap();
+        };
+
+        let mismatch = [9; 16];
+        provisional(
+            &mut manager,
+            mismatch,
+            VerifiedPrincipal::test_unix(2000),
+            [8; 16],
+        );
+        assert_eq!(
+            manager
+                .accept_reconnect(mismatch, &proof, 1, &binding, &[])
+                .err(),
+            Some(LifecycleError::ReconnectRejected)
+        );
+
+        let target = [10; 16];
+        provisional(
+            &mut manager,
+            target,
+            VerifiedPrincipal::test_unix(1000),
+            binding.client_instance_id,
+        );
+        assert!(manager
+            .accept_reconnect(target, &proof, 1, &binding, &[])
+            .is_ok());
+
+        let replay = [11; 16];
+        provisional(
+            &mut manager,
+            replay,
+            VerifiedPrincipal::test_unix(1000),
+            binding.client_instance_id,
+        );
+        assert_eq!(
+            manager
+                .accept_reconnect(replay, &proof, 1, &binding, &[])
+                .err(),
+            Some(LifecycleError::ReconnectRejected)
+        );
+    }
+
+    #[test]
+    fn reconnect_acceptance_event_uses_only_bounded_categories() {
+        let event = ReconnectAcceptanceEvent {
+            binding_lookup: ReconnectBindingLookup::MissingKey,
+            provisional: ReconnectCheck::Passed,
+            identity_match: ReconnectCheck::Failed,
+            nonce_consumed: ReconnectCheck::NotChecked,
+            session_match: ReconnectCheck::NotChecked,
+            destination_lineage_match: ReconnectCheck::NotChecked,
+            target_context_match: ReconnectCheck::NotChecked,
+            activation: ReconnectActivation::Rejected(LifecycleError::ReconnectRejected),
+        };
+        assert_eq!(event.binding_lookup.as_str(), "missing_key");
+        assert_eq!(
+            ReconnectBindingLookup::InvalidNonceLength.as_str(),
+            "invalid_nonce_length"
+        );
+        assert_eq!(
+            ReconnectBindingLookup::StoreUnavailable.as_str(),
+            "store_unavailable"
+        );
+        assert_eq!(
+            ReconnectBindingLookup::ExpiredRecord.as_str(),
+            "expired_record"
+        );
+        assert_eq!(event.provisional.as_str(), "passed");
+        assert_eq!(event.identity_match.as_str(), "failed");
+        assert_eq!(event.nonce_consumed.as_str(), "not_checked");
+        assert_eq!(event.activation.as_str(), "reconnect_rejected");
+    }
+
+    #[test]
+    fn reconnect_nonce_lookup_rejects_invalid_length() {
+        let store = ReconnectNonces::default();
+        assert!(matches!(
+            store.lookup_binding(&[0; RECONNECT_NONCE_BYTES - 1], 0),
+            ReconnectNonceLookup::InvalidNonceLength
+        ));
+        assert_eq!(
+            store.binding(&[0; RECONNECT_NONCE_BYTES - 1], 0),
+            Err(LifecycleError::ReconnectRejected)
+        );
+    }
+
+    #[test]
+    fn reconnect_nonce_lookup_rejects_unavailable_store() {
+        let store = Arc::new(ReconnectNonces::default());
+        let poisoned = Arc::clone(&store);
+        assert!(std::thread::spawn(move || {
+            let _lock = poisoned.records.lock().unwrap();
+            panic!("poison reconnect nonce store");
+        })
+        .join()
+        .is_err());
+        assert!(matches!(
+            store.lookup_binding(&[0; RECONNECT_NONCE_BYTES], 0),
+            ReconnectNonceLookup::StoreUnavailable
+        ));
+        assert_eq!(
+            store.binding(&[0; RECONNECT_NONCE_BYTES], 0),
+            Err(LifecycleError::ReconnectRejected)
+        );
+    }
+
+    #[test]
+    fn reconnect_nonce_lookup_rejects_missing_key() {
+        let store = ReconnectNonces::default();
+        assert!(matches!(
+            store.lookup_binding(&[0; RECONNECT_NONCE_BYTES], 0),
+            ReconnectNonceLookup::MissingKey
+        ));
+        assert_eq!(
+            store.binding(&[0; RECONNECT_NONCE_BYTES], 0),
+            Err(LifecycleError::ReconnectRejected)
+        );
+    }
+
+    #[test]
+    fn reconnect_nonce_lookup_rejects_expired_record() {
+        let store = ReconnectNonces::default();
+        let expected = binding();
+        let nonce = store.issue(&mut FakeRng(1), 0, expected).unwrap();
+        let raw = nonce.expose_for_encrypted_link();
+        let expires_ms = RECONNECT_TTL.as_millis() as u64;
+        assert!(matches!(
+            store.lookup_binding(&raw, expires_ms),
+            ReconnectNonceLookup::ExpiredRecord
+        ));
+        assert_eq!(
+            store.binding(&raw, expires_ms),
+            Err(LifecycleError::ReconnectRejected)
+        );
+    }
+
+    #[test]
+    fn reconnect_nonce_lookup_finds_live_record() {
+        let store = ReconnectNonces::default();
+        let expected = binding();
+        let nonce = store.issue(&mut FakeRng(1), 0, expected.clone()).unwrap();
+        let raw = nonce.expose_for_encrypted_link();
+        assert!(matches!(
+            store.lookup_binding(&raw, 0),
+            ReconnectNonceLookup::Found(found) if found == expected
+        ));
+        assert_eq!(store.binding(&raw, 0), Ok(expected));
+    }
+
+    #[test]
+    fn unrelated_identity_close_preserves_and_local_issuer_close_revokes_nonce() {
+        let (mut manager, _, source) = manager(false);
+        manager.activate_attachment(source, &[]).unwrap();
+        let mut binding = binding();
+        binding.issuer_attachment_id = source;
+        binding.session_id = "test-01".into();
+        let nonce = manager
+            .issue_nonce(source, &mut FakeRng(1), 0, binding.clone())
+            .unwrap()
+            .expose_for_encrypted_control();
+        let proof = generated::ReconnectProof {
+            nonce: nonce.to_vec(),
+            session_id: binding.session_id.clone(),
+            destination_server_lineage: binding.destination_server_lineage.clone(),
+            target_context_id: binding.target_context_id.clone(),
+        };
+
+        let automation = [3; 16];
+        let evidence = VerifiedPrincipal::test_unix(1000);
+        manager.admit(automation, evidence.clone()).unwrap();
+        manager
+            .client_hello(
+                automation,
+                &hello(Role::Automation),
+                &evidence,
+                Default::default(),
+            )
+            .unwrap();
+        assert!(manager.close(automation).complete());
+        assert_eq!(manager.nonces.binding(&nonce, 1), Ok(binding.clone()));
+
+        let target = [4; 16];
+        manager.admit(target, evidence.clone()).unwrap();
+        let mut reconnect = hello(Role::FullApp);
+        reconnect.reconnect = Some(Default::default());
+        manager
+            .client_hello(target, &reconnect, &evidence, Default::default())
+            .unwrap();
+        assert!(manager
+            .accept_reconnect(target, &proof, 1, &binding, &[])
+            .is_ok());
+
+        let replay = [5; 16];
+        manager.admit(replay, evidence.clone()).unwrap();
+        manager
+            .client_hello(replay, &reconnect, &evidence, Default::default())
+            .unwrap();
+        assert_eq!(
+            manager
+                .accept_reconnect(replay, &proof, 1, &binding, &[])
+                .err(),
+            Some(LifecycleError::ReconnectRejected)
+        );
+
+        let issuer_nonce = manager
+            .issue_nonce(source, &mut FakeRng(2), 0, binding.clone())
+            .unwrap()
+            .expose_for_encrypted_control();
+        assert!(manager.close(source).complete());
+        assert_eq!(
+            manager.nonces.binding(&issuer_nonce, 1),
+            Err(LifecycleError::ReconnectRejected)
+        );
+    }
+
+    #[test]
+    fn colliding_destination_attachment_close_preserves_transferred_nonce() {
+        let provider = Provider::default();
+        let mut manager = AttachmentManager::new([1; 16], [3; 16], provider);
+        let collision = [2; 16];
+        let mut binding = binding();
+        binding.issuer_attachment_id = collision;
+        binding.session_id = "test-01".into();
+        let nonce = [9; 32];
+        manager
+            .install_reconnect_binding(&nonce, 30_000, 0, binding.clone())
+            .unwrap();
+
+        let evidence = VerifiedPrincipal::test_unix(1000);
+        manager.admit(collision, evidence.clone()).unwrap();
+        manager
+            .client_hello(
+                collision,
+                &hello(Role::FullApp),
+                &evidence,
+                Default::default(),
+            )
+            .unwrap();
+        assert!(manager.close(collision).complete());
+        assert_eq!(manager.nonces.binding(&nonce, 1), Ok(binding));
+    }
+
+    #[test]
+    fn transferred_nonces_expire_consume_once_and_rotate_with_replacement() {
+        let store = ReconnectNonces::default();
+        let binding = binding();
+        let consumed = ReconnectNonce([1; 32]);
+        store
+            .install(consumed.clone(), 30_000, binding.clone())
+            .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(
+            snapshot.get(&consumed.0).map(|record| record.provenance),
+            Some(NonceProvenance::Transferred)
+        );
+        store.clear();
+        store.restore(snapshot).unwrap();
+        assert_eq!(store.consume(&consumed.0, 1, &binding), Ok(()));
+        assert_eq!(
+            store.consume(&consumed.0, 1, &binding),
+            Err(LifecycleError::ReconnectRejected)
+        );
+
+        let expired = ReconnectNonce([2; 32]);
+        store.install(expired.clone(), 1, binding.clone()).unwrap();
+        assert_eq!(
+            store.binding(&expired.0, 1),
+            Err(LifecycleError::ReconnectRejected)
+        );
+
+        let replacement = ReconnectNonce([3; 32]);
+        store
+            .install(replacement.clone(), 30_000, binding.clone())
+            .unwrap();
+        store.invalidate_replacement(&binding.destination_server_lineage);
+        assert_eq!(
+            store.binding(&replacement.0, 1),
+            Err(LifecycleError::ReconnectRejected)
+        );
+    }
+
+    #[test]
     fn nonce_issue_requires_active_matching_principal_and_encrypted_control() {
         let (mut manager, _, id) = manager(false);
         assert!(manager
@@ -2561,8 +3320,11 @@ mod tests {
         manager
             .activate_attachment(id, &[(generated::Domain::Session, 0)])
             .unwrap();
+        let mut binding = binding();
+        binding.issuer_attachment_id = id;
+        binding.session_id = "test-01".into();
         let outbound = manager
-            .issue_nonce(id, &mut FakeRng(1), 0, binding())
+            .issue_nonce(id, &mut FakeRng(1), 0, binding)
             .unwrap();
         assert!(outbound.encrypted_control_required);
         assert_ne!(outbound.expose_for_encrypted_control(), [0; 32]);
@@ -2875,6 +3637,7 @@ mod tests {
                 Some(&NonceRecord {
                     binding: ticket.binding,
                     expires_ms: ticket.expires_ms,
+                    provenance: NonceProvenance::Transferred,
                 })
             );
         }

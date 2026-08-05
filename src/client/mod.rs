@@ -1,7 +1,6 @@
 //! Axis Link TUI and terminal clients.
 //!
-//! The orphaned legacy TUI client remains in `legacy.rs` only for Task 11 deletion.
-//! This module and all migrated CLI/API clients never import or invoke it.
+//! Axis Link is the sole runtime client/server protocol.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead as _, Read as _, Write};
@@ -22,6 +21,7 @@ use crate::protocol::axis_link_v1::carrier::{canonical_endpoint_path, LocalConne
 use crate::protocol::axis_link_v1::client_runtime::{
     ClientHostEffect, ClientLinkRuntime, ClientRuntimeError, DrainAction,
 };
+use crate::protocol::axis_link_v1::core::encode_frame;
 pub(crate) mod port_loopback;
 
 use crate::protocol::axis_link_v1::generated::{
@@ -29,8 +29,10 @@ use crate::protocol::axis_link_v1::generated::{
     PresentationControl, PresentationEncoding, Role,
 };
 
-static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_KEYBINDING_REVISION_BYTES: usize = 4096;
+const INITIAL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const INITIAL_HANDSHAKE_PARK_TIMEOUT: Duration = Duration::from_millis(1);
+const INITIAL_RECONNECT_QUIESCENCE: Duration = Duration::from_millis(500);
 
 /// Invocation facts retained for the public startup contract. Typed Link drain/reconnect
 /// owns future re-exec; the candidate client never falls back to legacy transport.
@@ -103,7 +105,18 @@ enum ClientEvent {
     },
 }
 
+enum ConnectionAction {
+    Drain(DrainAction),
+    Switch {
+        connection: LocalConnection,
+        runtime: ClientLinkRuntime,
+        server_instance_id: Vec<u8>,
+        attachment: crate::connection::ClientAttachment,
+    },
+}
+
 const CLIENT_CONTROL_PLANE_TIMEOUT: Duration = Duration::from_secs(30);
+const INITIAL_TARGET_PROJECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn spawn_control_plane_worker(
     event_tx: tokio::sync::mpsc::Sender<ClientEvent>,
@@ -428,20 +441,38 @@ fn connect(
     keybinding_revision: Option<String>,
 ) -> io::Result<(LocalConnection, ClientLinkRuntime, Vec<u8>)> {
     crate::logging::startup("client");
-    let id = next_identity();
+    let id = crate::protocol::axis_link_v1::new_identity()?;
     let runtime = ClientLinkRuntime::new(id, id, role, vec![PresentationEncoding::AnsiBytes])
         .map_err(client_runtime_error)?;
     connect_attempt(runtime, None, keybinding_revision.as_deref())
 }
 
 fn connect_attempt(
-    mut runtime: ClientLinkRuntime,
+    runtime: ClientLinkRuntime,
     reconnect: Option<generated::ReconnectProof>,
     keybinding_revision: Option<&str>,
 ) -> io::Result<(LocalConnection, ClientLinkRuntime, Vec<u8>)> {
     let path = canonical_endpoint_path();
+    connect_attempt_at(
+        &path,
+        runtime,
+        reconnect,
+        keybinding_revision,
+        None,
+        INITIAL_HANDSHAKE_TIMEOUT,
+    )
+}
+
+fn connect_attempt_at(
+    path: &std::path::Path,
+    mut runtime: ClientLinkRuntime,
+    reconnect: Option<generated::ReconnectProof>,
+    keybinding_revision: Option<&str>,
+    reconnect_target: Option<&crate::control_plane::ReconnectTarget>,
+    timeout: Duration,
+) -> io::Result<(LocalConnection, ClientLinkRuntime, Vec<u8>)> {
     info!(path = %path.display(), role = ?runtime.requested_role(), reconnect = reconnect.is_some(), "connecting through Axis Link");
-    let mut connection = LocalConnection::connect().map_err(|error| {
+    let mut connection = LocalConnection::connect_at(path).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
@@ -450,21 +481,32 @@ fn connect_attempt(
             ),
         )
     })?;
+    connection.set_nonblocking()?;
+    let deadline = Instant::now() + timeout;
     let expected_lineage = reconnect
         .as_ref()
         .map(|proof| proof.destination_server_lineage.clone());
-    connection.write_envelope(&runtime.hello_envelope(reconnect))?;
+    write_handshake_envelope(
+        &mut connection,
+        &runtime.hello_envelope(reconnect),
+        deadline,
+    )?;
 
     let mut hello = false;
     let mut baseline = false;
     let mut server_instance_id = Vec::new();
     while !(hello && baseline) {
-        let envelope = connection.read_envelope()?.ok_or_else(|| {
+        let envelope = read_handshake_envelope(&mut connection, deadline)?.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "Axis Link closed during handshake",
             )
         })?;
+        if let Some(envelope::Body::Close(close)) = envelope.body.as_ref() {
+            if let Some(error) = server_close_error(close) {
+                return Err(error);
+            }
+        }
         if expected_lineage
             .as_ref()
             .is_some_and(|expected| expected != &envelope.server_instance_id)
@@ -485,9 +527,21 @@ fn connect_attempt(
         runtime
             .accept_server_envelope(envelope)
             .map_err(client_runtime_error)?;
-        flush_stream_outbound_sync(&mut connection, &mut runtime)?;
+        flush_stream_outbound_sync(&mut connection, &mut runtime, deadline)?;
     }
-    connection.write_envelope(
+    if let Some(target) = reconnect_target {
+        target
+            .validate()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid reconnect target"))?;
+        let result =
+            crate::protocol::client_control_plane::reconnect_result_to_link(1, 1, target, None);
+        let envelope = runtime
+            .control_plane_result(result)
+            .map_err(client_runtime_error)?;
+        write_handshake_envelope(&mut connection, &envelope, deadline)?;
+    }
+    write_handshake_envelope(
+        &mut connection,
         &runtime
             .presentation_control(PresentationControl {
                 control: Some(presentation_control::Control::KeybindingConfig(
@@ -497,8 +551,146 @@ fn connect_attempt(
                 )),
             })
             .map_err(client_runtime_error)?,
+        deadline,
     )?;
+    if reconnect_target.is_some() {
+        loop {
+            let envelope =
+                read_handshake_envelope(&mut connection, deadline)?.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Axis Link closed during reconnect acceptance",
+                    )
+                })?;
+            if let Some(envelope::Body::Close(close)) = envelope.body.as_ref() {
+                if let Some(error) = server_close_error(close) {
+                    return Err(error);
+                }
+            }
+            runtime
+                .accept_server_envelope(envelope)
+                .map_err(client_runtime_error)?;
+            flush_stream_outbound_sync(&mut connection, &mut runtime, deadline)?;
+            if let Some(request) = runtime.take_control_plane_request() {
+                if crate::protocol::client_control_plane::is_reconnect_accept(&request) {
+                    break;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected control-plane request during reconnect acceptance",
+                ));
+            }
+        }
+    }
     Ok((connection, runtime, server_instance_id))
+}
+
+fn initial_reconnect_quiescence(remaining: Duration) -> Option<Duration> {
+    (remaining > INITIAL_RECONNECT_QUIESCENCE).then_some(INITIAL_RECONNECT_QUIESCENCE)
+}
+
+fn handshake_timeout() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "Axis Link initial handshake timed out",
+    )
+}
+
+fn wait_for_handshake_io(deadline: Instant) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        return Err(handshake_timeout());
+    }
+    std::thread::park_timeout(INITIAL_HANDSHAKE_PARK_TIMEOUT);
+    Ok(())
+}
+
+fn read_handshake_envelope(
+    connection: &mut LocalConnection,
+    deadline: Instant,
+) -> io::Result<Option<generated::Envelope>> {
+    loop {
+        if Instant::now() >= deadline {
+            return Err(handshake_timeout());
+        }
+        match connection.read_envelope() {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                wait_for_handshake_io(deadline)?
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+fn write_handshake_envelope(
+    connection: &mut LocalConnection,
+    envelope: &generated::Envelope,
+    deadline: Instant,
+) -> io::Result<()> {
+    let frame = encode_frame(envelope)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
+    let mut offset = 0;
+    while offset < frame.len() {
+        if Instant::now() >= deadline {
+            return Err(handshake_timeout());
+        }
+        match connection.write_partial(&frame[offset..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "Axis Link handshake closed",
+                ))
+            }
+            Ok(written) => offset += written,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                wait_for_handshake_io(deadline)?
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn reconnect_connection(
+    service: &crate::connection::ConnectionService,
+    runtime: ClientLinkRuntime,
+    target: &crate::control_plane::ReconnectTarget,
+    keybinding_revision: Option<&str>,
+) -> io::Result<ConnectionAction> {
+    let attachment = service
+        .begin_existing_reconnect_attachment(&target.session)
+        .map_err(connection_error)?;
+    let path = attachment
+        .socket()
+        .ok_or_else(|| io::Error::other("reconnect attachment has no carrier"))?
+        .to_path_buf();
+    let (connection, runtime, server_instance_id) = connect_attempt_at(
+        &path,
+        runtime,
+        None,
+        keybinding_revision,
+        Some(target),
+        INITIAL_HANDSHAKE_TIMEOUT,
+    )?;
+    Ok(ConnectionAction::Switch {
+        connection,
+        runtime,
+        server_instance_id,
+        attachment,
+    })
+}
+
+fn connection_error(error: crate::connection::ConnectionError) -> io::Error {
+    io::Error::other(format!("{}: {}", error.code, error.message))
+}
+
+fn release_inherited_attachment() {
+    #[cfg(unix)]
+    if let Some(marker) = std::env::var_os(crate::remote::HANDOFF_READY_MARKER_ENV_VAR) {
+        let _ = std::fs::write(marker, b"ready");
+        std::env::remove_var(crate::remote::HANDOFF_READY_MARKER_ENV_VAR);
+    }
 }
 
 fn run_link_loop(
@@ -537,6 +729,15 @@ fn run_link_loop(
         }
         drop(event_tx);
 
+        let connection_service = matches!(mode, LaunchMode::App)
+            .then(|| {
+                crate::connection::ConnectionService::from_config(
+                    &crate::config::Config::load().config,
+                )
+                .map_err(connection_error)
+            })
+            .transpose()?;
+        let mut active_attachment: Option<crate::connection::ClientAttachment> = None;
         let mut projection_deadline: Option<Instant> = None;
         let mut connection_generation = 0_u64;
         let mut port_loopback = port_loopback::PortLoopback::new(
@@ -547,6 +748,7 @@ fn run_link_loop(
             let active_generation = connection_generation;
             control_plane_generation.store(active_generation, Ordering::Release);
             let mut transport = connection.spawn_tasks()?;
+            let connection_result: io::Result<Option<ConnectionAction>> = async {
             let mut target_ready = try_send_initial_control(
                 runtime,
                 &transport.outbound,
@@ -556,6 +758,8 @@ fn run_link_loop(
             .await?;
             if target_ready {
                 projection_deadline = None;
+            } else if projection_deadline.is_none() {
+                projection_deadline = Some(Instant::now() + INITIAL_TARGET_PROJECTION_TIMEOUT);
             }
             port_loopback.reconcile(runtime);
             render_projection(runtime, terminal.as_deref_mut().map(|value| &mut value.graphics))?;
@@ -576,6 +780,10 @@ fn run_link_loop(
                             break None;
                         };
                         let envelope = incoming?;
+                        let close = match &envelope.body {
+                            Some(envelope::Body::Close(close)) => Some(close.clone()),
+                            _ => None,
+                        };
                         let baseline = matches!(&envelope.body, Some(envelope::Body::PresentationBaseline(_)));
                         let closing = matches!(&envelope.body, Some(envelope::Body::Close(_) | envelope::Body::Drain(_)));
                         if let Some(graphics) = terminal.as_deref_mut().map(|value| &mut value.graphics) {
@@ -591,7 +799,17 @@ fn run_link_loop(
                             graphics.server_instance_id.clone_from(&envelope.server_instance_id);
                         }
                         runtime.accept_server_envelope(envelope).map_err(client_runtime_error)?;
+                        if let Some(close) = close {
+                            if let Some(error) = server_close_error(&close) {
+                                return Err(error);
+                            }
+                        }
+                        let mut reconnect = None;
                         while let Some(request) = runtime.take_control_plane_request() {
+                            if let Some(target) = crate::protocol::client_control_plane::reconnect_request_from_link(&request) {
+                                reconnect = Some((request, target));
+                                break;
+                            }
                             let failed = match control_plane_worker
                                 .try_send((active_generation, request))
                             {
@@ -608,6 +826,43 @@ fn run_link_loop(
                                 transport.outbound.send(
                                     runtime.control_plane_result(result).map_err(client_runtime_error)?
                                 ).await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Axis Link writer closed"))?;
+                            }
+                        }
+                        if let Some((request, target)) = reconnect {
+                            let result = match connection_service.as_ref() {
+                                Some(service) => {
+                                    let service = service.clone();
+                                    let replacement = runtime
+                                        .reconnect_runtime(crate::protocol::axis_link_v1::new_identity()?)
+                                        .map_err(client_runtime_error)?;
+                                    let reconnect_target = target.clone();
+                                    let keybinding_revision = keybinding_revision.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        reconnect_connection(
+                                            &service,
+                                            replacement,
+                                            &reconnect_target,
+                                            keybinding_revision.as_deref(),
+                                        )
+                                    })
+                                    .await
+                                    .map_err(|error| io::Error::other(format!("reconnect worker failed: {error}")))?
+                                }
+                                None => Err(io::Error::other("reconnect requires a FullApp connection")),
+                            };
+                            let error = result.as_ref().err().map(ToString::to_string);
+                            transport.outbound.send(
+                                runtime.control_plane_result(
+                                    crate::protocol::client_control_plane::reconnect_result_to_link(
+                                        request.client_id,
+                                        request.epoch,
+                                        &target,
+                                        error,
+                                    ),
+                                ).map_err(client_runtime_error)?
+                            ).await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Axis Link writer closed"))?;
+                            if let Ok(action) = result {
+                                break Some(action);
                             }
                         }
                         port_loopback.reconcile(runtime);
@@ -627,7 +882,7 @@ fn run_link_loop(
                         }
                         if let Some(action) = runtime.take_drain_action() {
                             tokio::time::sleep(Duration::from_millis(10)).await;
-                            break Some(action);
+                            break Some(ConnectionAction::Drain(action));
                         }
                         if closing {
                             if !target_ready {
@@ -652,7 +907,7 @@ fn run_link_loop(
                     }, if !target_ready => {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
-                            "Axis Link focused target projection was not ready before the reconnect deadline",
+                            "Axis Link focused target projection was not ready before the deadline",
                         ));
                     }
                     _ = async {
@@ -718,26 +973,84 @@ fn run_link_loop(
                     }
                 }
             };
+            Ok(action)
+            }
+            .await;
             control_plane_generation.store(0, Ordering::Release);
-            transport.hard_close().await;
+            if matches!(&connection_result, Ok(Some(ConnectionAction::Switch { .. }))) {
+                transport.flush_close().await;
+            } else {
+                transport.hard_close().await;
+            }
             port_loopback.shutdown();
-            let Some(action) = action else { break 'connections Ok(()) };
+            let Some(action) = connection_result? else { break 'connections Ok(()) };
             match action {
-                DrainAction::Exit => break 'connections Ok(()),
-                DrainAction::Reconnect { proof, deadline } => {
+                ConnectionAction::Switch {
+                    connection: next_connection,
+                    runtime: next_runtime,
+                    server_instance_id,
+                    attachment,
+                } => {
+                    release_inherited_attachment();
+                    let _ = active_attachment.replace(attachment);
+                    connection = next_connection;
+                    *runtime = next_runtime;
+                    projection_deadline = None;
+                    if let Some(graphics) = terminal.as_deref_mut().map(|value| &mut value.graphics) {
+                        graphics.cleanup(io::stdout())?;
+                        graphics.server_instance_id = server_instance_id;
+                    }
+                    if let Some(controls) = host_controls.as_deref_mut() {
+                        controls.reset();
+                    }
+                    continue 'connections;
+                }
+                ConnectionAction::Drain(DrainAction::Exit) => break 'connections Ok(()),
+                ConnectionAction::Drain(DrainAction::Reconnect { proof, deadline }) => {
                     if let Some(graphics) = terminal.as_deref_mut().map(|value| &mut value.graphics) {
                         graphics.cleanup(io::stdout())?;
                         graphics.server_instance_id.clear();
                     }
+                    // Drain carries the transferable nonce plan before the replacement listener
+                    // can bind; avoid spending bridge generations reconnecting to the stale socket.
+                    if let Some(delay) = initial_reconnect_quiescence(
+                        deadline.saturating_duration_since(Instant::now()),
+                    ) {
+                        tokio::time::sleep(delay).await;
+                    }
                     runtime.close();
-                    let mut replacement = runtime.reconnect_runtime(next_identity()).map_err(client_runtime_error)?;
+                    let reconnect_started = Instant::now();
+                    let mut attempt = 0_u64;
+                    info!(
+                        attempt,
+                        elapsed_ms = reconnect_started.elapsed().as_millis(),
+                        deadline_remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis(),
+                        "Axis Link reconnect start"
+                    );
+                    let mut replacement = runtime
+                        .reconnect_runtime(crate::protocol::axis_link_v1::new_identity()?)
+                        .map_err(client_runtime_error)?;
                     loop {
+                        attempt = attempt.saturating_add(1);
+                        info!(
+                            attempt,
+                            elapsed_ms = reconnect_started.elapsed().as_millis(),
+                            deadline_remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis(),
+                            "Axis Link reconnect attempt"
+                        );
                         match connect_attempt(
                             replacement,
                             Some(proof.clone()),
                             keybinding_revision.as_deref(),
                         ) {
                             Ok((next_connection, next_runtime, server_instance_id)) => {
+                                info!(
+                                    attempt,
+                                    elapsed_ms = reconnect_started.elapsed().as_millis(),
+                                    deadline_remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis(),
+                                    outcome = "success",
+                                    "Axis Link reconnect result"
+                                );
                                 connection = next_connection;
                                 *runtime = next_runtime;
                                 projection_deadline = Some(deadline);
@@ -750,13 +1063,33 @@ fn run_link_loop(
                                 continue 'connections;
                             }
                             Err(error) if Instant::now() < deadline && reconnect_retryable(&error) => {
-                                replacement = runtime.reconnect_runtime(next_identity()).map_err(client_runtime_error)?;
+                                info!(
+                                    attempt,
+                                    elapsed_ms = reconnect_started.elapsed().as_millis(),
+                                    deadline_remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis(),
+                                    outcome = "retry",
+                                    error_kind = ?error.kind(),
+                                    "Axis Link reconnect result"
+                                );
+                                replacement = runtime
+                                    .reconnect_runtime(crate::protocol::axis_link_v1::new_identity()?)
+                                    .map_err(client_runtime_error)?;
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                             }
-                            Err(error) => break 'connections Err(io::Error::new(
-                                error.kind(),
-                                format!("Axis Link reconnect failed without fallback: {error}"),
-                            )),
+                            Err(error) => {
+                                info!(
+                                    attempt,
+                                    elapsed_ms = reconnect_started.elapsed().as_millis(),
+                                    deadline_remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis(),
+                                    outcome = "failed",
+                                    error_kind = ?error.kind(),
+                                    "Axis Link reconnect result"
+                                );
+                                break 'connections Err(io::Error::new(
+                                    error.kind(),
+                                    format!("Axis Link reconnect failed without fallback: {error}"),
+                                ));
+                            }
                         }
                     }
                 }
@@ -937,17 +1270,27 @@ async fn try_send_initial_control(
     mode: &LaunchMode,
     geometry: (u16, u16, u32, u32),
 ) -> io::Result<bool> {
-    match input_target(runtime, mode) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-        Err(error) => return Err(error),
+    if !matches!(mode, LaunchMode::Observe { .. }) {
+        match input_target(runtime, mode) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) => return Err(error),
+        }
     }
-    send_resize(runtime, outbound, mode, geometry).await?;
     let control = match mode {
-        LaunchMode::App => return Ok(true),
+        LaunchMode::App => {
+            send_resize(runtime, outbound, mode, geometry).await?;
+            return Ok(true);
+        }
         LaunchMode::Observe { pane_id } => {
             presentation_control::Control::TerminalObserve(generated::TerminalObserve {
                 pane_id: pane_id.clone(),
+                dimensions: Some(generated::Dimensions {
+                    columns: u32::from(geometry.0),
+                    rows: u32::from(geometry.1),
+                    pixel_width: geometry.2,
+                    pixel_height: geometry.3,
+                }),
             })
         }
         LaunchMode::Attach { pane_id, takeover } | LaunchMode::Control { pane_id, takeover } => {
@@ -973,10 +1316,16 @@ async fn try_send_initial_control(
         )
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Axis Link writer closed"))?;
+    if !matches!(mode, LaunchMode::Observe { .. }) {
+        send_resize(runtime, outbound, mode, geometry).await?;
+    }
     Ok(true)
 }
 
 fn input_target(runtime: &ClientLinkRuntime, mode: &LaunchMode) -> io::Result<(String, u64)> {
+    if matches!(mode, LaunchMode::App) {
+        return Ok((runtime.app_input_target(), 1));
+    }
     if let Some(pane_id) = mode.pane_id() {
         return Ok((pane_id.to_owned(), pane_generation(runtime, pane_id)?));
     }
@@ -1039,9 +1388,10 @@ fn projection_not_ready(target: &str) -> io::Error {
 fn flush_stream_outbound_sync(
     connection: &mut LocalConnection,
     runtime: &mut ClientLinkRuntime,
+    deadline: Instant,
 ) -> io::Result<()> {
     while let Some(envelope) = runtime.take_stream_outbound() {
-        connection.write_envelope(&envelope)?;
+        write_handshake_envelope(connection, &envelope, deadline)?;
     }
     Ok(())
 }
@@ -1370,7 +1720,7 @@ fn apply_client_effects<I: crate::platform::PrefixInputSource>(
         controls.applied_sound_revision = state.sound_control_revision;
     }
     if let Some(title) = state.window_title.take() {
-        write!(io::stdout(), "\x1b]0;{title}\x07")?;
+        write!(io::stdout(), "\x1b]0;{}\x07", title.unwrap_or_default())?;
     }
     io::stdout().flush()?;
 
@@ -1546,7 +1896,15 @@ fn spawn_stdin_reader(tx: tokio::sync::mpsc::Sender<ClientEvent>, stop: Arc<Atom
         let mut bytes = [0_u8; 16 * 1024];
         while !stop.load(Ordering::Acquire) {
             match stdin.read(&mut bytes) {
-                Ok(0) | Err(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(0) => {
+                    // PTYs can transiently report EOF while a live handoff redraws.
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) if retry_stdin_error(&error) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
                 Ok(count)
                     if tx
                         .blocking_send(ClientEvent::Input(bytes[..count].to_vec()))
@@ -1558,6 +1916,20 @@ fn spawn_stdin_reader(tx: tokio::sync::mpsc::Sender<ClientEvent>, stop: Arc<Atom
             }
         }
     });
+}
+
+fn retry_stdin_error(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::EIO)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 fn spawn_resize_reader(
@@ -1781,27 +2153,20 @@ fn terminal_geometry() -> (u16, u16, u32, u32) {
     )
 }
 
-fn next_identity() -> [u8; 16] {
-    let counter = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let mut id = nanos.to_be_bytes();
-    for (left, right) in id[8..].iter_mut().zip(counter.to_be_bytes()) {
-        *left ^= right;
-    }
-    if id == [0; 16] {
-        id[15] = 1;
-    }
-    id
-}
-
 fn client_runtime_error(error: ClientRuntimeError) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!("Axis Link error: {error:?}"),
     )
+}
+
+fn server_close_error(close: &generated::Close) -> Option<io::Error> {
+    (close.reason != generated::CloseReason::Normal as i32).then(|| {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            format!("Axis Link closed: {}", close.detail),
+        )
+    })
 }
 
 fn init_logging() {
@@ -1811,8 +2176,31 @@ fn init_logging() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message as _;
     use std::cell::Cell;
     use std::rc::Rc;
+
+    #[test]
+    fn initial_reconnect_quiescence_never_consumes_the_typed_deadline() {
+        assert_eq!(
+            initial_reconnect_quiescence(Duration::from_millis(501)),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            initial_reconnect_quiescence(Duration::from_millis(500)),
+            None
+        );
+    }
+
+    #[test]
+    fn stdin_retry_is_limited_to_transient_terminal_errors() {
+        assert!(retry_stdin_error(&io::Error::from(
+            io::ErrorKind::WouldBlock
+        )));
+        assert!(!retry_stdin_error(&io::Error::other("permanent")));
+        #[cfg(unix)]
+        assert!(retry_stdin_error(&io::Error::from_raw_os_error(libc::EIO)));
+    }
 
     struct MockInputSource {
         switches: Rc<Cell<usize>>,
@@ -2159,11 +2547,6 @@ mod tests {
     }
 
     #[test]
-    fn generated_client_identity_is_nonzero() {
-        assert_ne!(next_identity(), [0; 16]);
-    }
-
-    #[test]
     fn reconnect_retries_only_endpoint_availability_failures() {
         assert!(reconnect_retryable(&io::Error::new(
             io::ErrorKind::ConnectionRefused,
@@ -2248,7 +2631,7 @@ mod tests {
     }
 
     #[test]
-    fn input_target_requires_projection_before_sending() {
+    fn full_app_input_target_does_not_require_a_pane_projection() {
         let runtime = ClientLinkRuntime::new(
             [1; 16],
             [2; 16],
@@ -2258,8 +2641,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            input_target(&runtime, &LaunchMode::App).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
+            input_target(&runtime, &LaunchMode::App).unwrap(),
+            (runtime.app_input_target(), 1)
         );
     }
 
@@ -2351,86 +2734,333 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initial_control_waits_for_authoritative_projection_and_repeats_after_reconnect() {
-        for _ in 0..2 {
-            let mut runtime = graphics_client();
-            apply_full_app_projection(&mut runtime, false);
-            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-            let mode = LaunchMode::App;
-            let geometry = (80, 24, 640, 384);
-
-            let mut ready = try_send_initial_control(&mut runtime, &tx, &mode, geometry)
-                .await
+    async fn link_terminal_observer_frames_client_startup_is_read_only() {
+        let path = std::env::temp_dir().join(format!(
+            "axis-link-observe-startup-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let endpoint =
+            crate::protocol::axis_link_v1::carrier::LocalEndpoint::bind_at(path.clone()).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut connection = endpoint.accept().unwrap();
+            let mut runtime =
+                crate::protocol::axis_link_v1::runtime::CanonicalRuntime::new_for_session(
+                    [1; 16],
+                    [2; 16],
+                    "test".into(),
+                    crate::protocol::axis_link_v1::request::ManualClock::default(),
+                )
                 .unwrap();
-            assert!(!ready);
-            assert!(rx.try_recv().is_err());
-            assert_eq!(
-                input_target(&runtime, &mode).unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            );
-
-            // Input read during replacement projection remains in the existing bounded queue.
-            let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(1);
-            event_tx
-                .send(ClientEvent::Input(b"queued".to_vec()))
-                .await
+            let attachment =
+                crate::protocol::axis_link_v1::client_runtime::serve_initial_handshake(
+                    &mut connection,
+                    &mut runtime,
+                    &[(Domain::Session, 0)],
+                    generated::PresentationBaseline {
+                        sequence: 1,
+                        dimensions: Some(generated::Dimensions {
+                            columns: 80,
+                            rows: 24,
+                            pixel_width: 0,
+                            pixel_height: 0,
+                        }),
+                        encoding: PresentationEncoding::AnsiBytes as i32,
+                        graphics: Vec::new(),
+                        content: Some(generated::presentation_baseline::Content::Ansi(Vec::new())),
+                    },
+                    crate::protocol::axis_link_v1::client_runtime::production_limits(),
+                )
                 .unwrap();
-            tokio::select! {
-                _ = event_rx.recv(), if ready => panic!("input emitted before target readiness"),
-                else => {}
-            }
-            assert_eq!(event_rx.len(), 1);
-            assert!(rx.try_recv().is_err());
-
-            apply_full_app_projection(&mut runtime, true);
-            if !ready {
-                ready = try_send_initial_control(&mut runtime, &tx, &mode, geometry)
-                    .await
+            while let Some(bytes) = runtime.writer_dequeue(attachment) {
+                connection
+                    .write_envelope(&generated::Envelope::decode(bytes.as_slice()).unwrap())
                     .unwrap();
             }
-            assert!(ready);
-            assert!(matches!(
-                rx.try_recv().unwrap().body,
-                Some(envelope::Body::InputBatch(generated::InputBatch {
-                    pane_id,
-                    ownership_generation: 7,
-                    events,
-                })) if pane_id == "pane" && matches!(events.as_slice(), [InputEvent { event: Some(input_event::Event::Resize(_)) }])
-            ));
-            assert!(rx.try_recv().is_err());
+            connection.read_envelope().unwrap().unwrap()
+        });
 
-            let event = tokio::select! {
-                event = event_rx.recv(), if ready => event,
-                else => panic!("input remained gated after target readiness"),
-            };
-            let ClientEvent::Input(bytes) = event.unwrap() else {
-                panic!("expected queued input");
-            };
-            let (pane_id, generation) = input_target(&runtime, &mode).unwrap();
-            tx.send(
-                runtime
-                    .input_batch(pane_id, generation, vec![raw_input_event(bytes)])
-                    .unwrap(),
-            )
-            .await
+        let mut connection = LocalConnection::connect_at(&path).unwrap();
+        let mut runtime = ClientLinkRuntime::new(
+            [3; 16],
+            [3; 16],
+            Role::TerminalObserve,
+            vec![PresentationEncoding::AnsiBytes],
+        )
+        .unwrap();
+        connection
+            .write_envelope(&runtime.hello_envelope(None))
             .unwrap();
-            assert!(matches!(
-                rx.try_recv().unwrap().body,
-                Some(envelope::Body::InputBatch(generated::InputBatch {
-                    pane_id,
-                    ownership_generation: 7,
-                    events,
-                })) if pane_id == "pane" && matches!(events.as_slice(), [InputEvent {
-                    event: Some(input_event::Event::Raw(generated::RawInput { data }))
-                }] if data == b"queued")
-            ));
-
-            // Later state changes cannot duplicate setup because the connection owns this latch.
-            if !ready {
-                let _ = try_send_initial_control(&mut runtime, &tx, &mode, geometry).await;
-            }
-            assert!(rx.try_recv().is_err());
+        for _ in 0..3 {
+            runtime
+                .accept_server_envelope(connection.read_envelope().unwrap().unwrap())
+                .unwrap();
         }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        assert!(try_send_initial_control(
+            &mut runtime,
+            &tx,
+            &LaunchMode::Observe {
+                pane_id: "pane".into()
+            },
+            (80, 24, 0, 0),
+        )
+        .await
+        .unwrap());
+        let outbound = rx.recv().await.unwrap();
+        assert!(matches!(&outbound.body,
+            Some(envelope::Body::PresentationControl(PresentationControl {
+                control: Some(presentation_control::Control::TerminalObserve(generated::TerminalObserve {
+                    pane_id,
+                    dimensions: Some(generated::Dimensions { columns: 80, rows: 24, .. }),
+                })),
+            })) if pane_id == "pane"
+        ));
+        connection.write_envelope(&outbound).unwrap();
+        assert!(matches!(
+            server.join().unwrap().body,
+            Some(envelope::Body::PresentationControl(_))
+        ));
+    }
+
+    #[test]
+    fn reconnect_handshake_sends_exact_target_and_waits_for_acceptance() {
+        let path = std::env::temp_dir().join(format!(
+            "axis-link-reconnect-target-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let endpoint =
+            crate::protocol::axis_link_v1::carrier::LocalEndpoint::bind_at(path.clone()).unwrap();
+        let target = crate::control_plane::ReconnectTarget {
+            session: crate::control_plane::SessionRef {
+                connection: "mesh".into(),
+                session: "work".into(),
+            },
+            workspace_id: Some("workspace-7".into()),
+        };
+        let expected = target.clone();
+        let server = std::thread::spawn(move || {
+            let mut connection = endpoint.accept().unwrap();
+            let mut runtime =
+                crate::protocol::axis_link_v1::runtime::CanonicalRuntime::new_for_session(
+                    [1; 16],
+                    [2; 16],
+                    "work".into(),
+                    crate::protocol::axis_link_v1::request::ManualClock::default(),
+                )
+                .unwrap();
+            let attachment =
+                crate::protocol::axis_link_v1::client_runtime::serve_initial_handshake(
+                    &mut connection,
+                    &mut runtime,
+                    &[(Domain::Session, 0)],
+                    generated::PresentationBaseline {
+                        sequence: 1,
+                        dimensions: Some(generated::Dimensions {
+                            columns: 80,
+                            rows: 24,
+                            ..Default::default()
+                        }),
+                        encoding: PresentationEncoding::AnsiBytes as i32,
+                        graphics: Vec::new(),
+                        content: Some(generated::presentation_baseline::Content::Ansi(Vec::new())),
+                    },
+                    crate::protocol::axis_link_v1::client_runtime::production_limits(),
+                )
+                .unwrap();
+            while let Some(bytes) = runtime.writer_dequeue(attachment) {
+                connection
+                    .write_envelope(&generated::Envelope::decode(bytes.as_slice()).unwrap())
+                    .unwrap();
+            }
+            let reconnect = connection.read_envelope().unwrap().unwrap();
+            let Some(envelope::Body::ClientControlPlaneResult(result)) = reconnect.body.as_ref()
+            else {
+                panic!("typed reconnect result")
+            };
+            assert_eq!(
+                crate::protocol::client_control_plane::reconnect_target_from_result(result),
+                Some(expected)
+            );
+            runtime
+                .validate_client_envelope(attachment, &reconnect)
+                .unwrap();
+            let keybindings = connection.read_envelope().unwrap().unwrap();
+            runtime
+                .validate_client_envelope(attachment, &keybindings)
+                .unwrap();
+            runtime
+                .publish_outbound_body(
+                    attachment,
+                    envelope::Body::ClientControlPlaneRequest(
+                        crate::protocol::client_control_plane::reconnect_accept_to_link(1, 1),
+                    ),
+                )
+                .unwrap();
+            while let Some(bytes) = runtime.writer_dequeue(attachment) {
+                connection
+                    .write_envelope(&generated::Envelope::decode(bytes.as_slice()).unwrap())
+                    .unwrap();
+            }
+        });
+        let runtime = ClientLinkRuntime::new(
+            [3; 16],
+            [3; 16],
+            Role::FullApp,
+            vec![PresentationEncoding::AnsiBytes],
+        )
+        .unwrap();
+
+        connect_attempt_at(
+            &path,
+            runtime,
+            None,
+            None,
+            Some(&target),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn initial_handshake_times_out_against_silent_same_principal_endpoint() {
+        let path = std::env::temp_dir().join(format!(
+            "axis-link-silent-handshake-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let endpoint =
+            crate::protocol::axis_link_v1::carrier::LocalEndpoint::bind_at(path.clone()).unwrap();
+        let server = std::thread::spawn(move || {
+            let _connection = endpoint.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        let runtime = ClientLinkRuntime::new(
+            [3; 16],
+            [3; 16],
+            Role::TerminalObserve,
+            vec![PresentationEncoding::AnsiBytes],
+        )
+        .unwrap();
+        let error =
+            match connect_attempt_at(&path, runtime, None, None, None, Duration::from_millis(10)) {
+                Err(error) => error,
+                Ok(_) => panic!("silent endpoint completed handshake"),
+            };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn link_carrier_bounded_close_after_client_error() {
+        let path = std::env::temp_dir().join(format!(
+            "axis-link-client-close-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let endpoint =
+            crate::protocol::axis_link_v1::carrier::LocalEndpoint::bind_at(path.clone()).unwrap();
+        let connection = LocalConnection::connect_at(&path).unwrap();
+        let mut peer = endpoint.accept().unwrap();
+        peer.write_envelope(&server_envelope(
+            1,
+            generated::Priority::Control,
+            envelope::Body::Close(generated::Close {
+                reason: generated::CloseReason::ServerShutdown as i32,
+                detail: "test shutdown".into(),
+            }),
+        ))
+        .unwrap();
+
+        let mut runtime = ClientLinkRuntime::new(
+            [1; 16],
+            [2; 16],
+            Role::TerminalObserve,
+            vec![PresentationEncoding::AnsiBytes],
+        )
+        .unwrap();
+        let error = run_link_loop(
+            connection,
+            &mut runtime,
+            LaunchMode::Observe {
+                pane_id: "pane".into(),
+            },
+            (80, 24, 0, 0),
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        while peer.read_envelope().unwrap().is_some() {}
+    }
+
+    #[test]
+    fn non_normal_server_close_surfaces_detail() {
+        let close = generated::Close {
+            reason: generated::CloseReason::ServerShutdown as i32,
+            detail: "terminal attach failed: terminal pane_missing not found".into(),
+        };
+        let error = server_close_error(&close).expect("non-normal close must fail");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(
+            error.to_string(),
+            "Axis Link closed: terminal attach failed: terminal pane_missing not found"
+        );
+        assert!(server_close_error(&generated::Close {
+            reason: generated::CloseReason::Normal as i32,
+            detail: "normal shutdown".into(),
+        })
+        .is_none());
+    }
+
+    #[tokio::test]
+    async fn full_app_initial_control_sends_resize_without_a_pane_projection() {
+        let mut runtime = graphics_client();
+        apply_full_app_projection(&mut runtime, false);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let geometry = (187, 44, 1496, 704);
+
+        assert!(
+            try_send_initial_control(&mut runtime, &tx, &LaunchMode::App, geometry)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap().body,
+            Some(envelope::Body::InputBatch(generated::InputBatch {
+                pane_id,
+                ownership_generation: 1,
+                events,
+            })) if pane_id == runtime.app_input_target() && matches!(events.as_slice(), [InputEvent {
+                event: Some(input_event::Event::Resize(generated::ResizeEvent {
+                    dimensions: Some(generated::Dimensions {
+                        columns: 187,
+                        rows: 44,
+                        pixel_width: 1496,
+                        pixel_height: 704,
+                    })
+                }))
+            }])
+        ));
     }
 
     #[test]
@@ -2442,6 +3072,39 @@ mod tests {
         };
 
         assert_eq!(input_target(&runtime, &mode).unwrap(), ("pane".into(), 7));
+    }
+
+    #[tokio::test]
+    async fn link_terminal_control_input_resize_orders_control_before_resize() {
+        let mut runtime = runtime_with_pane("pane", 7);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        assert!(try_send_initial_control(
+            &mut runtime,
+            &tx,
+            &LaunchMode::Attach {
+                pane_id: "pane".into(),
+                takeover: false,
+            },
+            (100, 30, 800, 480),
+        )
+        .await
+        .unwrap());
+        assert!(matches!(
+            rx.recv().await.unwrap().body,
+            Some(envelope::Body::PresentationControl(PresentationControl {
+                control: Some(presentation_control::Control::TerminalAttach(_)),
+            }))
+        ));
+        assert!(matches!(
+            rx.recv().await.unwrap().body,
+            Some(envelope::Body::InputBatch(generated::InputBatch {
+                ownership_generation: 7,
+                events,
+                ..
+            })) if matches!(events.as_slice(), [InputEvent {
+                event: Some(input_event::Event::Resize(_)),
+            }])
+        ));
     }
 
     #[test]
@@ -2698,6 +3361,111 @@ mod tests {
     }
 
     #[test]
+    fn link_full_app_mouse_graphics_input_controls_and_rendering() {
+        let mut runtime = graphics_client();
+        let input = runtime
+            .input_batch(
+                "pane".into(),
+                1,
+                vec![InputEvent {
+                    event: Some(input_event::Event::Mouse(generated::MouseEvent {
+                        column: 3,
+                        row: 6,
+                        button: 1,
+                        modifiers: 0,
+                        action: "down".into(),
+                    })),
+                }],
+            )
+            .unwrap();
+        assert!(matches!(
+            input.body,
+            Some(envelope::Body::InputBatch(generated::InputBatch { events, .. }))
+                if matches!(events.as_slice(), [InputEvent { event: Some(input_event::Event::Mouse(mouse)) }]
+                    if mouse.column == 3 && mouse.row == 6 && mouse.action == "down")
+        ));
+
+        let keybindings = runtime
+            .presentation_control(PresentationControl {
+                control: Some(presentation_control::Control::KeybindingConfig(
+                    generated::KeybindingConfig {
+                        revision: "[keys]\nprefix = \"ctrl+a\"\n".into(),
+                    },
+                )),
+            })
+            .unwrap();
+        assert!(matches!(
+            keybindings.body,
+            Some(envelope::Body::PresentationControl(PresentationControl {
+                control: Some(presentation_control::Control::KeybindingConfig(_)),
+            }))
+        ));
+
+        for (message_id, control) in [
+            (
+                2,
+                presentation_control::Control::MouseCapture(generated::MouseCapture {
+                    enabled: true,
+                }),
+            ),
+            (
+                3,
+                presentation_control::Control::InputSource(generated::InputSource {
+                    name: "ascii".into(),
+                }),
+            ),
+        ] {
+            runtime
+                .accept_server_envelope(server_envelope(
+                    message_id,
+                    generated::Priority::ResponseState,
+                    envelope::Body::PresentationControl(PresentationControl {
+                        control: Some(control),
+                    }),
+                ))
+                .unwrap();
+        }
+        assert!(runtime.presentation_state.mouse_capture);
+        assert_eq!(runtime.presentation_state.input_source, "ascii");
+
+        runtime
+            .accept_server_envelope(server_envelope(
+                4,
+                generated::Priority::Presentation,
+                graphics_baseline(1, "graphic", b"ansi"),
+            ))
+            .unwrap();
+        accept_graphics(&mut runtime, 5, 7, "graphic", VALID_GRAPHICS).unwrap();
+        let mut graphics = ClientGraphics::default();
+        let mut output = Vec::new();
+        render_interactive_projection(&mut runtime, &mut graphics, &mut output).unwrap();
+        assert!(output.starts_with(b"ansi\x1b7\x1b_G"));
+        graphics.cleanup(&mut output).unwrap();
+        assert!(output.ends_with(b"d=I,i=42,q=2;\x1b\\"));
+
+        let oversized = generated::StreamOpen {
+            stream_id: 9,
+            direction: generated::StreamDirection::ServerToClient as i32,
+            initial_credit_bytes: 0,
+            purpose: Some(generated::stream_open::Purpose::GraphicsBlob(
+                generated::GraphicsBlobPurpose {
+                    object_id: "too-large".into(),
+                    declared_size:
+                        crate::protocol::axis_link_v1::presentation::MAX_GRAPHICS_BLOB_BYTES + 1,
+                    sha256: vec![0; 32],
+                },
+            )),
+        };
+        assert!(runtime
+            .accept_server_envelope(server_envelope(
+                10,
+                generated::Priority::Stream,
+                envelope::Body::StreamOpen(oversized),
+            ))
+            .is_err());
+    }
+
+    #[test]
     fn local_and_named_remote_local_modes_share_normalized_revision() {
         let config: crate::config::Config =
             toml::from_str("[keys]\nprefix = \"ctrl+a\"\nnew_tab = \"prefix+n\"\n").unwrap();
@@ -2723,7 +3491,7 @@ mod tests {
     }
 
     #[test]
-    fn port_mapping_is_remote_only_and_opt_out_is_explicit() {
+    fn link_port_relay_backpressure_removal_is_remote_only_and_opt_out_is_explicit() {
         assert_eq!(port_map_launch_flags(None), (false, false));
         assert_eq!(port_map_launch_flags(Some("remote")), (true, true));
         assert_eq!(

@@ -1,6 +1,7 @@
 use super::host::*;
 use super::transport::Bridge;
 use super::unix::*;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -13,6 +14,8 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+use tracing::info;
 
 #[derive(Clone)]
 pub(super) enum BridgeTransport {
@@ -32,9 +35,15 @@ pub(super) enum BridgeTransport {
 #[derive(Default)]
 struct BridgeState {
     stopping: bool,
-    active_socket: Option<UnixStream>,
-    active_pgid: Option<libc::pid_t>,
+    active: BTreeMap<u64, ActiveBridge>,
 }
+
+struct ActiveBridge {
+    socket: UnixStream,
+    pgid: Option<libc::pid_t>,
+}
+
+const MAX_ACTIVE_BRIDGE_GENERATIONS: usize = 2;
 
 pub(super) struct StdioBridge {
     local_socket: PathBuf,
@@ -51,7 +60,6 @@ impl StdioBridge {
         remote_axis: String,
         local_socket: PathBuf,
         session_name: String,
-        require_running: bool,
     ) -> io::Result<Self> {
         let _ = std::fs::remove_file(&local_socket);
         let listener = UnixListener::bind(&local_socket)?;
@@ -63,36 +71,63 @@ impl StdioBridge {
         let thread_stop = Arc::clone(&should_stop);
         let thread_state = Arc::clone(&state);
         let thread = thread::spawn(move || {
+            let mut workers: Vec<JoinHandle<()>> = Vec::new();
+            let mut next_generation = 0_u64;
             while !thread_stop.load(Ordering::Acquire) {
+                reap_finished_workers(&mut workers);
                 match listener.accept() {
                     Ok((stream, _addr)) => {
                         if let Err(err) = stream.set_nonblocking(false) {
                             eprintln!("axis: remote bridge failed to prepare client socket: {err}");
                             continue;
                         }
-                        let mut state = thread_state.lock().unwrap_or_else(|e| e.into_inner());
-                        if state.stopping {
-                            break;
-                        }
-                        state.active_socket = stream.try_clone().ok();
-                        drop(state);
+                        let Ok(socket) = stream.try_clone() else {
+                            continue;
+                        };
 
-                        if let Err(err) = bridge_connection(
-                            stream,
-                            &transport,
-                            &remote_axis,
-                            &session_name,
-                            require_running,
-                            &thread_state,
-                        ) {
-                            if !thread_stop.load(Ordering::Acquire) {
-                                eprintln!("axis: remote bridge failed: {err}");
+                        next_generation = next_generation.wrapping_add(1);
+                        let generation = next_generation;
+                        info!(generation, "Axis Link remote bridge generation accepted");
+                        let retired = {
+                            let mut state = thread_state.lock().unwrap_or_else(|e| e.into_inner());
+                            if state.stopping {
+                                break;
                             }
+                            state
+                                .active
+                                .insert(generation, ActiveBridge { socket, pgid: None });
+                            (state.active.len() > MAX_ACTIVE_BRIDGE_GENERATIONS)
+                                .then(|| state.active.pop_first().unwrap())
+                        };
+                        if let Some(retired) = retired {
+                            stop_bridges(BTreeMap::from([retired]));
                         }
-                        thread_state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .active_socket = None;
+
+                        let worker_stop = Arc::clone(&thread_stop);
+                        let worker_state = Arc::clone(&thread_state);
+                        let worker_transport = transport.clone();
+                        let worker_axis = remote_axis.clone();
+                        let worker_session = session_name.clone();
+                        workers.push(thread::spawn(move || {
+                            if let Err(err) = bridge_connection(
+                                stream,
+                                &worker_transport,
+                                &worker_axis,
+                                &worker_session,
+                                generation,
+                                &worker_state,
+                            ) {
+                                if !worker_stop.load(Ordering::Acquire) {
+                                    info!(generation, error_kind = ?err.kind(), "Axis Link remote bridge failed");
+                                }
+                            }
+                            worker_state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .active
+                                .remove(&generation);
+                            info!(generation, "Axis Link remote bridge generation cleanup");
+                        }));
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(BRIDGE_ACCEPT_POLL);
@@ -102,6 +137,9 @@ impl StdioBridge {
                         break;
                     }
                 }
+            }
+            for worker in workers {
+                let _ = worker.join();
             }
         });
 
@@ -119,19 +157,12 @@ impl Drop for StdioBridge {
         self.should_stop.store(true, Ordering::Release);
         let _ = std::fs::remove_file(&self.local_socket);
 
-        let (socket, pgid) = {
+        let active = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state.stopping = true;
-            (state.active_socket.take(), state.active_pgid)
+            std::mem::take(&mut state.active)
         };
-        if let Some(stream) = socket {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        }
-        if let Some(pgid) = pgid {
-            signal_bridge_group(pgid, libc::SIGTERM);
-            thread::sleep(BRIDGE_TERMINATE_GRACE);
-            signal_bridge_group(pgid, libc::SIGKILL);
-        }
+        stop_bridges(active);
         if let Some(thread) = self.thread.take() {
             let deadline = std::time::Instant::now() + BRIDGE_TERMINATE_GRACE;
             while !thread.is_finished() && std::time::Instant::now() < deadline {
@@ -140,6 +171,39 @@ impl Drop for StdioBridge {
             if thread.is_finished() {
                 let _ = thread.join();
             }
+        }
+    }
+}
+
+fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
+    *workers = std::mem::take(workers)
+        .into_iter()
+        .filter_map(|worker| {
+            if worker.is_finished() {
+                let _ = worker.join();
+                None
+            } else {
+                Some(worker)
+            }
+        })
+        .collect();
+}
+
+fn stop_bridges(active: BTreeMap<u64, ActiveBridge>) {
+    let pgids: Vec<_> = active
+        .into_values()
+        .filter_map(|bridge| {
+            let _ = bridge.socket.shutdown(std::net::Shutdown::Both);
+            bridge.pgid
+        })
+        .collect();
+    for &pgid in &pgids {
+        signal_bridge_group(pgid, libc::SIGTERM);
+    }
+    if !pgids.is_empty() {
+        thread::sleep(BRIDGE_TERMINATE_GRACE);
+        for pgid in pgids {
+            signal_bridge_group(pgid, libc::SIGKILL);
         }
     }
 }
@@ -258,7 +322,6 @@ pub(super) fn bridge_command_process(
     transport: &BridgeTransport,
     remote_axis: &str,
     session_name: &str,
-    require_running: bool,
 ) -> Command {
     let mut command = match transport {
         BridgeTransport::OpenSsh {
@@ -288,7 +351,7 @@ pub(super) fn bridge_command_process(
             command
         }
     };
-    command.arg(bridge_command(remote_axis, session_name, require_running));
+    command.arg(bridge_command(remote_axis, session_name));
     command
 }
 
@@ -297,22 +360,27 @@ fn bridge_connection(
     transport: &BridgeTransport,
     remote_axis: &str,
     session_name: &str,
-    require_running: bool,
+    generation: u64,
     bridge_state: &Mutex<BridgeState>,
 ) -> io::Result<()> {
     let Some(mut child) = spawn_bridge_child(
         transport,
         remote_axis,
         session_name,
-        require_running,
+        generation,
         bridge_state,
     )?
     else {
         return Ok(());
     };
+    let pgid = child.id() as libc::pid_t;
+    let stderr_diagnostics = child
+        .stderr
+        .take()
+        .map(|stderr| thread::spawn(move || relay_bridge_diagnostics(stderr, generation)));
     let pipes = (child.stdin.take(), child.stdout.take());
     let (Some(mut child_stdin), Some(mut child_stdout)) = pipes else {
-        clear_bridge_child(bridge_state, child.id() as libc::pid_t);
+        clear_bridge_child(bridge_state, generation, child.id() as libc::pid_t);
         terminate_child(child);
         return Err(io::Error::new(
             io::ErrorKind::BrokenPipe,
@@ -321,31 +389,70 @@ fn bridge_connection(
     };
     let (mut stream_to_child, mut child_to_stream) = (stream.try_clone()?, stream.try_clone()?);
     stream_to_child.set_read_timeout(Some(BRIDGE_ACCEPT_POLL))?;
-    let exchanged = Arc::new(AtomicU64::new(0));
-    let upload_exchanged = Arc::clone(&exchanged);
-    let download_exchanged = Arc::clone(&exchanged);
     let child_exited = Arc::new(AtomicBool::new(false));
     let upload_exited = Arc::clone(&child_exited);
     let upload = thread::spawn(move || {
-        let _ = copy_flush_until_exit(
-            &mut stream_to_child,
-            &mut child_stdin,
-            &upload_exited,
-            &upload_exchanged,
-        );
+        match copy_flush_until_exit(&mut stream_to_child, &mut child_stdin, &upload_exited) {
+            Ok(bytes) => info!(
+                generation,
+                direction = "upload",
+                bytes,
+                "Axis Link remote bridge pump complete"
+            ),
+            Err(error) => {
+                info!(generation, direction = "upload", error_kind = ?error.kind(), "Axis Link remote bridge pump complete")
+            }
+        }
+        let deadline = std::time::Instant::now() + BRIDGE_TERMINATE_GRACE;
+        while !upload_exited.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        if !upload_exited.load(Ordering::Acquire) {
+            signal_bridge_group(pgid, libc::SIGTERM);
+            let deadline = std::time::Instant::now() + BRIDGE_TERMINATE_GRACE;
+            while !upload_exited.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if !upload_exited.load(Ordering::Acquire) {
+                signal_bridge_group(pgid, libc::SIGKILL);
+            }
+        }
     });
     let download = thread::spawn(move || {
-        let _ = copy_flush_counted(&mut child_stdout, &mut child_to_stream, &download_exchanged);
+        match copy_flush_counted(&mut child_stdout, &mut child_to_stream) {
+            Ok(bytes) => info!(
+                generation,
+                direction = "download",
+                bytes,
+                "Axis Link remote bridge pump complete"
+            ),
+            Err(error) => {
+                info!(generation, direction = "download", error_kind = ?error.kind(), "Axis Link remote bridge pump complete")
+            }
+        }
     });
 
     let status = child.wait();
     child_exited.store(true, Ordering::Release);
-    let pgid = child.id() as libc::pid_t;
     signal_bridge_group(pgid, libc::SIGKILL);
     let _ = upload.join();
     let _ = download.join();
-    clear_bridge_child(bridge_state, pgid);
-    let status = status?;
+    let _ = stderr_diagnostics.map(|reader| reader.join());
+    clear_bridge_child(bridge_state, generation, pgid);
+    let status = match status {
+        Ok(status) => {
+            info!(
+                generation,
+                exit_category = bridge_exit_category(&status),
+                "Axis Link remote bridge child exited"
+            );
+            status
+        }
+        Err(error) => {
+            info!(generation, error_kind = ?error.kind(), "Axis Link remote bridge child wait failed");
+            return Err(error);
+        }
+    };
 
     let _ = stream.shutdown(std::net::Shutdown::Both);
     if status.success() {
@@ -362,7 +469,6 @@ fn copy_flush_until_exit<R: io::Read, W: io::Write>(
     reader: &mut R,
     writer: &mut W,
     exited: &AtomicBool,
-    exchanged: &AtomicU64,
 ) -> io::Result<u64> {
     let mut buffer = [0_u8; 16 * 1024];
     let mut total = 0;
@@ -370,7 +476,6 @@ fn copy_flush_until_exit<R: io::Read, W: io::Write>(
         match reader.read(&mut buffer) {
             Ok(0) => return Ok(total),
             Ok(bytes) => {
-                exchanged.fetch_add(bytes as u64, Ordering::AcqRel);
                 writer.write_all(&buffer[..bytes])?;
                 writer.flush()?;
                 total += bytes as u64;
@@ -397,7 +502,6 @@ fn copy_flush_until_exit<R: io::Read, W: io::Write>(
 fn copy_flush_counted<R: io::Read, W: io::Write>(
     reader: &mut R,
     writer: &mut W,
-    exchanged: &AtomicU64,
 ) -> io::Result<u64> {
     let mut buffer = [0_u8; 16 * 1024];
     let mut total = 0;
@@ -406,7 +510,6 @@ fn copy_flush_counted<R: io::Read, W: io::Write>(
         if bytes == 0 {
             return Ok(total);
         }
-        exchanged.fetch_add(bytes as u64, Ordering::AcqRel);
         writer.write_all(&buffer[..bytes])?;
         writer.flush()?;
         total += bytes as u64;
@@ -417,20 +520,21 @@ fn spawn_bridge_child(
     transport: &BridgeTransport,
     remote_axis: &str,
     session_name: &str,
-    require_running: bool,
+    generation: u64,
     bridge_state: &Mutex<BridgeState>,
 ) -> io::Result<Option<std::process::Child>> {
-    let mut command = bridge_command_process(transport, remote_axis, session_name, require_running);
+    let mut command = bridge_command_process(transport, remote_axis, session_name);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .process_group(0);
-    spawn_bridge_process(command, bridge_state)
+    spawn_bridge_process(command, generation, bridge_state)
 }
 
 fn spawn_bridge_process(
     mut command: Command,
+    generation: u64,
     bridge_state: &Mutex<BridgeState>,
 ) -> io::Result<Option<std::process::Child>> {
     // Serialize spawn and publication with Drop so every started child has one cleanup owner.
@@ -443,17 +547,132 @@ fn spawn_bridge_process(
     let child = command
         .spawn()
         .map_err(|err| io::Error::new(err.kind(), format!("failed to start ssh bridge: {err}")))?;
-    state.active_pgid = Some(child.id() as libc::pid_t);
+    let Some(active) = state.active.get_mut(&generation) else {
+        signal_bridge_group(child.id() as libc::pid_t, libc::SIGKILL);
+        return Ok(None);
+    };
+    active.pgid = Some(child.id() as libc::pid_t);
+    info!(
+        generation,
+        "Axis Link remote bridge child process group ready"
+    );
     Ok(Some(child))
 }
 
-fn clear_bridge_child(bridge_state: &Mutex<BridgeState>, pgid: libc::pid_t) {
+fn clear_bridge_child(bridge_state: &Mutex<BridgeState>, generation: u64, pgid: libc::pid_t) {
     let mut state = bridge_state
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if state.active_pgid == Some(pgid) {
-        state.active_pgid = None;
+    if state
+        .active
+        .get(&generation)
+        .is_some_and(|active| active.pgid == Some(pgid))
+    {
+        state.active.get_mut(&generation).unwrap().pgid = None;
     }
+}
+
+fn bridge_exit_category(status: &std::process::ExitStatus) -> &'static str {
+    if status.success() {
+        "success"
+    } else if status.code().is_some() {
+        "code"
+    } else {
+        "signal"
+    }
+}
+
+const MAX_BRIDGE_STDERR_BYTES: usize = 4096;
+const MAX_BRIDGE_STDERR_LINE_BYTES: usize = 192;
+const REMOTE_BRIDGE_MARKER_PREFIX: &str = "axis-link-remote-client-bridge";
+
+fn relay_bridge_diagnostics(mut stderr: impl io::Read, generation: u64) -> usize {
+    let mut buffer = [0_u8; 256];
+    let mut line = Vec::with_capacity(MAX_BRIDGE_STDERR_LINE_BYTES);
+    let mut captured = 0;
+    let mut markers = 0;
+    let mut discard_line = false;
+    loop {
+        let read = match stderr.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                info!(generation, error_kind = ?error.kind(), "Axis Link remote bridge stderr read failed");
+                break;
+            }
+        };
+        for byte in &buffer[..read] {
+            if *byte == b'\n' {
+                if !discard_line {
+                    if let Some(marker) = remote_bridge_marker(&line) {
+                        markers += 1;
+                        info!(
+                            generation,
+                            helper_stage = marker,
+                            "Axis Link remote bridge helper stage"
+                        );
+                    }
+                }
+                line.clear();
+                discard_line = false;
+            } else if captured < MAX_BRIDGE_STDERR_BYTES {
+                captured += 1;
+                if line.len() < MAX_BRIDGE_STDERR_LINE_BYTES {
+                    line.push(*byte);
+                } else {
+                    discard_line = true;
+                }
+            } else {
+                discard_line = true;
+            }
+        }
+    }
+    markers
+}
+
+fn remote_bridge_marker(line: &[u8]) -> Option<&str> {
+    let line = std::str::from_utf8(line).ok()?;
+    let mut fields = line.split_ascii_whitespace();
+    if fields.next()? != REMOTE_BRIDGE_MARKER_PREFIX {
+        return None;
+    }
+    let stage = fields.next()?.strip_prefix("stage=")?;
+    if !matches!(
+        stage,
+        "endpoint_connect_start"
+            | "endpoint_connect_success"
+            | "endpoint_connect_failure"
+            | "upload_pump_start"
+            | "upload_pump_end"
+            | "download_pump_start"
+            | "download_pump_end"
+    ) {
+        return None;
+    }
+    let mut bytes = false;
+    let mut error_kind = false;
+    for field in fields {
+        let (key, value) = field.split_once('=')?;
+        match key {
+            "bytes"
+                if !bytes
+                    && !value.is_empty()
+                    && value.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                bytes = true;
+            }
+            "error_kind"
+                if !error_kind
+                    && !value.is_empty()
+                    && value.bytes().all(|byte| byte.is_ascii_alphanumeric()) =>
+            {
+                error_kind = true;
+            }
+            _ => return None,
+        }
+    }
+    Some(line)
 }
 
 pub(crate) fn run_client_at(
@@ -622,25 +841,50 @@ mod tests {
     }
 
     #[test]
+    fn bridge_stderr_capture_is_bounded_and_redacts_untrusted_lines() {
+        let valid = b"axis-link-remote-client-bridge stage=upload_pump_end bytes=3\n";
+        assert_eq!(relay_bridge_diagnostics(std::io::Cursor::new(valid), 1), 1);
+
+        let mut untrusted = vec![b'x'; MAX_BRIDGE_STDERR_BYTES];
+        untrusted.extend_from_slice(
+            b"\naxis-link-remote-client-bridge stage=download_pump_end bytes=3\n",
+        );
+        assert_eq!(
+            relay_bridge_diagnostics(std::io::Cursor::new(untrusted), 1),
+            0
+        );
+        assert!(remote_bridge_marker(
+            b"axis-link-remote-client-bridge stage=upload_pump_end payload=secret"
+        )
+        .is_none());
+    }
+
+    #[test]
     fn drop_prevents_late_child_publication_and_closes_socket() {
         let should_stop = Arc::new(AtomicBool::new(false));
         let (bridge_socket, mut peer_socket) = UnixStream::pair().unwrap();
         let state = Arc::new(Mutex::new(BridgeState {
-            active_socket: Some(bridge_socket),
+            active: BTreeMap::from([(
+                1,
+                ActiveBridge {
+                    socket: bridge_socket,
+                    pgid: None,
+                },
+            )]),
             ..BridgeState::default()
         }));
         let (pid_tx, pid_rx) = mpsc::sync_channel(1);
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         let thread_state = Arc::clone(&state);
         let worker = thread::spawn(move || {
-            let mut child = spawn_bridge_process(stubborn_command(), &thread_state)
+            let mut child = spawn_bridge_process(stubborn_command(), 1, &thread_state)
                 .unwrap()
                 .unwrap();
             let pid = child.id() as libc::pid_t;
             pid_tx.send(pid).unwrap();
             child.wait().unwrap();
-            clear_bridge_child(&thread_state, pid);
-            assert!(spawn_bridge_process(stubborn_command(), &thread_state)
+            clear_bridge_child(&thread_state, 1, pid);
+            assert!(spawn_bridge_process(stubborn_command(), 2, &thread_state)
                 .unwrap()
                 .is_none());
             done_tx.send(()).unwrap();
@@ -664,8 +908,7 @@ mod tests {
         assert!(matches!(peer_socket.read(&mut byte), Ok(0)));
         let state = state.lock().unwrap();
         assert!(state.stopping);
-        assert_eq!(state.active_pgid, None);
-        assert!(state.active_socket.is_none());
+        assert!(state.active.is_empty());
     }
 
     #[test]
@@ -703,14 +946,9 @@ mod tests {
                     program,
                 }
             };
-            let bridge = StdioBridge::start(
-                transport,
-                "axis".into(),
-                socket.clone(),
-                "work".into(),
-                false,
-            )
-            .unwrap();
+            let bridge =
+                StdioBridge::start(transport, "axis".into(), socket.clone(), "work".into())
+                    .unwrap();
             let mut client = UnixStream::connect(&socket).unwrap();
             let link_bytes = b"\x00\x00\x00\x03one\x00\x00\x00\x03two\x00\x00\x00\x05three";
             for fragment in [&link_bytes[..2], &link_bytes[2..11], &link_bytes[11..]] {
@@ -750,6 +988,122 @@ mod tests {
             assert!(!socket.exists());
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn launcher_replaces_only_the_oldest_carrier_at_capacity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "axis-bridge-reconnect-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("ssh");
+        let pid_file = dir.join("children.pid");
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\necho $$ >> '{}'\nexec python3 -c '\nimport os\nimport signal\nwhile True:\n    data = os.read(0, 16384)\n    if not data:\n        signal.pause()\n    os.write(1, data)\n'\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.join("bridge.sock");
+        let bridge = StdioBridge::start(
+            BridgeTransport::OpenSsh {
+                target: "peer".into(),
+                options: None,
+                program,
+            },
+            "axis".into(),
+            socket.clone(),
+            "work".into(),
+        )
+        .unwrap();
+        let child_count = || {
+            fs::read_to_string(&pid_file)
+                .map(|pids| pids.lines().count())
+                .unwrap_or(0)
+        };
+
+        let mut carriers = Vec::with_capacity(MAX_ACTIVE_BRIDGE_GENERATIONS);
+        for expected in 1..=MAX_ACTIVE_BRIDGE_GENERATIONS {
+            let mut carrier = UnixStream::connect(&socket).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while child_count() < expected {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "carrier {expected} did not start"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            carrier.write_all(b"active").unwrap();
+            let mut received = [0; 6];
+            carrier.read_exact(&mut received).unwrap();
+            assert_eq!(&received, b"active");
+            carriers.push(carrier);
+        }
+        assert_eq!(child_count(), MAX_ACTIVE_BRIDGE_GENERATIONS);
+        let old_pgid = fs::read_to_string(&pid_file)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        for carrier in &mut carriers {
+            carrier.write_all(b"still-open").unwrap();
+            let mut received = [0; 10];
+            carrier.read_exact(&mut received).unwrap();
+            assert_eq!(&received, b"still-open");
+        }
+
+        let mut replacement = UnixStream::connect(&socket).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while child_count() < MAX_ACTIVE_BRIDGE_GENERATIONS + 1
+            || unsafe { libc::kill(old_pgid, 0) } != -1
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "third carrier did not replace the oldest carrier"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let state = bridge
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert!(!state.active.contains_key(&1));
+        assert!(state.active.contains_key(&2));
+        assert!(state.active.contains_key(&3));
+        drop(state);
+
+        carriers[1].write_all(b"second-still-open").unwrap();
+        let mut received = [0; 17];
+        carriers[1].read_exact(&mut received).unwrap();
+        assert_eq!(&received, b"second-still-open");
+
+        replacement
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        thread::sleep(Duration::from_millis(5_100));
+        replacement.write_all(b"post-reconnect").unwrap();
+        let mut received = [0; 14];
+        replacement.read_exact(&mut received).unwrap();
+        assert_eq!(&received, b"post-reconnect");
+
+        drop(carriers);
+        drop(replacement);
+        drop(bridge);
+        assert!(!socket.exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[cfg(target_os = "linux")]
@@ -907,7 +1261,6 @@ mod tests {
             axis.display().to_string(),
             forward.clone(),
             "default".into(),
-            true,
         )
         .unwrap();
         wait_for(&forward);
@@ -1190,7 +1543,6 @@ mod tests {
             axis.display().to_string(),
             forward.clone(),
             "personal".into(),
-            true,
         )
         .unwrap();
         wait_until(|| forward.exists(), "forward socket");
@@ -1262,6 +1614,7 @@ mod tests {
             "paste escaped private staging root"
         );
         assert_eq!(staged.parent(), Some(staging_root.as_path()));
+        assert_eq!(staged.extension().and_then(std::ffi::OsStr::to_str), Some("png"));
         assert!(!staged
             .file_name()
             .unwrap()

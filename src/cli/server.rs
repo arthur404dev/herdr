@@ -282,16 +282,25 @@ fn server_live_handoff(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     };
 
-    if let Err(err) = request_api(
-        OperationCode::OperationServerLiveHandoff,
-        api_operation_arguments::Value::ServerLiveHandoff(params),
-        crate::api::client::HANDOFF_API_IO_TIMEOUT,
+    let mut client = match ApiClient::connect() {
+        Ok(client) => client,
+        Err(error) => return print_handoff_error(error),
+    };
+    let old_process_epoch = client.server_hello().process_epoch.clone();
+    if let Err(error) = complete_live_handoff(
+        client.request(
+            OperationCode::OperationServerLiveHandoff,
+            OperationArguments {
+                value: Some(operation_arguments::Value::Api(ApiOperationArguments {
+                    value: Some(api_operation_arguments::Value::ServerLiveHandoff(params)),
+                    authority: None,
+                })),
+            },
+            crate::api::client::HANDOFF_API_IO_TIMEOUT,
+        ),
+        || observe_handoff_replacement(&old_process_epoch),
     ) {
-        eprintln!(
-            "{}",
-            serde_json::json!({ "error": { "message": err.to_string() } })
-        );
-        return Ok(1);
+        return print_handoff_error(error);
     }
 
     eprintln!(
@@ -299,6 +308,77 @@ fn server_live_handoff(args: &[String]) -> std::io::Result<i32> {
         crate::session::data_dir().join("axis-server.log").display()
     );
     Ok(0)
+}
+
+fn print_handoff_error(error: ApiClientError) -> std::io::Result<i32> {
+    eprintln!(
+        "{}",
+        serde_json::json!({ "error": { "message": error.to_string() } })
+    );
+    Ok(1)
+}
+
+fn complete_live_handoff(
+    result: Result<OperationResult, ApiClientError>,
+    observe_replacement: impl FnOnce() -> bool,
+) -> Result<(), ApiClientError> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) if handoff_carrier_lost(&error) && observe_replacement() => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn handoff_carrier_lost(error: &ApiClientError) -> bool {
+    match error {
+        ApiClientError::Closed => true,
+        ApiClientError::Io(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    }
+}
+
+fn observe_handoff_replacement(old_process_epoch: &[u8]) -> bool {
+    const OBSERVATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+    let deadline = std::time::Instant::now() + OBSERVATION_TIMEOUT;
+    let endpoint = crate::protocol::axis_link_v1::carrier::canonical_endpoint_path();
+
+    while std::time::Instant::now() < deadline {
+        match crate::protocol::axis_link_v1::automation_client::AutomationClient::connect_at_with_timeout(
+            &endpoint,
+            PROBE_TIMEOUT,
+        ) {
+            Ok(mut replacement) => {
+                if replacement.server_hello().process_epoch == old_process_epoch {
+                    return false;
+                }
+                return replacement.ping(PROBE_TIMEOUT).is_ok();
+            }
+            Err(ApiClientError::Closed) => {
+                std::thread::sleep(std::time::Duration::from_millis(25))
+            }
+            Err(ApiClientError::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::WouldBlock
+                ) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 fn parse_live_handoff_params(args: &[String]) -> Option<ApiRequestServerLiveHandoffParams> {
@@ -401,6 +481,76 @@ mod tests {
             agent_manifest_update_error_response("network unavailable")["error"]["code"],
             "agent_manifest_update_failed"
         );
+    }
+
+    #[test]
+    fn live_handoff_accepts_carrier_loss_only_after_observed_replacement() {
+        for error in [
+            ApiClientError::Closed,
+            ApiClientError::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+        ] {
+            let mut observed = false;
+            assert!(complete_live_handoff(Err(error), || {
+                observed = true;
+                true
+            })
+            .is_ok());
+            assert!(observed);
+        }
+    }
+
+    #[test]
+    fn live_handoff_preserves_carrier_loss_when_replacement_is_not_observed() {
+        let mut observed = false;
+        let error = complete_live_handoff(
+            Err(ApiClientError::Io(std::io::Error::from(
+                std::io::ErrorKind::UnexpectedEof,
+            ))),
+            || {
+                observed = true;
+                false
+            },
+        )
+        .unwrap_err();
+
+        assert!(observed);
+        assert!(matches!(
+            error,
+            ApiClientError::Io(error) if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
+    fn live_handoff_does_not_observe_permission_failure() {
+        let mut observed = false;
+        let error = complete_live_handoff(
+            Err(ApiClientError::Remote(
+                crate::protocol::axis_link_v1::generated::Error {
+                    code: crate::protocol::axis_link_v1::generated::ErrorCode::PermissionDenied
+                        as i32,
+                    detail: "denied".into(),
+                },
+            )),
+            || {
+                observed = true;
+                true
+            },
+        )
+        .unwrap_err();
+
+        assert!(!observed);
+        assert!(matches!(error, ApiClientError::Remote(_)));
+    }
+
+    #[test]
+    fn live_handoff_does_not_observe_success() {
+        let mut observed = false;
+        assert!(complete_live_handoff(Ok(OperationResult::default()), || {
+            observed = true;
+            true
+        })
+        .is_ok());
+        assert!(!observed);
     }
 
     #[test]

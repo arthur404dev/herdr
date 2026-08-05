@@ -94,10 +94,7 @@ fn wait_for_exit(child: &mut Child) {
 
 fn axis_command(socket: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_axis"));
-    command
-        .args(args)
-        .env("AXIS_SOCKET_PATH", socket)
-        .env_remove("AXIS_LEGACY_API_SOCKET_PATH");
+    command.args(args).env("AXIS_SOCKET_PATH", socket);
     command
 }
 
