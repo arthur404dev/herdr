@@ -7,7 +7,6 @@ use super::{model::LoadedConfig, Config, CONFIG_PATH_ENV_VAR};
 const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "advanced",
     "connections",
-    "development",
     "discovery",
     "experimental",
     "keys",
@@ -158,14 +157,10 @@ impl Config {
                     }
                     Err(err) => {
                         warn!(err = %err, "config parse error, using defaults");
-                        let invalid_sections = invalid_development_section(&content)
-                            .then(|| "development".to_string())
-                            .into_iter()
-                            .collect();
                         return LoadedConfig {
                             config: Self::default(),
                             diagnostics: vec![format!("config parse error: {err}; using defaults")],
-                            invalid_sections,
+                            invalid_sections: Vec::new(),
                         };
                     }
                 },
@@ -189,14 +184,6 @@ impl Config {
     }
 }
 
-fn invalid_development_section(content: &str) -> bool {
-    content
-        .parse::<toml::Value>()
-        .ok()
-        .and_then(|value| value.get("development").cloned())
-        .is_some_and(|value| value.try_into::<super::model::DevelopmentConfig>().is_err())
-}
-
 pub(super) fn resolve_config_relative_path(path: &Path) -> PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
@@ -212,17 +199,11 @@ pub fn config_path() -> PathBuf {
     if let Ok(path) = std::env::var(CONFIG_PATH_ENV_VAR) {
         return PathBuf::from(path);
     }
-    config_path_for_mode(config_dir(), is_development_mode())
+    config_path_in_dir(config_dir())
 }
 
-fn config_path_for_mode(runtime_config_dir: PathBuf, development_mode: bool) -> PathBuf {
-    if development_mode {
-        runtime_config_dir
-            .with_file_name("axis")
-            .join("config.toml")
-    } else {
-        runtime_config_dir.join("config.toml")
-    }
+fn config_path_in_dir(config_dir: PathBuf) -> PathBuf {
+    config_dir.join("config.toml")
 }
 
 struct ConfigWriteLock(PathBuf);
@@ -1505,30 +1486,6 @@ mod tests {
     }
 
     #[test]
-    fn axis_dev_invalid_development_section_is_recorded_at_startup() {
-        let _guard = crate::config::test_config_env_lock().lock().unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "axis-dev-invalid-development-{}.toml",
-            std::process::id()
-        ));
-        std::fs::write(&path, "[development]\ndefault_conection = \"dev\"\n").unwrap();
-        std::env::set_var(CONFIG_PATH_ENV_VAR, &path);
-
-        let loaded = Config::load();
-
-        std::env::remove_var(CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_file(path);
-        assert!(loaded
-            .invalid_sections
-            .iter()
-            .any(|section| section == "development"));
-        assert!(loaded
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.contains("unknown field")));
-    }
-
-    #[test]
     fn axis_dev_mode_uses_artifact_basename_before_debug_fallback() {
         assert!(development_mode_for_program(
             Some(std::ffi::OsStr::new("/tmp/axis-dev")),
@@ -1547,14 +1504,14 @@ mod tests {
     }
 
     #[test]
-    fn axis_dev_mode_shares_axis_config_file() {
+    fn axis_dev_mode_uses_isolated_config_file() {
         let root = PathBuf::from("config-home");
         assert_eq!(
-            config_path_for_mode(root.join("axis-dev"), true),
-            root.join("axis/config.toml")
+            config_path_in_dir(root.join(app_dir_name_for_development_mode(true))),
+            root.join("axis-dev/config.toml")
         );
         assert_eq!(
-            config_path_for_mode(root.join("axis"), false),
+            config_path_in_dir(root.join(app_dir_name_for_development_mode(false))),
             root.join("axis/config.toml")
         );
     }

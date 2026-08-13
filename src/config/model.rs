@@ -411,8 +411,6 @@ pub struct Config {
     pub theme: ThemeConfig,
     pub terminal: TerminalConfig,
     pub session: SessionConfig,
-    /// Development-only no-argument remote attachment target.
-    pub development: DevelopmentConfig,
     /// Durable host-local session definitions, keyed by session name.
     pub sessions: ConfiguredSessions,
     /// Host-local session and workspace directory discovery policy.
@@ -428,13 +426,6 @@ pub struct Config {
     pub resources: ResourcePolicyConfig,
     /// Named local and remote hosts. Values are typed; command templates and secrets are rejected.
     pub connections: crate::control_plane::ConnectionConfigs,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct DevelopmentConfig {
-    pub default_connection: Option<String>,
-    pub default_session: Option<String>,
 }
 
 #[derive(Debug)]
@@ -2497,29 +2488,6 @@ delay_seconds = {}
         let error = toml::from_str::<Config>(&toml).unwrap_err().to_string();
 
         assert!(error.contains("ui.toast.delay_seconds must be between 0 and 3600"));
-    }
-
-    #[test]
-    fn axis_dev_development_config_parses_optional_defaults() {
-        let config: Config = toml::from_str(
-            "[development]\ndefault_connection = \"dev\"\ndefault_session = \"work\"\n",
-        )
-        .unwrap();
-        assert_eq!(
-            config.development.default_connection.as_deref(),
-            Some("dev")
-        );
-        assert_eq!(config.development.default_session.as_deref(), Some("work"));
-        assert!(Config::default().development.default_connection.is_none());
-    }
-
-    #[test]
-    fn axis_dev_development_config_rejects_unknown_fields() {
-        let error = toml::from_str::<Config>("[development]\ndefault_conection = \"dev\"\n")
-            .unwrap_err()
-            .to_string();
-
-        assert!(error.contains("unknown field `default_conection`"));
     }
 
     #[test]

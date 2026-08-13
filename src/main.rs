@@ -450,10 +450,6 @@ max_depth = 4
 # force keepalive or multiplexing off, it only stops axis from adding its own.
 # manage_ssh_config = true
 
-# Development builds require this remote connection for no-argument launch.
-# [development]
-# default_connection = "dev"
-# default_session = "default"
 
 # Named connection catalog. No hosts are configured by default.
 # [connections.local]
@@ -541,48 +537,12 @@ fn exit_if_nested_disabled(config: &config::Config) {
     }
 }
 
-fn has_invalid_development_config(invalid_sections: &[String], development_mode: bool) -> bool {
-    development_mode
-        && invalid_sections
-            .iter()
-            .any(|section| section == "development")
-}
-
-fn development_default_connection(
-    config: &config::Config,
-    no_arguments: bool,
-    development_mode: bool,
-    socket_override: bool,
-) -> Result<Option<(&str, Option<&str>)>, &'static str> {
-    if !no_arguments || !development_mode || socket_override {
-        return Ok(None);
-    }
-
-    let connection = config
-        .development
-        .default_connection
-        .as_deref()
-        .ok_or("development.default_connection must name a configured remote connection")?;
-    if !matches!(
-        config.connections.get(connection),
-        Some(control_plane::ConnectionConfig::Remote { .. })
-    ) {
-        return Err("development.default_connection must name a configured remote connection");
-    }
-
-    Ok(Some((
-        connection,
-        config.development.default_session.as_deref(),
-    )))
-}
-
 fn main() -> io::Result<()> {
     let raw_os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let raw_args = raw_os_args
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
-    let raw_no_arguments = raw_args.len() == 1;
     if let Some(code) = bootstrap::maybe_run(&raw_args)? {
         std::process::exit(code);
     }
@@ -895,11 +855,6 @@ fn main() -> io::Result<()> {
 
     let loaded_config = config::Config::load();
     exit_if_nested_disabled(&loaded_config.config);
-    let development_mode = config::is_development_mode();
-    if has_invalid_development_config(&loaded_config.invalid_sections, development_mode) {
-        eprintln!("axis-dev: invalid [development] config");
-        std::process::exit(1);
-    }
 
     if args.len() == 1 {
         if let Some(connection) = configured_connection.as_deref() {
@@ -915,33 +870,6 @@ fn main() -> io::Result<()> {
                 std::process::exit(1);
             }
             return Ok(());
-        }
-    }
-
-    match development_default_connection(
-        &loaded_config.config,
-        raw_no_arguments,
-        development_mode,
-        std::env::var_os(api::SOCKET_PATH_ENV_VAR).is_some(),
-    ) {
-        Ok(Some((connection, session))) => {
-            let service = match connection::ConnectionService::from_config(&loaded_config.config) {
-                Ok(service) => service,
-                Err(error) => {
-                    eprintln!("axis-dev: {}", error.message);
-                    std::process::exit(1);
-                }
-            };
-            if let Err(error) = service.attach(connection, session) {
-                eprintln!("axis-dev: {}", error.message);
-                std::process::exit(1);
-            }
-            return Ok(());
-        }
-        Ok(None) => {}
-        Err(error) => {
-            eprintln!("axis-dev: {error}");
-            std::process::exit(1);
         }
     }
 
@@ -1072,98 +1000,6 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn axis_dev_no_arguments_selects_configured_remote_connection() {
-        let config: config::Config = toml::from_str(
-            "[development]\ndefault_connection = \"dev\"\ndefault_session = \"work\"\n\
-             [connections.dev]\ntype = \"remote\"\ntransport = \"openssh\"\ntarget = \"dev.example\"\n",
-        )
-        .unwrap();
-
-        assert_eq!(
-            development_default_connection(&config, true, true, false),
-            Ok(Some(("dev", Some("work"))))
-        );
-    }
-
-    #[test]
-    fn axis_dev_no_arguments_rejects_absent_local_or_unknown_default_connection() {
-        for content in [
-            "",
-            "[development]\ndefault_connection = \"local\"\n[connections.local]\ntype = \"local\"\n",
-            "[development]\ndefault_connection = \"missing\"\n",
-        ] {
-            let config: config::Config = toml::from_str(content).unwrap();
-            assert_eq!(
-                development_default_connection(&config, true, true, false),
-                Err("development.default_connection must name a configured remote connection")
-            );
-        }
-    }
-
-    #[test]
-    fn axis_dev_raw_options_do_not_select_development_defaults() {
-        let config: config::Config = toml::from_str(
-            "[development]\ndefault_connection = \"dev\"\n\
-             [connections.dev]\ntype = \"remote\"\ntransport = \"openssh\"\ntarget = \"dev.example\"\n",
-        )
-        .unwrap();
-
-        for raw_args in [
-            vec!["axis-dev", "--remote", "host"],
-            vec!["axis-dev", "--session", "name"],
-        ] {
-            assert_eq!(
-                development_default_connection(&config, raw_args.len() == 1, true, false),
-                Ok(None)
-            );
-        }
-    }
-
-    #[test]
-    fn axis_dev_invalid_development_config_rejects_socket_override() {
-        let _guard = config::test_config_env_lock().lock().unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "axis-dev-invalid-development-socket-{}.toml",
-            std::process::id()
-        ));
-        std::fs::write(&path, "[development]\ndefault_conection = \"dev\"\n").unwrap();
-        std::env::set_var(config::CONFIG_PATH_ENV_VAR, &path);
-        std::env::set_var(api::SOCKET_PATH_ENV_VAR, "socket-override");
-
-        let loaded_config = config::Config::load();
-
-        std::env::remove_var(api::SOCKET_PATH_ENV_VAR);
-        std::env::remove_var(config::CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_file(path);
-        assert!(has_invalid_development_config(
-            &loaded_config.invalid_sections,
-            true
-        ));
-        assert_eq!(
-            development_default_connection(&loaded_config.config, true, true, true),
-            Ok(None)
-        );
-    }
-
-    #[test]
-    fn axis_dev_stable_and_socket_override_keep_existing_launch_behavior() {
-        let config = config::Config::default();
-
-        assert_eq!(
-            development_default_connection(&config, false, true, false),
-            Ok(None)
-        );
-        assert_eq!(
-            development_default_connection(&config, true, false, false),
-            Ok(None)
-        );
-        assert_eq!(
-            development_default_connection(&config, true, true, true),
-            Ok(None)
-        );
-    }
 
     #[test]
     fn axis_dev_build_script_publishes_axis_dev_artifact() {

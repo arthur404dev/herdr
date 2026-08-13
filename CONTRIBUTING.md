@@ -86,6 +86,18 @@ just dev-build          # identifiable binary under .local/dev-builds/
 
 Test the development binary through the real user-facing path before committing. Do not bump the release version for local testing. Run broader suites only after the coherent change is ready; `just check` is a release gate, not an edit-loop command.
 
+### Permanent development branch
+
+The long-lived `development` branch is the integration reference for the Axis 0.8.29 Axis Link and pane-relaying development build. It produces `axis-dev`; it is not a release channel and does not replace `master` as the source of stable or preview releases.
+
+Keep the development build behaviorally comparable with normal Axis:
+
+- Build it with `just dev-build` and retain the reported version, path, and SHA-256.
+- Keep its configuration, sessions, sockets, and logs under the `axis-dev` application namespace.
+- Launching `axis-dev` without arguments opens or attaches to its own local default session.
+- Connect to remote sessions explicitly through the same connection workflow used by normal Axis.
+- Advance `development` only after the focused regression test and an identifiable development build pass.
+
 ## Before submitting a PR
 
 Install the repo hook once in your clone.
